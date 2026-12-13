@@ -39,8 +39,8 @@ use crate::{
     update,
 };
 
-mod find;
-mod pager;
+pub(crate) mod find;
+pub(crate) mod pager;
 mod tree;
 mod workbench;
 
@@ -591,7 +591,7 @@ type ChooseAgent = Rc<dyn Fn(&str)>;
 type ChooseFeature = Rc<dyn Fn(&str, Option<&str>)>;
 /// Opens one user message for replacement.
 type EditMessage = Rc<dyn Fn(i64, &str)>;
-type OpenAttachment = Rc<dyn Fn(&AttachmentItem)>;
+pub(crate) type OpenAttachment = Rc<dyn Fn(&AttachmentItem)>;
 type BatchAction = Rc<dyn Fn(&[String])>;
 type FolderNameAction = Rc<dyn Fn(&str, &str)>;
 type CancelScheduledAction = Rc<dyn Fn(&str, u64)>;
@@ -1042,7 +1042,11 @@ pub struct VoiceComposerHost {
 pub struct BotSessionHost {
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
     pub needs_you_count: Signal<usize>,
+    pub sidebar_collapsed: Signal<bool>,
+    pub on_toggle_sidebar_collapsed: Action,
+    pub render_avatar: Option<crate::screens::bot_chat::BotAvatarRenderer>,
     pub on_select_bot: Rc<dyn Fn(&str)>,
+    pub on_reorder_bot: crate::screens::bot_chat::BotReorderCallback,
     pub on_open_needs_you: Action,
     pub chat: crate::screens::bot_chat::BotChatBannerHost,
     pub activity: crate::screens::bot_activity::BotActivityHost,
@@ -1057,23 +1061,48 @@ impl BotSessionHost {
         let noop_bool: Rc<dyn Fn(bool)> = Rc::new(|_| {});
         let noop_str_bool: crate::screens::bot_chat::BotPauseCallback = Rc::new(|_, _| {});
         let noop_str_str: crate::screens::bot_chat::BotOfferAcceptCallback = Rc::new(|_, _| {});
+        let noop_reorder: crate::screens::bot_chat::BotReorderCallback = Rc::new(|_, _| {});
+        let sidebar_collapsed = signal(false);
         Self {
             sidebar_bots: signal(Vec::new()),
             needs_you_count: signal(0),
+            sidebar_collapsed,
+            on_toggle_sidebar_collapsed: Rc::new(move || {
+                sidebar_collapsed.set(!sidebar_collapsed.get_untracked());
+            }),
+            render_avatar: None,
             on_select_bot: noop_str.clone(),
+            on_reorder_bot: noop_reorder,
             on_open_needs_you: noop.clone(),
             chat: crate::screens::bot_chat::BotChatBannerHost {
                 banner: signal(None),
                 busy: signal(false),
+                render_avatar: None,
                 on_start_fresh: noop_str.clone(),
-                on_toggle_pause: noop_str_bool,
+                on_toggle_pause: noop_str_bool.clone(),
                 on_open_activity: noop_str.clone(),
                 on_open_needs_you: noop.clone(),
                 on_accept_offer: noop_str_str,
             },
             activity: crate::screens::bot_activity::BotActivityHost {
                 open: signal(false),
+                bot_id: signal(SharedString::from("")),
                 bot_name: signal(SharedString::from("")),
+                avatar_svg: signal(None),
+                expression_label: signal(SharedString::from("")),
+                description: signal(SharedString::from("")),
+                is_paused: signal(false),
+                authority_host_label: signal(SharedString::from("")),
+                is_headless_server: signal(false),
+                runtime_summary: signal(SharedString::from("")),
+                autonomy_label: signal(SharedString::from("")),
+                reply_style_label: signal(SharedString::from("")),
+                execution_policy_label: signal(SharedString::from("")),
+                routines: signal(Vec::new()),
+                waits: signal(Vec::new()),
+                authorized_projects: signal(Vec::new()),
+                managed_sessions: signal(Vec::new()),
+                needs_you: signal(Vec::new()),
                 today: signal(Default::default()),
                 today_collapsed: signal(false),
                 workers: signal(Vec::new()),
@@ -1084,13 +1113,26 @@ impl BotSessionHost {
                 memory: signal(Default::default()),
                 busy: signal(false),
                 error: signal(None),
+                render_avatar: None,
                 on_refresh: noop.clone(),
+                on_toggle_pause: noop_str_bool.clone(),
+                on_start_fresh: noop_str.clone(),
                 on_open_worker_session: noop_str.clone(),
                 on_open_worker_diff: noop_str.clone(),
                 on_dismiss_item: noop_str.clone(),
+                on_cancel_wait: noop_str.clone(),
                 on_start_suggestion: noop_str.clone(),
                 on_dismiss_suggestion: noop_str.clone(),
                 on_toggle_look_around: noop_bool,
+                on_forget_memory: noop_str.clone(),
+                on_toggle_project_auth: noop_str_bool,
+                on_resume_managed_session: noop_str.clone(),
+                on_release_managed_session: noop_str.clone(),
+                on_open_needs_you_session: noop_str.clone(),
+                on_approve_needs_you: noop_str.clone(),
+                on_snooze_needs_you: noop_str.clone(),
+                on_snooze_needs_you_until: None,
+                on_dismiss_needs_you: noop_str.clone(),
                 on_close: noop.clone(),
             },
             needs_you_inbox: crate::screens::needs_you_inbox::NeedsYouInboxHost {
@@ -1263,6 +1305,14 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         if creating.get() && pager.page_untracked() != ShellPage::Home {
             pager.close();
         }
+    });
+    // Bot chats are conversational IM surfaces with no right-side Workbench
+    // pane; disabling it in the pager blocks both left-swipe and programmatic
+    // opens while a Bot chat is active.
+    let bot_banner = host.bot.chat.banner;
+    effect(move || {
+        let bot_active = !creating.get() && bot_banner.with(Option::is_some);
+        pager.set_workbench_enabled(!bot_active);
     });
     let active = host.active;
     let session = active_session(&host);
@@ -1511,7 +1561,14 @@ fn shell(
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_above = {
         let state = host.phone_control.as_ref().map(|pc| pc.state);
-        computed(move || state.is_some_and(|s| s.with(|s| s.display_active)))
+        let active = host.active;
+        computed(move || {
+            state.is_some_and(|s| {
+                active.with(|current| {
+                    s.with(|state| phone_control_banner_visible(state, current.as_deref()))
+                })
+            })
+        })
     };
     #[cfg(not(all(feature = "phone-control", not(target_os = "ios"))))]
     let phone_control_above = computed(|| false);
@@ -1519,8 +1576,24 @@ fn shell(
         computed(move || sibling_strip_above.get() || phone_control_above.get());
     let bot_chat_host = host.bot.chat.clone();
     let bot_banner_signal = bot_chat_host.banner;
+    let bot_chat_active =
+        computed(move || !creating.get() && bot_banner_signal.with(Option::is_some));
+    let bot_empty_hero = {
+        let active = host.active;
+        let conversation = host.conversation;
+        let timeline = host.timeline;
+        computed(move || {
+            bot_chat_active.get()
+                && active.with(Option::is_some)
+                && matches!(conversation.get(), ConversationState::Ready)
+                && timeline.with(|entries| !has_visible_bot_timeline(entries))
+        })
+    };
+    let transcript_bounds = signal(None::<(f32, f32)>);
+    let bot_notices_visible =
+        computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices));
     let terminal_strip_above =
-        computed(move || strip_above_bot_banner.get() || bot_banner_signal.with(Option::is_some));
+        computed(move || strip_above_bot_banner.get() || bot_notices_visible.get());
     let create_host = NewSessionHost {
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
@@ -1562,6 +1635,18 @@ fn shell(
         .flex_col()
         .test_id("conversation-page")
         .child(header(host.clone(), pager, overlays, session_terminal_find))
+        .child(when(move || bot_chat_active.get(), {
+            let bot_chat_host = bot_chat_host.clone();
+            let active = host.active;
+            move || {
+                crate::screens::bot_chat::bot_chat_identity_overlay(
+                    bot_chat_host.clone(),
+                    active,
+                    bot_empty_hero,
+                    transcript_bounds,
+                )
+            }
+        }))
         .child(when(
             move || creating.get(),
             move || new_session_page(create_host.clone()),
@@ -1580,7 +1665,10 @@ fn shell(
                 // siblings, and the band must not blur the controls on it.
                 // Native terminal sessions sit below the floating bar instead
                 // of scrolling behind it, so they omit the glass band.
-                .child(when(move || !is_terminal(), top_glass))
+                .child(when(
+                    move || !is_terminal(),
+                    move || top_glass(bot_chat_active),
+                ))
                 // The bar floats over the page and the transcript runs beneath
                 // it: the list starts at the page's top edge, and the space the
                 // bar takes is the list's own content padding (see
@@ -1602,7 +1690,7 @@ fn shell(
                                 if tabs_above.get() {
                                     px(0.0)
                                 } else {
-                                    px(top_bar_inset())
+                                    px(top_bar_inset_for(bot_chat_active.get()))
                                 }
                             })
                             .child(connection_banner(
@@ -1615,10 +1703,11 @@ fn shell(
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             let column = column.child(phone_control_banner(
                 host.phone_control.clone(),
+                phone_control_above,
                 sibling_strip_above,
             ));
             let column = column.child(when(
-                move || bot_banner_signal.with(Option::is_some),
+                move || bot_notices_visible.get(),
                 move || {
                     view()
                         .z_index(2)
@@ -1628,10 +1717,10 @@ fn shell(
                             if strip_above_bot_banner.get() {
                                 px(0.0)
                             } else {
-                                px(top_bar_inset())
+                                px(top_bar_inset_for(bot_chat_active.get()))
                             }
                         })
-                        .child(crate::screens::bot_chat::bot_chat_banner(
+                        .child(crate::screens::bot_chat::bot_chat_notices(
                             bot_chat_host.clone(),
                         ))
                 },
@@ -1643,6 +1732,18 @@ fn shell(
                         .flex_1()
                         .min_h(px(0.0))
                         .flex_col()
+                        .on_layout(move |bounds: &Bounds<Points>| {
+                            let h = bounds.size.height.0;
+                            if h <= 0.0 {
+                                return;
+                            }
+                            let next = (bounds.origin.y.0, h);
+                            if transcript_bounds.get_untracked().is_none_or(|(py, ph)| {
+                                (py - next.0).abs() > 0.5 || (ph - next.1).abs() > 0.5
+                            }) {
+                                transcript_bounds.set(Some(next));
+                            }
+                        })
                         .child(
                             when(is_terminal, {
                                 let session_term = host.session_terminal.clone();
@@ -1674,7 +1775,7 @@ fn shell(
                                             if terminal_strip_above.get() {
                                                 px(0.0)
                                             } else {
-                                                px(top_bar_inset())
+                                                px(top_bar_inset_for(bot_chat_active.get()))
                                             }
                                         })
                                         .child(crate::screens::terminal::terminal(term_host))
@@ -1690,6 +1791,7 @@ fn shell(
                                         pager,
                                         tab,
                                         smart_card_sheet_model,
+                                        phone_control_above,
                                     )
                                 }
                             }),
@@ -1702,12 +1804,13 @@ fn shell(
                             let error = host.error;
                             crate::ui::toast::toast(
                                 error,
-                                top_bar_inset() + theme::SPACING_SM,
+                                top_bar_inset_for(bot_chat_active.get_untracked())
+                                    + theme::SPACING_SM,
                                 move || error.set(None),
                             )
                         }),
                 )
-                .child(when(move || !is_terminal(), {
+                .child(when(move || !is_terminal() && !bot_chat_active.get(), {
                     let host = host.clone();
                     move || {
                         composer_palettes(
@@ -1761,6 +1864,9 @@ fn shell(
                                 let open_files = open_files.clone();
                                 let open_file = open_file.clone();
                                 Rc::new(move |path| {
+                                    if bot_chat_active.get_untracked() {
+                                        return;
+                                    }
                                     open_files();
                                     open_file(path, None);
                                     tab.set(WorkbenchTab::Files);
@@ -1825,6 +1931,9 @@ fn shell(
             let open_file = host.on_open_file.clone();
             let on_open_file: crate::ui::smart_card::SmartCardOpenFile = Rc::new(move |path| {
                 smart_card_sheet_model.set(None);
+                if bot_chat_active.get_untracked() {
+                    return;
+                }
                 open_files();
                 open_file(path, None);
                 tab.set(WorkbenchTab::Files);
@@ -1843,6 +1952,97 @@ fn shell(
 /// across it. The way to the sessions, the session's own title and menu, and
 /// the two ways out of it: a new session, and the workbench.
 fn header(
+    host: SessionHost,
+    pager: Pager,
+    overlays: Overlays,
+    session_terminal_find: Signal<bool>,
+) -> impl IntoElement {
+    let creating = host.new_session_open;
+    let bot_banner = host.bot.chat.banner;
+    let is_bot_chat = move || !creating.get() && bot_banner.with(Option::is_some);
+
+    when(is_bot_chat, {
+        let host = host.clone();
+        move || {
+            let bot_host = host.bot.chat.clone();
+            let global_needs_you = host.bot.needs_you_count;
+            let on_open_sessions: Rc<dyn Fn()> = Rc::new(move || pager.open(ShellPage::Sessions));
+            let on_open_menu: Rc<dyn Fn()> = {
+                let host = host.clone();
+                Rc::new(move || {
+                    let Some(banner) = host.bot.chat.banner.get_untracked() else {
+                        return;
+                    };
+                    crate::motion::tick();
+                    dismiss_keyboard();
+                    let mut entries = Vec::new();
+                    let detail_id = banner.bot_id.clone();
+                    let open_activity = host.bot.chat.on_open_activity.clone();
+                    entries.push(MenuEntry::new(
+                        icon!("activity"),
+                        copy::text("Bot details", "Bot 详情", "Bot 詳情"),
+                        move || open_activity(&detail_id),
+                    ));
+                    let pause_id = banner.bot_id.clone();
+                    let next_paused = !banner.is_paused;
+                    let on_pause = host.bot.chat.on_toggle_pause.clone();
+                    entries.push(MenuEntry::new(
+                        icon!("pause"),
+                        if banner.is_paused {
+                            copy::text("Resume Bot", "恢复 Bot", "恢復 Bot")
+                        } else {
+                            copy::text("Pause Bot", "暂停 Bot", "暫停 Bot")
+                        },
+                        move || on_pause(&pause_id, next_paused),
+                    ));
+                    let fresh_id = banner.bot_id.clone();
+                    let on_fresh = host.bot.chat.on_start_fresh.clone();
+                    entries.push(MenuEntry::new(
+                        icon!("rotate-ccw"),
+                        copy::text("Start fresh", "新开对话", "新開對話"),
+                        move || on_fresh(&fresh_id),
+                    ));
+                    if !host.find_open.get_untracked() {
+                        let find = host.on_toggle_find.clone();
+                        entries.push(MenuEntry::new(
+                            icon!("search"),
+                            copy::text("Find in conversation", "在会话中查找", "在工作階段中尋找"),
+                            move || find(),
+                        ));
+                    }
+                    let recallable = !host.sending.get_untracked()
+                        && host.timeline.with_untracked(|entries| {
+                            entries.iter().any(|entry| entry.kind == EntryKind::User)
+                        });
+                    if recallable {
+                        let history = host.on_open_history.clone();
+                        entries.push(MenuEntry::new(
+                            icon!("history"),
+                            copy::text("Earlier messages", "历史消息", "歷史訊息"),
+                            move || history(),
+                        ));
+                    }
+                    let anchor = safe_area().top.0 + crate::screens::bot_chat::BOT_HEADER_HEIGHT;
+                    let menu = entries
+                        .into_iter()
+                        .fold(Menu::at(anchor).side(MenuSide::Trailing), |menu, entry| {
+                            menu.entry(entry)
+                        });
+                    overlays.menu.set(Some(menu));
+                })
+            };
+            crate::screens::bot_chat::bot_chat_header(
+                bot_host,
+                global_needs_you,
+                on_open_sessions,
+                on_open_menu,
+            )
+        }
+    })
+    .otherwise(move || standard_header(host.clone(), pager, overlays, session_terminal_find))
+}
+
+fn standard_header(
     host: SessionHost,
     pager: Pager,
     overlays: Overlays,
@@ -1955,6 +2155,7 @@ fn header(
                 top: header_top,
                 height: theme::HEADER_HEIGHT,
                 mark: Some(icon(agent_icon(&current.agent))),
+                custom_mark: None,
                 title: current.title.clone().into(),
                 title_size: theme::font_detail(),
                 trailing: String::new().into(),
@@ -2209,7 +2410,8 @@ fn group_members(host: &SessionHost) -> Memo<Vec<String>> {
 /// session shares its group with another, the only time the strip is drawn.
 fn group_tabs_visible(host: &SessionHost) -> Memo<bool> {
     let members = group_members(host);
-    computed(move || members.with(|members| members.len() > 1))
+    let bot_banner = host.bot.chat.banner;
+    computed(move || bot_banner.with(Option::is_none) && members.with(|members| members.len() > 1))
 }
 
 fn group_tabs(host: &SessionHost) -> impl IntoElement {
@@ -2217,8 +2419,9 @@ fn group_tabs(host: &SessionHost) -> impl IntoElement {
     let sessions = host.sessions;
     let on_select = host.on_select.clone();
     let members = group_members(host);
+    let visible = group_tabs_visible(host);
     when(
-        move || members.with(|members| members.len() > 1),
+        move || visible.get(),
         move || {
             let on_select = on_select.clone();
             scroll()
@@ -2384,8 +2587,25 @@ fn connection_banner(
 }
 
 #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+fn phone_control_banner_visible(
+    state: &crate::screens::settings::PhoneControlUiState,
+    active_session: Option<&str>,
+) -> bool {
+    if !state.display_active || state.control_state == "idle" {
+        return false;
+    }
+    match (state.active_session_id.as_deref(), active_session) {
+        (Some(control_sid), Some(current_sid)) => {
+            !control_sid.is_empty() && control_sid == current_sid
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(feature = "phone-control", not(target_os = "ios")))]
 fn phone_control_banner(
     host: Option<PhoneControlBannerHost>,
+    visible: Memo<bool>,
     strip_above: Memo<bool>,
 ) -> AnyElement {
     let Some(pc) = host else {
@@ -2396,7 +2616,7 @@ fn phone_control_banner(
     let on_stop_ai = pc.on_stop_ai;
     let on_return_to_ai = pc.on_return_to_ai;
     when(
-        move || state.with(|s| s.display_active),
+        move || visible.get(),
         move || {
             let on_open = on_open_overlay.clone();
             let on_stop = on_stop_ai.clone();
@@ -2512,6 +2732,7 @@ fn timeline_view(
     pager: Pager,
     tab: Signal<WorkbenchTab>,
     smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
+    phone_control_above: Memo<bool>,
 ) -> impl IntoElement {
     // The strips above take the bar's room when one of them is shown; the list
     // takes it only when none is (see its `content_padding_top`).
@@ -2519,11 +2740,14 @@ fn timeline_view(
     let connection = host.connection;
     let find_open = host.find_open;
     let bot_banner = host.bot.chat.banner;
+    let bot_chat_active = computed(move || bot_banner.with(Option::is_some));
     let banner_above = computed(move || {
-        connection.get() != ConnectionState::Online || bot_banner.with(Option::is_some)
+        connection.get() != ConnectionState::Online
+            || bot_banner.with(crate::screens::bot_chat::has_bot_chat_notices)
+            || phone_control_above.get()
     });
-    // The tabs and the connection strip are siblings of the list, so when
-    // either is up it has already cleared the bar and the list starts under it.
+    // The tabs and the connection/phone/bot strips are siblings of the list, so when
+    // any is up it has already cleared the bar and the list starts under it.
     let sibling_strip_above = computed(move || tabs_above.get() || banner_above.get());
     let source = host.timeline;
     let pinned_cards = computed(move || {
@@ -2545,7 +2769,16 @@ fn timeline_view(
     // those siblings: they clear the bar themselves only when neither sibling did.
     let strip_above =
         computed(move || sibling_strip_above.get() || find_open.get() || has_pinned_cards.get());
-    let visible = computed(move || source.with(|entries| visible_timeline(entries)));
+    let visible = computed(move || {
+        let is_bot = bot_chat_active.get();
+        source.with(|entries| {
+            if is_bot {
+                visible_bot_timeline(entries)
+            } else {
+                visible_timeline(entries)
+            }
+        })
+    });
     let position_for = move |predicate: &dyn Fn(&TimelineEntry) -> bool| {
         visible.with(|indices| {
             source.with(|entries| {
@@ -2655,6 +2888,9 @@ fn timeline_view(
             let open_files = host.on_open_files.clone();
             let open_file = host.on_open_file.clone();
             Rc::new(move |path| {
+                if bot_chat_active.get_untracked() {
+                    return;
+                }
                 open_files();
                 open_file(path, None);
                 tab.set(WorkbenchTab::Files);
@@ -2666,6 +2902,7 @@ fn timeline_view(
         open_smart_card_sheet: Rc::new(move |card| smart_card_sheet_model.set(Some(card))),
         known_entities: known_inline_entities(&host),
         on_activate_inline_token: inline_token_activator(&host, pager, tab, smart_card_sheet_model),
+        bot_chat_active,
     };
     let list_ref = element_ref();
     effect(move || {
@@ -2909,6 +3146,11 @@ fn timeline_view(
                             "正在載入工作階段…",
                         ))
                         .into_element(),
+                        ConversationState::Ready if bot_chat_active.get() => {
+                            // Rendered by `bot_chat_identity_overlay` so the centered
+                            // Bot hero can spring smoothly into the top floating header.
+                            view().flex_1().w_full().into_element()
+                        }
                         ConversationState::Ready => surface::empty_state(
                             icon!("message-square"),
                             copy::text("No messages yet", "还没有消息", "還沒有訊息"),
@@ -2953,17 +3195,20 @@ fn timeline_view(
                         let close = find_open;
                         let find_reveal = find_reveal.clone();
                         // The bar floats over the page, so the find bar clears
-                        // it here unless the tabs or the connection strip have
-                        // already taken that room. It also sits above the
-                        // glass: the band blurs what passes under it, and a
-                        // field being typed into must not be under it.
-                        let clear_bar = !sibling_strip_above.get_untracked();
+                        // it here unless a sibling strip above has already taken
+                        // that room. It also sits above the glass: the band
+                        // blurs what passes under it, and a field being typed
+                        // into must not be under it.
                         move || {
                             view()
                                 .z_index(2)
+                                .w_full()
+                                .flex_shrink_0()
                                 .style_when(
-                                    move || clear_bar,
-                                    |style| style.pt(px(top_bar_inset())),
+                                    move || !sibling_strip_above.get(),
+                                    move |style| {
+                                        style.pt(px(top_bar_inset_for(bot_chat_active.get())))
+                                    },
                                 )
                                 .child(find_bar(
                                     find_query,
@@ -2983,8 +3228,12 @@ fn timeline_view(
                             let on_ui_surface = on_ui_surface.clone();
                             let on_open_sheet = on_open_sheet.clone();
                             view()
-                                .z_index(1)
-                                .style_when(clear_bar, |style| style.pt(px(top_bar_inset())))
+                                .z_index(2)
+                                .w_full()
+                                .flex_shrink_0()
+                                .style_when(clear_bar, move |style| {
+                                    style.pt(px(top_bar_inset_for(bot_chat_active.get())))
+                                })
                                 .child(dynamic(move || {
                                     crate::ui::smart_card::pinned_smart_cards_strip(
                                         pinned_cards.get(),
@@ -3063,7 +3312,7 @@ fn timeline_view(
                                     if strip_above.get() {
                                         px(0.0)
                                     } else {
-                                        px(top_bar_inset())
+                                        px(top_bar_inset_for(bot_chat_active.get()))
                                     }
                                 })
                                 .on_scroll({
@@ -3160,6 +3409,36 @@ fn visible_timeline(entries: &[TimelineEntry]) -> Vec<usize> {
         }
     }
     visible
+}
+
+fn is_visible_bot_entry(entry: &TimelineEntry) -> bool {
+    matches!(
+        entry.kind,
+        EntryKind::User
+            | EntryKind::Agent
+            | EntryKind::Generating
+            | EntryKind::Notice
+            | EntryKind::Error
+            | EntryKind::Permission
+            | EntryKind::Question
+            | EntryKind::UiSurface
+    )
+}
+
+fn has_visible_bot_timeline(entries: &[TimelineEntry]) -> bool {
+    entries.iter().any(is_visible_bot_entry)
+}
+
+/// Visible rows for a direct Bot chat: conversational messages, typing bubble,
+/// structured system event pills, errors, approvals/questions, and smart cards.
+/// Never surfaces project-session process headers, raw tool/activity folds,
+/// reasoning blocks, or git diff summaries.
+fn visible_bot_timeline(entries: &[TimelineEntry]) -> Vec<usize> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| is_visible_bot_entry(entry).then_some(index))
+        .collect()
 }
 
 /// The text a find searches in one row: what the row actually shows, so a hit
@@ -3396,6 +3675,7 @@ fn inline_token_activator(
     let timeline = host.timeline;
     let attachments = host.attachments;
     let sidebar_bots = host.bot.sidebar_bots;
+    let bot_banner = host.bot.chat.banner;
     let draft = host.draft;
     let on_select = host.on_select.clone();
     let on_select_bot = host.bot.on_select_bot.clone();
@@ -3454,7 +3734,8 @@ fn inline_token_activator(
                     });
                 if let Some(item) = found {
                     on_open_attachment(&item);
-                } else if !target.is_empty()
+                } else if !bot_banner.with_untracked(Option::is_some)
+                    && !target.is_empty()
                     && !target.starts_with("vibex-image://")
                     && !target.starts_with("http://")
                     && !target.starts_with("https://")
@@ -3467,6 +3748,9 @@ fn inline_token_activator(
                 }
             }
             InlineTokenKind::File => {
+                if bot_banner.with_untracked(Option::is_some) {
+                    return;
+                }
                 let path = token
                     .target
                     .trim()
@@ -3607,6 +3891,7 @@ struct TranscriptActions {
     open_smart_card_sheet: Rc<dyn Fn(crate::ui::smart_card::SmartCardModel)>,
     known_entities: Memo<Vec<crate::ui::inline_token::KnownInlineEntity>>,
     on_activate_inline_token: crate::ui::inline_token::InlineTokenAction,
+    bot_chat_active: Memo<bool>,
 }
 
 /// The find bar's query, as the rows read it.
@@ -3674,11 +3959,11 @@ fn edge_fade() -> impl IntoElement {
 ///
 /// The tone and the blur are one view, so the mask that fades the band fades
 /// both together and there is no seam where one stops and the other goes on.
-fn top_glass() -> impl IntoElement {
+fn top_glass(bot_chat_active: Memo<bool>) -> impl IntoElement {
     // From the top of the page (the status bar included) past the bar's lower
     // edge, with room under it for the fade to run out: the band is taller than
     // the bar so the transition is a long one rather than a short edge.
-    let height = move || px(safe_area().top.0 + theme::HEADER_HEIGHT + theme::SPACING_LG * 3.0);
+    let height = move || px(top_bar_inset_for(bot_chat_active.get()) + theme::SPACING_LG * 3.0);
     view()
         .absolute()
         .top(px(0.0))
@@ -3710,7 +3995,16 @@ const TOP_GLASS_BLUR: f32 = 18.0;
 /// The space the bar takes at the top of the conversation: the status bar and
 /// the floating controls over it.
 fn top_bar_inset() -> f32 {
-    safe_area().top.0 + theme::HEADER_HEIGHT
+    top_bar_inset_for(false)
+}
+
+fn top_bar_inset_for(is_bot_chat: bool) -> f32 {
+    safe_area().top.0
+        + if is_bot_chat {
+            crate::screens::bot_chat::BOT_HEADER_HEIGHT
+        } else {
+            theme::HEADER_HEIGHT
+        }
 }
 
 /// A strip that fades `opaque` into `clear` at one edge of the surface it
@@ -3933,6 +4227,12 @@ fn older_history_row(loading_older: Signal<bool>) -> impl IntoElement {
         ))
 }
 
+#[derive(Clone, Copy)]
+struct BotBubbleGroup {
+    same_as_prev: Memo<bool>,
+    same_as_next: Memo<bool>,
+}
+
 fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
     let entries = actions.entries;
     let visible = actions.visible;
@@ -3969,6 +4269,40 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
             step_row(row) && step_row(row + 1)
         }),
     };
+    let kind_at = move |index: usize| {
+        visible.with(|indices| {
+            indices.get(index).and_then(|&entry_idx| {
+                entries.with(|entries| entries.get(entry_idx).map(|e| e.kind))
+            })
+        })
+    };
+    let bot_group = BotBubbleGroup {
+        same_as_prev: computed(move || {
+            let row = at.index();
+            if row == 0 {
+                return false;
+            }
+            matches!(
+                (kind_at(row - 1), kind_at(row)),
+                (Some(EntryKind::User), Some(EntryKind::User))
+                    | (
+                        Some(EntryKind::Agent),
+                        Some(EntryKind::Agent | EntryKind::Generating)
+                    )
+            )
+        }),
+        same_as_next: computed(move || {
+            let row = at.index();
+            matches!(
+                (kind_at(row), kind_at(row + 1)),
+                (Some(EntryKind::User), Some(EntryKind::User))
+                    | (
+                        Some(EntryKind::Agent),
+                        Some(EntryKind::Agent | EntryKind::Generating)
+                    )
+            )
+        }),
+    };
     view()
         .w_full()
         .px(px(theme::SPACING_LG))
@@ -3976,12 +4310,13 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
         // around it. A whole row painted made the reader hunt for their own
         // query inside a highlighted paragraph, which is the opposite of what
         // a find is for. `entry_element` marks the matched text instead.
-        .child(entry_element(entry, rail, actions))
+        .child(entry_element(entry, rail, bot_group, actions))
 }
 
 fn entry_element(
     entry: Memo<Option<TimelineEntry>>,
     rail: Rail,
+    bot_group: BotBubbleGroup,
     actions: TranscriptActions,
 ) -> impl IntoElement {
     let TranscriptActions {
@@ -4003,6 +4338,7 @@ fn entry_element(
         open_smart_card_sheet,
         known_entities,
         on_activate_inline_token,
+        bot_chat_active,
         ..
     } = actions;
 
@@ -4064,9 +4400,10 @@ fn entry_element(
         .w_full()
         .flex_col()
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::User)),
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::User)),
             {
                 let on_activate_inline_token = on_activate_inline_token.clone();
+                let on_open_attachment = on_open_attachment.clone();
                 move || {
                     user_bubble(
                         body,
@@ -4087,7 +4424,30 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::ProcessHeader)),
+            move || bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::User)),
+            {
+                let on_activate_inline_token = on_activate_inline_token.clone();
+                move || {
+                    crate::screens::bot_chat::bot_user_bubble(
+                        body,
+                        attachments,
+                        reaction,
+                        delivery,
+                        bot_group.same_as_prev,
+                        bot_group.same_as_next,
+                        on_open_attachment.clone(),
+                        find.query,
+                        find_active,
+                        known_entities,
+                        on_activate_inline_token.clone(),
+                    )
+                }
+            },
+        ))
+        .child(when(
+            move || {
+                !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::ProcessHeader))
+            },
             {
                 let on_toggle_turn = on_toggle_turn.clone();
                 move || {
@@ -4110,7 +4470,7 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::ActivityGroup),
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::ActivityGroup),
             {
                 let on_toggle_turn = on_toggle_turn.clone();
                 move || {
@@ -4140,7 +4500,7 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::Agent)),
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Agent)),
             {
                 let on_fork = on_fork.clone();
                 let on_activate_inline_token = on_activate_inline_token.clone();
@@ -4163,7 +4523,25 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::Reasoning)),
+            move || bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Agent)),
+            {
+                let on_activate_inline_token = on_activate_inline_token.clone();
+                move || {
+                    crate::screens::bot_chat::bot_agent_bubble(
+                        body,
+                        streaming,
+                        bot_group.same_as_prev,
+                        bot_group.same_as_next,
+                        find.query,
+                        find_active,
+                        known_entities,
+                        on_activate_inline_token.clone(),
+                    )
+                }
+            },
+        ))
+        .child(when(
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Reasoning)),
             {
                 let toggle = toggle_detail.clone();
                 move || {
@@ -4182,7 +4560,7 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::Tool),
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::Tool),
             move || {
                 activity_row(
                     title,
@@ -4199,19 +4577,27 @@ fn entry_element(
             },
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::Generating),
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::Generating),
             move || working_row(body, clock, find.query, find_active),
         ))
         .child(when(
-            move || kind.get() == Some(EntryKind::Notice),
+            move || bot_chat_active.get() && kind.get() == Some(EntryKind::Generating),
+            move || crate::screens::bot_chat::bot_typing_bubble(body, bot_group.same_as_prev),
+        ))
+        .child(when(
+            move || !bot_chat_active.get() && kind.get() == Some(EntryKind::Notice),
             move || notice_row(body, find.query, find_active),
+        ))
+        .child(when(
+            move || bot_chat_active.get() && kind.get() == Some(EntryKind::Notice),
+            move || crate::screens::bot_chat::bot_event_pill(body, find.query, find_active),
         ))
         .child(when(
             move || kind.with(|kind| *kind == Some(EntryKind::Error)),
             move || error_card(body, find.query, find_active),
         ))
         .child(when(
-            move || kind.with(|kind| *kind == Some(EntryKind::Changes)),
+            move || !bot_chat_active.get() && kind.with(|kind| *kind == Some(EntryKind::Changes)),
             {
                 let open_file = open_file.clone();
                 move || {
@@ -4413,7 +4799,7 @@ fn user_bubble(
         )
 }
 
-fn message_attachments(
+pub(crate) fn message_attachments(
     attachments: Memo<Vec<AttachmentItem>>,
     on_open: OpenAttachment,
 ) -> impl IntoElement {
@@ -4657,7 +5043,7 @@ fn agent_prose(
         ))
 }
 
-fn markdown_images(text: &str) -> Vec<String> {
+pub(crate) fn markdown_images(text: &str) -> Vec<String> {
     let mut images = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("![") {
@@ -6493,10 +6879,12 @@ fn composer_add_sheet(
     photo: Action,
     camera: Action,
     file: Action,
+    show_schedule: Memo<bool>,
     can_schedule: impl Fn() -> bool + 'static,
     on_schedule: Action,
 ) -> impl IntoElement {
     use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_card, sheet_header};
+    let can_schedule: Rc<dyn Fn() -> bool> = Rc::new(can_schedule);
     let attach =
         move |icon: ImageSrc, label: &'static str, detail: &'static str, action: Action| {
             surface::row_captioned(icon, label, detail, move || {
@@ -6551,30 +6939,35 @@ fn composer_add_sheet(
                                 file,
                             )),
                     )
-                    .child(
-                        sheet_card().child(
-                            surface::row_captioned(
-                                icon!("clock"),
-                                copy::text("Send later", "稍后发送", "稍後傳送"),
-                                copy::text(
-                                    "Hold what is written until a later hour",
-                                    "把已写好的消息留到稍后再发",
-                                    "把已寫好的訊息留到稍後再傳",
-                                ),
-                                move || {
-                                    open.set(false);
-                                    on_schedule();
-                                },
+                    .child(when(
+                        move || show_schedule.get(),
+                        move || {
+                            let can_schedule = can_schedule.clone();
+                            let on_schedule = on_schedule.clone();
+                            sheet_card().child(
+                                surface::row_captioned(
+                                    icon!("clock"),
+                                    copy::text("Send later", "稍后发送", "稍後傳送"),
+                                    copy::text(
+                                        "Hold what is written until a later hour",
+                                        "把已写好的消息留到稍后再发",
+                                        "把已寫好的訊息留到稍後再傳",
+                                    ),
+                                    move || {
+                                        open.set(false);
+                                        on_schedule();
+                                    },
+                                )
+                                .accessibility_label(copy::text(
+                                    "Schedule message",
+                                    "定时发送",
+                                    "定時傳送",
+                                ))
+                                .disabled(move || !can_schedule())
+                                .child(surface::chevron()),
                             )
-                            .accessibility_label(copy::text(
-                                "Schedule message",
-                                "定时发送",
-                                "定時傳送",
-                            ))
-                            .disabled(move || !can_schedule())
-                            .child(surface::chevron()),
-                        ),
-                    ),
+                        },
+                    )),
             ),
     )
 }
@@ -6590,11 +6983,17 @@ fn composer(
     smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
 ) -> impl IntoElement {
     let draft = host.draft;
+    let bot_banner = host.bot.chat.banner;
+    let bot_chat_active = computed(move || bot_banner.with(Option::is_some));
+    let show_schedule = computed(move || !bot_chat_active.get());
     let known_entities = known_inline_entities(&host);
     let on_activate_inline_token =
         inline_token_activator(&host, pager, tab, smart_card_sheet_model);
     let on_open_attachment = host.on_open_attachment.clone();
     let draft_tokens = computed(move || {
+        if bot_chat_active.get() {
+            return Vec::new();
+        }
         let text = draft.get();
         let entities = known_entities.get();
         crate::ui::inline_token::scan_inline_tokens(&text, &entities, true, false)
@@ -6775,7 +7174,7 @@ fn composer(
                 voice_listening_overlay(v, voice_holding, voice_zone)
             },
         ))
-        .child(when(move || needs_continue.get(), {
+        .child(when(move || !bot_chat_active.get() && needs_continue.get(), {
             let on_continue_turn = on_continue_turn.clone();
             move || {
                 let on_continue_turn = on_continue_turn.clone();
@@ -6790,7 +7189,7 @@ fn composer(
                 )
             }
         }))
-        .child(when(move || editing.get(), {
+        .child(when(move || !bot_chat_active.get() && editing.get(), {
             let on_cancel_edit = on_cancel_edit.clone();
             move || {
                 let on_cancel_edit = on_cancel_edit.clone();
@@ -6822,7 +7221,7 @@ fn composer(
                 )
             },
         ))
-        .child(when(move || scheduled.get(), {
+        .child(when(move || !bot_chat_active.get() && scheduled.get(), {
             let on_cancel_schedule = on_cancel_schedule.clone();
             move || {
                 let on_cancel_schedule = on_cancel_schedule.clone();
@@ -6878,14 +7277,14 @@ fn composer(
             }
         }))
         .child(when(
-            move || show_plan_goal.get() && goal.get().is_some(),
+            move || !bot_chat_active.get() && show_plan_goal.get() && goal.get().is_some(),
             {
                 let on_goal_control = on_goal_control.clone();
                 move || goal_bar(goal, on_goal_control.clone())
             },
         ))
         .child(when(
-            move || show_plan_goal.get() && plan.get().is_some(),
+            move || !bot_chat_active.get() && show_plan_goal.get() && plan.get().is_some(),
             move || plan_bar(plan, plan_open),
         ))
         .child(when(
@@ -7044,20 +7443,33 @@ fn composer(
                     },
                 ))
                 .child(
-                    compose::field(draft, compose::placeholder(), move |text: &str| {
-                        trigger_composer_palettes(
-                            text,
-                            commands,
-                            commands_status,
-                            mentions,
-                            mentions_status,
-                            skills,
-                            skills_status,
-                            &on_query,
-                            &on_mention,
-                            &on_skill,
-                        );
-                    })
+                    compose::field(
+                        draft,
+                        move || {
+                            if bot_chat_active.get() {
+                                bot_banner.with(crate::screens::bot_chat::bot_composer_placeholder)
+                            } else {
+                                compose::placeholder().to_owned()
+                            }
+                        },
+                        move |text: &str| {
+                            if bot_chat_active.get_untracked() {
+                                return;
+                            }
+                            trigger_composer_palettes(
+                                text,
+                                commands,
+                                commands_status,
+                                mentions,
+                                mentions_status,
+                                skills,
+                                skills_status,
+                                &on_query,
+                                &on_mention,
+                                &on_skill,
+                            );
+                        },
+                    )
                     .element_ref(&composer_input),
                 )
                 .child(
@@ -7086,7 +7498,7 @@ fn composer(
                                 )),
                         )
                         .child(when(
-                            move || show_token_usage.get(),
+                            move || !bot_chat_active.get() && show_token_usage.get(),
                             move || token_chip(token_usage),
                         ))
                         .child(when(
@@ -7156,6 +7568,7 @@ fn composer(
             host.on_attach_image,
             host.on_attach_camera,
             host.on_attach_file,
+            show_schedule,
             move || {
                 can_send() && !editing.get() && editing_queued_in_composer.with(Option::is_none)
             },
@@ -10260,6 +10673,7 @@ fn menu_row(row: &SidebarRowView, top: f32) -> menu::MenuRow {
         top,
         height: theme::sidebar_row_height(),
         mark,
+        custom_mark: None,
         title: row.title.clone().into(),
         title_size: if matches!(
             row.kind,
@@ -10750,11 +11164,134 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 on_select_bot(bot_id);
                 pager.close();
             });
+            let armed_menu_key: Rc<dyn Fn() -> Option<String>> = Rc::new(move || {
+                overlays.menu.with_untracked(|menu| {
+                    menu.as_ref()
+                        .and_then(|menu| menu.row.as_ref())
+                        .map(|row| row.key.clone())
+                })
+            });
+            let on_dismiss_menu: Rc<dyn Fn()> = Rc::new(move || {
+                overlays.menu.set(None);
+            });
+            let on_long_press_bot: crate::screens::bot_chat::BotSidebarLongPressCallback = {
+                let bots_sig = host.bot.sidebar_bots;
+                let render_avatar = host.bot.chat.render_avatar.clone();
+                let on_select = select_and_close.clone();
+                let on_open_activity = host.bot.chat.on_open_activity.clone();
+                let on_toggle_pause = host.bot.chat.on_toggle_pause.clone();
+                let on_start_fresh = host.bot.chat.on_start_fresh.clone();
+                let on_reorder = host.bot.on_reorder_bot.clone();
+                Rc::new(
+                    move |row: &crate::screens::bot_chat::BotSidebarRowView, anchor_y: f32| {
+                        dismiss_keyboard();
+                        let (index, total) = bots_sig.with_untracked(|list| {
+                            let idx = list
+                                .iter()
+                                .position(|item| item.bot_id == row.bot_id)
+                                .unwrap_or(0);
+                            (idx, list.len())
+                        });
+                        let bot_id = row.bot_id.clone();
+                        let open_id = bot_id.clone();
+                        let detail_id = bot_id.clone();
+                        let pause_id = bot_id.clone();
+                        let fresh_id = bot_id.clone();
+                        let left_id = bot_id.clone();
+                        let right_id = bot_id.clone();
+                        let avatar_bot_id = bot_id.clone();
+                        let avatar_svg = row.avatar_svg.clone();
+                        let render_avatar = render_avatar.clone();
+                        let next_paused = !row.is_paused;
+
+                        let on_select = on_select.clone();
+                        let on_open_activity = on_open_activity.clone();
+                        let on_toggle_pause = on_toggle_pause.clone();
+                        let on_start_fresh = on_start_fresh.clone();
+                        let on_reorder_left = on_reorder.clone();
+                        let on_reorder_right = on_reorder.clone();
+
+                        let raised = menu::MenuRow {
+                            key: format!("bot:{bot_id}"),
+                            top: (anchor_y - 28.0).max(safe_area().top.0),
+                            height: theme::HEADER_HEIGHT,
+                            mark: None,
+                            custom_mark: Some(Rc::new(move || {
+                                crate::screens::bot_chat::render_bot_avatar(
+                                    &render_avatar,
+                                    &avatar_bot_id,
+                                    avatar_svg.as_deref(),
+                                    30.0,
+                                    false,
+                                )
+                            })),
+                            title: row.name.clone().into(),
+                            title_size: theme::font_detail(),
+                            trailing: row.expression_label.clone().into(),
+                        };
+
+                        let menu = Menu::at(anchor_y)
+                            .side(MenuSide::Leading)
+                            .from_row(raised)
+                            .entry(MenuEntry::new(
+                                icon!("message-square"),
+                                copy::text("Open chat", "打开对话", "開啟對話"),
+                                move || on_select(&open_id),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("activity"),
+                                copy::text("Bot details", "Bot 详情", "Bot 詳情"),
+                                move || {
+                                    pager.close();
+                                    on_open_activity(&detail_id);
+                                },
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pause"),
+                                if row.is_paused {
+                                    copy::text("Resume Bot", "恢复 Bot", "恢復 Bot")
+                                } else {
+                                    copy::text("Pause Bot", "暂停 Bot", "暫停 Bot")
+                                },
+                                move || on_toggle_pause(&pause_id, next_paused),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("rotate-ccw"),
+                                copy::text("Start fresh", "新开对话", "新開對話"),
+                                move || {
+                                    pager.close();
+                                    on_start_fresh(&fresh_id);
+                                },
+                            ))
+                            .entry_if(index > 0, move || {
+                                MenuEntry::new(
+                                    icon!("chevron-left"),
+                                    copy::text("Move left", "向左移", "向左移"),
+                                    move || on_reorder_left(&left_id, -1),
+                                )
+                            })
+                            .entry_if(index + 1 < total, move || {
+                                MenuEntry::new(
+                                    icon!("chevron-right"),
+                                    copy::text("Move right", "向右移", "向右移"),
+                                    move || on_reorder_right(&right_id, 1),
+                                )
+                            });
+                        overlays.menu.set(Some(menu));
+                    },
+                )
+            };
             crate::screens::bot_chat::bot_sidebar_section(
                 host.bot.sidebar_bots,
                 host.bot.needs_you_count,
+                host.bot.sidebar_collapsed,
+                host.bot.on_toggle_sidebar_collapsed.clone(),
+                host.bot.render_avatar.clone(),
+                armed_menu_key,
+                on_dismiss_menu,
                 select_and_close,
-                host.bot.chat.on_open_activity.clone(),
+                on_long_press_bot,
+                host.bot.on_reorder_bot.clone(),
                 host.bot.on_open_needs_you.clone(),
             )
         })
@@ -11173,6 +11710,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     top: dragged.top,
                     height: theme::sidebar_row_height(),
                     mark: dragged.mark.clone(),
+                    custom_mark: None,
                     title: dragged.title.clone(),
                     title_size: dragged.title_size,
                     trailing: dragged.trailing.clone(),
@@ -11978,5 +12516,55 @@ mod tests {
         assert_eq!(parse_custom_schedule_minutes("-5"), None);
         assert_eq!(parse_custom_schedule_minutes("abc"), None);
         assert_eq!(parse_custom_schedule_minutes("525601"), None);
+    }
+
+    #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
+    #[test]
+    fn phone_control_banner_only_shows_for_controlling_active_session() {
+        use super::phone_control_banner_visible;
+        use crate::screens::settings::PhoneControlUiState;
+
+        let active = PhoneControlUiState {
+            display_active: true,
+            control_state: "ai_active".to_owned(),
+            active_session_id: Some("session_phone".to_owned()),
+            ..Default::default()
+        };
+        assert!(phone_control_banner_visible(&active, Some("session_phone")));
+        assert!(!phone_control_banner_visible(
+            &active,
+            Some("session_other")
+        ));
+        assert!(!phone_control_banner_visible(&active, None));
+
+        let idle = PhoneControlUiState {
+            display_active: true,
+            control_state: "idle".to_owned(),
+            active_session_id: Some("session_phone".to_owned()),
+            ..Default::default()
+        };
+        assert!(!phone_control_banner_visible(&idle, Some("session_phone")));
+
+        let closed = PhoneControlUiState {
+            display_active: false,
+            control_state: "ai_active".to_owned(),
+            active_session_id: Some("session_phone".to_owned()),
+            ..Default::default()
+        };
+        assert!(!phone_control_banner_visible(
+            &closed,
+            Some("session_phone")
+        ));
+
+        let unbound = PhoneControlUiState {
+            display_active: true,
+            control_state: "ai_active".to_owned(),
+            active_session_id: None,
+            ..Default::default()
+        };
+        assert!(!phone_control_banner_visible(
+            &unbound,
+            Some("session_phone")
+        ));
     }
 }

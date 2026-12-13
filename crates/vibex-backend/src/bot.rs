@@ -2,16 +2,17 @@
 //! clients.
 
 use vibex_core::{
-    AgentSession, BotBtwForkRequest, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent,
-    BotExportBundleResult, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
-    BotItemStatus, BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry,
-    BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord, BotRoomMessage,
-    BotRoomRecord, BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot,
-    BotSuggestionStatus, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion,
-    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
-    ForgetBotMemoryRequest, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
-    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem,
-    UpdateBotRequest, UpdateBotRoomRequest,
+    AgentSession, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExportBundleResult,
+    BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
+    BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry, BotMemorySnapshot,
+    BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord,
+    BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution,
+    BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest,
+    BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest,
+    CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest, HandOverSessionResult,
+    HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest,
+    ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem, UpdateBotRequest,
+    UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult};
@@ -44,12 +45,6 @@ pub trait BotBackend: BackendBound {
     fn resume_all_bots(&self) -> BackendFuture<'_, usize>;
 
     fn start_fresh_home_chat(&self, bot_id: BotId) -> BackendFuture<'_, AgentSession>;
-
-    fn create_bot_thread(
-        &self,
-        bot_id: BotId,
-        title: Option<String>,
-    ) -> BackendFuture<'_, AgentSession>;
 
     fn list_bot_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotSessionLink>>;
 
@@ -124,6 +119,29 @@ pub trait BotBackend: BackendBound {
         request: HandOverWorkspaceRequest,
     ) -> BackendFuture<'_, HandOverWorkspaceResult>;
 
+    fn hand_over_session(
+        &self,
+        request: HandOverSessionRequest,
+    ) -> BackendFuture<'_, HandOverSessionResult>;
+
+    fn release_managed_session(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, Option<BotManagedSessionRecord>>;
+
+    fn resume_managed_session(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, BotManagedSessionRecord>;
+
+    fn list_managed_sessions(
+        &self,
+        bot_id: Option<BotId>,
+        include_released: bool,
+    ) -> BackendFuture<'_, Vec<BotManagedSessionSummary>>;
+
     fn get_today_digest(
         &self,
         bot_id: Option<BotId>,
@@ -146,8 +164,6 @@ pub trait BotBackend: BackendBound {
     ) -> BackendFuture<'_, BotUpNextSuggestion>;
 
     fn ask_btw(&self, request: BotBtwRequest) -> BackendFuture<'_, BotBtwResponse>;
-
-    fn fork_btw_to_thread(&self, request: BotBtwForkRequest) -> BackendFuture<'_, AgentSession>;
 
     fn export_bundle(
         &self,

@@ -8801,6 +8801,7 @@ impl App {
             // spell the directory instead.
             Effect::ListWorkspaces,
             Effect::LoadSidebarOrganization,
+            Effect::ListBots,
         ]);
         effects
     }
@@ -12187,6 +12188,7 @@ mod tests {
             paused_queue_session_ids: Vec::new(),
             manual_queue_session_ids: Vec::new(),
             scheduled_sends: Vec::new(),
+            vibex_bot_enabled: false,
         }
     }
 
@@ -13020,7 +13022,7 @@ mod tests {
             let outcome = app.refresh_after_mutation(key);
             assert_eq!(
                 read_keys(&outcome),
-                vec!["sessions", "workspaces", "sidebar_organization"],
+                vec!["sessions", "workspaces", "sidebar_organization", "bots"],
                 "{key} did not re-read the list"
             );
         }

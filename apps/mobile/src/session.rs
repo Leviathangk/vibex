@@ -913,6 +913,7 @@ impl SessionService {
         service.start_draft_saver();
         service.start_screen_policy();
         service.start_notification_presses();
+        service.start_bot_timeline_sync();
         Ok(service)
     }
 
@@ -939,12 +940,16 @@ impl SessionService {
         let sidebar_collapsed = sidebar::LocalSidebarCollapseState::load_for_host(&host_id);
         let sidebar_session_sort = sidebar::load_sidebar_session_sort_for_host(&host_id);
         let workspace_records = signal(Vec::new());
+        let session_records = signal(Vec::new());
+        let unread = signal(Vec::new());
         let alive = Rc::new(Cell::new(true));
         let bots = crate::bot::BotController::new(
             bot_backend,
             backend.clone(),
             alive.clone(),
             workspace_records,
+            session_records,
+            unread,
         );
         let service = Self {
             bundle_host_id: Rc::new(host_id),
@@ -972,10 +977,10 @@ impl SessionService {
             folder_scope: signal((None, None)),
             move_open: signal(None),
             sessions: signal(Vec::new()),
-            session_records: signal(Vec::new()),
+            session_records,
             active: signal(None),
             pinned: signal(load_pins()),
-            unread: signal(Vec::new()),
+            unread,
             auto_continue_sessions: signal(Vec::new()),
             timeline: signal(Vec::new()),
             conversation: signal(ConversationState::Ready),
@@ -2846,13 +2851,23 @@ impl SessionService {
                         .collect();
                 }
                 self.session_records.set(sessions.clone());
+                self.bots.sync_sessions_and_unread();
                 // The transcript is projected from these records (the Agent
                 // that ran a turn is one of them), and it was projected before
                 // the first listing arrived: project it again so a turn's
                 // header draws its Agent's logo rather than the default one.
                 self.publish();
                 if !active_exists {
-                    if let Some(first) = sessions.first() {
+                    let excluded = self.bots.excluded_ids().get_untracked();
+                    let first_non_bot = sessions
+                        .iter()
+                        .find(|session| !excluded.is_bot_session(session));
+                    let initial = if self.bots.is_feature_enabled() {
+                        first_non_bot.or_else(|| sessions.first())
+                    } else {
+                        first_non_bot
+                    };
+                    if let Some(first) = initial {
                         self.open(first.id.as_str());
                     } else {
                         self.clear_active_session();
@@ -2938,6 +2953,56 @@ impl SessionService {
                 crate::host::set_keep_screen_on(awake);
             }
         });
+    }
+
+    /// Re-projects the active transcript when Bot metadata finishes loading
+    /// after cold start so a direct Bot session immediately switches to its
+    /// dedicated IM timeline projection.
+    fn start_bot_timeline_sync(&self) {
+        let service = self.clone();
+        let chat_banner = self.bots.chat_banner();
+        let last_bot_id: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        effect(move || {
+            let current = chat_banner.with(|banner| banner.as_ref().map(|b| b.bot_id.clone()));
+            let changed = {
+                let mut prev = last_bot_id.borrow_mut();
+                if *prev == current {
+                    false
+                } else {
+                    *prev = current.clone();
+                    true
+                }
+            };
+            if changed && service.alive.get() && service.active.get_untracked().is_some() {
+                if current.is_some() {
+                    service.token_usage.set(None);
+                }
+                service.publish();
+            }
+        });
+    }
+
+    /// Returns `true` when `session_id` belongs to a Bot direct/home session,
+    /// including during cold start before the full Bot list has loaded.
+    fn is_bot_session(&self, session_id: &str) -> bool {
+        if self.bots.bot_for_session(session_id).is_some() {
+            return true;
+        }
+        if self
+            .bots
+            .excluded_ids()
+            .with_untracked(|excluded| excluded.session_ids.contains(session_id))
+        {
+            return true;
+        }
+        self.session_records.with_untracked(|records| {
+            records
+                .iter()
+                .find(|record| record.id.as_str() == session_id)
+                .is_some_and(|record| {
+                    vibex_core::is_bot_home_root_path(&record.workspace_root, None)
+                })
+        })
     }
 
     /// Presents a notification and keeps its session for a later tap.
@@ -3413,7 +3478,10 @@ impl SessionService {
         self.reload(&session_id);
         self.refresh_runtime(&session_id);
         self.refresh_composer_draft(&session_id);
-        if !restored && self.token_usage.get_untracked().is_none() {
+        if !restored
+            && self.token_usage.get_untracked().is_none()
+            && !self.is_bot_session(session_id.as_str())
+        {
             self.refresh_token_usage(&session_id);
         }
     }
@@ -4929,14 +4997,22 @@ impl SessionService {
         if text.is_empty() && attachments.is_empty() {
             return;
         }
-        if let Some(command) = matching_armed_command(self.armed_command.borrow().as_ref(), &text) {
+        let is_bot = self.is_bot_session(&active);
+        if !is_bot
+            && let Some(command) =
+                matching_armed_command(self.armed_command.borrow().as_ref(), &text)
+        {
             if self.sending.get_untracked() && !self.turn_live() {
                 return;
             }
             self.execute_command(command, text, attachments, true);
             return;
         }
-        let mentions = self.armed_mentions_for(&text);
+        let mentions = if is_bot {
+            Vec::new()
+        } else {
+            self.armed_mentions_for(&text)
+        };
         if self.turn_live() {
             self.enqueue(active, text, attachments, mentions);
             return;
@@ -6431,6 +6507,12 @@ impl SessionService {
 
     /// Reads the session's live token counters when the display toggle is on.
     fn refresh_token_usage(&self, session_id: &VibexSessionId) {
+        if self.is_bot_session(session_id.as_str()) {
+            if self.active.get_untracked().as_deref() == Some(session_id.as_str()) {
+                self.token_usage.set(None);
+            }
+            return;
+        }
         if !self.show_token_usage.get_untracked() {
             return;
         }
@@ -6623,6 +6705,25 @@ impl SessionService {
         } else {
             state
         };
+        if active.as_deref().is_some_and(|id| self.is_bot_session(id)) {
+            let entries = project_bot_timeline_entries(
+                &model.items,
+                pending_for_active.as_ref(),
+                pending_has_authoritative,
+                effective_state,
+                &self.ui_surface_html_cache.borrow(),
+            );
+            let predicted_input = vibex_desktop_model::predicted_session_input_from_items(
+                &model.items,
+            )
+            .map(|prediction| PredictedInputView {
+                item_id: SharedString::from(prediction.item_id),
+                text: SharedString::from(prediction.text),
+            });
+            drop(model);
+            self.commit_published_timeline(active, entries, None, None, predicted_input, false, 0);
+            return;
+        }
         // While `pending_for_active` has not yet produced an authoritative row
         // in `model.items`, mobile appends its own optimistic placeholder rows
         // below. Avoid asking `conversation_turns_with_reasoning_mode` to
@@ -6948,6 +7049,28 @@ impl SessionService {
             })
             .unwrap_or(0);
         drop(model);
+        self.commit_published_timeline(
+            active,
+            entries,
+            plan,
+            goal,
+            predicted_input,
+            needs_continue,
+            editable,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_published_timeline(
+        &self,
+        active: Option<String>,
+        entries: Vec<TimelineEntry>,
+        plan: Option<PlanView>,
+        goal: Option<GoalView>,
+        predicted_input: Option<PredictedInputView>,
+        needs_continue: bool,
+        editable: i64,
+    ) {
         let inline_html_to_prefetch: Vec<(String, u32)> = entries
             .iter()
             .filter_map(|entry| entry.smart_card.as_ref())
@@ -8434,7 +8557,28 @@ impl SessionService {
             }
             let still_active = mention_query(&service.active_palette_text()).is_some();
             match result {
-                Ok(Ok(discovery)) => {
+                Ok(Ok(mut discovery)) => {
+                    let is_bot_session_entry = |entry: &AgentCommandEntry| {
+                        let session_id = entry
+                            .metadata
+                            .iter()
+                            .find(|m| m.key == COMPOSER_SESSION_REFERENCE_KEY)
+                            .and_then(|m| VibexUseRef::parse(&m.value))
+                            .and_then(|r| r.session_id())
+                            .or_else(|| {
+                                entry
+                                    .id
+                                    .strip_prefix("reference:session:")
+                                    .and_then(|id| VibexSessionId::parse(id.trim()).ok())
+                            });
+                        session_id.is_some_and(|id| service.is_bot_session(id.as_str()))
+                    };
+                    discovery
+                        .delegation_entries
+                        .retain(|entry| !is_bot_session_entry(entry));
+                    discovery
+                        .session_entries
+                        .retain(|entry| !is_bot_session_entry(entry));
                     service.remember_entries(&discovery);
                     let entries = command_entries(discovery);
                     *service.mentions_scope.borrow_mut() = Some((scope, trimmed));
@@ -9050,6 +9194,8 @@ impl SessionService {
         self.new_filing_choices.set(filing_choices);
         self.pinned.set(snapshot.pinned_session_ids.clone());
         self.unread.set(snapshot.unread_session_ids.clone());
+        self.bots.set_feature_enabled(snapshot.vibex_bot_enabled);
+        self.bots.sync_sessions_and_unread();
         let mut auto = snapshot
             .auto_continue_session_ids
             .iter()
@@ -9374,12 +9520,23 @@ impl SessionService {
             .and_then(|id| VibexSessionId::parse(id).ok());
         let filters = self.sidebar_session_filters.get();
         let sort = sidebar::to_desktop_session_sort(self.sidebar_session_sort.get());
+        let excluded = self.bots.excluded_ids().get();
         self.workspace_records.with(|workspaces| {
             self.session_records.with(|sessions| {
+                let visible_workspaces: Vec<WorkspaceSummary> = workspaces
+                    .iter()
+                    .filter(|space| !excluded.is_bot_workspace(space))
+                    .cloned()
+                    .collect();
+                let visible_sessions: Vec<AgentSession> = sessions
+                    .iter()
+                    .filter(|session| !excluded.is_bot_session(session))
+                    .cloned()
+                    .collect();
                 sidebar::project_rows(
                     view,
-                    workspaces,
-                    sessions,
+                    &visible_workspaces,
+                    &visible_sessions,
                     active.as_ref(),
                     query,
                     filters,
@@ -9562,9 +9719,20 @@ impl SessionService {
     }
 
     fn collapse_sidebar_projects(&self) {
+        let excluded = self.bots.excluded_ids().get_untracked();
         let project_ids = self.workspace_records.with(|workspaces| {
             self.session_records.with(|sessions| {
-                sidebar::projects(workspaces, sessions)
+                let visible_workspaces: Vec<WorkspaceSummary> = workspaces
+                    .iter()
+                    .filter(|space| !excluded.is_bot_workspace(space))
+                    .cloned()
+                    .collect();
+                let visible_sessions: Vec<AgentSession> = sessions
+                    .iter()
+                    .filter(|session| !excluded.is_bot_session(session))
+                    .cloned()
+                    .collect();
+                sidebar::projects(&visible_workspaces, &visible_sessions)
                     .into_iter()
                     .map(|project| project.id)
                     .collect::<Vec<_>>()
@@ -10186,6 +10354,11 @@ impl SessionService {
         if !self.new_session_open.get_untracked() {
             return;
         }
+        let excluded = self.bots.excluded_ids().get_untracked();
+        let spaces: Vec<WorkspaceSummary> = spaces
+            .into_iter()
+            .filter(|space| !excluded.is_bot_workspace(space))
+            .collect();
         let workspace_choices = spaces
             .iter()
             .map(|space| WorkspaceChoice {
@@ -16829,6 +17002,355 @@ fn user_message_reaction(
         })
         .max_by_key(|(sequence, _)| *sequence)
         .map(|(_, emoji)| SharedString::from(emoji))
+}
+
+fn is_hidden_internal_bot_trigger(msg: &vibex_core::UserMessagePayload) -> bool {
+    matches!(msg.provenance, MessageProvenance::SystemContinuation { .. })
+        || msg
+            .text
+            .trim_start()
+            .starts_with("[From Worker Coordinator · ")
+}
+
+fn format_bot_timeline_event_label(event: &vibex_core::BotTimelineEventPayload) -> String {
+    let bot_name = event.bot_name.as_deref().unwrap_or("Bot");
+    match event.kind {
+        vibex_core::BotTimelineEventKind::CreatedBot => copy::text(
+            "Created bot {name}",
+            "已创建 Bot · {name}",
+            "已建立 Bot · {name}",
+        )
+        .replace("{name}", bot_name),
+        vibex_core::BotTimelineEventKind::MessagedBot => copy::text(
+            "Messaged {name}",
+            "已向 {name} 发送消息",
+            "已向 {name} 傳送訊息",
+        )
+        .replace("{name}", bot_name),
+        vibex_core::BotTimelineEventKind::MessageFromBot => copy::text(
+            "Message from {name}",
+            "收到来自 {name} 的消息",
+            "收到來自 {name} 的訊息",
+        )
+        .replace("{name}", bot_name),
+        vibex_core::BotTimelineEventKind::CreatedRoutine => {
+            let title = event.title.as_deref().unwrap_or("Routine");
+            copy::text(
+                "Created routine · {title}",
+                "已创建例行任务 · {title}",
+                "已建立例行任務 · {title}",
+            )
+            .replace("{title}", title)
+        }
+        vibex_core::BotTimelineEventKind::RunningRoutine => {
+            let title = event.title.as_deref().unwrap_or("Routine");
+            copy::text(
+                "Running routine · {title}",
+                "正在执行例行任务 · {title}",
+                "正在執行例行任務 · {title}",
+            )
+            .replace("{title}", title)
+        }
+        vibex_core::BotTimelineEventKind::UpdatedAvatar => copy::text(
+            "Updated {name}'s avatar",
+            "已更新 {name} 的形象",
+            "已更新 {name} 的形象",
+        )
+        .replace("{name}", bot_name),
+    }
+}
+
+/// Projects a direct Bot session's raw timeline items into conversational IM
+/// entries aligned with Desktop's Bot chat view:
+/// - Splits `[[NEXT]]` bursts into consecutive Bot bubbles (streaming and final).
+/// - Suppresses `[[QUIET]]` replies, internal Bot continuation triggers,
+///   `Commentary` deltas, tool/command/reasoning rows, and raw system notices.
+/// - Preserves structured `BotTimelineEventPayload` pills, inline elicitation
+///   questions, deduplicated `UiSurface` smart cards, error banners, and a single
+///   compact typing bubble while the Bot is working.
+fn project_bot_timeline_entries(
+    items: &[vibex_core::TimelineItem],
+    pending: Option<&PendingTurn>,
+    pending_has_authoritative: bool,
+    effective_state: Option<AgentSessionState>,
+    ui_surface_html_cache: &BTreeMap<String, String>,
+) -> Vec<TimelineEntry> {
+    let resolved_surfaces = vibex_ui::resolve_session_ui_surfaces(items);
+    let mut seen_surfaces: BTreeSet<vibex_core::UiSurfaceId> = BTreeSet::new();
+    let mut entries = Vec::new();
+    let mut current_turn_id = String::from("bot-turn");
+    let mut pending_text = String::new();
+    let mut pending_ts: Option<i64> = None;
+    let mut pending_seq: i64 = 0;
+    let mut pending_turn_id = current_turn_id.clone();
+    let mut pending_saw_final_answer = false;
+    let mut stream_flush_count: usize = 0;
+
+    let mut flush_pending = |entries: &mut Vec<TimelineEntry>,
+                             pending_text: &mut String,
+                             pending_ts: &mut Option<i64>,
+                             pending_seq: i64,
+                             pending_turn_id: &str,
+                             pending_saw_final_answer: &mut bool| {
+        let raw = std::mem::take(pending_text);
+        let ts_ms = pending_ts.unwrap_or(0);
+        let bubbles = vibex_core::split_bot_message_bubbles_streaming(&raw);
+        if !bubbles.is_empty() {
+            let flush_id = stream_flush_count;
+            stream_flush_count += 1;
+            for (idx, bubble) in bubbles.into_iter().enumerate() {
+                entries.push(TimelineEntry {
+                    id: format!("bot-stream:{flush_id}:{pending_seq}:{idx}"),
+                    kind: EntryKind::Agent,
+                    body: bubble,
+                    streaming: true,
+                    turn_id: pending_turn_id.to_owned(),
+                    last_sequence: pending_seq,
+                    started_at_ms: ts_ms,
+                    complete: false,
+                    conclusion: true,
+                    ..TimelineEntry::default()
+                });
+            }
+        }
+        *pending_ts = None;
+        *pending_saw_final_answer = false;
+    };
+
+    for item in items {
+        match &item.payload {
+            TimelinePayload::UserMessage(msg) => {
+                flush_pending(
+                    &mut entries,
+                    &mut pending_text,
+                    &mut pending_ts,
+                    pending_seq,
+                    &pending_turn_id,
+                    &mut pending_saw_final_answer,
+                );
+                if is_hidden_internal_bot_trigger(msg)
+                    || (msg.text.trim().is_empty() && msg.attachments.is_empty())
+                {
+                    continue;
+                }
+                current_turn_id = item.id.as_str().to_owned();
+                let attachments = msg
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, attachment)| AttachmentItem {
+                        id: format!("{}:{index}", item.id.as_str()),
+                        label: attachment.display_label().to_owned(),
+                        mime_type: attachment.mime_type.clone().unwrap_or_default(),
+                        uri: attachment.uri.clone().unwrap_or_default(),
+                    })
+                    .collect();
+                entries.push(TimelineEntry {
+                    id: format!("bot-user:{}", item.id.as_str()),
+                    kind: EntryKind::User,
+                    body: msg.text.clone(),
+                    attachments,
+                    reaction: user_message_reaction(&[item.id.as_str().to_owned()], items),
+                    delivery: delivery_of(Some(&item.payload)),
+                    turn_id: current_turn_id.clone(),
+                    last_sequence: item.sequence,
+                    started_at_ms: item.timestamp_ms,
+                    complete: true,
+                    ..TimelineEntry::default()
+                });
+            }
+            TimelinePayload::AgentMessageDelta(delta) => {
+                if delta.phase == Some(vibex_core::AgentMessagePhase::Commentary) {
+                    continue;
+                }
+                if delta.phase == Some(vibex_core::AgentMessagePhase::FinalAnswer) {
+                    if !pending_saw_final_answer {
+                        pending_text.clear();
+                        pending_saw_final_answer = true;
+                    }
+                    pending_text.push_str(&delta.text_delta);
+                    pending_ts.get_or_insert(item.timestamp_ms);
+                    pending_seq = item.sequence;
+                    pending_turn_id = current_turn_id.clone();
+                } else if !pending_saw_final_answer {
+                    pending_text.push_str(&delta.text_delta);
+                    pending_ts.get_or_insert(item.timestamp_ms);
+                    pending_seq = item.sequence;
+                    pending_turn_id = current_turn_id.clone();
+                }
+            }
+            TimelinePayload::AgentMessage(msg) => {
+                pending_text.clear();
+                pending_ts = None;
+                pending_saw_final_answer = false;
+                if msg.text.trim().is_empty() || vibex_core::is_bot_quiet_reply(&msg.text) {
+                    continue;
+                }
+                for (idx, bubble) in vibex_core::split_bot_message_bubbles(&msg.text)
+                    .into_iter()
+                    .enumerate()
+                {
+                    entries.push(TimelineEntry {
+                        id: format!("bot-msg:{}:{idx}", item.id.as_str()),
+                        kind: EntryKind::Agent,
+                        body: bubble,
+                        turn_id: current_turn_id.clone(),
+                        last_sequence: item.sequence,
+                        started_at_ms: item.timestamp_ms,
+                        complete: true,
+                        conclusion: true,
+                        ..TimelineEntry::default()
+                    });
+                }
+            }
+            TimelinePayload::ElicitationRequest(request) => {
+                flush_pending(
+                    &mut entries,
+                    &mut pending_text,
+                    &mut pending_ts,
+                    pending_seq,
+                    &pending_turn_id,
+                    &mut pending_saw_final_answer,
+                );
+                entries.push(TimelineEntry {
+                    id: format!("bot-question:{}", item.id.as_str()),
+                    kind: EntryKind::Question,
+                    title: request.title.clone().unwrap_or_default(),
+                    body: request.message.clone(),
+                    meta: row_meta(Some(&item.payload)),
+                    turn_id: current_turn_id.clone(),
+                    last_sequence: item.sequence,
+                    started_at_ms: item.timestamp_ms,
+                    ..TimelineEntry::default()
+                });
+            }
+            TimelinePayload::UiSurface(payload) => {
+                flush_pending(
+                    &mut entries,
+                    &mut pending_text,
+                    &mut pending_ts,
+                    pending_seq,
+                    &pending_turn_id,
+                    &mut pending_saw_final_answer,
+                );
+                if seen_surfaces.insert(payload.surface_id.clone())
+                    && let Some(resolved) = resolved_surfaces.get(&payload.surface_id)
+                {
+                    let mut card = smart_card_from_resolved(resolved);
+                    if card.is_rich_surface() {
+                        let key = format!("{}:{}", card.surface_id, card.revision);
+                        card.inline_html = ui_surface_html_cache.get(&key).cloned();
+                    }
+                    entries.push(TimelineEntry {
+                        id: format!("ui-surface:{}", payload.surface_id),
+                        kind: EntryKind::UiSurface,
+                        title: payload.title.clone(),
+                        meta: row_meta(Some(&item.payload)),
+                        turn_id: current_turn_id.clone(),
+                        last_sequence: item.sequence,
+                        started_at_ms: item.timestamp_ms,
+                        smart_card: Some(card),
+                        ..TimelineEntry::default()
+                    });
+                }
+            }
+            TimelinePayload::SystemNotice(notice) => {
+                let correlation = item
+                    .provider_correlation_id
+                    .as_deref()
+                    .or_else(|| item.correlation_id.as_ref().map(|id| id.as_str()));
+                let Some(event) = vibex_core::BotTimelineEventPayload::try_parse_from_notice(
+                    correlation,
+                    &notice.message,
+                ) else {
+                    continue;
+                };
+                entries.push(TimelineEntry {
+                    id: format!("bot-event:{}", item.id.as_str()),
+                    kind: EntryKind::Notice,
+                    body: format_bot_timeline_event_label(&event),
+                    turn_id: current_turn_id.clone(),
+                    last_sequence: item.sequence,
+                    started_at_ms: item.timestamp_ms,
+                    complete: true,
+                    ..TimelineEntry::default()
+                });
+            }
+            TimelinePayload::Error(error) => {
+                flush_pending(
+                    &mut entries,
+                    &mut pending_text,
+                    &mut pending_ts,
+                    pending_seq,
+                    &pending_turn_id,
+                    &mut pending_saw_final_answer,
+                );
+                entries.push(TimelineEntry {
+                    id: format!("bot-error:{}", item.id.as_str()),
+                    kind: EntryKind::Error,
+                    body: error.message.clone(),
+                    turn_id: current_turn_id.clone(),
+                    last_sequence: item.sequence,
+                    started_at_ms: item.timestamp_ms,
+                    complete: true,
+                    ..TimelineEntry::default()
+                });
+            }
+            _ => continue,
+        }
+    }
+
+    flush_pending(
+        &mut entries,
+        &mut pending_text,
+        &mut pending_ts,
+        pending_seq,
+        &pending_turn_id,
+        &mut pending_saw_final_answer,
+    );
+
+    let has_active_streaming = entries
+        .last()
+        .is_some_and(|entry| entry.kind == EntryKind::Agent && entry.streaming);
+
+    if let Some(pending) = pending
+        && !pending_has_authoritative
+    {
+        let turn_id = format!("pending-turn:{}:{}", pending.session_id, pending.token);
+        entries.push(TimelineEntry {
+            id: turn_id.clone(),
+            kind: EntryKind::User,
+            body: pending.text.clone(),
+            attachments: pending.attachments.clone(),
+            turn_id: turn_id.clone(),
+            started_at_ms: pending.started_at_ms,
+            ..TimelineEntry::default()
+        });
+        entries.push(TimelineEntry {
+            id: format!("pending-live:{}:{}", pending.session_id, pending.token),
+            kind: EntryKind::Generating,
+            body: String::new(),
+            streaming: true,
+            turn_id,
+            started_at_ms: pending.started_at_ms,
+            ..TimelineEntry::default()
+        });
+    } else if matches!(
+        effective_state,
+        Some(AgentSessionState::Running | AgentSessionState::Initializing)
+    ) && !has_active_streaming
+    {
+        entries.push(TimelineEntry {
+            id: format!("bot-typing:{current_turn_id}"),
+            kind: EntryKind::Generating,
+            body: String::new(),
+            streaming: true,
+            turn_id: current_turn_id,
+            ..TimelineEntry::default()
+        });
+    }
+
+    entries
 }
 
 fn row_item<'a>(
@@ -24656,5 +25178,304 @@ mod background_send_reconciliation_tests {
         );
         assert!(!drafts.contains_key("s3"));
         assert!(!synced.contains_key("s3"));
+    }
+
+    #[test]
+    fn project_bot_timeline_entries_splits_next_hides_quiet_internal_triggers_and_tools() {
+        use super::{
+            BTreeMap, EntryKind, MessageProvenance, UserMessageDelivery, copy,
+            project_bot_timeline_entries,
+        };
+        use vibex_core::{
+            AgentMessagePayload, BOT_TIMELINE_EVENT_CORRELATION_PREFIX, BotTimelineEventKind,
+            BotTimelineEventPayload, CorrelationId, ReasoningPayload, SystemNoticeLevel,
+            SystemNoticePayload, TimelineItem, TimelineItemId, TimelineRedactionState,
+            TimelineSource, UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX,
+        };
+
+        let previous_lang = copy::preference();
+        copy::set_preference(copy::LanguagePreference::English);
+
+        let session_id = VibexSessionId::new();
+        let user_item_id = TimelineItemId::new();
+        let make_item_with_id =
+            |id: TimelineItemId,
+             seq: i64,
+             source: TimelineSource,
+             payload: TimelinePayload,
+             correlation_id: Option<CorrelationId>,
+             provider_correlation_id: Option<String>| TimelineItem {
+                id,
+                session_id: session_id.clone(),
+                sequence: seq,
+                timestamp_ms: seq * 1_000,
+                source,
+                kind: payload.kind(),
+                correlation_id,
+                provider_correlation_id,
+                redaction_state: TimelineRedactionState::None,
+                execution_attribution: None,
+                payload_depth: Default::default(),
+                payload,
+            };
+        let make_item = |seq: i64,
+                         source: TimelineSource,
+                         payload: TimelinePayload,
+                         correlation_id: Option<CorrelationId>,
+                         provider_correlation_id: Option<String>| {
+            make_item_with_id(
+                TimelineItemId::new(),
+                seq,
+                source,
+                payload,
+                correlation_id,
+                provider_correlation_id,
+            )
+        };
+
+        let event_json = serde_json::to_string(&BotTimelineEventPayload {
+            kind: BotTimelineEventKind::CreatedRoutine,
+            bot_id: None,
+            bot_name: Some("Nova".to_owned()),
+            task_id: None,
+            title: Some("Morning check".to_owned()),
+            detail: None,
+            avatar: None,
+        })
+        .unwrap();
+
+        let items = vec![
+            // Visible user message
+            make_item_with_id(
+                user_item_id.clone(),
+                1,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Say hi in two bubbles".to_owned(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: UserMessageDelivery::Prompt,
+                    provenance: MessageProvenance::HumanInput,
+                }),
+                None,
+                None,
+            ),
+            // Reaction notice attached to user_item_id (must NOT render as a notice pill)
+            make_item(
+                2,
+                TimelineSource::System,
+                TimelinePayload::SystemNotice(SystemNoticePayload {
+                    level: SystemNoticeLevel::Info,
+                    message: "👌".to_owned(),
+                }),
+                None,
+                Some(format!(
+                    "{VIBEX_USE_REACTION_CORRELATION_PREFIX}{}",
+                    user_item_id.as_str()
+                )),
+            ),
+            // Hidden internal triggers (SystemContinuation + worker coordinator prefix)
+            make_item(
+                3,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Wake up and check inbox".to_owned(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: UserMessageDelivery::Prompt,
+                    provenance: MessageProvenance::SystemContinuation {
+                        policy_id: "routine".to_owned(),
+                        trigger_event_id: String::new(),
+                    },
+                }),
+                None,
+                None,
+            ),
+            make_item(
+                4,
+                TimelineSource::User,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "[From Worker Coordinator · job-1] worker finished".to_owned(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    delivery: UserMessageDelivery::Prompt,
+                    provenance: MessageProvenance::HumanInput,
+                }),
+                None,
+                None,
+            ),
+            // Reasoning & raw system notice (must be hidden in Bot IM view)
+            make_item(
+                5,
+                TimelineSource::Agent,
+                TimelinePayload::Reasoning(ReasoningPayload {
+                    text: "thinking silently".to_owned(),
+                    is_final: true,
+                }),
+                None,
+                None,
+            ),
+            make_item(
+                6,
+                TimelineSource::System,
+                TimelinePayload::SystemNotice(SystemNoticePayload {
+                    level: SystemNoticeLevel::Info,
+                    message: "Session initialized".to_owned(),
+                }),
+                None,
+                None,
+            ),
+            // Agent message with [[NEXT]] split into 2 bubbles
+            make_item(
+                7,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "First bubble 👋\n\n[[NEXT]]\n\nSecond bubble 🌙".to_owned(),
+                    is_final: true,
+                }),
+                None,
+                None,
+            ),
+            // Agent message with [[QUIET]] suppressed completely
+            make_item(
+                8,
+                TimelineSource::Agent,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "[[QUIET]]".to_owned(),
+                    is_final: true,
+                }),
+                None,
+                None,
+            ),
+            // Structured Bot timeline event pill (must render as Notice)
+            make_item(
+                9,
+                TimelineSource::System,
+                TimelinePayload::SystemNotice(SystemNoticePayload {
+                    level: SystemNoticeLevel::Info,
+                    message: event_json,
+                }),
+                None,
+                Some(format!(
+                    "{BOT_TIMELINE_EVENT_CORRELATION_PREFIX}created_routine:1"
+                )),
+            ),
+        ];
+
+        let entries = project_bot_timeline_entries(
+            &items,
+            None,
+            false,
+            Some(AgentSessionState::Idle),
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].kind, EntryKind::User);
+        assert_eq!(entries[0].body, "Say hi in two bubbles");
+        assert_eq!(entries[0].reaction.as_deref(), Some("👌"));
+        assert_eq!(entries[1].kind, EntryKind::Agent);
+        assert_eq!(entries[1].body, "First bubble 👋");
+        assert_eq!(entries[2].kind, EntryKind::Agent);
+        assert_eq!(entries[2].body, "Second bubble 🌙");
+        assert_eq!(entries[3].kind, EntryKind::Notice);
+        assert!(entries[3].body.contains("Morning check"));
+        assert!(!entries.iter().any(|entry| matches!(
+            entry.kind,
+            EntryKind::ProcessHeader
+                | EntryKind::ActivityGroup
+                | EntryKind::Reasoning
+                | EntryKind::Tool
+                | EntryKind::Changes
+        )));
+        copy::set_preference(previous_lang);
+    }
+
+    #[test]
+    fn project_bot_timeline_entries_streams_deltas_and_shows_typing_bubble() {
+        use super::{
+            BTreeMap, EntryKind, MessageProvenance, UserMessageDelivery,
+            project_bot_timeline_entries,
+        };
+        use vibex_core::{
+            AgentMessageDeltaPayload, AgentMessagePhase, TimelineItem, TimelineItemId,
+            TimelineRedactionState, TimelineSource, UserMessagePayload,
+        };
+
+        let session_id = VibexSessionId::new();
+        let make_item = |seq: i64, source: TimelineSource, payload: TimelinePayload| TimelineItem {
+            id: TimelineItemId::new(),
+            session_id: session_id.clone(),
+            sequence: seq,
+            timestamp_ms: seq * 1_000,
+            source,
+            kind: payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: Default::default(),
+            payload,
+        };
+
+        let user_only = vec![make_item(
+            1,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Hello".to_owned(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+                delivery: UserMessageDelivery::Prompt,
+                provenance: MessageProvenance::HumanInput,
+            }),
+        )];
+
+        // While running with no streaming answer yet, emit one clean typing bubble.
+        let running_entries = project_bot_timeline_entries(
+            &user_only,
+            None,
+            false,
+            Some(AgentSessionState::Running),
+            &BTreeMap::new(),
+        );
+        assert_eq!(running_entries.len(), 2);
+        assert_eq!(running_entries[1].kind, EntryKind::Generating);
+        assert!(running_entries[1].body.is_empty());
+
+        // Commentary deltas are skipped; FinalAnswer splits [[NEXT]] and hides partial trailing marker.
+        let mut streaming_items = user_only;
+        streaming_items.push(make_item(
+            2,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "internal commentary".to_owned(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::Commentary),
+            }),
+        ));
+        streaming_items.push(make_item(
+            3,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: "Part 1\n[[NEXT]]\nPart 2 [[NE".to_owned(),
+                chunk_index: 1,
+                phase: Some(AgentMessagePhase::FinalAnswer),
+            }),
+        ));
+
+        let streaming_entries = project_bot_timeline_entries(
+            &streaming_items,
+            None,
+            false,
+            Some(AgentSessionState::Running),
+            &BTreeMap::new(),
+        );
+        assert_eq!(streaming_entries.len(), 3);
+        assert_eq!(streaming_entries[1].kind, EntryKind::Agent);
+        assert_eq!(streaming_entries[1].body, "Part 1");
+        assert!(streaming_entries[1].streaming);
+        assert_eq!(streaming_entries[2].kind, EntryKind::Agent);
+        assert_eq!(streaming_entries[2].body, "Part 2");
+        assert!(streaming_entries[2].streaming);
     }
 }

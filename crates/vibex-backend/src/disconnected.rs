@@ -1962,14 +1962,6 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
-    fn create_bot_thread(
-        &self,
-        _bot_id: vibex_core::BotId,
-        _title: Option<String>,
-    ) -> BackendFuture<'_, AgentSession> {
-        disconnected_future!()
-    }
-
     fn list_bot_sessions(
         &self,
         _bot_id: vibex_core::BotId,
@@ -2098,6 +2090,37 @@ impl crate::BotBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn hand_over_session(
+        &self,
+        _request: vibex_core::HandOverSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::HandOverSessionResult> {
+        disconnected_future!()
+    }
+
+    fn release_managed_session(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::BotManagedSessionRecord>> {
+        disconnected_future!()
+    }
+
+    fn resume_managed_session(
+        &self,
+        _bot_id: vibex_core::BotId,
+        _session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotManagedSessionRecord> {
+        disconnected_future!()
+    }
+
+    fn list_managed_sessions(
+        &self,
+        _bot_id: Option<vibex_core::BotId>,
+        _include_released: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotManagedSessionSummary>> {
+        disconnected_future!()
+    }
+
     fn update_item_status(
         &self,
         _item_id: vibex_core::BotItemId,
@@ -2143,13 +2166,6 @@ impl crate::BotBackend for DisconnectedBackend {
         &self,
         _request: vibex_core::BotBtwRequest,
     ) -> BackendFuture<'_, vibex_core::BotBtwResponse> {
-        disconnected_future!()
-    }
-
-    fn fork_btw_to_thread(
-        &self,
-        _request: vibex_core::BotBtwForkRequest,
-    ) -> BackendFuture<'_, vibex_core::AgentSession> {
         disconnected_future!()
     }
 

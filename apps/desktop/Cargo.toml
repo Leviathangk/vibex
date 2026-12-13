@@ -1,6 +1,6 @@
 [package]
 name = "vibex-desktop"
-version = "0.1.14"
+version = "0.1.15"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -118,6 +118,9 @@ gtk = { version = "0.19" }
 # StatusNotifierItem instead of libappindicator: the latter pins `gtk ^0.18`
 # and would keep the vulnerable glib in the graph on its own.
 tray-icon = { workspace = true, features = ["ksni"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Same version gpui-fast already resolves; needed by the Linux test-only

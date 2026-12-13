@@ -6860,16 +6860,33 @@ async fn dispatch_agent_request(
             })?;
             let session_id = request.payload.message.session_id.clone();
             let granted_by = format!("human:device:{}", auth.device_id);
-            let result = coordinator
-                .replace_user_message_with_mentions(
-                    vibex_agent::ReplaceUserMessageRequest {
-                        user_sequence: request.payload.user_sequence,
-                        expected_end_sequence: request.payload.expected_end_sequence,
-                        message: request.payload.message,
-                    },
-                    &granted_by,
-                )
-                .await;
+            // The team service builds the same mention context as a local
+            // edit (route note plus referenced-session digests).
+            let handled = match state.team_service.as_ref() {
+                Some(team) => {
+                    team.replace_user_message_with_mentions(
+                        request.payload.clone(),
+                        granted_by.clone(),
+                    )
+                    .await
+                }
+                None => None,
+            };
+            let result = match handled {
+                Some(result) => result,
+                None => {
+                    coordinator
+                        .replace_user_message_with_mentions(
+                            vibex_agent::ReplaceUserMessageRequest {
+                                user_sequence: request.payload.user_sequence,
+                                expected_end_sequence: request.payload.expected_end_sequence,
+                                message: request.payload.message,
+                            },
+                            &granted_by,
+                        )
+                        .await
+                }
+            };
             audit_agent_mutation(
                 &manager,
                 Some(auth.device_id),
@@ -7194,7 +7211,11 @@ fn browse_authority_directories(
     // filesystem's own root is its boundary, and "up" stops there. Everything
     // else stays inside the configured roots.
     let root = if whole_filesystem {
-        Path::new("/").to_path_buf()
+        canonical
+            .ancestors()
+            .last()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf()
     } else {
         roots
             .iter()
@@ -11607,7 +11628,9 @@ mod tests {
             serde_json::from_value(response.payload.unwrap()).unwrap();
         assert_eq!(
             PathBuf::from(&payload.root),
-            temp_root.canonicalize().unwrap()
+            vibex_core::workspace::simplify_windows_verbatim_path(
+                temp_root.canonicalize().unwrap()
+            )
         );
 
         let accepted = published_agent_session_request(
@@ -12626,11 +12649,15 @@ mod tests {
         let now = unix_timestamp_ms();
         let running_terminal_id = TerminalId::new();
         let stale_terminal_id = TerminalId::new();
+        #[cfg(target_os = "windows")]
+        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        #[cfg(not(target_os = "windows"))]
+        let shell = "/bin/sh".to_string();
         let stored_running_terminal = TerminalSession {
             id: running_terminal_id.clone(),
             workspace_id: workspace.id.clone(),
             title: "running shell".to_string(),
-            shell: "/bin/sh".to_string(),
+            shell: shell.clone(),
             cwd: nested_cwd.to_string_lossy().to_string(),
             rows: 24,
             cols: 80,
@@ -12643,7 +12670,7 @@ mod tests {
             id: stale_terminal_id.clone(),
             workspace_id: workspace.id.clone(),
             title: "old stale shell".to_string(),
-            shell: "/bin/sh".to_string(),
+            shell,
             cwd: workspace.root_path.clone(),
             rows: 30,
             cols: 100,
@@ -13796,14 +13823,30 @@ mod tests {
 
         // The filesystem root is the top: the climb stops there instead of at
         // the configured root.
-        let top = browse_authority_directories(&runtime, Some("/"), true).unwrap();
-        assert_eq!(top.path, "/");
+        let canonical_outside = outside.path().canonicalize().unwrap();
+        let fs_root = canonical_outside
+            .ancestors()
+            .last()
+            .expect("canonical path has a filesystem root")
+            .to_path_buf();
+        let expected_top_entry = canonical_outside
+            .components()
+            .find_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .expect("canonical temp dir sits under a top-level directory");
+        let top =
+            browse_authority_directories(&runtime, Some(&fs_root.to_string_lossy()), true).unwrap();
+        assert_eq!(top.path, fs_root.to_string_lossy());
         assert!(
             top.parent.is_none(),
             "the filesystem root is the top of a full-control browse"
         );
         assert!(
-            top.entries.iter().any(|entry| entry.name == "tmp"),
+            top.entries
+                .iter()
+                .any(|entry| entry.name.eq_ignore_ascii_case(&expected_top_entry)),
             "the whole filesystem is listed, not the configured roots"
         );
     }

@@ -2864,6 +2864,11 @@ fn the_new_session_page_opens_again_after_it_is_closed() {
         app.wait_for("role:button[New session]").unwrap();
         app.press(NEW_SESSION).unwrap();
         app.wait_for("role:button[Choose workspace]").unwrap();
+        app.wait_for_gone(
+            "role:button[Back to session]",
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
         assert!(
             app.screen().shows("Start something new with"),
             "the page is shown on attempt {attempt}"
@@ -2888,6 +2893,11 @@ fn a_session_is_written_under_the_conversations_own_header() {
     app.wait_for("role:button[New session]").unwrap();
     app.press("role:button[New session]").unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     // The transcript gives its place to the blank page, and comes back when
     // the session is given up.
     assert!(!app.screen().shows("Morning. The build is green."));
@@ -3691,6 +3701,11 @@ fn terminal_tabs_switch_and_can_close_a_terminal() {
     app.wait_for("Close this terminal and stop its running process?")
         .unwrap();
     app.press("Cancel").unwrap();
+    app.wait_for_gone(
+        "Close this terminal and stop its running process?",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.wait_for("role:button[Close terminal: Build]").unwrap();
     app.press("role:button[Close terminal: Build]").unwrap();
     app.press("Close terminal").unwrap();
@@ -3707,6 +3722,11 @@ fn a_new_worktree_session_can_be_started_from_the_creation_page() {
     app.press("role:button[Sessions]").unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.press("role:button[Choose workspace]").unwrap();
     app.press("New worktree").unwrap();
     app.wait_for("text:Branch name").unwrap();
@@ -3721,6 +3741,11 @@ fn backing_out_of_creation_returns_to_the_open_conversation() {
     app.press("role:button[Sessions]").unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.back().unwrap();
     app.wait_for_gone(
         "role:button[Choose workspace]",
@@ -3754,6 +3779,11 @@ fn a_long_title_does_not_push_header_controls_out_of_reach() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for("role:button[Back to session]").unwrap();
     app.press("role:button[Back to session]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     find_in_conversation(&mut app);
     app.press("role:button[Files, Git, and terminal]").unwrap();
     app.wait_for("role:button[Terminal]").unwrap();
@@ -4229,6 +4259,11 @@ fn new_session_places_workspace_above_composer_and_uses_unified_agent_settings()
     app.press("role:button[Sessions]").unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("role:button[Choose workspace]").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.wait_for(COMPOSER).unwrap();
 
     let workspace_id = app.screen().id("role:button[Choose workspace]").unwrap();
@@ -4997,7 +5032,10 @@ fn a_folded_thought_has_no_connector() {
 #[component]
 fn BotShell() -> impl IntoElement {
     use vibex_mobile_ui::screens::{
-        bot_activity::{BotItemRowView, BotWorkerRowView},
+        bot_activity::{
+            BotAuthorizedProjectRowView, BotItemRowView, BotManagedSessionRowView,
+            BotMemorySummaryView, BotRoutineRowView, BotWorkerRowView,
+        },
         bot_chat::{BotChatBannerView, BotOfferCardView, BotSidebarRowView},
         needs_you_inbox::{NeedsYouCardView, SnoozePresetView},
         session::BotSessionHost,
@@ -5005,16 +5043,32 @@ fn BotShell() -> impl IntoElement {
 
     let mut host = host_with(None, None);
     let mut bot = BotSessionHost::inert();
-    bot.sidebar_bots.set(vec![BotSidebarRowView {
-        bot_id: "bot-nova".to_owned(),
-        name: "Nova".to_owned(),
-        avatar_svg: None,
-        expression_label: "Working".to_owned(),
-        active_workers: 1,
-        needs_you_count: 1,
-        is_paused: false,
-        active: true,
-    }]);
+    bot.sidebar_bots.set(vec![
+        BotSidebarRowView {
+            bot_id: "bot-nova".to_owned(),
+            name: "Nova".to_owned(),
+            avatar_svg: None,
+            expression_label: "Working".to_owned(),
+            active_workers: 1,
+            needs_you_count: 1,
+            unread_count: 0,
+            is_running: true,
+            is_paused: false,
+            active: true,
+        },
+        BotSidebarRowView {
+            bot_id: "bot-echo".to_owned(),
+            name: "Echo".to_owned(),
+            avatar_svg: None,
+            expression_label: "Idle".to_owned(),
+            active_workers: 0,
+            needs_you_count: 0,
+            unread_count: 3,
+            is_running: false,
+            is_paused: false,
+            active: false,
+        },
+    ]);
     bot.needs_you_count.set(1);
     bot.chat.banner.set(Some(BotChatBannerView {
         bot_id: "bot-nova".to_owned(),
@@ -5037,12 +5091,79 @@ fn BotShell() -> impl IntoElement {
         }],
     }));
 
+    let sidebar_bots = bot.sidebar_bots;
+    bot.on_reorder_bot = Rc::new(move |bot_id: &str, delta: isize| {
+        sidebar_bots.update(|rows| {
+            if let Some(from) = rows.iter().position(|r| r.bot_id == bot_id) {
+                let max_idx = rows.len().saturating_sub(1) as isize;
+                let to = (from as isize + delta).clamp(0, max_idx) as usize;
+                if to != from {
+                    let moved = rows.remove(from);
+                    rows.insert(to, moved);
+                }
+            }
+        });
+    });
+
     let activity_open = bot.activity.open;
+    let activity_bot_id = bot.activity.bot_id;
     let activity_name = bot.activity.bot_name;
+    let activity_expression = bot.activity.expression_label;
+    let activity_description = bot.activity.description;
+    let activity_host = bot.activity.authority_host_label;
+    let activity_runtime = bot.activity.runtime_summary;
+    let activity_autonomy = bot.activity.autonomy_label;
+    let activity_reply_style = bot.activity.reply_style_label;
+    let activity_execution = bot.activity.execution_policy_label;
+    let activity_routines = bot.activity.routines;
+    let activity_authorized_projects = bot.activity.authorized_projects;
+    let activity_managed_sessions = bot.activity.managed_sessions;
+    let activity_memory = bot.activity.memory;
     let activity_workers = bot.activity.workers;
     let activity_items = bot.activity.items;
-    let open_activity: Rc<dyn Fn(&str)> = Rc::new(move |_| {
+    let open_activity: Rc<dyn Fn(&str)> = Rc::new(move |bot_id| {
+        activity_bot_id.set(SharedString::from(bot_id.to_owned()));
         activity_name.set(SharedString::from("Nova"));
+        activity_expression.set(SharedString::from("Working"));
+        activity_description.set(SharedString::from("Release coordinator"));
+        activity_host.set(SharedString::from("mac-mini"));
+        activity_runtime.set(SharedString::from("claude · sonnet"));
+        activity_autonomy.set(SharedString::from("Standard engineering"));
+        activity_reply_style.set(SharedString::from("Concise"));
+        activity_execution.set(SharedString::from("Delegate code work to workers"));
+        activity_routines.set(vec![BotRoutineRowView {
+            id: "routine-1".to_owned(),
+            title: "Morning release check".to_owned(),
+            schedule: "Daily 09:00".to_owned(),
+            enabled: true,
+        }]);
+        activity_authorized_projects.set(vec![BotAuthorizedProjectRowView {
+            project_id: "proj_1".to_owned(),
+            name: "vibex".to_owned(),
+            root_path: "/repo/vibex".to_owned(),
+            authorized: true,
+        }]);
+        activity_managed_sessions.set(vec![BotManagedSessionRowView {
+            session_id: "one".to_owned(),
+            title: "Release branch triage".to_owned(),
+            project_name: "vibex".to_owned(),
+            custody_label: "Bot controlled".to_owned(),
+            is_paused_by_human: false,
+        }]);
+        activity_memory.set(BotMemorySummaryView {
+            home_dir: "/home/dev/.vibex/bots/nova/home".to_owned(),
+            global_lines: 12,
+            global_max_lines: 200,
+            global_kib: 2,
+            global_max_kib: 64,
+            has_soul_drift: false,
+            excerpt: "Remember mobile conventions".to_owned(),
+            soul_excerpt: "Stay concise and verify tests.".to_owned(),
+            topics: Vec::new(),
+            recent_journal: Vec::new(),
+            look_around_enabled: true,
+            look_around_interval_minutes: 30,
+        });
         activity_workers.set(vec![BotWorkerRowView {
             delegation_id: "del-1".to_owned(),
             title: "Fix mobile Bot banner".to_owned(),
@@ -5110,19 +5231,64 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1600.0));
     let mut app = Headless::start(config).unwrap();
 
-    // 1. Active Bot chat banner + inline offer card render above the conversation.
+    // 1. Dedicated floating Bot chat header renders, while project-authorization
+    // offers stay hidden in direct chat (project access lives in Bot Detail -> Computer).
+    app.wait_for("id:mobile-bot-chat-header-avatar").unwrap();
     app.wait_for("Nova").unwrap();
-    app.wait_for("Authorize access to vibex").unwrap();
-    app.press("role:button[Authorize project]").unwrap();
-    app.wait_for("Authorized").unwrap();
+    assert!(
+        !app.screen().matches("Authorize access to vibex").unwrap(),
+        "direct Bot chat must not render the top authorize-project offer banner"
+    );
+    assert!(
+        !app.screen()
+            .matches("role:button[Authorize project]")
+            .unwrap(),
+        "direct Bot chat must not render the authorize-project action button"
+    );
+    app.wait_for("Message Nova…").unwrap();
 
-    // 2. Tapping Activity opens the Bot activity bottom sheet with worker + item rows.
-    app.press("role:button[Activity]").unwrap();
-    app.wait_for("Bot activity").unwrap();
-    app.wait_for("Fix mobile Bot banner").unwrap();
-    app.wait_for("#7 Ship mobile Bot integration").unwrap();
+    // Bot menu omits Workbench, and swiping left from Bot chat cannot open Workbench.
+    app.press("role:button[Bot menu]").unwrap();
+    app.wait_for("Bot details").unwrap();
+    assert!(
+        !app.screen().matches("Workbench").unwrap(),
+        "Bot menu must not offer Workbench"
+    );
     app.back().unwrap();
-    app.wait_for_gone("Bot activity", std::time::Duration::from_secs(3))
+    app.wait_for_gone("Bot details", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.drag(
+        "id:transcript",
+        nsh_core::geometry::Point::new(px(-140.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        !app.screen().matches("role:button[Changes]").unwrap(),
+        "swiping left on a Bot chat must not open Workbench"
+    );
+
+    // 2. Tapping the centered Bot avatar/name opens the full-screen Desktop-aligned Bot Detail page.
+    app.press("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
+    app.wait_for("claude · sonnet").unwrap();
+    app.wait_for("Morning release check").unwrap();
+    app.wait_for("Every 30 min").unwrap();
+    app.wait_for("Standard engineering").unwrap();
+    app.wait_for("#7 Ship mobile Bot integration").unwrap();
+
+    // Switch through Library and Computer tabs aligned with Desktop's Bot Inspector.
+    app.press("id:bot-detail-tab-library").unwrap();
+    app.wait_for("Remember mobile conventions").unwrap();
+    app.wait_for("Stay concise and verify tests.").unwrap();
+    app.press("id:bot-detail-tab-computer").unwrap();
+    app.wait_for("Host & home workspace").unwrap();
+    app.wait_for("Release branch triage").unwrap();
+    app.wait_for("Fix mobile Bot banner").unwrap();
+
+    // System back dismisses the full-screen Bot Detail page.
+    app.back().unwrap();
+    app.wait_for_gone("id:bot-detail-page", std::time::Duration::from_secs(3))
         .unwrap();
 
     // 3. Tapping Needs you opens the global Needs you inbox with smart snooze preset.
@@ -5133,10 +5299,122 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.wait_for_gone("Approve release push", std::time::Duration::from_secs(3))
         .unwrap();
 
-    // 4. Opening the sessions drawer reveals the compact Bots section above Projects.
+    // 4. Opening the sessions drawer reveals the horizontal Bots strip with unread badge above Projects.
     app.press("role:button[Sessions]").unwrap();
     app.wait_for("Bots").unwrap();
     app.wait_for("Needs you · 1").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-echo").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-unread-bot-echo")
+        .unwrap();
+
+    // Collapsing the Bots strip hides the tile strip and shows shrunken Bot avatars on the right.
+    app.press("id:mobile-sidebar-bots-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-bot-nova",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-mini-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-mini-bot-echo").unwrap();
+
+    // Expanding restores the full horizontal Bot tiles strip.
+    app.press("id:mobile-sidebar-bots-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-mini-bot-nova",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+
+    // 5. Long-pressing a Bot tile lifts its context menu with reorder actions.
+    app.long_press("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("Move right").unwrap();
+    app.press("Move right").unwrap();
+    app.wait_for_gone("Move right", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // After moving Nova right, Echo is first and Nova can now move left.
+    app.long_press("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("Move left").unwrap();
+    app.press("Bot details").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
+}
+
+#[component]
+fn EmptyBotShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{bot_chat::BotChatBannerView, session::BotSessionHost};
+
+    let mut host = host_with(None, None);
+    host.timeline.set(Vec::new());
+    let mut bot = BotSessionHost::inert();
+    bot.chat.banner.set(Some(BotChatBannerView {
+        bot_id: "bot-nova".to_owned(),
+        bot_name: "Nova".to_owned(),
+        expression_label: "Idle".to_owned(),
+        is_paused: false,
+        authority_host_label: "mac-mini".to_owned(),
+        is_headless_server: false,
+        avatar_svg: None,
+        active_worker_count: 0,
+        needs_you_count: 0,
+        first_look_summary: None,
+        quota_resume_caption: None,
+        offers: Vec::new(),
+    }));
+    let activity_open = bot.activity.open;
+    let activity_bot_id = bot.activity.bot_id;
+    let activity_name = bot.activity.bot_name;
+    bot.chat.on_open_activity = Rc::new(move |bot_id| {
+        activity_bot_id.set(SharedString::from(bot_id.to_owned()));
+        activity_name.set(SharedString::from("Nova"));
+        activity_open.set(true);
+    });
+    on_back_press(session::handle_back);
+    host.bot = bot;
+    session::session(host)
+}
+
+#[test]
+fn bot_empty_state_avatar_opens_detail_and_docks_to_header_on_first_message() {
+    let mut config = EngineConfig::new(Root::of::<EmptyBotShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(900.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. On an empty Bot session, the centered hero avatar + greeting render with
+    //    NO duplicate top floating Bot name pill.
+    app.wait_for("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:mobile-bot-chat-empty-hero").unwrap();
+    app.wait_for("Say hi to start a conversation.").unwrap();
+    assert!(
+        !app.screen()
+            .matches("id:mobile-bot-chat-header-pill")
+            .unwrap(),
+        "empty Bot chat must hide the top floating Bot avatar pill"
+    );
+
+    // 2. Tapping the centered Bot avatar opens the Bot Detail page.
+    app.press("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone("id:bot-detail-page", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 3. Sending the first message smoothly docks the avatar into the top floating
+    //    header pill and removes the empty-state greeting.
+    app.type_text("text:Message Nova…", "Hello Nova").unwrap();
+    app.press("role:button[Send]").unwrap();
+    app.wait_for("Hello Nova").unwrap();
+    app.wait_for("id:mobile-bot-chat-header-pill").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-chat-empty-hero",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 4. Tapping the docked top header avatar still opens the Bot Detail page.
+    app.press("id:mobile-bot-chat-header-avatar").unwrap();
+    app.wait_for("id:bot-detail-page").unwrap();
 }
 
 #[component]
@@ -5531,6 +5809,11 @@ fn composer_palette_shows_loading_error_retry_and_cjk_triggers() {
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("Start something new with").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.type_text(COMPOSER, "先看这个/").unwrap();
     app.wait_for("Review changes").unwrap();
     app.press("Review changes").unwrap();
@@ -5568,6 +5851,11 @@ fn composer_palette_renders_loading_state_in_normal_and_new_session() {
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
     app.wait_for("Start something new with").unwrap();
+    app.wait_for_gone(
+        "role:button[Back to session]",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.type_text(COMPOSER, "帮我看看/").unwrap();
     app.wait_for("Loading commands…").unwrap();
 }

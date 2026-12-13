@@ -1118,6 +1118,7 @@ pub struct App {
     pub navigation: CompactNavigation,
 
     pub agent: AgentWorkflowController,
+    pub bots: Vec<vibex_core::BotRecord>,
     pub team: vibex_ui::TeamWorkflowController,
     pub team_detail: Option<vibex_core::AgentDelegationId>,
     pub team_confirm_cancel: Option<vibex_core::TeamTaskControlRequest>,
@@ -2106,6 +2107,7 @@ impl App {
             shell: ShellKind::Wide,
             navigation,
             agent,
+            bots: Vec::new(),
             team,
             team_detail: None,
             team_confirm_cancel: None,
@@ -2559,8 +2561,21 @@ impl App {
                 }
             }
         }
+        for bot in &self.bots {
+            let name = bot.name.trim();
+            if !name.is_empty() {
+                out.push(KnownInlineEntity::bot_with_color(
+                    name,
+                    bot.id.as_str(),
+                    bot.avatar.tile_color,
+                ));
+            }
+        }
         if let Some(sessions) = self.agent.state.sessions.value.as_ref() {
             for session in sessions {
+                if self.is_bot_session_record(session) {
+                    continue;
+                }
                 let title = session.title.trim();
                 if !title.is_empty() {
                     out.push(KnownInlineEntity::session(title, session.id.as_str()));
@@ -2568,6 +2583,30 @@ impl App {
             }
         }
         out
+    }
+
+    pub fn is_bot_session_record(&self, session: &vibex_core::AgentSession) -> bool {
+        self.bots.iter().any(|bot| {
+            bot.home_session_id.as_ref() == Some(&session.id)
+                || bot.home_workspace_id == session.workspace_id
+        }) || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+    }
+
+    pub fn is_bot_session_id(&self, session_id: &VibexSessionId) -> bool {
+        if self
+            .bots
+            .iter()
+            .any(|bot| bot.home_session_id.as_ref() == Some(session_id))
+        {
+            return true;
+        }
+        self.agent
+            .state
+            .sessions
+            .value
+            .as_ref()
+            .and_then(|sessions| sessions.iter().find(|session| &session.id == session_id))
+            .is_some_and(|session| self.is_bot_session_record(session))
     }
 
     /// The index of this page's runtime choice in the loaded catalogue.
@@ -3179,6 +3218,7 @@ impl App {
         // its own.
         effects.push(Effect::ListWorkspaces);
         effects.push(Effect::LoadSidebarOrganization);
+        effects.push(Effect::ListBots);
         // A session that just appeared may own children, and one that just
         // changed may have changed a worker's state: the tree is re-read with
         // the list it hangs under.
@@ -9783,6 +9823,7 @@ pub enum Effect {
     ListSessions {
         include_archived: bool,
     },
+    ListBots,
     /// Read one page of the session ownership tree.
     ///
     /// `parent_session_id` is `None` for the ownership roots and `Some` for one
@@ -10247,6 +10288,7 @@ impl Effect {
             Effect::ControlTeam { .. } => "team_control",
             Effect::AcknowledgeTeam { .. } => "team_acknowledge",
             Effect::ListSessions { .. } => "sessions",
+            Effect::ListBots => "bots",
             Effect::LoadSessionTree { .. } => "session_tree",
             Effect::LoadSidebarOrganization => "sidebar_organization",
             Effect::ProbeAutoContinue { .. } => "auto_continue_probe",

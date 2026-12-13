@@ -1518,7 +1518,10 @@ impl SidebarBackend for NativeBackend {
             // behind our back.
             let store = UiStateStore::new(runtime.ui_state_path());
             let state = store.load_read_only().map_err(sidebar_state_error)?;
-            Ok(SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote())
+            let mut snapshot =
+                SidebarOrganizationView::from_desktop_ui_state(&state.state).to_remote();
+            snapshot.vibex_bot_enabled = state.state.developer.vibex_bot_beta;
+            Ok(snapshot)
         })
     }
 
@@ -1779,7 +1782,10 @@ impl SidebarBackend for NativeBackend {
             // by the very next change — a reader would have to press twice for
             // every collapse.
             let saved = store.load_read_only().map_err(sidebar_state_error)?;
-            Ok(SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote())
+            let mut snapshot =
+                SidebarOrganizationView::from_desktop_ui_state(&saved.state).to_remote();
+            snapshot.vibex_bot_enabled = saved.state.developer.vibex_bot_beta;
+            Ok(snapshot)
         })
     }
 }
@@ -6408,22 +6414,6 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
-    fn create_bot_thread(
-        &self,
-        bot_id: vibex_core::BotId,
-        title: Option<String>,
-    ) -> BackendFuture<'_, AgentSession> {
-        let runtime = self.runtime.clone();
-        Box::pin(async move {
-            runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .create_bot_thread(&bot_id, vibex_core::BotSessionKind::Thread, title, None)
-                .await
-                .map_err(Into::into)
-        })
-    }
-
     fn list_bot_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -6673,6 +6663,65 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn hand_over_session(
+        &self,
+        request: vibex_core::HandOverSessionRequest,
+    ) -> BackendFuture<'_, vibex_core::HandOverSessionResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .hand_over_session(request)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn release_managed_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, Option<vibex_core::BotManagedSessionRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .release_managed_session(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn resume_managed_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: vibex_core::VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotManagedSessionRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .resume_managed_session(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_managed_sessions(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        include_released: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotManagedSessionSummary>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_managed_sessions(bot_id.as_ref(), include_released)
+                .map_err(Into::into)
+        })
+    }
+
     fn update_item_status(
         &self,
         item_id: vibex_core::BotItemId,
@@ -6754,21 +6803,6 @@ impl crate::BotBackend for NativeBackend {
         Box::pin(async move {
             runtime.ensure_accepting_actions()?;
             runtime.bots().ask_btw(request).await.map_err(Into::into)
-        })
-    }
-
-    fn fork_btw_to_thread(
-        &self,
-        request: vibex_core::BotBtwForkRequest,
-    ) -> BackendFuture<'_, vibex_core::AgentSession> {
-        let runtime = self.runtime.clone();
-        Box::pin(async move {
-            runtime.ensure_accepting_actions()?;
-            runtime
-                .bots()
-                .fork_btw_to_thread(request)
-                .await
-                .map_err(Into::into)
         })
     }
 

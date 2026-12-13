@@ -6826,14 +6826,15 @@ fn a_sent_image_keeps_its_place_in_the_message() {
         "the picture was not placed where it was written"
     );
     let uri = attachments[0].uri.clone().expect("a uri");
-    let path = uri
-        .strip_prefix("file://")
+    let path = url::Url::parse(&uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
         .unwrap_or_else(|| panic!("a client cannot draw {uri}"));
     assert_eq!(
-        std::fs::read(path).expect("the bytes were written beside the message"),
+        std::fs::read(&path).expect("the bytes were written beside the message"),
         vec![0x89, b'P', b'N', b'G']
     );
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&path);
 
     // A remote seat has no file the runtime can reach, so the bytes travel with
     // the message — but the place is still named.
@@ -10262,6 +10263,7 @@ fn the_session_list_draws_the_arrangement_the_desktop_published() {
         paused_queue_session_ids: Vec::new(),
         manual_queue_session_ids: Vec::new(),
         scheduled_sends: Vec::new(),
+        vibex_bot_enabled: false,
     };
 
     let mut app = app(110, 24);
@@ -11278,6 +11280,7 @@ fn a_delegated_row_under_a_folder_nested_session_hangs_from_its_elbow() {
         paused_queue_session_ids: Vec::new(),
         manual_queue_session_ids: Vec::new(),
         scheduled_sends: Vec::new(),
+        vibex_bot_enabled: false,
     };
 
     let mut app = app(120, 40);
@@ -11745,6 +11748,7 @@ fn a_folder_rows_action_button_offers_what_a_folder_can_do() {
         paused_queue_session_ids: Vec::new(),
         manual_queue_session_ids: Vec::new(),
         scheduled_sends: Vec::new(),
+        vibex_bot_enabled: false,
     };
     assert!(app.apply_sidebar_organization(&snapshot));
     let folder = app
