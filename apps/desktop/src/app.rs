@@ -187,12 +187,12 @@ use vibex_desktop_model::{
     GitSelectionKey, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, MIN_EDITOR_AUTOSAVE_DELAY_MS,
     MessageSendKey, NavigationHistory, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
     NewSessionProjectTicket, NewSessionSubmissionStage, NewSessionTransport,
-    NewSessionWorkspaceState, PhoneLivePreviewRoute, PhoneUiState, PredictedSessionInput,
-    PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
-    ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
-    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SessionContentWidthMode,
-    SessionGroupLayout, SessionGroupPane, SessionGroupSplitPosition, SessionGroupUiState,
-    SessionUiState, SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
+    NewSessionWorkspaceState, Pane, PaneLayout, PaneTree, PhoneLivePreviewRoute, PhoneUiState,
+    PredictedSessionInput, PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT,
+    ReasoningDisplayMode, ReasoningExpansionMode, RuntimeCascadeChoice, RuntimeCascadeProjection,
+    RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
+    SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
+    SidebarHierarchyMode, SidebarMutationOutcome, SidebarMutationRejection,
     SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
     SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarScheduledSend, SidebarSessionSort,
@@ -214,6 +214,7 @@ use vibex_desktop_model::{
     timeline_conversation_turns_with_leading_turn_start,
     timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation,
 };
+use vibex_desktop_model::{HelperAiSource, HelperAiUiState};
 use vibex_desktop_runtime::DriverState;
 use vibex_desktop_runtime::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventStream, DesktopRuntime, DesktopRuntimeConfig,
@@ -242,11 +243,12 @@ use crate::usage_hover::{
 use vibex_core::AgentSubscriptionQuota;
 
 use crate::actions::{
-    FocusSettingsSearch, FocusWorkspaceSearch, FormatActiveFile, GoToLineInEditor, NavigateBack,
-    NavigateForward, NewSession, OpenCommandPalette, OpenConversationFind, OpenDocumentOutline,
-    OpenQuickOpen, OpenRuntimeManager, OpenSettings, PairMobileDevice, RedoImageEdit, RetryRuntime,
-    SaveActiveFile, SendSelectionToChat, ToggleComposerMode, ToggleLineComment, TogglePreview,
-    ToggleRightRail, ToggleSidebar, UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
+    CloseSessionPane, FocusSettingsSearch, FocusWorkspaceSearch, FormatActiveFile,
+    GoToLineInEditor, NavigateBack, NavigateForward, NewSession, OpenCommandPalette,
+    OpenConversationFind, OpenDocumentOutline, OpenQuickOpen, OpenRuntimeManager, OpenSettings,
+    PairMobileDevice, RedoImageEdit, RetryRuntime, SaveActiveFile, SendSelectionToChat,
+    ToggleComposerMode, ToggleLineComment, TogglePreview, ToggleRightRail, ToggleSidebar,
+    UndoImageEdit, ZoomEditorIn, ZoomEditorOut, ZoomEditorReset,
 };
 
 use crate::activity_indicator::ActivityIndicator;
@@ -748,6 +750,19 @@ fn wsl_provision_stage_detail(stage: WslProvisionStage) -> &'static str {
 }
 
 struct ForkSessionNotification;
+
+struct AdHocSplitPaneLimitNotification;
+
+/// Why an Alt-click left the reader on a split that is already full.
+fn ad_hoc_split_pane_limit_notice() -> String {
+    let limit = vibex_desktop_model::SESSION_GROUP_PANE_LIMIT;
+    locale::text(
+        "This split already has the most panes it can hold ({limit}).",
+        "此分屏的面板数已达上限（{limit}）。",
+        "此分割的面板數已達上限（{limit}）。",
+    )
+    .replace("{limit}", &limit.to_string())
+}
 
 struct AmbiguousMessageSubmissionNotification;
 
@@ -1899,6 +1914,7 @@ const ARCHIVED_SETTINGS_ICON: &str = "icons/vibex/archive.svg";
 const COMPUTER_SETTINGS_ICON: &str = "icons/vibex/monitor.svg";
 const PHONE_SETTINGS_ICON: &str = "icons/vibex/smartphone.svg";
 const IM_CHANNELS_SETTINGS_ICON: &str = "icons/vibex/chat-circle.svg";
+const HELPER_AI_SETTINGS_ICON: &str = "icons/vibex/sparkles.svg";
 const SETTINGS_SEARCH_RESULT_LIMIT: usize = 32;
 const SETTINGS_SEARCH_RESULT_MAX_HEIGHT: f32 = 480.0;
 const SETTINGS_DIALOG_MAX_WIDTH: f32 = 1200.0;
@@ -7023,9 +7039,7 @@ fn merge_remote_sidebar_organization_state(
         if let Some(existing) = local.groups.get(group_id)
             && existing.member_session_ids == group.member_session_ids
         {
-            group.layout = existing.layout.clone();
-            group.focused_pane_id = existing.focused_pane_id.clone();
-            group.maximized_pane_id = existing.maximized_pane_id.clone();
+            group.pane_layout = existing.pane_layout.clone();
             group.automatic_layout = existing.automatic_layout.clone();
         }
     }
@@ -12493,9 +12507,41 @@ struct SidebarSessionStatusColumn {
     hover_group: Option<SharedString>,
 }
 
+/// Which split workspace a pane, a pane view or a tab drag belongs to.
+///
+/// The pane layout used to be a session group's alone; it is now a
+/// [`PaneLayout`] that a group owns, or that exists on its own. Every per-pane
+/// cache and every pane gesture names its host, because pane ids only repeat
+/// across hosts — every layout's first pane is `SESSION_GROUP_MAIN_PANE_ID`.
+///
+/// Work that belongs to the *group* rather than to its layout — syncing the
+/// user's group to the runtime, invalidating the sidebar, membership — runs
+/// only for [`PaneHostKey::Group`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum PaneHostKey {
+    /// A session group's workspace, persisted (and synced) with the group.
+    Group(String),
+    /// An ad-hoc split opened on the plain session view (Alt-click, "Open in
+    /// split", a drop on the view's edge), held in
+    /// [`VibexWorkbench::ad_hoc_pane_layout`]. Its sessions need share no group
+    /// or project. It is local to this window: never synced to mobile or remote
+    /// clients and never written into the sidebar organization.
+    AdHoc,
+}
+
+impl PaneHostKey {
+    /// The group this host is, when it is one.
+    fn group_id(&self) -> Option<&str> {
+        match self {
+            Self::Group(group_id) => Some(group_id.as_str()),
+            Self::AdHoc => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SessionGroupTabDrag {
-    group_id: String,
+    host: PaneHostKey,
     session_id: String,
     label: SharedString,
     agent_id: String,
@@ -12535,14 +12581,14 @@ impl Render for SessionGroupTabDrag {
 /// reaches only this entity.
 struct SessionGroupPaneView {
     workbench: WeakEntity<VibexWorkbench>,
-    group_id: String,
+    host: PaneHostKey,
     pane_id: String,
 }
 
 impl SessionGroupPaneView {
     fn new(
         workbench: &Entity<VibexWorkbench>,
-        group_id: String,
+        host: PaneHostKey,
         pane_id: String,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -12552,7 +12598,7 @@ impl SessionGroupPaneView {
         cx.observe(workbench, |_, _, cx| cx.notify()).detach();
         Self {
             workbench: workbench.downgrade(),
-            group_id,
+            host,
             pane_id,
         }
     }
@@ -12563,20 +12609,17 @@ impl Render for SessionGroupPaneView {
         let Some(workbench) = self.workbench.upgrade() else {
             return Empty.into_any_element();
         };
-        let group_id = self.group_id.clone();
+        let host = self.host.clone();
         let pane_id = self.pane_id.clone();
         workbench.update(cx, |this, cx| {
             let Some(pane) = this
-                .ui_state
-                .sidebar
-                .organization
-                .group(&group_id)
-                .and_then(|group| group.layout.find_pane(&pane_id))
+                .pane_layout(&host)
+                .and_then(|layout| layout.tree.find_pane(&pane_id))
                 .cloned()
             else {
                 return Empty.into_any_element();
             };
-            let element = this.render_session_group_pane(&group_id, pane, window, cx);
+            let element = this.render_session_group_pane(&host, pane, window, cx);
             // The pane borrowed its own view for the render pass. Hand the
             // primary back here so the invariant every non-pane path relies on
             // holds once this pane has been built.
@@ -12912,6 +12955,25 @@ enum SessionGroupPaneDropRegion {
 struct SessionGroupPaneDropTarget {
     pane_id: String,
     region: SessionGroupPaneDropRegion,
+}
+
+/// The pane the plain session view answers to while a drag hovers it.
+///
+/// The view is not a workspace, but a drop on it seeds the ad-hoc split with
+/// the selected session in this pane, so the target a drag claims names the
+/// pane the dropped session will land beside.
+const SINGLE_SESSION_DROP_PANE_ID: &str = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+
+/// Whether a sidebar row can open in a new pane of the ad-hoc split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenInSplitAvailability {
+    Available,
+    /// No session is selected, the row is the selected session, or the row's
+    /// session is on its way out. A click on the row is an ordinary click.
+    NothingToSplitBeside,
+    /// The split in front already has `SESSION_GROUP_PANE_LIMIT` panes. The
+    /// gesture is refused in place: the reader stays on the split.
+    PaneLimitReached,
 }
 
 /// Which tab of which pane a dragged session tab would land next to.
@@ -14089,6 +14151,8 @@ pub struct VibexWorkbench {
     usage_view: Entity<UsageView>,
     usage_session_filter: Option<VibexSessionId>,
     usage_refresh_in_flight: bool,
+    forge_hub_view: Entity<crate::forge_hub::ForgeHubView>,
+    forge_refresh_in_flight: bool,
     agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
     agent_quota_loading: BTreeSet<String>,
     composer_usage_hover_tab: ComposerUsageHoverTab,
@@ -14366,17 +14430,25 @@ pub struct VibexWorkbench {
     session_group_view_loads: BTreeSet<String>,
     session_group_view_errors: BTreeMap<String, String>,
     session_group_available_width_rem: f32,
-    /// One cached view per rendered group pane, keyed by group id and pane id.
+    /// One cached view per rendered pane, keyed by pane host and pane id.
     ///
     /// A pane that owns its element tree re-renders without rebuilding its
     /// siblings, so the frame cost of a split stops growing with the number of
     /// panes. Entries are dropped with the panes the layout no longer has.
     ///
-    /// Pane ids are only unique inside one group — every group's first pane is
-    /// `SESSION_GROUP_MAIN_PANE_ID` — so the group is part of the key. Keyed by
+    /// Pane ids are only unique inside one host — every group's first pane is
+    /// `SESSION_GROUP_MAIN_PANE_ID` — so the host is part of the key. Keyed by
     /// pane id alone, opening a second group reused the first group's view,
     /// which kept rendering that group, or nothing once it was dissolved.
-    session_group_pane_views: BTreeMap<(String, String), Entity<SessionGroupPaneView>>,
+    session_group_pane_views: BTreeMap<(PaneHostKey, String), Entity<SessionGroupPaneView>>,
+    /// The ad-hoc split, when one is open. Local to this window and in memory
+    /// only: it is never written to the sidebar organization and never synced.
+    ///
+    /// It outlives the selection: selecting a session it does not hold leaves
+    /// split view, and selecting one it holds brings the split back. It exists
+    /// only while it has something to split — two panes, or two sessions —
+    /// so merging it, or closing panes down to one, returns the plain view.
+    ad_hoc_pane_layout: Option<PaneLayout>,
     /// The composer's render boundary per session, created on first use.
     ///
     /// A composer belongs to one pane, so it is keyed by the session that pane
@@ -16073,6 +16145,7 @@ impl VibexWorkbench {
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
         let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
         let usage_view = cx.new(|_| UsageView::new());
+        let forge_hub_view = cx.new(|cx| crate::forge_hub::ForgeHubView::new(window, cx));
         agent_subscriptions.push(cx.observe_in(
             &code_workbench,
             window,
@@ -16150,6 +16223,13 @@ impl VibexWorkbench {
                         cx,
                     );
                 }
+                CodeWorkbenchEvent::OpenForgeHub {
+                    workspace_id,
+                    pr_number,
+                    open_create_pr,
+                } => {
+                    this.open_forge_hub(workspace_id.clone(), *pr_number, *open_create_pr, cx);
+                }
             },
         ));
         agent_subscriptions.push(cx.subscribe(
@@ -16211,6 +16291,49 @@ impl VibexWorkbench {
             this.usage_refresh_in_flight = next_in_flight;
             cx.notify();
         }));
+        agent_subscriptions.push(cx.observe_in(&forge_hub_view, window, |this, hub, _, cx| {
+            let next_in_flight = hub.read(cx).is_loading();
+            if this.forge_refresh_in_flight == next_in_flight {
+                return;
+            }
+            this.forge_refresh_in_flight = next_in_flight;
+            cx.notify();
+        }));
+        agent_subscriptions.push(cx.subscribe_in(
+            &forge_hub_view,
+            window,
+            |this, _, event: &crate::forge_hub::ForgeHubEvent, window, cx| match event {
+                crate::forge_hub::ForgeHubEvent::StartSessionWithPrompt {
+                    workspace_id,
+                    prompt,
+                } => {
+                    this.open_new_session_with_prompt(
+                        Some(workspace_id.clone()),
+                        prompt.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                crate::forge_hub::ForgeHubEvent::InsertComposerSnippet { text } => {
+                    this.insert_composer_text_reference(text.clone(), true, window, cx);
+                }
+                crate::forge_hub::ForgeHubEvent::OpenExternalUrl { url } => {
+                    cx.open_url(url);
+                }
+                crate::forge_hub::ForgeHubEvent::StatusToast { message, is_error } => {
+                    let msg = message.clone();
+                    let kind = if *is_error {
+                        NotificationType::Error
+                    } else {
+                        NotificationType::Success
+                    };
+                    window.defer(cx, move |window, cx| {
+                        Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
+                        hint_layer::push(window, hint_notification(kind, msg).autohide(true), cx);
+                    });
+                }
+            },
+        ));
         let sidebar_state = SidebarState {
             row_order: ui_state.sidebar.session_order.clone(),
             pinned_ids: ui_state.sidebar.pinned_session_ids.clone(),
@@ -16471,6 +16594,8 @@ impl VibexWorkbench {
             usage_view,
             usage_session_filter: None,
             usage_refresh_in_flight: false,
+            forge_hub_view,
+            forge_refresh_in_flight: false,
             agent_subscription_quotas: BTreeMap::new(),
             agent_quota_loading: BTreeSet::new(),
             composer_usage_hover_tab: ComposerUsageHoverTab::Session,
@@ -16590,6 +16715,7 @@ impl VibexWorkbench {
             session_group_view_errors: BTreeMap::new(),
             session_group_available_width_rem: 72.0,
             session_group_pane_views: BTreeMap::new(),
+            ad_hoc_pane_layout: None,
             composer_views: BTreeMap::new(),
             sidebar_organization_drop_target: None,
             sidebar_organization_root_drop_target: None,
@@ -23901,6 +24027,8 @@ impl VibexWorkbench {
         ));
         self.usage_view
             .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
             facade.terminal().clone(),
@@ -25411,6 +25539,8 @@ impl VibexWorkbench {
         ));
         self.usage_view
             .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let terminal_manager = runtime.terminals().manager();
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.set_local_authority(true, cx);
@@ -25845,6 +25975,8 @@ impl VibexWorkbench {
             .update(cx, |management, cx| management.clear_runtime(cx));
         self.usage_view
             .update(cx, |usage, cx| usage.clear_backend(cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.clear_backend(cx));
         self.reset_authority_state(cx);
     }
 
@@ -26175,6 +26307,8 @@ impl VibexWorkbench {
         ));
         self.usage_view
             .update(cx, |usage, cx| usage.set_backend(facade.clone(), cx));
+        self.forge_hub_view
+            .update(cx, |hub, cx| hub.set_backend(Arc::new(facade.clone()), cx));
         let tokio_runtime = gpui_tokio::Tokio::handle(cx);
         let remote_terminal_transport = crate::code_workbench::remote_terminal_surface_transport(
             facade.terminal().clone(),
@@ -26426,6 +26560,8 @@ impl VibexWorkbench {
                 .update(cx, |management, cx| management.clear_runtime(cx));
             self.usage_view
                 .update(cx, |usage, cx| usage.clear_backend(cx));
+            self.forge_hub_view
+                .update(cx, |hub, cx| hub.clear_backend(cx));
             self.reset_authority_state(cx);
         }
         self.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
@@ -26488,6 +26624,9 @@ impl VibexWorkbench {
         self.workspaces.clear();
         self.sessions_loaded = false;
         self.selected_session_id = None;
+        // The ad-hoc split holds the previous authority's sessions, and it is
+        // in memory only, so it ends with that authority.
+        self.dissolve_ad_hoc_pane_layout();
         self.pending_new_session = None;
         let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.park_active_optimistic_submissions(&active_authority);
@@ -30035,6 +30174,7 @@ impl VibexWorkbench {
         valid_session_ids.extend(self.pending_session_restore_ids.iter().cloned());
         valid_session_ids.extend(self.auto_continue_session_ids.iter().cloned());
         valid_session_ids.retain(|id| !self.session_hidden_from_sidebar(id));
+        self.prune_ad_hoc_pane_layout();
         let mut seen = BTreeSet::new();
         self.sidebar_state
             .row_order
@@ -32348,16 +32488,14 @@ impl VibexWorkbench {
         if let Some(selected) = self.selected_session_id.as_ref() {
             refresh.insert(selected.as_str().to_string());
         }
-        // Group members may be absent from the ordinary ownership-root list.
+        // Split members may be absent from the ordinary ownership-root list.
         // Fetch their path metadata without opening their timelines.
-        if let Some((_, group)) = self.active_session_group() {
+        if let Some(host) = self.active_pane_host() {
             refresh.extend(
-                group
-                    .member_session_ids
-                    .iter()
-                    .filter(|id| !self.delegated_tree.contains_key(*id))
-                    .take(16)
-                    .cloned(),
+                self.pane_host_session_ids(&host)
+                    .into_iter()
+                    .filter(|id| !self.delegated_tree.contains_key(id))
+                    .take(16),
             );
         }
         for parent in refresh {
@@ -32403,8 +32541,8 @@ impl VibexWorkbench {
         if let Some(selected) = self.selected_session_id.as_ref() {
             retained.insert(selected.as_str().to_string());
         }
-        if let Some((_, group)) = self.active_session_group() {
-            retained.extend(group.member_session_ids.iter().cloned());
+        if let Some(host) = self.active_pane_host() {
+            retained.extend(self.pane_host_session_ids(&host));
         }
         retained.extend(
             self.composer_queue
@@ -37324,8 +37462,11 @@ impl VibexWorkbench {
         {
             pinned.insert(home_sid.as_str().to_string());
         }
-        if let Some((_, group)) = self.active_session_group() {
-            pinned.extend(group.painted_session_ids());
+        if let Some(layout) = self
+            .active_pane_host()
+            .and_then(|host| self.pane_layout(&host))
+        {
+            pinned.extend(layout.painted_session_ids());
         }
         pinned
     }
@@ -60717,6 +60858,7 @@ impl VibexWorkbench {
         self.ui_state.workbench.active_tab = match route.primary_tab.as_str() {
             "management" => "management".to_string(),
             "usage" => "usage".to_string(),
+            "forge" => "forge".to_string(),
             _ => "agent".to_string(),
         };
         self.sync_agent_streaming_surface_visibility();
@@ -60783,6 +60925,10 @@ impl VibexWorkbench {
             let session_filter = self.usage_session_filter.clone();
             self.usage_view
                 .update(cx, |usage, cx| usage.activate(session_filter, cx));
+        } else if self.ui_state.workbench.active_tab == "forge" {
+            let workspace_id = self.resolve_active_forge_workspace_id();
+            self.forge_hub_view
+                .update(cx, |hub, cx| hub.activate(workspace_id, None, false, cx));
         }
         self.queue_ui_state();
         cx.notify();
@@ -60872,6 +61018,7 @@ impl VibexWorkbench {
         let agent_workbench_active = self.ui_state.workbench.active_tab == "agent";
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
+        let forge_open = self.ui_state.workbench.active_tab == "forge";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
             && self.ui_state.workbench.preview_visible
@@ -60883,7 +61030,7 @@ impl VibexWorkbench {
             && visibility.right_rail_docked
             && self.ui_state.workbench.right_rail_visible
             && !new_session_open;
-        let sidebar_open = (agent_workbench_active || management_open || usage_open)
+        let sidebar_open = (agent_workbench_active || management_open || usage_open || forge_open)
             && visibility.sidebar_docked
             && self.ui_state.workbench.sidebar_visible;
 
@@ -62284,6 +62431,451 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn resolve_active_forge_workspace_id(&self) -> Option<vibex_core::WorkspaceId> {
+        self.selected_session()
+            .filter(|session| !self.is_bot_session_record(session))
+            .map(|session| session.workspace_id.clone())
+            .or_else(|| {
+                let selected_id = self.ui_state.workbench.selected_workspace_id.as_deref()?;
+                self.workspaces
+                    .iter()
+                    .find(|(_, ws)| {
+                        ws.id.as_str() == selected_id && !self.is_bot_home_workspace_record(ws)
+                    })
+                    .map(|(_, ws)| ws.id.clone())
+            })
+            .or_else(|| {
+                self.workspaces
+                    .iter()
+                    .find(|(_, ws)| !self.is_bot_home_workspace_record(ws))
+                    .map(|(_, ws)| ws.id.clone())
+            })
+    }
+
+    fn open_forge_hub(
+        &mut self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        focus_pr_number: Option<u64>,
+        open_create_pr: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let exited_bot_mode = self.bot_shell.bot_mode;
+        if exited_bot_mode {
+            self.bot_shell.bot_mode = false;
+            self.bot_shell.nsh_subview = None;
+            self.bot_shell.nsh_file_preview = None;
+            self.bot_shell.nsh_idle_review_open = false;
+            self.stop_bot_nsh_host(cx);
+        }
+        let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
+        self.dismiss_sidebar_for_navigation();
+        self.home_arena.update(cx, |arena, cx| arena.close(cx));
+        self.new_session_open = false;
+        self.new_session_error = None;
+        self.clear_suggestions();
+        let resolved_ws = workspace_id.or_else(|| self.resolve_active_forge_workspace_id());
+        if self.ui_state.workbench.active_tab == "forge"
+            && focus_pr_number.is_none()
+            && !open_create_pr
+            && resolved_ws.is_some()
+        {
+            self.forge_hub_view.update(cx, |hub, cx| {
+                hub.activate(resolved_ws, None, false, cx);
+            });
+            if sidebar_was_open || exited_bot_mode {
+                cx.notify();
+            }
+            return;
+        }
+        self.sync_current_navigation_entry();
+        self.ui_state.workbench.active_tab = "forge".to_string();
+        self.sync_agent_streaming_surface_visibility();
+        self.queue_ui_state();
+        self.forge_hub_view.update(cx, |hub, cx| {
+            hub.activate(resolved_ws, focus_pr_number, open_create_pr, cx);
+        });
+        self.push_current_navigation_entry();
+        cx.notify();
+    }
+
+    fn open_forge_token(&mut self, token: vibex_ui::ForgeComposerToken, cx: &mut Context<Self>) {
+        let resolved_ws = self.resolve_active_forge_workspace_id();
+        match token {
+            vibex_ui::ForgeComposerToken::Pr(num) => {
+                self.open_forge_hub(resolved_ws, Some(num), false, cx);
+            }
+            vibex_ui::ForgeComposerToken::Issue(num) => {
+                self.open_forge_hub(resolved_ws.clone(), None, false, cx);
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.activate_issue(resolved_ws, num, cx);
+                });
+            }
+            vibex_ui::ForgeComposerToken::CiRun(run_id) => {
+                self.open_forge_hub(resolved_ws.clone(), None, false, cx);
+                self.forge_hub_view.update(cx, |hub, cx| {
+                    hub.activate_ci_run(resolved_ws, run_id, cx);
+                });
+            }
+            vibex_ui::ForgeComposerToken::GenericNumber(num) => {
+                let is_known_issue = {
+                    let hub = self.forge_hub_view.read(cx);
+                    !hub.cached_prs().iter().any(|pr| pr.number == num)
+                        && hub.cached_issues().iter().any(|issue| issue.number == num)
+                };
+                if is_known_issue {
+                    self.open_forge_hub(resolved_ws.clone(), None, false, cx);
+                    self.forge_hub_view.update(cx, |hub, cx| {
+                        hub.activate_issue(resolved_ws, num, cx);
+                    });
+                } else {
+                    self.open_forge_hub(resolved_ws, Some(num), false, cx);
+                }
+            }
+        }
+    }
+
+    fn render_composer_forge_strip(
+        &self,
+        composer_input: &Entity<TextareaState>,
+        composer_draft: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tokens = vibex_ui::parse_composer_forge_tokens(composer_draft);
+        let trailing_word = composer_draft
+            .split_whitespace()
+            .last()
+            .filter(|_| !composer_draft.ends_with(char::is_whitespace))
+            .unwrap_or("");
+        let trailing_lower = trailing_word.to_ascii_lowercase();
+        let trigger_pr = trailing_lower.starts_with("@pr") || trailing_word.starts_with('#');
+        let trigger_issue = trailing_lower.starts_with("@issue") || trailing_word.starts_with('#');
+        let trigger_ci = trailing_lower.starts_with("@ci");
+
+        if tokens.is_empty() && !trigger_pr && !trigger_issue && !trigger_ci {
+            return None;
+        }
+
+        let hub = self.forge_hub_view.read(cx);
+        let prs = hub.cached_prs();
+        let issues = hub.cached_issues();
+        let ci_runs = hub.cached_ci_runs();
+
+        let mut suggestions: Vec<(String, String)> = Vec::new();
+        if trigger_pr || trigger_issue || trigger_ci {
+            let filter_digits: String = trailing_word
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            if trigger_pr {
+                for pr in prs
+                    .iter()
+                    .filter(|pr| {
+                        filter_digits.is_empty()
+                            || pr.number.to_string().starts_with(&filter_digits)
+                    })
+                    .take(3)
+                {
+                    let label = format!("@pr:{} {}", pr.number, pr.title);
+                    let snippet = format!(
+                        "@pr:{} ({} | {} -> {}) ",
+                        pr.number, pr.title, pr.head_ref, pr.base_ref
+                    );
+                    suggestions.push((label, snippet));
+                }
+            }
+            if trigger_issue && suggestions.len() < 4 {
+                for issue in issues
+                    .iter()
+                    .filter(|i| {
+                        filter_digits.is_empty() || i.number.to_string().starts_with(&filter_digits)
+                    })
+                    .take(4usize.saturating_sub(suggestions.len()))
+                {
+                    let label = format!("@issue:{} {}", issue.number, issue.title);
+                    let snippet = format!("@issue:{} ({}) ", issue.number, issue.title);
+                    suggestions.push((label, snippet));
+                }
+            }
+            if trigger_ci && suggestions.len() < 4 {
+                for run in ci_runs
+                    .iter()
+                    .filter(|r| {
+                        filter_digits.is_empty() || r.run_id.to_string().starts_with(&filter_digits)
+                    })
+                    .take(4usize.saturating_sub(suggestions.len()))
+                {
+                    let label = format!("@ci:{} {}", run.run_id, run.workflow_name);
+                    let snippet = format!(
+                        "@ci:{} ({} | {:?}) ",
+                        run.run_id, run.workflow_name, run.status
+                    );
+                    suggestions.push((label, snippet));
+                }
+            }
+        }
+
+        let mut unique_tokens = Vec::new();
+        for tok in tokens {
+            if !unique_tokens.contains(&tok) && unique_tokens.len() < 4 {
+                unique_tokens.push(tok);
+            }
+        }
+
+        if suggestions.is_empty() && unique_tokens.is_empty() {
+            return None;
+        }
+
+        let token_chips: Vec<AnyElement> = unique_tokens
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tok)| {
+                let (label, dot_color) = match tok {
+                    vibex_ui::ForgeComposerToken::Pr(n) => {
+                        let matched = prs.iter().find(|pr| pr.number == n);
+                        let color = match matched.map(|p| p.check_rollup) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            Some(vibex_core::CheckRollupState::Pending) => cx.theme().warning,
+                            _ => cx.theme().primary,
+                        };
+                        let text = match matched {
+                            Some(p) => format!("PR #{} · {}", p.number, p.title),
+                            None => format!("PR #{n}"),
+                        };
+                        (text, color)
+                    }
+                    vibex_ui::ForgeComposerToken::Issue(n) => {
+                        let matched = issues.iter().find(|i| i.number == n);
+                        let text = match matched {
+                            Some(i) => format!("Issue #{} · {}", i.number, i.title),
+                            None => format!("Issue #{n}"),
+                        };
+                        (text, cx.theme().info)
+                    }
+                    vibex_ui::ForgeComposerToken::CiRun(id) => {
+                        let matched = ci_runs.iter().find(|r| r.run_id == id);
+                        let color = match matched.map(|r| r.status) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            _ => cx.theme().warning,
+                        };
+                        let text = match matched {
+                            Some(r) => format!("CI #{} · {}", r.run_id, r.workflow_name),
+                            None => format!("CI #{id}"),
+                        };
+                        (text, color)
+                    }
+                    vibex_ui::ForgeComposerToken::GenericNumber(n) => {
+                        if let Some(p) = prs.iter().find(|pr| pr.number == n) {
+                            let color = match p.check_rollup {
+                                vibex_core::CheckRollupState::Failing => cx.theme().danger,
+                                vibex_core::CheckRollupState::Passing => cx.theme().success,
+                                vibex_core::CheckRollupState::Pending => cx.theme().warning,
+                                _ => cx.theme().primary,
+                            };
+                            (format!("#{} · {}", p.number, p.title), color)
+                        } else if let Some(i) = issues.iter().find(|i| i.number == n) {
+                            (format!("#{} · {}", i.number, i.title), cx.theme().info)
+                        } else {
+                            (format!("#{n}"), cx.theme().muted_foreground)
+                        }
+                    }
+                };
+                h_flex()
+                    .id(ElementId::Name(format!("composer-forge-chip-{idx}").into()))
+                    .px_2()
+                    .py(px(2.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.7))
+                    .bg(cx.theme().secondary.opacity(0.4))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_forge_token(tok.clone(), cx);
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .max_w(px(200.0))
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let trigger_len = trailing_word.len();
+        let input_for_suggestions = composer_input.clone();
+        let suggestion_chips: Vec<AnyElement> = suggestions
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (label, snippet))| {
+                let input_entity = input_for_suggestions.clone();
+                h_flex()
+                    .id(ElementId::Name(format!("composer-forge-pick-{idx}").into()))
+                    .px_2()
+                    .py(px(2.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(cx.theme().primary.opacity(0.45))
+                    .bg(cx.theme().primary.opacity(0.1))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().primary.opacity(0.2)))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let snippet = snippet.clone();
+                        input_entity.update(cx, |input, cx| {
+                            let current = input.value().to_string();
+                            let prefix_len = current.len().saturating_sub(trigger_len);
+                            let mut next = current[..prefix_len].to_string();
+                            next.push_str(&snippet);
+                            input.set_value(next, window, cx);
+                        });
+                    }))
+                    .child(
+                        div()
+                            .max_w(px(220.0))
+                            .truncate()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().primary)
+                            .child(label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .children(suggestion_chips)
+                .children(token_chips)
+                .into_any_element(),
+        )
+    }
+
+    fn render_user_message_forge_chips(
+        &self,
+        row_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut outside_code = String::new();
+        let mut in_fence = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if !in_fence {
+                outside_code.push_str(line);
+                outside_code.push(' ');
+            }
+        }
+        let tokens = vibex_ui::parse_composer_forge_tokens(&outside_code);
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut unique = Vec::new();
+        for tok in tokens {
+            if !unique.contains(&tok) && unique.len() < 4 {
+                unique.push(tok);
+            }
+        }
+        let hub = self.forge_hub_view.read(cx);
+        let prs = hub.cached_prs();
+        let issues = hub.cached_issues();
+        let ci_runs = hub.cached_ci_runs();
+
+        let chips: Vec<AnyElement> = unique
+            .into_iter()
+            .enumerate()
+            .map(|(idx, tok)| {
+                let (label, dot_color) = match tok {
+                    vibex_ui::ForgeComposerToken::Pr(n) => {
+                        let matched = prs.iter().find(|pr| pr.number == n);
+                        let color = match matched.map(|p| p.check_rollup) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            Some(vibex_core::CheckRollupState::Pending) => cx.theme().warning,
+                            _ => cx.theme().primary,
+                        };
+                        (format!("PR #{n}"), color)
+                    }
+                    vibex_ui::ForgeComposerToken::Issue(n) => {
+                        (format!("Issue #{n}"), cx.theme().info)
+                    }
+                    vibex_ui::ForgeComposerToken::CiRun(id) => {
+                        let matched = ci_runs.iter().find(|r| r.run_id == id);
+                        let color = match matched.map(|r| r.status) {
+                            Some(vibex_core::CheckRollupState::Failing) => cx.theme().danger,
+                            Some(vibex_core::CheckRollupState::Passing) => cx.theme().success,
+                            _ => cx.theme().warning,
+                        };
+                        (format!("CI #{id}"), color)
+                    }
+                    vibex_ui::ForgeComposerToken::GenericNumber(n) => {
+                        if let Some(p) = prs.iter().find(|pr| pr.number == n) {
+                            let color = match p.check_rollup {
+                                vibex_core::CheckRollupState::Failing => cx.theme().danger,
+                                vibex_core::CheckRollupState::Passing => cx.theme().success,
+                                vibex_core::CheckRollupState::Pending => cx.theme().warning,
+                                _ => cx.theme().primary,
+                            };
+                            (format!("#{n} · PR"), color)
+                        } else if issues.iter().any(|i| i.number == n) {
+                            (format!("#{n} · Issue"), cx.theme().info)
+                        } else {
+                            (format!("#{n}"), cx.theme().muted_foreground)
+                        }
+                    }
+                };
+                h_flex()
+                    .id(ElementId::Name(
+                        format!("user-msg-forge-chip-{row_id}-{idx}").into(),
+                    ))
+                    .px_2()
+                    .py(px(1.0))
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(cx.theme().border.opacity(0.65))
+                    .bg(cx.theme().secondary.opacity(0.35))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().secondary.opacity(0.75)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_forge_token(tok.clone(), cx);
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(label),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        Some(
+            h_flex()
+                .flex_wrap()
+                .justify_end()
+                .gap_1()
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
     fn request_agent_subscription_quota(
         &mut self,
         agent_id_raw: &str,
@@ -62570,6 +63162,19 @@ impl VibexWorkbench {
             return;
         }
         self.toggle_runtime_manager(cx);
+    }
+
+    fn on_close_session_pane(
+        &mut self,
+        _: &CloseSessionPane,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Refused, and left to whoever else binds the chord, unless the split
+        // is on screen; see `ad_hoc_split_on_screen`.
+        if !self.close_focused_ad_hoc_pane(cx) {
+            cx.propagate();
+        }
     }
 
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
@@ -64062,6 +64667,14 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Stores the Utility / Helper AI preferences.
+    fn set_helper_ai(&mut self, mut preferences: HelperAiUiState, cx: &mut Context<Self>) {
+        preferences.normalize();
+        self.ui_state.helper_ai = preferences;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     fn set_reduced_motion(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.ui_state.appearance.reduced_motion = enabled;
         self.queue_ui_state();
@@ -65377,12 +65990,25 @@ impl VibexWorkbench {
         // while the band is now describing several. Folding the group header into
         // this row is what frees the row the workspace used to spend repeating
         // itself under the chrome.
-        let active_session_group = show_session_context
-            .then(|| self.active_session_group())
+        let active_pane_host = show_session_context
+            .then(|| self.active_pane_host())
             .flatten();
+        let ad_hoc_split_active = active_pane_host == Some(PaneHostKey::AdHoc);
+        let active_session_group = active_pane_host
+            .as_ref()
+            .and_then(PaneHostKey::group_id)
+            .and_then(|group_id| {
+                self.ui_state
+                    .sidebar
+                    .organization
+                    .group(group_id)
+                    .map(|group| (group_id.to_string(), group.clone()))
+            });
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
         let usage_loading = usage_open && self.usage_refresh_in_flight;
+        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
+        let forge_loading = forge_open && self.forge_refresh_in_flight;
         let active_session_id = selected_session
             .as_ref()
             .filter(|_| show_session_context)
@@ -65797,6 +66423,85 @@ impl VibexWorkbench {
                                         ),
                                 )
                             })
+                            .when(forge_open, |this| {
+                                this.child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            h_flex()
+                                                .id("title-forge-heading")
+                                                .min_w_0()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .size(px(24.0))
+                                                        .flex_none()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(6.0))
+                                                        .bg(cx.theme().primary.opacity(0.08))
+                                                        .child(
+                                                            Icon::default()
+                                                                .path("icons/vibex/git-branch.svg")
+                                                                .size(px(15.0))
+                                                                .text_color(cx.theme().primary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .child(locale::text(
+                                                            "Repo Hub",
+                                                            "仓库中心",
+                                                            "倉庫中心",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("title-forge-refresh")
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .child(
+                                                    Button::new("forge-refresh")
+                                                        .small()
+                                                        .ghost()
+                                                        .compact()
+                                                        .size(px(28.0))
+                                                        .px_0()
+                                                        .loading(forge_loading)
+                                                        .tooltip(locale::text(
+                                                            "Refresh",
+                                                            "刷新",
+                                                            "重新整理",
+                                                        ))
+                                                        .child(
+                                                            Icon::default()
+                                                                .path("icons/vibex/rotate-ccw.svg")
+                                                                .size(px(15.0)),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.forge_hub_view
+                                                                .update(cx, |hub, cx| {
+                                                                    hub.refresh(cx)
+                                                                });
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                            })
+                            // An ad-hoc split has no name of its own, so the
+                            // band keeps naming the session whose pane holds
+                            // the keyboard; only a group replaces the heading.
                             .when(
                                 show_session_context && active_session_group.is_none(),
                                 |this| {
@@ -65913,8 +66618,8 @@ impl VibexWorkbench {
                             // live count and the merge action, all in the band
                             // the single session used to spend on one title.
                             .when_some(active_session_group.clone(), |this, (group_id, group)| {
-                                let merge_id = group_id.clone();
-                                let can_merge = group.layout.pane_count() > 1;
+                                let merge_host = PaneHostKey::Group(group_id);
+                                let can_merge = group.pane_layout.tree.pane_count() > 1;
                                 this.child(
                                     h_flex()
                                         .id("title-session-group-heading")
@@ -65949,7 +66654,52 @@ impl VibexWorkbench {
                                                 .tooltip(strings.sidebar_group_merge_panes)
                                                 .disabled(!can_merge)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.merge_session_group_panes(&merge_id, cx)
+                                                    this.merge_session_group_panes(&merge_host, cx)
+                                                })),
+                                        ),
+                                )
+                            })
+                            // The ad-hoc split's own controls ride beside the
+                            // focused session's heading: merging returns the
+                            // plain view, and closing drops the focused pane.
+                            .when(ad_hoc_split_active, |this| {
+                                this.child(
+                                    h_flex()
+                                        .id("title-ad-hoc-split-controls")
+                                        .flex_none()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new("title-ad-hoc-split-merge")
+                                                .xsmall()
+                                                .ghost()
+                                                .compact()
+                                                .size(px(24.0))
+                                                .px_0()
+                                                .icon(sidebar_icon("icons/vibex/columns-2.svg"))
+                                                .tooltip(strings.sidebar_group_merge_panes)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.merge_session_group_panes(
+                                                        &PaneHostKey::AdHoc,
+                                                        cx,
+                                                    )
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("title-ad-hoc-split-close-pane")
+                                                .xsmall()
+                                                .ghost()
+                                                .compact()
+                                                .size(px(24.0))
+                                                .px_0()
+                                                .icon(Icon::new(IconName::Close).size(px(14.0)))
+                                                .tooltip(locale::text(
+                                                    "Close pane",
+                                                    "关闭面板",
+                                                    "關閉面板",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_focused_ad_hoc_pane(cx);
                                                 })),
                                         ),
                                 )
@@ -66355,6 +67105,7 @@ impl VibexWorkbench {
         let bot_mode = vibex_bot_beta && self.bot_shell.bot_mode;
         let management_selected = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_selected = !bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let forge_selected = !bot_mode && self.ui_state.workbench.active_tab == "forge";
         let top_action_label = if bot_mode {
             locale::text("New Bot", "新建 Bot", "新建 Bot")
         } else {
@@ -66416,6 +67167,27 @@ impl VibexWorkbench {
                     .label(locale::text("Usage Statistics", "用量统计", "用量統計"))
                     .child(div().flex_1())
                     .on_click(cx.listener(|this, _, _, cx| this.open_usage(None, cx))),
+            )
+            .child(
+                Button::new("sidebar-repo-hub")
+                    .small()
+                    .ghost()
+                    .w_full()
+                    .h(px(32.0))
+                    .justify_start()
+                    .rounded(gpui_component::button::ButtonRounded::Size(px(8.0)))
+                    .selected(forge_selected)
+                    .icon(
+                        Icon::default()
+                            .path("icons/vibex/git-branch.svg")
+                            .size(px(16.0))
+                            .mr_2(),
+                    )
+                    .label(locale::text("Repo Hub", "仓库中心", "倉庫中心"))
+                    .child(div().flex_1())
+                    .on_click(
+                        cx.listener(|this, _, _, cx| this.open_forge_hub(None, None, false, cx)),
+                    ),
             );
         let mode_tabs = vibex_bot_beta.then(|| {
             div()
@@ -66858,13 +67630,21 @@ impl VibexWorkbench {
                                     }
                                 },
                             ))
+                            // This acts on the drag's own host, whichever host
+                            // is in front; see `refuse_cross_host_tab_drop`.
                             .on_drop(cx.listener(|this, drag: &SessionGroupTabDrag, _, cx| {
                                 this.session_group_tab_removal_active = false;
-                                this.remove_session_from_group_from_menu(
-                                    &drag.group_id,
-                                    &drag.session_id,
-                                    cx,
-                                );
+                                match drag.host.group_id() {
+                                    Some(group_id) => this.remove_session_from_group_from_menu(
+                                        group_id,
+                                        &drag.session_id,
+                                        cx,
+                                    ),
+                                    // An ad-hoc split's tab leaves the split.
+                                    None => {
+                                        this.remove_session_from_ad_hoc_split(&drag.session_id, cx)
+                                    }
+                                }
                                 cx.stop_propagation();
                             }))
                             .px_4()
@@ -67950,13 +68730,10 @@ impl VibexWorkbench {
     /// makes the stack's left edge depend on its own content width.
     /// each `Avatar` takes the Agent's brand SVG so a group reads as its Agents
     /// rather than as a set of initials.
-    /// The pane that currently shows `session_id`, if it is in a group.
-    fn session_group_session_pane(&self, session_id: &str) -> Option<String> {
-        let organization = &self.ui_state.sidebar.organization;
-        let group_id = organization.group_of_session(session_id)?;
-        organization
-            .group(group_id)?
-            .layout
+    /// The pane of `host` that currently shows `session_id`, if any.
+    fn session_group_session_pane(&self, host: &PaneHostKey, session_id: &str) -> Option<String> {
+        self.pane_layout(host)?
+            .tree
             .pane_containing_session(session_id)
     }
 
@@ -68099,51 +68876,421 @@ impl VibexWorkbench {
 
     // -- Session group workspace ------------------------------------------
 
-    /// The group that owns the center column right now.
+    /// The split workspace that owns the center column right now.
+    ///
+    /// The ad-hoc split wins while it holds the selected session: it is only
+    /// ever opened explicitly, so a session that is also a group member shows
+    /// the split the reader asked for. Selecting a session the split does not
+    /// hold leaves split view without discarding it, the way a group behaves.
     ///
     /// A group of one is deliberately not a workspace: it renders exactly like
     /// the session it holds, so creating a group never changes the view until a
     /// second session joins it.
-    fn active_session_group(&self) -> Option<(String, SessionGroupUiState)> {
+    ///
+    /// This runs several times per frame, so it answers with the host's key
+    /// and leaves the layout where it is; [`Self::pane_layout`] borrows it.
+    fn active_pane_host(&self) -> Option<PaneHostKey> {
         let session_id = self.selected_session_id.as_ref()?;
-        let group_id = self
-            .ui_state
+        if self.ad_hoc_pane_layout.as_ref().is_some_and(|layout| {
+            layout
+                .tree
+                .pane_containing_session(session_id.as_str())
+                .is_some()
+        }) {
+            return Some(PaneHostKey::AdHoc);
+        }
+        let organization = &self.ui_state.sidebar.organization;
+        let group_id = organization.group_of_session(session_id.as_str())?;
+        let group = organization.group(group_id)?;
+        (group.member_count() > 1).then(|| PaneHostKey::Group(group_id.to_string()))
+    }
+
+    /// The session group that hosts the active split, when the host is one.
+    ///
+    /// Group-only chrome — the title bar's group heading, the Agent-requested
+    /// presentation — reads the group through this; everything about the
+    /// panes themselves goes through [`Self::pane_layout`].
+    fn active_host_group(&self) -> Option<(&str, &SessionGroupUiState)> {
+        let PaneHostKey::Group(group_id) = self.active_pane_host()? else {
+            return None;
+        };
+        self.ui_state
             .sidebar
             .organization
-            .group_of_session(session_id.as_str())?
-            .to_string();
-        let group = self.ui_state.sidebar.organization.group(&group_id)?.clone();
-        (group.member_count() > 1).then_some((group_id, group))
+            .groups
+            .get_key_value(group_id.as_str())
+            .map(|(group_id, group)| (group_id.as_str(), group))
+    }
+
+    fn pane_layout(&self, host: &PaneHostKey) -> Option<&PaneLayout> {
+        match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group(group_id)
+                .map(|group| &group.pane_layout),
+            PaneHostKey::AdHoc => self.ad_hoc_pane_layout.as_ref(),
+        }
+    }
+
+    fn pane_layout_mut(&mut self, host: &PaneHostKey) -> Option<&mut PaneLayout> {
+        match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group_mut(group_id)
+                .map(|group| &mut group.pane_layout),
+            PaneHostKey::AdHoc => self.ad_hoc_pane_layout.as_mut(),
+        }
+    }
+
+    /// Every session a host holds, shown or tabbed: a group's members, or the
+    /// sessions an ad-hoc layout places in its panes.
+    fn pane_host_session_ids(&self, host: &PaneHostKey) -> Vec<String> {
+        match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group(group_id)
+                .map(|group| group.member_session_ids.clone())
+                .unwrap_or_default(),
+            PaneHostKey::AdHoc => self
+                .ad_hoc_pane_layout
+                .as_ref()
+                .map(|layout| layout.tree.ordered_session_ids())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Records a change the user made to a host's pane layout.
+    ///
+    /// A group's layout is part of the user's group: the change is synced to
+    /// the runtime, queues a window-state save, and the sidebar's observers
+    /// are told. An ad-hoc layout lives on this window, not in
+    /// `DesktopUiStateV1`, so it is never synced or published and a change to
+    /// it has nothing to save — queueing one would only rewrite the file with
+    /// the state it already holds. It is only settled, which dissolves a split
+    /// that has nothing left to split.
+    fn commit_pane_layout_change(&mut self, host: &PaneHostKey) {
+        match host {
+            PaneHostKey::Group(group_id) => {
+                self.sync_user_session_group(group_id);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+            }
+            PaneHostKey::AdHoc => self.settle_ad_hoc_pane_layout(),
+        }
+    }
+
+    /// Dissolves the ad-hoc split once it has nothing left to split.
+    ///
+    /// A split of one pane holding one session is the plain session view with
+    /// extra chrome, so it goes back to being exactly that. A split whose every
+    /// session is gone dissolves whatever empty panes it kept: it holds no
+    /// session that could select it, so it could never be shown again.
+    fn settle_ad_hoc_pane_layout(&mut self) {
+        let spent = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .is_some_and(PaneLayout::has_nothing_to_split);
+        if spent {
+            self.dissolve_ad_hoc_pane_layout();
+        }
+    }
+
+    /// Takes sessions that are gone — deleted, archived, or being removed —
+    /// out of the ad-hoc split, and dissolves the split if that spent it.
+    ///
+    /// The split has no member list to reconcile against, so it keeps exactly
+    /// the sessions this window still knows.
+    fn prune_ad_hoc_pane_layout(&mut self) {
+        let Some(layout) = self.ad_hoc_pane_layout.as_ref() else {
+            return;
+        };
+        let held = layout.tree.ordered_session_ids();
+        let known: BTreeSet<String> = held
+            .iter()
+            .filter(|id| self.session_can_join_ad_hoc_split(id))
+            .cloned()
+            .collect();
+        if known.len() == held.len() {
+            return;
+        }
+        let gone: Vec<String> = held.into_iter().filter(|id| !known.contains(id)).collect();
+        if let Some(layout) = self.ad_hoc_pane_layout.as_mut() {
+            layout.normalize_free(&known);
+        }
+        self.settle_ad_hoc_pane_layout();
+        self.release_group_session_views(&gone);
+    }
+
+    /// Drops the ad-hoc split and the pane views it owned. The sessions it held
+    /// stay where they are; only their split goes.
+    fn dissolve_ad_hoc_pane_layout(&mut self) {
+        let Some(layout) = self.ad_hoc_pane_layout.take() else {
+            return;
+        };
+        self.session_group_pane_views
+            .retain(|(view_host, _), _| *view_host != PaneHostKey::AdHoc);
+        self.release_group_session_views(&layout.tree.ordered_session_ids());
+    }
+
+    /// Whether `session_id` is a session the ad-hoc split may hold: one this
+    /// window knows that no deletion, archive or removal has taken off the
+    /// sidebar. Every way into the split asks this, and pruning keeps exactly
+    /// the sessions that still answer yes.
+    fn session_can_join_ad_hoc_split(&self, session_id: &str) -> bool {
+        self.registered_session(session_id).is_some()
+            && !self.session_hidden_from_sidebar(session_id)
+    }
+
+    /// Whether the ad-hoc split is what the reader is looking at: it holds the
+    /// selected session, and the conversation view is in front — not Bot mode,
+    /// Settings, Usage, Management or the new-session flow.
+    ///
+    /// The split outlives those pages, so `active_pane_host` alone answers for
+    /// a split hidden behind them; a gesture on the split asks this instead.
+    fn ad_hoc_split_on_screen(&self) -> bool {
+        self.conversation_context_active()
+            && !self.bot_shell.bot_mode
+            && !self.settings_open
+            && self.active_pane_host() == Some(PaneHostKey::AdHoc)
+    }
+
+    /// Whether "Open in split" (Alt-click, the row menu) can put `session_id`
+    /// in a new pane beside the selected session, and why not when it cannot.
+    ///
+    /// This mirrors what `open_session_in_ad_hoc_split` refuses for a split
+    /// region, so a disabled menu item and a refused gesture never disagree.
+    fn open_in_split_availability(&self, session_id: &str) -> OpenInSplitAvailability {
+        let Some(selected) = self.selected_session_id.as_ref() else {
+            return OpenInSplitAvailability::NothingToSplitBeside;
+        };
+        if selected.as_str() == session_id || !self.session_can_join_ad_hoc_split(session_id) {
+            return OpenInSplitAvailability::NothingToSplitBeside;
+        }
+        // A fresh split starts from one pane; only a split already in front
+        // grows, so only its pane count can be at the limit.
+        let full = self.active_pane_host() == Some(PaneHostKey::AdHoc)
+            && self.ad_hoc_pane_layout.as_ref().is_some_and(|layout| {
+                layout.tree.pane_count() >= vibex_desktop_model::SESSION_GROUP_PANE_LIMIT
+            });
+        if full {
+            OpenInSplitAvailability::PaneLimitReached
+        } else {
+            OpenInSplitAvailability::Available
+        }
+    }
+
+    /// Opens `session_id` beside the session the reader is looking at.
+    ///
+    /// `region` is where it lands relative to the selected session's pane:
+    /// `Right` and `Bottom` split it, the tab strip and the content make it a
+    /// tab of that pane. Without an open ad-hoc split the split is seeded from
+    /// the plain session view — the selected session in one pane — so this is
+    /// the single entry point Alt-click, "Open in split" and an edge drop on the
+    /// session view share. An ad-hoc split already in front grows instead.
+    ///
+    /// Nothing is grouped and nothing is synced: the split is local to this
+    /// window. It is bounded by `SESSION_GROUP_PANE_LIMIT`; a split that would
+    /// pass it is refused without changing anything. The opened session takes
+    /// the selection, so the pane the reader asked for holds the keyboard.
+    fn open_session_in_ad_hoc_split(
+        &mut self,
+        session_id: &str,
+        region: SessionGroupPaneDropRegion,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(selected) = self.selected_session_id.clone() else {
+            return false;
+        };
+        if selected.as_str() == session_id || !self.session_can_join_ad_hoc_split(session_id) {
+            return false;
+        }
+        let Ok(opened_id) = VibexSessionId::parse(session_id) else {
+            return false;
+        };
+        let current = (self.active_pane_host() == Some(PaneHostKey::AdHoc))
+            .then(|| self.ad_hoc_pane_layout.clone())
+            .flatten();
+        let growing = current.is_some();
+        let (mut layout, pane_id) = match current {
+            Some(layout) => {
+                let Some(pane_id) = layout.tree.pane_containing_session(selected.as_str()) else {
+                    return false;
+                };
+                (layout, pane_id)
+            }
+            None => (
+                PaneLayout::single_pane(
+                    vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID,
+                    &[selected.as_str().to_string()],
+                ),
+                vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID.to_string(),
+            ),
+        };
+        let changed = match region {
+            SessionGroupPaneDropRegion::Right | SessionGroupPaneDropRegion::Bottom => {
+                let direction = if region == SessionGroupPaneDropRegion::Right {
+                    vibex_desktop_model::SplitDirection::Horizontal
+                } else {
+                    vibex_desktop_model::SplitDirection::Vertical
+                };
+                layout
+                    .split_with_new_session(
+                        &pane_id,
+                        session_id,
+                        direction,
+                        RequestId::new().to_string(),
+                        RequestId::new().to_string(),
+                    )
+                    .is_some()
+            }
+            SessionGroupPaneDropRegion::TabGroup | SessionGroupPaneDropRegion::Content => {
+                layout.add_session_to_pane(&pane_id, session_id)
+            }
+        };
+        self.session_group_pane_drop_target = None;
+        if !changed {
+            cx.notify();
+            return false;
+        }
+        if !growing {
+            // A fresh split replaces one the reader had left: its panes were
+            // keyed by the same ids, and their views must not paint the old
+            // layout's sessions for a frame.
+            self.dissolve_ad_hoc_pane_layout();
+        }
+        self.ad_hoc_pane_layout = Some(layout);
+        self.commit_pane_layout_change(&PaneHostKey::AdHoc);
+        self.select_session(opened_id, cx);
+        cx.notify();
+        true
+    }
+
+    /// Alt-click and "Open in split": opens `session_id` in a new pane beside
+    /// the selected session, to the right or below.
+    fn open_in_split(
+        &mut self,
+        session_id: &str,
+        direction: vibex_desktop_model::SplitDirection,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let region = match direction {
+            vibex_desktop_model::SplitDirection::Horizontal => SessionGroupPaneDropRegion::Right,
+            vibex_desktop_model::SplitDirection::Vertical => SessionGroupPaneDropRegion::Bottom,
+        };
+        self.open_session_in_ad_hoc_split(session_id, region, cx)
+    }
+
+    /// Closes the focused pane of the ad-hoc split on screen (Ctrl+Alt+W).
+    ///
+    /// Only a split the reader is looking at answers: one left behind Bot
+    /// mode, Settings or another page is not touched, and the chord is not
+    /// taken. The sessions the pane held leave the split and stay ordinary
+    /// sessions. What is left settles like any other change to the split — it
+    /// stays a split while it has two panes or two tabs, and dissolves to the
+    /// plain view once it has nothing left to split. Closing the split's only
+    /// pane is leaving the split, so that dissolves it whatever tabs it holds.
+    /// A group's panes are left alone: closing one would have to decide what
+    /// its members become.
+    fn close_focused_ad_hoc_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.ad_hoc_split_on_screen() {
+            return false;
+        }
+        let Some(layout) = self.ad_hoc_pane_layout.as_mut() else {
+            return false;
+        };
+        if layout.tree.pane_count() <= 1 {
+            self.dissolve_ad_hoc_pane_layout();
+            cx.notify();
+            return true;
+        }
+        let pane_id = layout.focused_pane_id.clone();
+        let Some(removed) = layout.close_pane(&pane_id) else {
+            return false;
+        };
+        // The keyboard moves to the pane focus was repaired to, or to any
+        // session the split still shows when that pane is an empty one.
+        let next_session = layout
+            .focused_session_id()
+            .or_else(|| layout.painted_session_ids().into_iter().next());
+        self.commit_pane_layout_change(&PaneHostKey::AdHoc);
+        self.release_group_session_views(&removed);
+        if let Some(next) = next_session.and_then(|id| VibexSessionId::parse(id).ok())
+            && self.selected_session_id.as_ref() != Some(&next)
+        {
+            self.select_session(next, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Takes one session out of the ad-hoc split (its tab's menu, or its tab
+    /// dragged onto the sidebar). The session itself is untouched.
+    fn remove_session_from_ad_hoc_split(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let removed = self
+            .ad_hoc_pane_layout
+            .as_mut()
+            .is_some_and(|layout| layout.remove_session(session_id));
+        if !removed {
+            return;
+        }
+        let next_session = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .and_then(PaneLayout::focused_session_id);
+        self.commit_pane_layout_change(&PaneHostKey::AdHoc);
+        self.release_group_session_views(&[session_id.to_string()]);
+        if self
+            .selected_session_id
+            .as_ref()
+            .is_some_and(|selected| selected.as_str() == session_id)
+            && let Some(next) = next_session.and_then(|id| VibexSessionId::parse(id).ok())
+        {
+            self.select_session(next, cx);
+        }
+        cx.notify();
     }
 
     fn render_session_group_workspace(
         &mut self,
-        group_id: &str,
-        group: &SessionGroupUiState,
+        host: &PaneHostKey,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ensure_session_group_views(group_id, cx);
-        let layout = group.layout.clone();
-        let maximized = group.maximized_pane_id.clone();
+        self.ensure_session_group_views(host, cx);
+        let Some(pane_layout) = self.pane_layout(host) else {
+            return Empty.into_any_element();
+        };
+        let layout = pane_layout.tree.clone();
+        let maximized = pane_layout.maximized_pane_id.clone();
+        // Only a group carries an Agent-requested presentation to report.
+        let applied_preset = host
+            .group_id()
+            .and_then(|group_id| self.ui_state.sidebar.organization.group(group_id))
+            .filter(|group| group.automatic_layout.is_some())
+            .map(|group| group.observed_layout().preset);
+        let live_panes = layout.pane_ids();
         let node = match maximized.as_deref() {
             Some(pane_id) => layout
                 .find_pane(pane_id)
-                .map(|pane| SessionGroupLayout::Pane { pane: pane.clone() })
+                .map(|pane| PaneTree::Pane { pane: pane.clone() })
                 .unwrap_or(layout),
             None => layout,
         };
-        let group_id = group_id.to_string();
-        let pane_tree = self.render_session_group_node(&group_id, node, cx);
+        let pane_tree = self.render_session_group_node(host, node, cx);
         // Every pane releases its own borrow once it has been built, so the
         // workspace only has to drop the views of panes the layout no longer
         // has. A maximized workspace still keeps the panes it is not painting:
         // restoring them must not rebuild their conversations from scratch.
-        // Another group's views go too: its panes share these ids, and its
+        // Another host's views go too: its panes share these ids, and its
         // workspace rebuilds them when it is opened again.
-        let live_panes = group.layout.pane_ids();
         self.session_group_pane_views
-            .retain(|(view_group_id, pane_id), _| {
-                *view_group_id == group_id && live_panes.iter().any(|live| live == pane_id)
+            .retain(|(view_host, pane_id), _| {
+                view_host == host && live_panes.iter().any(|live| live == pane_id)
             });
         // The strip's scroll and reveal state belong to the panes too: a pane
         // the layout dropped must not keep its offset alive for the next pane
@@ -68152,29 +69299,25 @@ impl VibexWorkbench {
             .retain(|pane_id, _| live_panes.iter().any(|live| live == pane_id));
         self.session_group_revealed_tab_ids
             .retain(|pane_id, _| live_panes.iter().any(|live| live == pane_id));
-        let applied = group.observed_layout();
-        let feedback = group
-            .automatic_layout
-            .as_ref()
-            .map(|_| match applied.preset {
-                vibex_core::SessionGroupLayoutPreset::Single
-                | vibex_core::SessionGroupLayoutPreset::Tabs => locale::text(
-                    "Tabs · select a session to view it",
-                    "标签页 · 选择会话查看",
-                    "分頁 · 選取會話檢視",
-                ),
-                vibex_core::SessionGroupLayoutPreset::Grid => locale::text(
-                    "Grid · up to four live conversations",
-                    "网格 · 最多四个实时会话",
-                    "網格 · 最多四個即時會話",
-                ),
-                vibex_core::SessionGroupLayoutPreset::Columns => {
-                    locale::text("Columns", "分列", "分欄")
-                }
-                vibex_core::SessionGroupLayoutPreset::LeadAndWorkers => {
-                    locale::text("Lead and workers", "主 Agent 与协作者", "主 Agent 與協作者")
-                }
-            });
+        let feedback = applied_preset.map(|preset| match preset {
+            vibex_core::SessionGroupLayoutPreset::Single
+            | vibex_core::SessionGroupLayoutPreset::Tabs => locale::text(
+                "Tabs · select a session to view it",
+                "标签页 · 选择会话查看",
+                "分頁 · 選取會話檢視",
+            ),
+            vibex_core::SessionGroupLayoutPreset::Grid => locale::text(
+                "Grid · up to four live conversations",
+                "网格 · 最多四个实时会话",
+                "網格 · 最多四個即時會話",
+            ),
+            vibex_core::SessionGroupLayoutPreset::Columns => {
+                locale::text("Columns", "分列", "分欄")
+            }
+            vibex_core::SessionGroupLayoutPreset::LeadAndWorkers => {
+                locale::text("Lead and workers", "主 Agent 与协作者", "主 Agent 與協作者")
+            }
+        });
         v_flex()
             .id("session-group-workspace")
             .debug_selector(|| "session-group-workspace".to_string())
@@ -68279,31 +69422,30 @@ impl VibexWorkbench {
     /// the other panes' conversations and composers.
     fn session_group_pane_view(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         cx: &mut Context<Self>,
     ) -> Entity<SessionGroupPaneView> {
-        let key = (group_id.to_string(), pane_id.to_string());
+        let key = (host.clone(), pane_id.to_string());
         if let Some(view) = self.session_group_pane_views.get(&key) {
             return view.clone();
         }
         let workbench = cx.entity();
-        let view = cx.new(|cx| {
-            SessionGroupPaneView::new(&workbench, group_id.to_string(), pane_id.to_string(), cx)
-        });
+        let view = cx
+            .new(|cx| SessionGroupPaneView::new(&workbench, host.clone(), pane_id.to_string(), cx));
         self.session_group_pane_views.insert(key, view.clone());
         view
     }
 
     fn render_session_group_node(
         &mut self,
-        group_id: &str,
-        node: SessionGroupLayout,
+        host: &PaneHostKey,
+        node: PaneTree,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            SessionGroupLayout::Pane { pane } => {
-                let pane_view = self.session_group_pane_view(group_id, &pane.id, cx);
+            PaneTree::Pane { pane } => {
+                let pane_view = self.session_group_pane_view(host, &pane.id, cx);
                 // Keep `SessionGroupPaneView` as a regular retained view rather
                 // than `.cached()` so `gpui-fast`'s `splice_layout` can splice
                 // its dynamic-height (non-cached) `ComposerView` and `.cached()`
@@ -68316,7 +69458,7 @@ impl VibexWorkbench {
                     .child(pane_view)
                     .into_any_element()
             }
-            SessionGroupLayout::Split {
+            PaneTree::Split {
                 id,
                 direction,
                 children,
@@ -68325,7 +69467,7 @@ impl VibexWorkbench {
                 let weak = cx.weak_entity();
                 let resize_id = id.clone();
                 let split_id = id.clone();
-                let resize_group_id = group_id.to_string();
+                let resize_host = host.clone();
                 let mut split = match direction {
                     vibex_desktop_model::SplitDirection::Horizontal => h_resizable(id),
                     vibex_desktop_model::SplitDirection::Vertical => v_resizable(id),
@@ -68349,18 +69491,11 @@ impl VibexWorkbench {
                         })
                         .collect::<Vec<_>>();
                     let _ = weak.update(cx, |this, cx| {
-                        let Some(group) = this
-                            .ui_state
-                            .sidebar
-                            .organization
-                            .group_mut(&resize_group_id)
-                        else {
+                        let Some(layout) = this.pane_layout_mut(&resize_host) else {
                             return;
                         };
-                        if group.layout.resize_split(&resize_id, normalized) {
-                            this.sync_user_session_group(&resize_group_id);
-                            this.queue_ui_state();
-                            this.publish_sidebar_invalidation();
+                        if layout.tree.resize_split(&resize_id, normalized) {
+                            this.commit_pane_layout_change(&resize_host);
                             cx.notify();
                         }
                     });
@@ -68377,7 +69512,7 @@ impl VibexWorkbench {
                         resizable_panel()
                             .size(px(600.0 * ratio))
                             .size_range(px(160.0)..gpui::Pixels::MAX)
-                            .child(self.render_session_group_node(group_id, child, cx)),
+                            .child(self.render_session_group_node(host, child, cx)),
                     );
                 }
                 // Every divider in this split gets a guard band in front of it.
@@ -68412,12 +69547,12 @@ impl VibexWorkbench {
 
     fn render_session_group_pane(
         &mut self,
-        group_id: &str,
-        pane: SessionGroupPane,
+        host: &PaneHostKey,
+        pane: Pane,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.ui_state.sidebar.organization.group(group_id).is_none() {
+        if self.pane_layout(host).is_none() {
             return Empty.into_any_element();
         }
         // The focused pane is the one whose *active* session the sidebar
@@ -68611,14 +69746,14 @@ impl VibexWorkbench {
             };
             let selected = active_session_id.as_deref() == Some(session_id.as_str());
             let click_entity = cx.weak_entity();
-            let click_group_id = group_id.to_string();
+            let click_host = host.clone();
             let click_pane_id = pane_id.clone();
             let click_session_id = session_id.clone();
             // The reorder target is the tab the pointer is over, so the dragged
             // tab lands before or after it depending on which half it left.
             let reorder_pane_id = pane_id.clone();
             let reorder_target_id = session_id.clone();
-            let drop_group_id = group_id.to_string();
+            let drop_host = host.clone();
             let drop_pane_id = pane_id.clone();
             let drag_entity = cx.weak_entity();
             // A folder `Tab` draws the plate and the separator; the tab keeps
@@ -68649,7 +69784,7 @@ impl VibexWorkbench {
                         .on_click(move |_, _, cx| {
                             let _ = click_entity.update(cx, |this, cx| {
                                 this.focus_session_group_tab(
-                                    &click_group_id,
+                                    &click_host,
                                     &click_pane_id,
                                     &click_session_id,
                                     cx,
@@ -68681,6 +69816,10 @@ impl VibexWorkbench {
                             },
                         ))
                         .on_drop(cx.listener(move |this, drag: &SessionGroupTabDrag, _, cx| {
+                            // A tab only reorders within its own host's strips.
+                            if this.refuse_cross_host_tab_drop(drag, &drop_host, cx) {
+                                return;
+                            }
                             this.session_group_pane_drop_target = None;
                             this.session_group_tab_removal_active = false;
                             // A tab is always a landing slot for the strip it lives
@@ -68693,7 +69832,7 @@ impl VibexWorkbench {
                                 .filter(|target| target.pane_id == drop_pane_id);
                             if let Some(target) = target {
                                 this.reorder_session_group_tab(
-                                    &drop_group_id,
+                                    &drop_host,
                                     &target.pane_id,
                                     &drag.session_id,
                                     &target.session_id,
@@ -68702,7 +69841,7 @@ impl VibexWorkbench {
                                 );
                             } else {
                                 this.drop_session_group_tab(
-                                    &drop_group_id,
+                                    &drop_host,
                                     &drop_pane_id,
                                     &drag.session_id,
                                     SessionGroupPaneDropRegion::TabGroup,
@@ -68712,7 +69851,7 @@ impl VibexWorkbench {
                         }))
                         .on_drag(
                             SessionGroupTabDrag {
-                                group_id: group_id.to_string(),
+                                host: host.clone(),
                                 session_id: session_id.clone(),
                                 label: title.clone().into(),
                                 agent_id: agent_id.clone(),
@@ -68731,22 +69870,36 @@ impl VibexWorkbench {
                         )
                         .context_menu({
                             let menu_entity = cx.weak_entity();
-                            let menu_group_id = group_id.to_string();
+                            let menu_host = host.clone();
                             let menu_pane_id = pane_id.clone();
                             let menu_session_id = session_id.clone();
                             move |menu, _window, cx| {
                                 let _ = cx;
                                 let split_entity = menu_entity.clone();
-                                let split_group_id = menu_group_id.clone();
+                                let split_host = menu_host.clone();
                                 let split_pane_id = menu_pane_id.clone();
                                 let split_session_id = menu_session_id.clone();
                                 let down_entity = menu_entity.clone();
-                                let down_group_id = menu_group_id.clone();
+                                let down_host = menu_host.clone();
                                 let down_pane_id = menu_pane_id.clone();
                                 let down_session_id = menu_session_id.clone();
                                 let leave_entity = menu_entity.clone();
-                                let leave_group_id = menu_group_id.clone();
+                                let leave_group_id = menu_host.group_id().map(str::to_string);
                                 let leave_session_id = menu_session_id.clone();
+                                // The split items act on whichever host the
+                                // tab lives in — a group or the ad-hoc split —
+                                // through the same pane gestures. Leaving is
+                                // per host: a group member leaves the group,
+                                // an ad-hoc tab leaves the split.
+                                let leave_label = if leave_group_id.is_some() {
+                                    locale::text(
+                                        "Remove from session group",
+                                        "移出会话组",
+                                        "移出會話組",
+                                    )
+                                } else {
+                                    locale::text("Remove from split", "移出分屏", "移出分割")
+                                };
                                 menu.item(
                                     PopupMenuItem::new(locale::text(
                                         "Split right",
@@ -68759,7 +69912,7 @@ impl VibexWorkbench {
                                         move |_, _, cx| {
                                             let _ = split_entity.update(cx, |this, cx| {
                                                 this.drop_session_group_tab(
-                                                    &split_group_id,
+                                                    &split_host,
                                                     &split_pane_id,
                                                     &split_session_id,
                                                     SessionGroupPaneDropRegion::Right,
@@ -68781,7 +69934,7 @@ impl VibexWorkbench {
                                         move |_, _, cx| {
                                             let _ = down_entity.update(cx, |this, cx| {
                                                 this.drop_session_group_tab(
-                                                    &down_group_id,
+                                                    &down_host,
                                                     &down_pane_id,
                                                     &down_session_id,
                                                     SessionGroupPaneDropRegion::Bottom,
@@ -68793,23 +69946,24 @@ impl VibexWorkbench {
                                 )
                                 .separator()
                                 .item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Remove from session group",
-                                        "移出会话组",
-                                        "移出會話組",
-                                    ))
-                                    .icon(sidebar_icon("icons/vibex/layers.svg"))
-                                    .on_click(
-                                        move |_, _, cx| {
+                                    PopupMenuItem::new(leave_label)
+                                        .icon(sidebar_icon("icons/vibex/layers.svg"))
+                                        .on_click(move |_, _, cx| {
                                             let _ = leave_entity.update(cx, |this, cx| {
-                                                this.remove_session_from_group_from_menu(
-                                                    &leave_group_id,
-                                                    &leave_session_id,
-                                                    cx,
-                                                )
+                                                match leave_group_id.as_deref() {
+                                                    Some(group_id) => this
+                                                        .remove_session_from_group_from_menu(
+                                                            group_id,
+                                                            &leave_session_id,
+                                                            cx,
+                                                        ),
+                                                    None => this.remove_session_from_ad_hoc_split(
+                                                        &leave_session_id,
+                                                        cx,
+                                                    ),
+                                                }
                                             });
-                                        },
-                                    ),
+                                        }),
                                 )
                             }
                         }),
@@ -68896,28 +70050,30 @@ impl VibexWorkbench {
                 // a tab in a pane that does not hold the keyboard can still
                 // start a drag; stopping it here made those tabs undraggable.
                 this.capture_any_mouse_down(cx.listener({
-                    let group_id = group_id.to_string();
+                    let host = host.clone();
                     let pane_id = pane_id.clone();
                     move |this, _: &gpui::MouseDownEvent, _, cx| {
-                        this.focus_session_group_pane(&group_id, &pane_id, cx);
+                        this.focus_session_group_pane(&host, &pane_id, cx);
                     }
                 }))
             })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener({
-                    let group_id = group_id.to_string();
+                    let host = host.clone();
                     let pane_id = pane_id.clone();
                     move |this, _, _, cx| {
-                        this.focus_session_group_pane(&group_id, &pane_id, cx);
+                        this.focus_session_group_pane(&host, &pane_id, cx);
                     }
                 }),
             )
             .on_drag_move(cx.listener({
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, event: &DragMoveEvent<SessionGroupTabDrag>, _, cx| {
                     let session_id = event.drag(cx).session_id.clone();
                     this.track_session_group_pane_drop(
+                        &host,
                         &pane_id,
                         Some(session_id.as_str()),
                         event.bounds,
@@ -68930,9 +70086,11 @@ impl VibexWorkbench {
             // one tab still grows the workspace: it joins the group and lands
             // where it was dropped.
             .on_drag_move(cx.listener({
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, event: &DragMoveEvent<SidebarSessionDrag>, _, cx| {
                     this.track_session_group_pane_drop(
+                        &host,
                         &pane_id,
                         None,
                         event.bounds,
@@ -68942,7 +70100,7 @@ impl VibexWorkbench {
                 }
             }))
             .on_drop(cx.listener({
-                let group_id = group_id.to_string();
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, drag: &SidebarSessionDrag, _, cx| {
                     let target = this.session_group_pane_drop_target.take();
@@ -68951,7 +70109,7 @@ impl VibexWorkbench {
                         .map(|target| target.region)
                         .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
                     this.drop_sidebar_session_on_group_pane(
-                        &group_id,
+                        &host,
                         &pane_id,
                         drag.session_id.as_str(),
                         &drag.session_ids,
@@ -68962,17 +70120,12 @@ impl VibexWorkbench {
                 }
             }))
             .on_drop(cx.listener({
-                let group_id = group_id.to_string();
+                let host = host.clone();
                 let pane_id = pane_id.clone();
                 move |this, drag: &SessionGroupTabDrag, _, cx| {
-                    let target = this.session_group_pane_drop_target.take();
-                    this.session_group_tab_drop_target = None;
-                    this.session_group_tab_removal_active = false;
-                    let region = target
-                        .filter(|target| target.pane_id == pane_id)
-                        .map(|target| target.region)
-                        .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
-                    this.drop_session_group_tab(&group_id, &pane_id, &drag.session_id, region, cx);
+                    // A drag from another host is refused inside; see
+                    // `refuse_cross_host_tab_drop` for where a tab may land.
+                    this.drop_session_group_tab_drag_on_pane(drag, &host, &pane_id, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -69143,11 +70296,18 @@ impl VibexWorkbench {
     /// presentation's live budget, so a pane keeps its view when the keyboard
     /// moves to a sibling and the renderer never has to fall back to the
     /// "select this pane" placeholder.
-    fn ensure_session_group_views(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        let Some(group) = self.ui_state.sidebar.organization.group(group_id) else {
+    fn ensure_session_group_views(&mut self, host: &PaneHostKey, cx: &mut Context<Self>) {
+        let Some(layout) = self.pane_layout(host) else {
             return;
         };
-        let members = group.painted_session_ids();
+        let members = layout.painted_session_ids();
+        // Every split's sessions that this workspace does not paint give their
+        // views back: the groups' members and the ad-hoc split's tabs alike.
+        let ad_hoc_session_ids = self
+            .ad_hoc_pane_layout
+            .as_ref()
+            .map(|layout| layout.tree.ordered_session_ids())
+            .unwrap_or_default();
         let hidden: Vec<String> = self
             .ui_state
             .sidebar
@@ -69155,6 +70315,7 @@ impl VibexWorkbench {
             .groups
             .values()
             .flat_map(|group| group.member_session_ids.iter())
+            .chain(ad_hoc_session_ids.iter())
             .filter(|id| {
                 !members.contains(id)
                     && self
@@ -69329,40 +70490,52 @@ impl VibexWorkbench {
     /// the wrong tab strip, because the pane renderer decides "focused" from
     /// the group layout and the conversation from the live view.
     fn sync_session_group_focus(&mut self, session_id: &VibexSessionId) {
-        let Some(group_id) = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_of_session(session_id.as_str())
-            .map(str::to_string)
-        else {
+        // The ad-hoc split takes precedence exactly as it does in
+        // `active_pane_host`, so the pane that lights up is the one painted.
+        let host = if self.ad_hoc_pane_layout.as_ref().is_some_and(|layout| {
+            layout
+                .tree
+                .pane_containing_session(session_id.as_str())
+                .is_some()
+        }) {
+            PaneHostKey::AdHoc
+        } else {
+            let Some(group_id) = self
+                .ui_state
+                .sidebar
+                .organization
+                .group_of_session(session_id.as_str())
+                .map(str::to_string)
+            else {
+                return;
+            };
+            PaneHostKey::Group(group_id)
+        };
+        let Some(layout) = self.pane_layout(&host) else {
             return;
         };
-        let Some(group) = self.ui_state.sidebar.organization.group(&group_id) else {
+        let Some(pane_id) = layout.tree.pane_containing_session(session_id.as_str()) else {
             return;
         };
-        let Some(pane_id) = group.layout.pane_containing_session(session_id.as_str()) else {
-            return;
-        };
-        let already_focused = group.focused_pane_id == pane_id
-            && group
-                .layout
+        let already_focused = layout.focused_pane_id == pane_id
+            && layout
+                .tree
                 .find_pane(&pane_id)
                 .and_then(|pane| pane.active_session_id.as_deref())
                 == Some(session_id.as_str());
         if already_focused {
             return;
         }
-        let Some(group) = self.ui_state.sidebar.organization.group_mut(&group_id) else {
+        let Some(layout) = self.pane_layout_mut(&host) else {
             return;
         };
-        group.focused_pane_id = pane_id.clone();
-        group.layout.focus_session(&pane_id, session_id.as_str());
+        layout.focused_pane_id = pane_id.clone();
+        layout.tree.focus_session(&pane_id, session_id.as_str());
         // A maximized workspace only paints its maximized pane, so the
         // maximization follows the selection or the chosen session would stay
         // invisible.
-        if group.maximized_pane_id.is_some() {
-            group.maximized_pane_id = Some(pane_id);
+        if layout.maximized_pane_id.is_some() {
+            layout.maximized_pane_id = Some(pane_id);
         }
         self.queue_ui_state();
     }
@@ -69384,20 +70557,19 @@ impl VibexWorkbench {
         }
     }
 
-    fn focus_session_group_pane(&mut self, group_id: &str, pane_id: &str, cx: &mut Context<Self>) {
+    fn focus_session_group_pane(
+        &mut self,
+        host: &PaneHostKey,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let active = self
-            .ui_state
-            .sidebar
-            .organization
-            .group(group_id)
-            .and_then(|group| group.layout.find_pane(pane_id))
+            .pane_layout(host)
+            .and_then(|layout| layout.tree.find_pane(pane_id))
             .and_then(|pane| pane.active_session_id.clone());
         let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| group.focus_pane(pane_id));
+            .pane_layout_mut(host)
+            .is_some_and(|layout| layout.focus_pane(pane_id));
         if changed {
             self.queue_ui_state();
         }
@@ -69426,19 +70598,14 @@ impl VibexWorkbench {
 
     fn focus_session_group_tab(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| {
-                group.focus_pane(pane_id) | group.layout.focus_session(pane_id, session_id)
-            });
+        let changed = self.pane_layout_mut(host).is_some_and(|layout| {
+            layout.focus_pane(pane_id) | layout.tree.focus_session(pane_id, session_id)
+        });
         if changed {
             self.queue_ui_state();
         }
@@ -69463,35 +70630,25 @@ impl VibexWorkbench {
     /// another pane's strip that also picks the landing slot.
     fn reorder_session_group_tab(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         anchor_session_id: &str,
         after: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| {
-                group.layout.move_session_to_pane(session_id, pane_id)
-                    | group.layout.reorder_pane_session(
-                        pane_id,
-                        session_id,
-                        anchor_session_id,
-                        after,
-                    )
-                    | group.layout.focus_session(pane_id, session_id)
-                    | group.focus_pane(pane_id)
-            });
+        let changed = self.pane_layout_mut(host).is_some_and(|layout| {
+            layout.tree.move_session_to_pane(session_id, pane_id)
+                | layout
+                    .tree
+                    .reorder_pane_session(pane_id, session_id, anchor_session_id, after)
+                | layout.tree.focus_session(pane_id, session_id)
+                | layout.focus_pane(pane_id)
+        });
         self.session_group_tab_drop_target = None;
         self.session_group_pane_drop_target = None;
         if changed {
-            self.sync_user_session_group(group_id);
-            self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            self.commit_pane_layout_change(host);
         }
         cx.notify();
         changed
@@ -69513,6 +70670,7 @@ impl VibexWorkbench {
     /// that ownership check both live in [`session_group_pane_drop_region`].
     fn track_session_group_pane_drop(
         &mut self,
+        host: &PaneHostKey,
         pane_id: &str,
         dragged_session_id: Option<&str>,
         bounds: gpui::Bounds<gpui::Pixels>,
@@ -69520,7 +70678,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let same_pane = dragged_session_id.is_some_and(|session_id| {
-            self.session_group_session_pane(session_id).as_deref() == Some(pane_id)
+            self.session_group_session_pane(host, session_id).as_deref() == Some(pane_id)
         });
         let Some(region) = session_group_pane_drop_region(bounds, position, same_pane) else {
             // The pointer is not over this pane. Every pane hears every move, so
@@ -69558,17 +70716,25 @@ impl VibexWorkbench {
         }
     }
 
-    /// Drops a sidebar session on a pane: the session joins the group and then
+    /// Drops a sidebar session on a pane: in a group the session joins the
+    /// group, in an ad-hoc split it is only placed in the layout, and then it
     /// follows the same path as a tab dragged inside the workspace.
     fn drop_sidebar_session_on_group_pane(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         dragged_session_ids: &[String],
         region: SessionGroupPaneDropRegion,
         cx: &mut Context<Self>,
     ) {
+        // Joining is a group's gesture. An ad-hoc split has no membership: the
+        // session is placed in the pane it was dropped on — and nothing else
+        // about it changes, so sessions of any project can sit side by side.
+        let Some(group_id) = host.group_id() else {
+            self.place_session_in_ad_hoc_pane(pane_id, session_id, region, cx);
+            return;
+        };
         let already_member = self
             .ui_state
             .sidebar
@@ -69594,12 +70760,122 @@ impl VibexWorkbench {
                 .collapsed_group_ids
                 .remove(group_id);
         }
-        self.drop_session_group_tab(group_id, pane_id, session_id, region, cx);
+        self.drop_session_group_tab(host, pane_id, session_id, region, cx);
+    }
+
+    /// Places a session dropped from the sidebar in one pane of the ad-hoc
+    /// split: a split region opens it in a new pane beside `pane_id`, anywhere
+    /// else makes it that pane's active tab.
+    ///
+    /// The split is atomic, so a layout at `SESSION_GROUP_PANE_LIMIT` refuses
+    /// the drop instead of leaving the session behind as a stray tab.
+    fn place_session_in_ad_hoc_pane(
+        &mut self,
+        pane_id: &str,
+        session_id: &str,
+        region: SessionGroupPaneDropRegion,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session_can_join_ad_hoc_split(session_id) {
+            self.session_group_pane_drop_target = None;
+            cx.notify();
+            return;
+        }
+        let changed = self.ad_hoc_pane_layout.as_mut().is_some_and(|layout| {
+            let direction = match region {
+                SessionGroupPaneDropRegion::Right => {
+                    Some(vibex_desktop_model::SplitDirection::Horizontal)
+                }
+                SessionGroupPaneDropRegion::Bottom => {
+                    Some(vibex_desktop_model::SplitDirection::Vertical)
+                }
+                SessionGroupPaneDropRegion::TabGroup | SessionGroupPaneDropRegion::Content => None,
+            };
+            match direction {
+                Some(direction) => layout
+                    .split_with_new_session(
+                        pane_id,
+                        session_id,
+                        direction,
+                        RequestId::new().to_string(),
+                        RequestId::new().to_string(),
+                    )
+                    .is_some(),
+                None => layout.add_session_to_pane(pane_id, session_id),
+            }
+        });
+        self.session_group_pane_drop_target = None;
+        if changed {
+            self.commit_pane_layout_change(&PaneHostKey::AdHoc);
+            if let Ok(session_id) = VibexSessionId::parse(session_id)
+                && self.selected_session_id.as_ref() != Some(&session_id)
+            {
+                self.select_session(session_id, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Refuses a tab drag that a pane of `host` must not take, clearing the
+    /// drag's hover state. Answers `true` when the drop is refused.
+    ///
+    /// Where a `SessionGroupTabDrag` may land:
+    ///
+    /// - A pane, or a tab in a pane's strip, takes only a drag from its own
+    ///   host. One host is on screen at a time, so a drag from another host
+    ///   means the active host switched mid-drag — the keyboard moved to a
+    ///   session outside it, or the group or split went away. The session is
+    ///   not in this layout and every host's first pane has the same id, so
+    ///   applying the drop would edit the wrong layout: a drop on a pane edge
+    ///   would open a stray empty pane there.
+    /// - The sidebar acts on the drag's own host, whichever host is in front:
+    ///   it takes the session out of the group or split it was dragged from.
+    /// - The plain session view has no host. A tab dropped there opens its
+    ///   session beside the one on screen — the path a sidebar row's drop of
+    ///   the same session takes, so a group keeps the session — and is not
+    ///   a move between hosts, so it is not refused.
+    fn refuse_cross_host_tab_drop(
+        &mut self,
+        drag: &SessionGroupTabDrag,
+        host: &PaneHostKey,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if drag.host == *host {
+            return false;
+        }
+        self.session_group_pane_drop_target = None;
+        self.session_group_tab_drop_target = None;
+        self.session_group_tab_removal_active = false;
+        cx.notify();
+        true
+    }
+
+    /// Lands a tab dropped on a pane (below its tab strip, or on the strip
+    /// past its tabs) where the overlay said it would: a split on the right or
+    /// bottom edge, or a tab of the pane anywhere else.
+    fn drop_session_group_tab_drag_on_pane(
+        &mut self,
+        drag: &SessionGroupTabDrag,
+        host: &PaneHostKey,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_cross_host_tab_drop(drag, host, cx) {
+            return;
+        }
+        let target = self.session_group_pane_drop_target.take();
+        self.session_group_tab_drop_target = None;
+        self.session_group_tab_removal_active = false;
+        let region = target
+            .filter(|target| target.pane_id == pane_id)
+            .map(|target| target.region)
+            .unwrap_or(SessionGroupPaneDropRegion::TabGroup);
+        self.drop_session_group_tab(host, pane_id, &drag.session_id, region, cx);
     }
 
     fn drop_session_group_tab(
         &mut self,
-        group_id: &str,
+        host: &PaneHostKey,
         pane_id: &str,
         session_id: &str,
         region: SessionGroupPaneDropRegion,
@@ -69613,69 +70889,69 @@ impl VibexWorkbench {
             vibex_desktop_model::SplitDirection::Vertical
         };
         let changed = match region {
-            SessionGroupPaneDropRegion::TabGroup | SessionGroupPaneDropRegion::Content => self
-                .ui_state
-                .sidebar
-                .organization
-                .group_mut(group_id)
-                .is_some_and(|group| {
-                    group.layout.move_session_to_pane(session_id, pane_id)
-                        | group.layout.focus_session(pane_id, session_id)
-                }),
+            SessionGroupPaneDropRegion::TabGroup | SessionGroupPaneDropRegion::Content => {
+                self.pane_layout_mut(host).is_some_and(|layout| {
+                    layout.tree.move_session_to_pane(session_id, pane_id)
+                        | layout.tree.focus_session(pane_id, session_id)
+                })
+            }
             SessionGroupPaneDropRegion::Right | SessionGroupPaneDropRegion::Bottom => {
-                self.ui_state
-                    .sidebar
-                    .organization
-                    .group_mut(group_id)
-                    .is_some_and(|group| {
-                        // A session that can move out of its pane becomes a real
-                        // split. A pane whose only tab is the dragged one has
-                        // nothing to leave behind, so the split opens an empty
-                        // pane that the next drag fills.
-                        group
-                            .layout
-                            .split_with_session(
+                self.pane_layout_mut(host).is_some_and(|layout| {
+                    // A session that can move out of its pane becomes a real
+                    // split. A pane whose only tab is the dragged one has
+                    // nothing to leave behind, so the split opens an empty
+                    // pane that the next drag fills.
+                    layout
+                        .tree
+                        .split_with_session(
+                            pane_id,
+                            session_id,
+                            direction,
+                            new_pane_id.clone(),
+                            new_split_id.clone(),
+                            SessionGroupSplitPosition::After,
+                        )
+                        .or_else(|| {
+                            layout.tree.split_open_pane(
                                 pane_id,
-                                session_id,
                                 direction,
                                 new_pane_id.clone(),
                                 new_split_id.clone(),
                                 SessionGroupSplitPosition::After,
                             )
-                            .or_else(|| {
-                                group.layout.split_open_pane(
-                                    pane_id,
-                                    direction,
-                                    new_pane_id.clone(),
-                                    new_split_id.clone(),
-                                    SessionGroupSplitPosition::After,
-                                )
-                            })
-                            .is_some()
-                    })
+                        })
+                        .is_some()
+                })
             }
         };
         self.session_group_pane_drop_target = None;
         if changed {
-            self.sync_user_session_group(group_id);
-            self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            self.commit_pane_layout_change(host);
         }
         cx.notify();
     }
 
-    /// Shows one pane alone, or restores the whole split.
-    fn merge_session_group_panes(&mut self, group_id: &str, cx: &mut Context<Self>) {
-        let changed = self
-            .ui_state
-            .sidebar
-            .organization
-            .group_mut(group_id)
-            .is_some_and(|group| group.merge_panes());
+    /// Collapses a host's split back to one pane.
+    ///
+    /// A group's merged pane holds every member, including members no pane
+    /// was showing. An ad-hoc split has nothing to keep once it is one pane:
+    /// merging it returns the plain view of the session the reader is on.
+    fn merge_session_group_panes(&mut self, host: &PaneHostKey, cx: &mut Context<Self>) {
+        let changed = match host {
+            PaneHostKey::Group(group_id) => self
+                .ui_state
+                .sidebar
+                .organization
+                .group_mut(group_id)
+                .is_some_and(|group| group.merge_panes()),
+            PaneHostKey::AdHoc => {
+                let open = self.ad_hoc_pane_layout.is_some();
+                self.dissolve_ad_hoc_pane_layout();
+                open
+            }
+        };
         if changed {
-            self.sync_user_session_group(group_id);
-            self.queue_ui_state();
-            self.publish_sidebar_invalidation();
+            self.commit_pane_layout_change(host);
         }
         cx.notify();
     }
@@ -72717,6 +73993,11 @@ impl VibexWorkbench {
         // The menu offers the click path for group membership, so joining and
         // leaving do not depend on discovering the drag gesture.
         let menu_session_id_string = session_id_string.clone();
+        // "Open in split" puts this row beside the session being read, so it
+        // needs one to split beside, that session must not be this row, and a
+        // split in front must have room for another pane.
+        let open_in_split_available = self.open_in_split_availability(&session_id_string)
+            == OpenInSplitAvailability::Available;
         let session_group_membership = self
             .ui_state
             .sidebar
@@ -73318,6 +74599,45 @@ impl VibexWorkbench {
                                 this.begin_sidebar_rename(select_session_id.clone(), window, cx);
                                 return;
                             }
+                            // Alt-click opens the row in a split to the right
+                            // of the session being read. With nothing to
+                            // split beside — no selection, or the row is the
+                            // selection — it is an ordinary click. A split
+                            // already at its pane limit refuses in place: the
+                            // reader stays on the split and is told why,
+                            // rather than being navigated away from it.
+                            if modifiers.alt
+                                && !modifiers.shift
+                                && !modifiers.control
+                                && !modifiers.platform
+                            {
+                                match this.open_in_split_availability(select_session_id.as_str())
+                                {
+                                    OpenInSplitAvailability::Available => {
+                                        if this.open_in_split(
+                                            select_session_id.as_str(),
+                                            vibex_desktop_model::SplitDirection::Horizontal,
+                                            cx,
+                                        ) {
+                                            return;
+                                        }
+                                    }
+                                    OpenInSplitAvailability::PaneLimitReached => {
+                                        hint_layer::push_if_mounted(
+                                            window,
+                                            hint_notification(
+                                                NotificationType::Info,
+                                                ad_hoc_split_pane_limit_notice(),
+                                            )
+                                            .id::<AdHocSplitPaneLimitNotification>()
+                                            .autohide(true),
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                    OpenInSplitAvailability::NothingToSplitBeside => {}
+                                }
+                            }
                             if this.update_sidebar_move_selection(
                                 select_session_item.clone(),
                                 modifiers.shift,
@@ -73565,6 +74885,62 @@ impl VibexWorkbench {
                                         );
                                     }
                                     submenu
+                                },
+                            );
+                        }
+                        if batch_ids.is_none() {
+                            // An ad-hoc split is local and asks nothing of the
+                            // row's group or project, so every single row can
+                            // open in one beside the session being read.
+                            let split_session_id = menu_session_id_string.clone();
+                            let split_entity = context_entity.clone();
+                            menu = menu.separator().submenu_with_icon(
+                                Some(sidebar_icon("icons/vibex/columns-2.svg")),
+                                locale::text("Open in split", "在分屏中打开", "在分割中開啟"),
+                                window,
+                                cx,
+                                move |submenu, _window, _cx| {
+                                    let right_entity = split_entity.clone();
+                                    let right_session_id = split_session_id.clone();
+                                    let down_entity = split_entity.clone();
+                                    let down_session_id = split_session_id.clone();
+                                    submenu
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Split right",
+                                                "向右分屏",
+                                                "向右分割",
+                                            ))
+                                            .icon(sidebar_icon("icons/vibex/chevrons-right.svg"))
+                                            .disabled(!open_in_split_available)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = right_entity.update(cx, |this, cx| {
+                                                    this.open_in_split(
+                                                        &right_session_id,
+                                                        vibex_desktop_model::SplitDirection::Horizontal,
+                                                        cx,
+                                                    )
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Split down",
+                                                "向下分屏",
+                                                "向下分割",
+                                            ))
+                                            .icon(sidebar_icon("icons/vibex/chevrons-down-up.svg"))
+                                            .disabled(!open_in_split_available)
+                                            .on_click(move |_, _, cx| {
+                                                let _ = down_entity.update(cx, |this, cx| {
+                                                    this.open_in_split(
+                                                        &down_session_id,
+                                                        vibex_desktop_model::SplitDirection::Vertical,
+                                                        cx,
+                                                    )
+                                                });
+                                            }),
+                                        )
                                 },
                             );
                         }
@@ -87995,6 +89371,7 @@ impl VibexWorkbench {
             )
             .into_any_element()
         };
+        let forge_chips = self.render_user_message_forge_chips(&row.id, &row.body, cx);
         let content = v_flex()
             .id(row.id.clone())
             .min_w_0()
@@ -88003,6 +89380,7 @@ impl VibexWorkbench {
             .gap_1()
             .when_some(attachment_strip, |this, strip| this.child(strip))
             .child(user_bubble)
+            .when_some(forge_chips, |this, chips| this.child(chips))
             .when(!editing, |this| {
                 this.child(
                     h_flex()
@@ -88154,6 +89532,7 @@ impl VibexWorkbench {
             mentions,
             timestamp,
         };
+        let forge_chips = self.render_user_message_forge_chips(&row.id, &row.body, cx);
         let content = v_flex()
             .id(row.id.clone())
             .min_w_0()
@@ -88167,7 +89546,8 @@ impl VibexWorkbench {
                 cx.theme().muted,
                 cx.theme().foreground,
                 false,
-            ));
+            ))
+            .when_some(forge_chips, |this, chips| this.child(chips));
         div()
             .flex()
             .w_full()
@@ -94154,6 +95534,8 @@ impl VibexWorkbench {
         let composer_input_focused = composer_input.read(cx).focus_handle(cx).is_focused(window);
         let composer_collaboration = self.render_composer_collaboration(cx);
         let composer_plan = self.render_composer_plan(cx);
+        let composer_forge_strip =
+            self.render_composer_forge_strip(&composer_input, composer_draft.as_str(), cx);
         // The goal row rides the queued-message surface whenever that panel is
         // up; on its own it wears the same shell as the panel.
         let composer_queue_visible = self.view_session_id.as_ref().is_some_and(|session_id| {
@@ -94882,6 +96264,16 @@ impl VibexWorkbench {
                                 .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
                                 .pb_2()
                                 .child(plan),
+                        )
+                    })
+                    .when_some(composer_forge_strip, |this, strip| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))
+                                .pb_2()
+                                .child(strip),
                         )
                     })
                     .when_some(composer_queue, |this, queue| {
@@ -95917,18 +97309,21 @@ impl VibexWorkbench {
         {
             return visible;
         }
-        if let Some((_, group)) = self.active_session_group() {
-            let painted = group.painted_session_ids();
-            for pane_id in group.layout.pane_ids() {
-                if group
+        if let Some(layout) = self
+            .active_pane_host()
+            .and_then(|host| self.pane_layout(&host))
+        {
+            let painted = layout.painted_session_ids();
+            for pane_id in layout.tree.pane_ids() {
+                if layout
                     .maximized_pane_id
                     .as_deref()
                     .is_some_and(|maximized| maximized != pane_id)
                 {
                     continue;
                 }
-                let Some(active) = group
-                    .layout
+                let Some(active) = layout
+                    .tree
                     .find_pane(&pane_id)
                     .and_then(|pane| pane.active_session_id.as_deref())
                 else {
@@ -97536,8 +98931,8 @@ impl VibexWorkbench {
         if !self.active_session_terminal_ids.is_empty() {
             self.sync_session_terminal_surface_activity(cx);
         }
-        let page = if let Some((group_id, group)) = self.active_session_group() {
-            self.render_session_group_workspace(&group_id, &group, cx)
+        let page = if let Some(host) = self.active_pane_host() {
+            self.render_session_group_workspace(&host, cx)
         } else if self
             .selected_session()
             .is_some_and(AgentSession::is_terminal)
@@ -97545,25 +98940,141 @@ impl VibexWorkbench {
             // A terminal-mode session has no timeline: the Agent owns its own
             // interface inside the PTY, so the column hands the page over
             // instead of drawing an empty conversation beside it.
-            self.ensure_session_terminal_view(cx)
+            let terminal = self
+                .ensure_session_terminal_view(cx)
                 .cached(StyleRefinement::default().size_full())
-                .into_any_element()
+                .into_any_element();
+            self.render_single_session_drop_surface(terminal, cx)
         } else {
             // Keep `TimelineView` as a regular retained view rather than
             // `.cached()` so `gpui-fast`'s `splice_layout` can splice both its
             // `.cached()` `TimelineSurfaceView` and its dynamic-height
             // (non-cached) `ComposerView` (2 Hz cursor blink, typing,
             // companion) without rebuilding `TimelineView` on every tick.
-            div()
+            let timeline = div()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
                 .child(self.ensure_timeline_view(cx))
-                .into_any_element()
+                .into_any_element();
+            self.render_single_session_drop_surface(timeline, cx)
         };
         // A duel opened from the composer's companion covers the session page
         // the way the home page's own duel covers the new-session page.
         crate::arena::session_surface(&self.session_companion, page, cx)
+    }
+
+    /// The plain session view as a drop target: a session dragged onto it
+    /// opens an ad-hoc split exactly where a group pane would put it.
+    ///
+    /// The view answers as one pane — `SINGLE_SESSION_DROP_PANE_ID`, the pane
+    /// the seeded split starts with — and resolves the pointer through
+    /// `session_group_pane_drop_region`, so the regions match a group pane's:
+    /// the right half splits right, the bottom band splits down, and the rest
+    /// adds the session as a tab.
+    fn render_single_session_drop_surface(
+        &mut self,
+        page: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let drop_region = cx
+            .has_active_drag()
+            .then_some(self.session_group_pane_drop_target.as_ref())
+            .flatten()
+            .filter(|target| target.pane_id == SINGLE_SESSION_DROP_PANE_ID)
+            .map(|target| target.region);
+        div()
+            .id("single-session-drop-surface")
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<SidebarSessionDrag>, _, cx| {
+                    let session_id = event.drag(cx).session_id.as_str().to_string();
+                    this.track_single_session_drop(
+                        &session_id,
+                        event.bounds,
+                        event.event.position,
+                        cx,
+                    );
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<SessionGroupTabDrag>, _, cx| {
+                    let session_id = event.drag(cx).session_id.clone();
+                    this.track_single_session_drop(
+                        &session_id,
+                        event.bounds,
+                        event.event.position,
+                        cx,
+                    );
+                }),
+            )
+            .on_drop(cx.listener(|this, drag: &SidebarSessionDrag, _, cx| {
+                this.drop_on_single_session_view(drag.session_id.as_str(), cx);
+                cx.stop_propagation();
+            }))
+            // The plain view has no host, so `drag.host` is not compared: a tab
+            // that lands here opens beside the session on screen exactly as a
+            // sidebar row's drop does, which is not a move between hosts. See
+            // `refuse_cross_host_tab_drop` for where a tab may land.
+            .on_drop(cx.listener(|this, drag: &SessionGroupTabDrag, _, cx| {
+                this.session_group_tab_drop_target = None;
+                this.session_group_tab_removal_active = false;
+                this.drop_on_single_session_view(&drag.session_id, cx);
+                cx.stop_propagation();
+            }))
+            .child(page)
+            .when_some(drop_region, |this, region| {
+                this.child(session_group_drop_overlay(region, cx))
+            })
+            .into_any_element()
+    }
+
+    /// Records where a drag over the plain session view would land.
+    ///
+    /// The region comes from `session_group_pane_drop_region`, the function a
+    /// group pane resolves the same pointer with. A drag of the session that is
+    /// already on screen has nothing to split beside and claims nothing.
+    fn track_single_session_drop(
+        &mut self,
+        dragged_session_id: &str,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        position: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let same_session = self
+            .selected_session_id
+            .as_ref()
+            .is_none_or(|selected| selected.as_str() == dragged_session_id);
+        let region = (!same_session)
+            .then(|| session_group_pane_drop_region(bounds, position, false))
+            .flatten();
+        let next = region.map(|region| SessionGroupPaneDropTarget {
+            pane_id: SINGLE_SESSION_DROP_PANE_ID.to_string(),
+            region,
+        });
+        if self.session_group_pane_drop_target != next {
+            self.session_group_pane_drop_target = next;
+            cx.notify();
+        }
+    }
+
+    /// Lands a session dropped on the plain session view where the overlay
+    /// said it would, opening the ad-hoc split around the selected session.
+    fn drop_on_single_session_view(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let region = self
+            .session_group_pane_drop_target
+            .take()
+            .filter(|target| target.pane_id == SINGLE_SESSION_DROP_PANE_ID)
+            .map(|target| target.region);
+        match region {
+            Some(region) => {
+                self.open_session_in_ad_hoc_split(session_id, region, cx);
+            }
+            None => cx.notify(),
+        }
     }
 
     fn render_shell(
@@ -97582,6 +99093,7 @@ impl VibexWorkbench {
         }
         let management_open = !bot_mode && self.ui_state.workbench.active_tab == "management";
         let usage_open = !bot_mode && self.ui_state.workbench.active_tab == "usage";
+        let forge_open = !bot_mode && self.ui_state.workbench.active_tab == "forge";
         let agent_open = !bot_mode && self.ui_state.workbench.active_tab == "agent";
         let sidebar_docked = visibility.sidebar_docked && self.ui_state.workbench.sidebar_visible;
         let new_session_open = !bot_mode && self.new_session_open;
@@ -97616,7 +99128,7 @@ impl VibexWorkbench {
         let group_width_rem = column_width / f32::from(window.rem_size()).max(1.0);
         if (self.session_group_available_width_rem - group_width_rem).abs() > 0.05
             || self
-                .active_session_group()
+                .active_host_group()
                 .is_some_and(|(_, group)| group.needs_layout_adaptation(group_width_rem))
         {
             self.session_group_available_width_rem = group_width_rem;
@@ -97624,7 +99136,10 @@ impl VibexWorkbench {
             cx.defer(move |cx| {
                 entity.update(cx, |this, cx| {
                     let width = this.session_group_available_width_rem;
-                    let Some((group_id, _)) = this.active_session_group() else {
+                    let Some(group_id) = this
+                        .active_host_group()
+                        .map(|(group_id, _)| group_id.to_string())
+                    else {
                         return;
                     };
                     let changed = this
@@ -97697,7 +99212,7 @@ impl VibexWorkbench {
         // the panel is over it.
         let page_in_panel_slot = preview_fullscreen && preview_docked;
         let mut swept_page: Option<AnyElement> = None;
-        if management_open || usage_open || !new_session_open {
+        if management_open || usage_open || forge_open || !new_session_open {
             self.new_session_agent_tabs_revealed = None;
         }
         let center_content: AnyElement = if bot_mode {
@@ -97722,6 +99237,18 @@ impl VibexWorkbench {
                 .min_h_0()
                 .child(
                     self.usage_view
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                )
+                .into_any_element()
+        } else if forge_open {
+            div()
+                .id("forge-hub-shell")
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(
+                    self.forge_hub_view
                         .clone()
                         .cached(StyleRefinement::default().size_full()),
                 )
@@ -108019,6 +109546,7 @@ enum SettingsSection {
     Channels,
     Session,
     Archived,
+    HelperAi,
     Terminal,
     Browser,
     Computer,
@@ -108288,7 +109816,15 @@ const FOUNDATION_SHORTCUTS: &[(&str, &str)] = &[
     ("zoom_editor_out", "cmd--"),
     ("zoom_editor_reset", "cmd-0"),
     ("send_selection_to_chat", "cmd-l"),
+    ("close_session_pane", CLOSE_SESSION_PANE_SHORTCUT),
 ];
+
+// Closing a pane of an ad-hoc split: Ctrl+Alt+W, and Cmd+Ctrl+W on macOS, where an
+// Option-letter chord types a character instead.
+#[cfg(target_os = "macos")]
+const CLOSE_SESSION_PANE_SHORTCUT: &str = "cmd-ctrl-w";
+#[cfg(not(target_os = "macos"))]
+const CLOSE_SESSION_PANE_SHORTCUT: &str = "ctrl-alt-w";
 
 // The image editor mirrors the text-input undo/redo chords so muscle memory carries over, and the
 // text input itself binds `cmd-z` on macOS while every other platform binds `ctrl-z`.
@@ -108390,6 +109926,9 @@ fn shortcut_action_label(action: &str, strings: &'static Strings) -> &'static st
             "发送选中内容到对话",
             "傳送選取內容到對話",
         ),
+        "close_session_pane" => {
+            locale::text_for(locale, "Close split pane", "关闭分屏面板", "關閉分割面板")
+        }
         _ => locale::text_for(locale, "Shortcut", "快捷键", "快速鍵"),
     }
 }
@@ -108402,9 +109941,11 @@ fn shortcut_action_group(action: &str, strings: &'static Strings) -> &'static st
     let locale = strings.locale;
     let navigation = || locale::text_for(locale, "Navigation", "导航", "導覽");
     match action {
-        "toggle_sidebar" | "toggle_preview" | "toggle_right_rail" | "open_runtime_manager" => {
-            locale::text_for(locale, "Workbench", "工作台", "工作台")
-        }
+        "toggle_sidebar"
+        | "toggle_preview"
+        | "toggle_right_rail"
+        | "open_runtime_manager"
+        | "close_session_pane" => locale::text_for(locale, "Workbench", "工作台", "工作台"),
         "toggle_composer_mode" => locale::text_for(locale, "Composer", "输入框", "輸入框"),
         "open_settings"
         | "open_conversation_find"
@@ -108597,6 +110138,18 @@ fn settings_section_for_query(query: &str) -> Option<SettingsSection> {
         "飛書",
     ]) {
         Some(SettingsSection::Channels)
+    } else if matches(&[
+        "helper",
+        "helper ai",
+        "utility",
+        "rephrase",
+        "辅助",
+        "輔助",
+        "助手",
+        "改写",
+        "改寫",
+    ]) {
+        Some(SettingsSection::HelperAi)
     } else if matches(&[
         "archived", "archive", "restore", "归档", "封存", "復原", "复原",
     ]) {
@@ -109593,6 +111146,38 @@ fn settings_search_candidates(strings: &'static Strings) -> Vec<SettingsSearchCa
             ],
         ),
         settings_search_candidate(
+            SettingsSection::HelperAi,
+            locale::text("Helper AI source", "辅助 AI 来源", "輔助 AI 來源"),
+            locale::text(
+                "Where small built-in AI helpers send their one-shot requests: the Model Gateway or a saved Provider.",
+                "内置小型 AI 辅助功能发送单次请求的去向：模型网关或已保存的供应商。",
+                "內建小型 AI 輔助功能傳送單次請求的去向：模型閘道或已儲存的供應商。",
+            ),
+            &[
+                "helper",
+                "utility",
+                "rephrase",
+                "model",
+                "provider",
+                "gateway",
+                "辅助",
+                "輔助",
+                "模型",
+                "供应商",
+                "供應商",
+            ],
+        ),
+        settings_search_candidate(
+            SettingsSection::HelperAi,
+            locale::text("Test the Helper AI", "测试辅助 AI", "測試輔助 AI"),
+            locale::text(
+                "Send a short test request with the current Helper AI settings.",
+                "使用当前辅助 AI 设置发送一条简短的测试请求。",
+                "使用目前輔助 AI 設定傳送一則簡短的測試請求。",
+            ),
+            &["helper", "test", "辅助", "輔助", "测试", "測試"],
+        ),
+        settings_search_candidate(
             SettingsSection::Archived,
             locale::text("Archived sessions", "已归档会话", "已封存會話"),
             locale::text(
@@ -110172,6 +111757,7 @@ fn settings_section_label(section: SettingsSection) -> &'static str {
         SettingsSection::Channels => locale::text("IM channels", "IM 频道", "IM 頻道"),
         SettingsSection::Session => locale::text("Session", "会话", "會話"),
         SettingsSection::Archived => locale::text("Archived sessions", "已归档会话", "已封存會話"),
+        SettingsSection::HelperAi => locale::text("Helper AI", "辅助 AI", "輔助 AI"),
         SettingsSection::Terminal => locale::text("Terminal", "终端", "終端機"),
         SettingsSection::Browser => locale::text("Browser", "浏览器", "瀏覽器"),
         SettingsSection::Computer => locale::text("Computer use", "电脑操作", "電腦操作"),
@@ -110191,6 +111777,7 @@ fn settings_section_icon(section: SettingsSection) -> Icon {
         SettingsSection::Workbench => Icon::new(IconName::LayoutDashboard),
         SettingsSection::Session => Icon::new(IconName::Bot),
         SettingsSection::Archived => Icon::default().path(ARCHIVED_SETTINGS_ICON),
+        SettingsSection::HelperAi => Icon::default().path(HELPER_AI_SETTINGS_ICON),
         SettingsSection::Terminal => Icon::new(IconName::SquareTerminal),
         SettingsSection::Browser => Icon::new(IconName::Globe),
         SettingsSection::Computer => Icon::default().path(COMPUTER_SETTINGS_ICON),
@@ -111268,6 +112855,51 @@ struct FoundationSettings {
     archived_preview: Option<ArchivedSessionPreviewState>,
     themes_expanded: bool,
     nightly_opt_in_confirmation: bool,
+    /// What the Helper AI page offers in its dropdowns, read from the runtime
+    /// when the page opens.
+    helper_ai_catalog: HelperAiCatalog,
+    helper_ai_catalog_task: Option<Task<()>>,
+    /// The last Test button result. A settings change clears it, and cancels
+    /// a Test still running, because neither describes the configuration on
+    /// screen any more.
+    helper_ai_test: HelperAiTestState,
+    helper_ai_test_task: Option<Task<()>>,
+}
+
+/// The Helper AI page's choices: the gateway's routable models and the saved
+/// Providers with their models.
+#[derive(Debug, Clone, Default)]
+struct HelperAiCatalog {
+    loaded: bool,
+    /// Whether the saved Providers were read; `providers` is only
+    /// authoritative when they were.
+    providers_loaded: bool,
+    gateway_running: bool,
+    gateway_models: Vec<HelperAiGatewayModel>,
+    providers: Vec<HelperAiProviderChoice>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HelperAiGatewayModel {
+    /// The routable `group/<route>/<model>` id.
+    id: String,
+    label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HelperAiProviderChoice {
+    id: String,
+    name: String,
+    models: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HelperAiTestState {
+    Idle,
+    Running,
+    Passed(String),
+    Failed(String),
 }
 
 /// Localized release-notes source currently shown on the About page.
@@ -111852,6 +113484,10 @@ impl FoundationSettings {
                 archived_preview: None,
                 themes_expanded: false,
                 nightly_opt_in_confirmation: false,
+                helper_ai_catalog: HelperAiCatalog::default(),
+                helper_ai_catalog_task: None,
+                helper_ai_test: HelperAiTestState::Idle,
+                helper_ai_test_task: None,
             }
         })
     }
@@ -111874,6 +113510,9 @@ impl FoundationSettings {
         }
         if section == SettingsSection::Archived {
             self.request_archived_sessions_load(cx);
+        }
+        if section == SettingsSection::HelperAi {
+            self.request_helper_ai_catalog_load(cx);
         }
         if section == SettingsSection::General {
             self.request_local_clients_refresh(cx);
@@ -112025,6 +113664,171 @@ impl FoundationSettings {
         cx.defer(move |cx| {
             settings.update(cx, |settings, cx| settings.read_local_clients(cx));
         });
+    }
+
+    /// Reads the Helper AI page's choices once the workbench is off the stack.
+    ///
+    /// Deferred for the same reason as [`Self::request_local_clients_refresh`]:
+    /// the page can be activated from inside `VibexWorkbench::update`, and the
+    /// read needs the workbench's backend.
+    fn request_helper_ai_catalog_load(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.entity();
+        cx.defer(move |cx| {
+            settings.update(cx, |settings, cx| settings.load_helper_ai_catalog(cx));
+        });
+    }
+
+    fn helper_ai_backend(&self, cx: &App) -> Option<vibex_backend::BackendFacade> {
+        self.workbench
+            .read_with(cx, |workbench, _| workbench.backend_facade())
+            .ok()
+            .flatten()
+    }
+
+    /// Reads the gateway's models and the saved Providers for the dropdowns.
+    fn load_helper_ai_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.helper_ai_catalog_task.is_some() {
+            return;
+        }
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            self.helper_ai_catalog = HelperAiCatalog {
+                loaded: true,
+                error: Some(
+                    locale::text(
+                        "The runtime has no active backend.",
+                        "当前运行时没有活动后端。",
+                        "目前執行階段沒有作用中的後端。",
+                    )
+                    .to_string(),
+                ),
+                ..HelperAiCatalog::default()
+            };
+            cx.notify();
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let management = backend.management();
+            let gateway = management.model_gateway_snapshot().await;
+            let providers = management.list_model_provider_profiles().await;
+            (gateway, providers)
+        });
+        self.helper_ai_catalog_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.helper_ai_catalog_task = None;
+                this.helper_ai_catalog = match outcome {
+                    Ok((gateway, providers)) => helper_ai_catalog(gateway, providers),
+                    Err(error) => HelperAiCatalog {
+                        loaded: true,
+                        error: Some(error.to_string()),
+                        ..HelperAiCatalog::default()
+                    },
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    fn helper_ai(&self, cx: &App) -> HelperAiUiState {
+        self.workbench
+            .read_with(cx, |this, _| this.ui_state.helper_ai.clone())
+            .unwrap_or_default()
+    }
+
+    /// Applies one change to the Helper AI preferences and stores them.
+    fn update_helper_ai(
+        &mut self,
+        change: impl FnOnce(&mut HelperAiUiState),
+        cx: &mut Context<Self>,
+    ) {
+        let mut next = self.helper_ai(cx);
+        change(&mut next);
+        let _ = self
+            .workbench
+            .update(cx, |this, cx| this.set_helper_ai(next, cx));
+        // A Test still in flight was started for the previous settings:
+        // dropping its task cancels it, so its result can never land on top of
+        // the configuration now on screen.
+        self.helper_ai_test_task = None;
+        self.helper_ai_test = HelperAiTestState::Idle;
+        cx.notify();
+    }
+
+    /// Picks a Provider and, when the current model is not one of its own, the
+    /// Provider's first model.
+    fn set_helper_ai_provider(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let models = self
+            .helper_ai_catalog
+            .providers
+            .iter()
+            .find(|provider| provider.id == profile_id)
+            .map(|provider| provider.models.clone())
+            .unwrap_or_default();
+        self.update_helper_ai(
+            move |state| {
+                let keep = state
+                    .provider_model
+                    .as_ref()
+                    .is_some_and(|model| models.contains(model));
+                state.provider_profile_id = Some(profile_id);
+                if !keep {
+                    state.provider_model = models.first().cloned();
+                }
+            },
+            cx,
+        );
+    }
+
+    /// Sends "Reply with OK" through the configured Helper AI.
+    fn run_helper_ai_test(&mut self, cx: &mut Context<Self>) {
+        if self.helper_ai_test_task.is_some() {
+            return;
+        }
+        let Some(request) = helper_ai_test_request(&self.helper_ai(cx)) else {
+            self.helper_ai_test = HelperAiTestState::Failed(
+                locale::text(
+                    "Choose a source and a model first.",
+                    "请先选择来源和模型。",
+                    "請先選擇來源與模型。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(backend) = self.helper_ai_backend(cx) else {
+            self.helper_ai_test = HelperAiTestState::Failed(
+                locale::text(
+                    "The runtime has no active backend.",
+                    "当前运行时没有活动后端。",
+                    "目前執行階段沒有作用中的後端。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.management().helper_complete(request).await
+        });
+        self.helper_ai_test = HelperAiTestState::Running;
+        self.helper_ai_test_task = Some(cx.spawn(async move |entity, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.helper_ai_test_task = None;
+                this.helper_ai_test = match outcome {
+                    Ok(Ok(completion)) => {
+                        HelperAiTestState::Passed(helper_ai_test_summary(&completion))
+                    }
+                    Ok(Err(error)) => {
+                        HelperAiTestState::Failed(format!("{}: {}", error.code, error.message))
+                    }
+                    Err(error) => HelperAiTestState::Failed(error.to_string()),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Reads where same-machine client access stands.
@@ -114394,6 +116198,7 @@ impl FoundationSettings {
                     (SettingsSection::Workbench, IconName::LayoutDashboard),
                     (SettingsSection::Session, IconName::Bot),
                     (SettingsSection::Archived, IconName::Inbox),
+                    (SettingsSection::HelperAi, IconName::Bot),
                 ],
             ),
             (
@@ -114449,6 +116254,9 @@ impl FoundationSettings {
                             SettingsSection::Phone => Icon::default().path(PHONE_SETTINGS_ICON),
                             SettingsSection::Channels => {
                                 Icon::default().path(IM_CHANNELS_SETTINGS_ICON)
+                            }
+                            SettingsSection::HelperAi => {
+                                Icon::default().path(HELPER_AI_SETTINGS_ICON)
                             }
                             _ => Icon::new(icon.clone()),
                         }
@@ -125012,6 +126820,418 @@ impl FoundationSettings {
             .into_any_element()
     }
 
+    fn render_helper_ai_page(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
+        let helper = self.helper_ai(cx);
+        let catalog = &self.helper_ai_catalog;
+        let muted_foreground = cx.theme().muted_foreground;
+        let source_control = settings_segmented_control(
+            "helper-ai-source",
+            vec![
+                settings_segmented_option(
+                    locale::text("Off", "关闭", "關閉"),
+                    helper.source == HelperAiSource::Off,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_helper_ai(|state| state.source = HelperAiSource::Off, cx)
+                    }),
+                ),
+                settings_segmented_option(
+                    locale::text("Model Gateway", "模型网关", "模型閘道"),
+                    helper.source == HelperAiSource::Gateway,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_helper_ai(|state| state.source = HelperAiSource::Gateway, cx)
+                    }),
+                ),
+                settings_segmented_option(
+                    locale::text("Provider", "供应商", "供應商"),
+                    helper.source == HelperAiSource::Provider,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_helper_ai(|state| state.source = HelperAiSource::Provider, cx)
+                    }),
+                ),
+            ],
+        );
+        let mut source_rows = vec![setting_row(
+            locale::text("Source", "来源", "來源"),
+            locale::text(
+                "Where helper requests go. The Model Gateway applies your routes, limits and usage statistics, where helper calls appear as \"helper\"; a Provider is called directly.",
+                "辅助请求的去向。模型网关会应用你的路由、限额与用量统计，辅助调用会以 \"helper\" 显示；选择供应商则直接调用。",
+                "輔助請求的去向。模型閘道會套用你的路由、限額與用量統計，輔助呼叫會以 \"helper\" 顯示；選擇供應商則直接呼叫。",
+            ),
+            source_control,
+            stacked,
+            cx,
+        )];
+        let entity = cx.weak_entity();
+        match helper.source {
+            HelperAiSource::Off => {}
+            HelperAiSource::Gateway => {
+                let selected = helper.gateway_model.clone();
+                let label = selected
+                    .as_ref()
+                    .map(|id| {
+                        catalog
+                            .gateway_models
+                            .iter()
+                            .find(|model| &model.id == id)
+                            .map(|model| model.label.clone())
+                            .unwrap_or_else(|| id.clone())
+                    })
+                    .unwrap_or_else(|| {
+                        locale::text("Choose a model", "选择模型", "選擇模型").to_string()
+                    });
+                let models = catalog.gateway_models.clone();
+                let menu_entity = entity.clone();
+                let menu_selected = selected.clone();
+                let gateway_model_control = Button::new("helper-ai-gateway-model")
+                    .small()
+                    .secondary()
+                    .label(label)
+                    .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+                    .disabled(models.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for model in &models {
+                            let entity = menu_entity.clone();
+                            let id = model.id.clone();
+                            let checked = menu_selected.as_deref() == Some(model.id.as_str());
+                            menu = menu.item(
+                                PopupMenuItem::new(model.label.clone())
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        let id = id.clone();
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.update_helper_ai(
+                                                |state| state.gateway_model = Some(id),
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    });
+                source_rows.push(setting_row(
+                    locale::text("Gateway model", "网关模型", "閘道模型"),
+                    locale::text(
+                        "A model one of your enabled route groups serves.",
+                        "由已启用的路由分组提供的模型。",
+                        "由已啟用的路由群組提供的模型。",
+                    ),
+                    gateway_model_control,
+                    stacked,
+                    cx,
+                ));
+                if catalog.loaded && !catalog.gateway_running {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "The Model Gateway is not running. Turn it on in the Config Center, or choose a Provider instead.",
+                            "模型网关未运行。请在配置中心开启它，或改为选择供应商。",
+                            "模型閘道未執行。請在設定中心開啟它，或改為選擇供應商。",
+                        ),
+                        cx.theme().warning,
+                    ));
+                } else if catalog.loaded && catalog.gateway_models.is_empty() {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "The Model Gateway serves no models yet. Create a route group in the Config Center first.",
+                            "模型网关尚未提供任何模型。请先在配置中心创建路由分组。",
+                            "模型閘道尚未提供任何模型。請先在設定中心建立路由群組。",
+                        ),
+                        muted_foreground,
+                    ));
+                }
+            }
+            HelperAiSource::Provider => {
+                let selected_provider = helper.provider_profile_id.clone();
+                let provider = selected_provider
+                    .as_ref()
+                    .and_then(|id| catalog.providers.iter().find(|provider| &provider.id == id));
+                let provider_label = match (&selected_provider, provider) {
+                    (_, Some(provider)) => provider.name.clone(),
+                    (Some(id), None) => id.clone(),
+                    (None, None) => {
+                        locale::text("Choose a Provider", "选择供应商", "選擇供應商").to_string()
+                    }
+                };
+                let providers = catalog.providers.clone();
+                let menu_entity = entity.clone();
+                let menu_selected = selected_provider.clone();
+                let provider_control = Button::new("helper-ai-provider")
+                    .small()
+                    .secondary()
+                    .label(provider_label)
+                    .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+                    .disabled(providers.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for provider in &providers {
+                            let entity = menu_entity.clone();
+                            let id = provider.id.clone();
+                            let checked = menu_selected.as_deref() == Some(provider.id.as_str());
+                            menu = menu.item(
+                                PopupMenuItem::new(provider.name.clone())
+                                    .checked(checked)
+                                    .on_click(move |_, _, cx| {
+                                        let id = id.clone();
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.set_helper_ai_provider(id, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    });
+                let models = provider
+                    .map(|provider| provider.models.clone())
+                    .unwrap_or_default();
+                let selected_model = helper.provider_model.clone();
+                let model_label = selected_model.clone().unwrap_or_else(|| {
+                    locale::text("Choose a model", "选择模型", "選擇模型").to_string()
+                });
+                let menu_entity = entity.clone();
+                let model_control = Button::new("helper-ai-provider-model")
+                    .small()
+                    .secondary()
+                    .label(model_label)
+                    .icon(Icon::new(IconName::ChevronDown).size(px(12.0)))
+                    .disabled(models.is_empty())
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for model in &models {
+                            let entity = menu_entity.clone();
+                            let id = model.clone();
+                            let checked = selected_model.as_deref() == Some(model.as_str());
+                            menu = menu.item(
+                                PopupMenuItem::new(model.clone()).checked(checked).on_click(
+                                    move |_, _, cx| {
+                                        let id = id.clone();
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.update_helper_ai(
+                                                |state| state.provider_model = Some(id),
+                                                cx,
+                                            )
+                                        });
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    });
+                source_rows.push(setting_row(
+                    locale::text("Provider", "供应商", "供應商"),
+                    locale::text(
+                        "A saved Provider, called directly with its own Key.",
+                        "已保存的供应商，使用其自身的密钥直接调用。",
+                        "已儲存的供應商，使用其自身的金鑰直接呼叫。",
+                    ),
+                    provider_control,
+                    stacked,
+                    cx,
+                ));
+                source_rows.push(setting_row(
+                    locale::text("Model", "模型", "模型"),
+                    locale::text(
+                        "One of the Provider's enabled models.",
+                        "该供应商已启用的模型之一。",
+                        "該供應商已啟用的模型之一。",
+                    ),
+                    model_control,
+                    stacked,
+                    cx,
+                ));
+                if helper_ai_saved_provider_missing(&helper, catalog) {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "The Provider chosen for the Helper AI was deleted or disabled. Choose a Provider again, or enable it in the Config Center.",
+                            "为辅助 AI 选择的供应商已被删除或停用。请重新选择供应商，或在配置中心启用它。",
+                            "為輔助 AI 選擇的供應商已被刪除或停用。請重新選擇供應商，或在設定中心啟用它。",
+                        ),
+                        cx.theme().warning,
+                    ));
+                }
+                if catalog.loaded && catalog.providers.is_empty() {
+                    source_rows.push(helper_ai_note(
+                        locale::text(
+                            "No Provider is configured yet. Add one in the Config Center first.",
+                            "尚未配置任何供应商。请先在配置中心添加。",
+                            "尚未設定任何供應商。請先在設定中心新增。",
+                        ),
+                        muted_foreground,
+                    ));
+                }
+            }
+        }
+        if let Some(error) = catalog.error.clone() {
+            source_rows.push(helper_ai_note(error, cx.theme().danger));
+        }
+
+        let temperature_control = settings_segmented_control(
+            "helper-ai-temperature",
+            HELPER_AI_TEMPERATURE_CHOICES
+                .iter()
+                .map(|&tenths| {
+                    settings_segmented_option(
+                        format!("{:.1}", f64::from(tenths) / 10.0),
+                        helper.temperature_tenths == tenths,
+                        cx.listener(move |this, _, _, cx| {
+                            this.update_helper_ai(|state| state.temperature_tenths = tenths, cx)
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let tokens_control = settings_segmented_control(
+            "helper-ai-max-tokens",
+            HELPER_AI_MAX_TOKEN_CHOICES
+                .iter()
+                .map(|&tokens| {
+                    settings_segmented_option(
+                        tokens.to_string(),
+                        helper.max_output_tokens == tokens,
+                        cx.listener(move |this, _, _, cx| {
+                            this.update_helper_ai(|state| state.max_output_tokens = tokens, cx)
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let timeout_control = settings_number_stepper(
+            "helper-ai-timeout",
+            helper.timeout_secs,
+            Some("s"),
+            vibex_desktop_model::HELPER_AI_TIMEOUT_SECS_MIN,
+            vibex_desktop_model::HELPER_AI_TIMEOUT_SECS_MAX,
+            cx.listener(|this, _, _, cx| {
+                this.update_helper_ai(
+                    |state| state.timeout_secs = state.timeout_secs.saturating_sub(5),
+                    cx,
+                )
+            }),
+            cx.listener(|this, _, _, cx| {
+                this.update_helper_ai(
+                    |state| state.timeout_secs = state.timeout_secs.saturating_add(5),
+                    cx,
+                )
+            }),
+            locale::text("Shorter timeout", "缩短超时", "縮短逾時"),
+            locale::text("Longer timeout", "延长超时", "延長逾時"),
+            cx,
+        );
+        let context_switch = Switch::new("helper-ai-project-context")
+            .small()
+            .checked(helper.include_project_context)
+            .on_click(cx.listener(|this, enabled, _, cx| {
+                let enabled = *enabled;
+                this.update_helper_ai(|state| state.include_project_context = enabled, cx)
+            }));
+        let run_rows = vec![
+            setting_row(
+                locale::text("Temperature", "温度", "溫度"),
+                locale::text(
+                    "Lower is steadier; higher is more varied.",
+                    "越低越稳定，越高越多样。",
+                    "越低越穩定，越高越多樣。",
+                ),
+                temperature_control,
+                stacked,
+                cx,
+            ),
+            setting_row(
+                locale::text("Max output tokens", "最大输出 Token", "最大輸出 Token"),
+                locale::text(
+                    "The longest reply a helper may ask for.",
+                    "单次辅助回复的最大长度。",
+                    "單次輔助回覆的最大長度。",
+                ),
+                tokens_control,
+                stacked,
+                cx,
+            ),
+            setting_row(
+                locale::text("Timeout", "超时", "逾時"),
+                locale::text(
+                    "How long one helper request may take before it is abandoned.",
+                    "单次辅助请求在放弃前最多等待的时间。",
+                    "單次輔助請求在放棄前最多等待的時間。",
+                ),
+                timeout_control,
+                stacked,
+                cx,
+            ),
+            setting_row(
+                locale::text(
+                    "Include project context",
+                    "包含项目上下文",
+                    "包含專案上下文",
+                ),
+                locale::text(
+                    "Let helpers that support it also send the project's CLAUDE.md and AGENTS.md.",
+                    "允许支持此功能的辅助工具同时发送项目的 CLAUDE.md 与 AGENTS.md。",
+                    "允許支援此功能的輔助工具同時傳送專案的 CLAUDE.md 與 AGENTS.md。",
+                ),
+                context_switch,
+                stacked,
+                cx,
+            ),
+        ];
+
+        let running = self.helper_ai_test_task.is_some();
+        let test_button = Button::new("helper-ai-test")
+            .small()
+            .secondary()
+            .label(locale::text("Test", "测试", "測試"))
+            .loading(running)
+            .disabled(running || helper.source == HelperAiSource::Off)
+            .on_click(cx.listener(|this, _, _, cx| this.run_helper_ai_test(cx)));
+        let mut test_rows = vec![setting_row(
+            locale::text("Test", "测试", "測試"),
+            locale::text(
+                "Sends \"Reply with OK\" with the settings above.",
+                "使用以上设置发送 \"Reply with OK\"。",
+                "使用以上設定傳送 \"Reply with OK\"。",
+            ),
+            test_button,
+            stacked,
+            cx,
+        )];
+        match &self.helper_ai_test {
+            HelperAiTestState::Idle | HelperAiTestState::Running => {}
+            HelperAiTestState::Passed(summary) => test_rows.push(helper_ai_note(
+                format!(
+                    "{} {summary}",
+                    locale::text("Connected:", "连接成功：", "連線成功：")
+                ),
+                cx.theme().success,
+            )),
+            HelperAiTestState::Failed(reason) => {
+                test_rows.push(helper_ai_note(reason.clone(), cx.theme().danger))
+            }
+        }
+        test_rows.push(helper_ai_note(
+            locale::text(
+                "Privacy: drafts are sent to the selected provider. Helper requests carry only the text a helper works on, and nothing is sent while the source is Off.",
+                "隐私：草稿会发送给所选的供应商。辅助请求只包含该辅助功能处理的文本；来源为“关闭”时不会发送任何内容。",
+                "隱私：草稿會傳送給所選的供應商。輔助請求只包含該輔助功能處理的文字；來源為「關閉」時不會傳送任何內容。",
+            ),
+            muted_foreground,
+        ));
+
+        settings_page(
+            locale::text("Helper AI", "辅助 AI", "輔助 AI"),
+            locale::text(
+                "One model configuration shared by small built-in AI helpers.",
+                "内置小型 AI 辅助功能共用的模型配置。",
+                "內建小型 AI 輔助功能共用的模型設定。",
+            ),
+            vec![
+                SettingsGroup::unlabeled(source_rows),
+                SettingsGroup::new(
+                    locale::text("Run options", "运行选项", "執行選項"),
+                    run_rows,
+                ),
+                SettingsGroup::new(locale::text("Check", "检查", "檢查"), test_rows),
+            ],
+            cx,
+        )
+    }
+
     fn render_developer_page(&self, stacked: bool, cx: &mut Context<Self>) -> AnyElement {
         let developer = self.developer(cx);
         let fps_monitor_switch = Switch::new("developer-fps-monitor")
@@ -125149,6 +127369,7 @@ impl Render for FoundationSettings {
                 self.render_session_page(&session, &desktop_behavior, stacked_rows, strings, cx)
             }
             SettingsSection::Archived => self.render_archived_page(stacked_rows, cx),
+            SettingsSection::HelperAi => self.render_helper_ai_page(stacked_rows, cx),
             SettingsSection::Workbench => self.render_workbench_page(&workbench, stacked_rows, cx),
             SettingsSection::Connections => self.render_connections_page(stacked_rows, cx),
             SettingsSection::OperatorAccess => self.operator_access_view.clone().into_any_element(),
@@ -125923,6 +128144,7 @@ impl Render for VibexWorkbench {
             .on_action(cx.listener(Self::on_zoom_editor_reset))
             .on_action(cx.listener(Self::on_send_selection_to_chat))
             .on_action(cx.listener(Self::on_navigate_back))
+            .on_action(cx.listener(Self::on_close_session_pane))
             .on_action(cx.listener(Self::on_navigate_forward))
             .on_action(cx.listener(Self::on_undo_image_edit))
             .on_action(cx.listener(Self::on_redo_image_edit))
@@ -126782,6 +129004,9 @@ fn bind_action(
         "send_selection_to_chat" | "vibex::SendSelectionToChat" => {
             push!(SendSelectionToChat, "vibex::SendSelectionToChat")
         }
+        "close_session_pane" | "vibex::CloseSessionPane" => {
+            push!(CloseSessionPane, "vibex::CloseSessionPane")
+        }
         _ => {}
     }
 }
@@ -126812,6 +129037,7 @@ fn action_name(action: &str) -> &'static str {
         "zoom_editor_out" => "vibex::ZoomEditorOut",
         "zoom_editor_reset" => "vibex::ZoomEditorReset",
         "send_selection_to_chat" => "vibex::SendSelectionToChat",
+        "close_session_pane" => "vibex::CloseSessionPane",
         _ => "vibex::NoAction",
     }
 }
@@ -128056,6 +130282,156 @@ fn settings_number_stepper(
 
 fn adjust_u16(value: u16, delta: i16, minimum: u16, maximum: u16) -> u16 {
     (value as i32 + delta as i32).clamp(minimum as i32, maximum as i32) as u16
+}
+
+/// Temperatures the Helper AI page offers, in tenths.
+const HELPER_AI_TEMPERATURE_CHOICES: [u8; 5] = [0, 2, 5, 8, 10];
+/// Reply budgets the Helper AI page offers.
+const HELPER_AI_MAX_TOKEN_CHOICES: [u32; 5] = [256, 512, 1_024, 2_048, 4_096];
+
+/// A line of explanation or status inside a Helper AI settings group.
+fn helper_ai_note(text: impl Into<SharedString>, color: gpui::Hsla) -> AnyElement {
+    div()
+        .w_full()
+        .px_4()
+        .py_2()
+        .child(
+            div()
+                .max_w(px(560.0))
+                .text_xs()
+                .text_color(color)
+                .child(text.into()),
+        )
+        .into_any_element()
+}
+
+/// The Helper AI page's choices from what the runtime answered.
+///
+/// Either read may fail on its own — a runtime without the gateway still has
+/// Providers — so each half degrades separately and only its error is shown.
+fn helper_ai_catalog(
+    gateway: vibex_backend::BackendResult<vibex_core::GatewaySnapshot>,
+    providers: vibex_backend::BackendResult<Vec<vibex_core::ModelProviderProfile>>,
+) -> HelperAiCatalog {
+    let mut errors = Vec::new();
+    let (gateway_running, gateway_models) = match gateway {
+        Ok(snapshot) => {
+            let mut models: Vec<HelperAiGatewayModel> = Vec::new();
+            for model in snapshot.models {
+                if model.display_id.trim().is_empty()
+                    || models.iter().any(|known| known.id == model.display_id)
+                {
+                    continue;
+                }
+                let label = if model.provider_name.trim().is_empty() {
+                    model.model_id.clone()
+                } else {
+                    format!("{} · {}", model.provider_name, model.model_id)
+                };
+                models.push(HelperAiGatewayModel {
+                    id: model.display_id,
+                    label,
+                });
+            }
+            (snapshot.runtime.base_url().is_some(), models)
+        }
+        Err(error) => {
+            errors.push(format!("{}: {}", error.code, error.message));
+            (false, Vec::new())
+        }
+    };
+    let providers_loaded = providers.is_ok();
+    let providers = match providers {
+        Ok(profiles) => profiles
+            .into_iter()
+            .filter(|profile| profile.status == vibex_core::ModelProviderProfileStatus::Enabled)
+            .map(|profile| {
+                let mut models = profile
+                    .configured_models
+                    .iter()
+                    .filter(|model| model.enabled)
+                    .map(|model| model.id.clone())
+                    .collect::<Vec<_>>();
+                if let Some(default) = profile.default_model_id.as_ref()
+                    && !default.trim().is_empty()
+                    && !models.contains(default)
+                {
+                    models.insert(0, default.clone());
+                }
+                HelperAiProviderChoice {
+                    id: profile.id.as_str().to_string(),
+                    name: profile.display_name.clone(),
+                    models,
+                }
+            })
+            .collect(),
+        Err(error) => {
+            errors.push(format!("{}: {}", error.code, error.message));
+            Vec::new()
+        }
+    };
+    HelperAiCatalog {
+        loaded: true,
+        providers_loaded,
+        gateway_running,
+        gateway_models,
+        providers,
+        error: (!errors.is_empty()).then(|| errors.join("\n")),
+    }
+}
+
+/// Whether the Provider the Helper AI is set to call is gone from the saved,
+/// enabled Providers — deleted or disabled since it was chosen.
+fn helper_ai_saved_provider_missing(state: &HelperAiUiState, catalog: &HelperAiCatalog) -> bool {
+    state.source == HelperAiSource::Provider
+        && catalog.providers_loaded
+        && state
+            .provider_profile_id
+            .as_ref()
+            .is_some_and(|id| !catalog.providers.iter().any(|provider| &provider.id == id))
+}
+
+/// The Test button's request, or `None` when the source is off or incomplete.
+fn helper_ai_test_request(state: &HelperAiUiState) -> Option<vibex_core::HelperCompletionRequest> {
+    let target = match state.source {
+        HelperAiSource::Off => return None,
+        HelperAiSource::Gateway => vibex_core::HelperTarget::Gateway {
+            model: state.gateway_model.clone()?,
+        },
+        HelperAiSource::Provider => vibex_core::HelperTarget::Provider {
+            profile_id: vibex_core::ModelProviderProfileId::parse(
+                state.provider_profile_id.clone()?,
+            )
+            .ok()?,
+            model: state.provider_model.clone()?,
+        },
+    };
+    Some(vibex_core::HelperCompletionRequest {
+        target,
+        system: "You are a connectivity check. Reply with exactly: OK".to_string(),
+        user: "Reply with OK".to_string(),
+        temperature: Some(state.temperature()),
+        max_tokens: state.max_output_tokens,
+        timeout: std::time::Duration::from_secs(u64::from(state.timeout_secs)),
+    })
+}
+
+/// One line describing a successful test: the model and a bounded reply.
+fn helper_ai_test_summary(completion: &vibex_core::HelperCompletion) -> String {
+    const MAX_CHARS: usize = 80;
+    let reply = completion
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reply = if reply.chars().count() > MAX_CHARS {
+        let mut bounded = reply.chars().take(MAX_CHARS).collect::<String>();
+        bounded.push('…');
+        bounded
+    } else {
+        reply
+    };
+    format!("{} — \"{reply}\"", completion.model)
 }
 
 /// One segment of a [`settings_segmented_control`]: a ghost button that pops
@@ -158130,6 +160506,7 @@ mod tests {
             "SettingsSection::Workbench",
             "SettingsSection::Session",
             "SettingsSection::Archived",
+            "SettingsSection::HelperAi",
             "SettingsSection::Terminal",
             "SettingsSection::Browser",
             "SettingsSection::Computer",
@@ -158284,6 +160661,257 @@ mod tests {
         assert_eq!(
             settings_section_for_query("fps"),
             Some(SettingsSection::Developer)
+        );
+    }
+
+    /// The Helper AI page is localized through `locale::text`, sits in the
+    /// workspace group, and is reachable from settings search.
+    #[test]
+    fn helper_ai_page_is_localized_and_discoverable() {
+        let source = include_str!("app.rs");
+        let page = source
+            .split_once("    fn render_helper_ai_page(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_developer_page("))
+            .map(|(body, _)| body)
+            .expect("the Helper AI page should remain inspectable");
+        assert!(page.contains("locale::text(\"Source\", \"来源\", \"來源\")"));
+        assert!(page.contains("locale::text(\"Test\", \"测试\", \"測試\")"));
+        assert!(page.contains("drafts are sent to the selected provider"));
+        assert!(page.contains("this.run_helper_ai_test(cx)"));
+        // Every user-facing string goes through the locale table: a bare
+        // English literal handed to a row or a note would never translate.
+        assert!(!page.contains("setting_row(\n            \""));
+        assert!(!page.contains("helper_ai_note(\n            \""));
+        assert!(page.matches("locale::text(").count() >= 20);
+        assert_eq!(
+            settings_section_label(SettingsSection::HelperAi),
+            locale::text("Helper AI", "辅助 AI", "輔助 AI")
+        );
+
+        let navigation = source
+            .split_once("    fn render_navigation(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_general_page("))
+            .map(|(body, _)| body)
+            .expect("settings navigation should remain inspectable");
+        let workspace = navigation
+            .split_once("locale::text(\"WORKSPACE\", \"工作区\", \"工作區\")")
+            .and_then(|(_, tail)| tail.split_once("locale::text(\"TOOLS & CONTROL\""))
+            .map(|(body, _)| body)
+            .expect("the workspace group should remain inspectable");
+        assert!(workspace.contains("SettingsSection::HelperAi"));
+
+        let english = locale::strings(locale::ResolvedLocale::En);
+        assert!(
+            settings_search_candidates_for_query("helper", english)
+                .iter()
+                .any(|candidate| candidate.section == SettingsSection::HelperAi)
+        );
+        assert_eq!(
+            settings_section_for_query("helper"),
+            Some(SettingsSection::HelperAi)
+        );
+    }
+
+    #[test]
+    fn helper_ai_test_request_follows_the_chosen_source() {
+        let mut state = HelperAiUiState::default();
+        assert!(
+            helper_ai_test_request(&state).is_none(),
+            "Off sends nothing"
+        );
+
+        state.source = HelperAiSource::Gateway;
+        assert!(helper_ai_test_request(&state).is_none(), "no model yet");
+        state.gateway_model = Some("group/r1/deepseek-chat".to_string());
+        state.temperature_tenths = 5;
+        state.timeout_secs = 45;
+        let request = helper_ai_test_request(&state).expect("a gateway test");
+        assert_eq!(
+            request.target,
+            vibex_core::HelperTarget::Gateway {
+                model: "group/r1/deepseek-chat".to_string()
+            }
+        );
+        assert_eq!(request.user, "Reply with OK");
+        assert_eq!(request.temperature, Some(0.5));
+        assert_eq!(request.timeout, std::time::Duration::from_secs(45));
+        request.validate().expect("the test request is valid");
+
+        let profile_id = vibex_core::ModelProviderProfileId::new();
+        state.source = HelperAiSource::Provider;
+        state.provider_profile_id = Some(profile_id.as_str().to_string());
+        assert!(helper_ai_test_request(&state).is_none(), "no model yet");
+        state.provider_model = Some("deepseek-chat".to_string());
+        let request = helper_ai_test_request(&state).expect("a provider test");
+        assert_eq!(
+            request.target,
+            vibex_core::HelperTarget::Provider {
+                profile_id,
+                model: "deepseek-chat".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_saved_provider_that_is_gone_is_reported_missing() {
+        let profile = vibex_core::ModelProviderProfile {
+            display_name: "DeepSeek".to_string(),
+            status: vibex_core::ModelProviderProfileStatus::Enabled,
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let disabled = vibex_core::ModelProviderProfile {
+            display_name: "Off".to_string(),
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let catalog = helper_ai_catalog(
+            Ok(vibex_core::GatewaySnapshot::default()),
+            Ok(vec![profile.clone(), disabled.clone()]),
+        );
+        let mut state = HelperAiUiState {
+            source: HelperAiSource::Provider,
+            provider_profile_id: Some(profile.id.as_str().to_string()),
+            ..HelperAiUiState::default()
+        };
+        assert!(!helper_ai_saved_provider_missing(&state, &catalog));
+
+        // Disabled since it was chosen, or deleted outright.
+        state.provider_profile_id = Some(disabled.id.as_str().to_string());
+        assert!(helper_ai_saved_provider_missing(&state, &catalog));
+        state.provider_profile_id = Some(
+            vibex_core::ModelProviderProfileId::new()
+                .as_str()
+                .to_string(),
+        );
+        assert!(helper_ai_saved_provider_missing(&state, &catalog));
+
+        // Nothing chosen yet, another source, or a list that never loaded: no warning.
+        let mut unchosen = state.clone();
+        unchosen.provider_profile_id = None;
+        assert!(!helper_ai_saved_provider_missing(&unchosen, &catalog));
+        let mut gateway = state.clone();
+        gateway.source = HelperAiSource::Gateway;
+        assert!(!helper_ai_saved_provider_missing(&gateway, &catalog));
+        let failed = helper_ai_catalog(
+            Ok(vibex_core::GatewaySnapshot::default()),
+            Err(vibex_backend::BackendError::failed(
+                "unavailable",
+                "no runtime",
+            )),
+        );
+        assert!(!helper_ai_saved_provider_missing(&state, &failed));
+        assert!(!helper_ai_saved_provider_missing(
+            &state,
+            &HelperAiCatalog::default()
+        ));
+    }
+
+    /// A Test started for one configuration must not report on the next: a
+    /// settings change cancels it, so its late result never lands.
+    #[gpui::test]
+    fn changing_helper_ai_settings_cancels_a_running_test(cx: &mut TestAppContext) {
+        struct HelperProbe {
+            _workbench: Entity<VibexWorkbench>,
+            settings: Entity<FoundationSettings>,
+        }
+        impl Render for HelperProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            let settings = workbench.read(cx).settings_view.clone();
+            HelperProbe {
+                _workbench: workbench,
+                settings,
+            }
+        });
+        cx.run_until_parked();
+        let settings = probe.read_with(cx, |probe, _| probe.settings.clone());
+
+        // A Test in flight for the current settings, finishing on `release`.
+        let (release, released) = futures_channel::oneshot::channel::<()>();
+        settings.update(cx, |this, cx| {
+            this.helper_ai_test = HelperAiTestState::Running;
+            this.helper_ai_test_task = Some(cx.spawn(async move |entity, cx| {
+                let _ = released.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.helper_ai_test_task = None;
+                    this.helper_ai_test = HelperAiTestState::Passed("stale".to_string());
+                    cx.notify();
+                });
+            }));
+        });
+        cx.run_until_parked();
+
+        settings.update(cx, |this, cx| {
+            this.update_helper_ai(|state| state.source = HelperAiSource::Gateway, cx)
+        });
+        settings.read_with(cx, |this, _| {
+            assert!(
+                this.helper_ai_test_task.is_none(),
+                "the old Test is cancelled"
+            );
+            assert_eq!(this.helper_ai_test, HelperAiTestState::Idle);
+        });
+
+        // The old request answering now changes nothing.
+        let _ = release.send(());
+        cx.run_until_parked();
+        settings.read_with(cx, |this, _| {
+            assert_eq!(this.helper_ai_test, HelperAiTestState::Idle);
+        });
+    }
+
+    #[test]
+    fn helper_ai_catalog_keeps_each_half_when_the_other_fails() {
+        let profile = vibex_core::ModelProviderProfile {
+            display_name: "DeepSeek".to_string(),
+            status: vibex_core::ModelProviderProfileStatus::Enabled,
+            default_model_id: Some("deepseek-chat".to_string()),
+            configured_models: vec![vibex_core::ModelProviderCatalogEntry {
+                id: "deepseek-reasoner".to_string(),
+                display_name: None,
+                enabled: true,
+                metadata: Vec::new(),
+                capabilities: Default::default(),
+            }],
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let disabled = vibex_core::ModelProviderProfile {
+            display_name: "Off".to_string(),
+            ..vibex_core::ModelProviderProfile::default()
+        };
+        let catalog = helper_ai_catalog(
+            Err(vibex_backend::BackendError::failed(
+                "model_gateway_unavailable",
+                "no gateway",
+            )),
+            Ok(vec![profile.clone(), disabled]),
+        );
+        assert!(catalog.loaded);
+        assert!(!catalog.gateway_running);
+        assert!(catalog.gateway_models.is_empty());
+        assert_eq!(
+            catalog.providers.len(),
+            1,
+            "a disabled Provider is not offered"
+        );
+        assert_eq!(catalog.providers[0].id, profile.id.as_str());
+        assert_eq!(
+            catalog.providers[0].models,
+            vec!["deepseek-chat".to_string(), "deepseek-reasoner".to_string()]
+        );
+        assert!(
+            catalog
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("model_gateway_unavailable"))
         );
     }
 
@@ -160934,6 +163562,7 @@ mod tests {
             SettingsSection::Workbench,
             SettingsSection::Session,
             SettingsSection::Archived,
+            SettingsSection::HelperAi,
             SettingsSection::Terminal,
             SettingsSection::Browser,
             SettingsSection::Computer,
@@ -160953,6 +163582,7 @@ mod tests {
                 SettingsSection::Workbench => IconName::LayoutDashboard.path(),
                 SettingsSection::Session => IconName::Bot.path(),
                 SettingsSection::Archived => ARCHIVED_SETTINGS_ICON.into(),
+                SettingsSection::HelperAi => HELPER_AI_SETTINGS_ICON.into(),
                 SettingsSection::Terminal => IconName::SquareTerminal.path(),
                 SettingsSection::Browser => IconName::Globe.path(),
                 SettingsSection::Computer => COMPUTER_SETTINGS_ICON.into(),
@@ -161165,7 +163795,7 @@ mod tests {
         assert!(title_bar.contains("title_bar_session_context_visible"));
         assert!(
             title_bar.contains(
-                "let active_session_group = show_session_context\n            .then(|| self.active_session_group())\n            .flatten();"
+                "let active_pane_host = show_session_context\n            .then(|| self.active_pane_host())\n            .flatten();"
             ),
             "a session group heading must only appear while session context is visible"
         );
@@ -161173,6 +163803,16 @@ mod tests {
             title_bar.contains("show_session_context && active_session_group.is_none()"),
             "a group replaces the single session's heading"
         );
+        // An ad-hoc split keeps the focused session's heading and adds its own
+        // merge and close-pane controls beside it.
+        assert!(
+            title_bar.contains(
+                "let ad_hoc_split_active = active_pane_host == Some(PaneHostKey::AdHoc);"
+            )
+        );
+        assert!(title_bar.contains("title-ad-hoc-split-merge"));
+        assert!(title_bar.contains("title-ad-hoc-split-close-pane"));
+        assert!(title_bar.contains("this.close_focused_ad_hoc_pane(cx);"));
         // A group's heading, live count and merge action live in the band, and
         // the workspace no longer repeats them under the chrome.
         assert!(title_bar.contains("title-session-group-heading"));
@@ -161916,7 +164556,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("pane drop tracking should remain inspectable");
         assert!(track.contains("dragged_session_id: Option<&str>"));
-        assert!(track.contains("self.session_group_session_pane(session_id).as_deref()"));
+        assert!(track.contains("self.session_group_session_pane(host, session_id).as_deref()"));
         // The region and the ownership check live in one helper, which the
         // tracker must delegate to; resolving a region for a pane the pointer is
         // not inside is the bug this file's region test pins down.
@@ -161925,7 +164565,7 @@ mod tests {
         // The tab drag hands its session to the tracker, so the tracker can tell
         // a same-pane drag from a cross-pane one.
         assert!(source.contains("let session_id = event.drag(cx).session_id.clone();"));
-        assert!(source.contains("this.track_session_group_pane_drop(\n                        &pane_id,\n                        Some(session_id.as_str()),"));
+        assert!(source.contains("this.track_session_group_pane_drop(\n                        &host,\n                        &pane_id,\n                        Some(session_id.as_str()),"));
 
         // A tab in a pane that does not hold the keyboard must still be able to
         // start a drag: the capture handler focuses the pane without consuming
@@ -161936,7 +164576,7 @@ mod tests {
             .map(|(body, _)| body)
             .expect("group pane renderer should remain inspectable");
         let focus_on_down = pane
-            .find("this.focus_session_group_pane(&group_id, &pane_id, cx);")
+            .find("this.focus_session_group_pane(&host, &pane_id, cx);")
             .expect("a non-focused pane should focus on mouse down");
         let after = &pane[focus_on_down..];
         let handler_end = after.find("}))").expect("the capture handler should close");
@@ -162176,8 +164816,8 @@ mod tests {
             .expect("group view materialization should remain inspectable");
         // Every painted pane materializes its view and history, and only the
         // painted panes do: a hidden tab still loads when it is selected.
-        assert!(ensure.contains("group.painted_session_ids()"));
-        assert!(!ensure.contains("group.live_session_ids()"));
+        assert!(ensure.contains("layout.painted_session_ids()"));
+        assert!(!ensure.contains("live_session_ids()"));
         assert!(ensure.contains("self.ensure_session_view(&session_id);"));
         assert!(ensure.contains("self.ensure_session_group_view_loaded(&session_id, cx);"));
 
@@ -162224,7 +164864,7 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn render_session_group_node("))
             .map(|(body, _)| body)
             .expect("group workspace should remain inspectable");
-        assert!(workspace.contains("self.ensure_session_group_views(group_id, cx);"));
+        assert!(workspace.contains("self.ensure_session_group_views(host, cx);"));
 
         // The approval card captures its own session at paint time.
         let actions = source
@@ -162418,34 +165058,32 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\n/// Where a session tab would land"))
             .map(|(body, _)| body)
             .expect("the pane view should remain inspectable");
-        assert!(pane_view.contains("this.render_session_group_pane(&group_id, pane, window, cx)"));
+        assert!(pane_view.contains("this.render_session_group_pane(&host, pane, window, cx)"));
         assert!(pane_view.contains("this.release_session_view_unweighed();"));
         let workspace = source
             .split_once("    fn render_session_group_workspace(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_session_group_node("))
             .map(|(body, _)| body)
             .expect("group workspace should remain inspectable");
-        assert!(workspace.contains(".retain(|(view_group_id, pane_id), _|"));
+        assert!(workspace.contains(".retain(|(view_host, pane_id), _|"));
         // The group's name and merge action live in the title bar now, so the
         // workspace must not draw a second header of its own.
         assert!(!workspace.contains("session-group-merge-panes"));
         assert!(!workspace.contains("min_h_8()"));
-        assert!(workspace.contains("*view_group_id == group_id"));
-        // Pane ids repeat across groups, so a pane's view is found by its group
+        assert!(workspace.contains("view_host == host"));
+        // Pane ids repeat across hosts, so a pane's view is found by its host
         // too: a pane id alone handed one group's view to the next group.
         let pane_view_lookup = source
             .split_once("    fn session_group_pane_view(")
             .and_then(|(_, tail)| tail.split_once("\n    fn render_session_group_node("))
             .map(|(body, _)| body)
             .expect("the pane view lookup should remain inspectable");
-        assert!(
-            pane_view_lookup.contains("let key = (group_id.to_string(), pane_id.to_string());")
-        );
+        assert!(pane_view_lookup.contains("let key = (host.clone(), pane_id.to_string());"));
         assert!(pane_view_lookup.contains("self.session_group_pane_views.get(&key)"));
         assert!(
             pane_view_lookup.contains("self.session_group_pane_views.insert(key, view.clone());")
         );
-        assert!(workspace.contains("self.render_session_group_node(&group_id, node, cx)"));
+        assert!(workspace.contains("self.render_session_group_node(host, node, cx)"));
         assert!(!workspace.contains("self.release_session_view();"));
         // The rendered conversation is the pane's own session, never whatever
         // view happens to be borrowed.
@@ -162627,11 +165265,11 @@ mod tests {
             .map(|(body, _)| body)
             .expect("group focus sync should remain inspectable");
         assert!(sync.contains("pane_containing_session(session_id.as_str())"));
-        assert!(sync.contains("group.focused_pane_id = pane_id.clone();"));
-        assert!(sync.contains("group.layout.focus_session(&pane_id, session_id.as_str());"));
+        assert!(sync.contains("layout.focused_pane_id = pane_id.clone();"));
+        assert!(sync.contains("layout.tree.focus_session(&pane_id, session_id.as_str());"));
         // A maximized workspace paints one pane, so the maximization has to
         // follow the selection.
-        assert!(sync.contains("group.maximized_pane_id = Some(pane_id);"));
+        assert!(sync.contains("layout.maximized_pane_id = Some(pane_id);"));
 
         // Selecting a session borrows that session's own view, so the
         // selection and the rendered conversation cannot disagree.
@@ -162819,7 +165457,13 @@ mod tests {
         // another pane's strip.
         assert!(reorder.contains("move_session_to_pane(session_id, pane_id)"));
         assert!(reorder.contains("reorder_pane_session("));
-        assert!(reorder.contains("self.queue_ui_state();"));
+        assert!(reorder.contains("self.commit_pane_layout_change(host);"));
+        let commit = source
+            .split_once("    fn commit_pane_layout_change(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("the layout commit should remain inspectable");
+        assert!(commit.contains("self.queue_ui_state();"));
     }
 
     /// The group pane's tab menu is the preview tab's menu minus the pane-only

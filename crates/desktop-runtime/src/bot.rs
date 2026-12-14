@@ -118,6 +118,12 @@ impl BotHandle {
         &self.service.memory
     }
 
+    pub fn attach_forge(&self, forge: crate::ForgeHandle) {
+        if let Ok(mut guard) = self.service.forge.lock() {
+            *guard = Some(forge);
+        }
+    }
+
     pub(crate) fn start_background_tasks(&self) -> Vec<JoinHandle<()>> {
         self.service.recover_interrupted_state();
         let wake_task = self.service.spawn_wake_coordinator();
@@ -716,6 +722,19 @@ impl BotHandle {
         self.service.list_offers(bot_id)
     }
 
+    /// Runs the opt-in scheduled Forge pre-review triage routine (§7.2.6) across
+    /// the bot's allowed repositories, staging local review drafts only (never
+    /// approving or posting externally) and surfacing idempotent triage cards.
+    pub async fn run_forge_pre_review_triage_routine(
+        &self,
+        bot_id: &BotId,
+        max_prs_per_workspace: usize,
+    ) -> VibexResult<Vec<crate::PreReviewTriageReport>> {
+        self.service
+            .run_forge_pre_review_triage_routine(bot_id, max_prs_per_workspace)
+            .await
+    }
+
     pub fn get_bot_session_link(
         &self,
         session_id: &VibexSessionId,
@@ -1311,6 +1330,7 @@ struct BotService {
     next_turn_token: AtomicU64,
     bot_dispatch_gates: Mutex<HashMap<BotId, Arc<Semaphore>>>,
     recent_peer_dispatches: Mutex<HashMap<PeerDispatchDedupKey, RecentPeerDispatch>>,
+    forge: Mutex<Option<crate::ForgeHandle>>,
 }
 
 impl BotService {
@@ -1348,9 +1368,47 @@ impl BotService {
             next_turn_token: AtomicU64::new(1),
             bot_dispatch_gates: Mutex::new(HashMap::new()),
             recent_peer_dispatches: Mutex::new(HashMap::new()),
+            forge: Mutex::new(None),
         }
     }
 
+    fn forge_handle(&self) -> Option<crate::ForgeHandle> {
+        self.forge.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+fn parse_bot_watch_repo_ref(raw: &str) -> Option<vibex_core::ForgeRepoRef> {
+    let trimmed = raw.trim().trim_end_matches(".git");
+    let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [owner, name] => Some(vibex_core::ForgeRepoRef {
+            kind: vibex_core::ForgeKind::GitHub,
+            host: "github.com".to_string(),
+            owner: (*owner).to_string(),
+            name: (*name).to_string(),
+            remote_name: "origin".to_string(),
+        }),
+        [host, owner, name] => {
+            let kind = if host.contains("gitlab") {
+                vibex_core::ForgeKind::GitLab
+            } else if host.contains("github") {
+                vibex_core::ForgeKind::GitHub
+            } else {
+                vibex_core::ForgeKind::Forgejo
+            };
+            Some(vibex_core::ForgeRepoRef {
+                kind,
+                host: (*host).to_string(),
+                owner: (*owner).to_string(),
+                name: (*name).to_string(),
+                remote_name: "origin".to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+impl BotService {
     fn bot_dispatch_gate(&self, bot_id: &BotId) -> Arc<Semaphore> {
         let mut gates = self
             .bot_dispatch_gates
@@ -3310,6 +3368,7 @@ impl BotService {
         let conn = self.open()?;
         let bot = BotRepository::record_accepted_offer(&conn, bot_id, offer_id)?;
         let mut accepted_takeover_session: Option<VibexSessionId> = None;
+        let mut accepted_forge_action: Option<(String, serde_json::Value)> = None;
         if let Ok(mut offers) = self.load_offers_for_slug(&bot.slug) {
             let mut changed = false;
             for card in &mut offers {
@@ -3326,6 +3385,13 @@ impl BotService {
                                 .or_else(|| VibexSessionId::parse(raw.to_string()).ok());
                             accepted_takeover_session = parsed;
                         }
+                    } else if matches!(
+                        card.kind.as_str(),
+                        "forge_approve_issue_comment"
+                            | "forge_approve_pr_merge"
+                            | "forge_cleanup_worktree"
+                    ) {
+                        accepted_forge_action = Some((card.kind.clone(), card.payload.clone()));
                     }
                     if !card.accepted {
                         card.accepted = true;
@@ -3336,6 +3402,31 @@ impl BotService {
             if changed {
                 let _ = self.write_offers_for_slug(&bot.slug, &offers);
             }
+        }
+        if let Some((kind, payload)) = accepted_forge_action
+            && let Some(forge) = self.forge_handle()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let idempotency_key = format!("bot-offer:{offer_id}");
+            handle.spawn(async move {
+                match kind.as_str() {
+                    "forge_approve_issue_comment" => {
+                        if let Ok(input) =
+                            serde_json::from_value::<vibex_core::PostCommentInput>(payload)
+                        {
+                            let _ = forge.post_comment(&idempotency_key, input).await;
+                        }
+                    }
+                    "forge_approve_pr_merge" => {
+                        if let Ok(input) =
+                            serde_json::from_value::<vibex_core::MergeChangeRequestInput>(payload)
+                        {
+                            let _ = forge.merge_change_request(&idempotency_key, input).await;
+                        }
+                    }
+                    _ => {}
+                }
+            });
         }
         if let Some(session_id) = accepted_takeover_session
             && BotSessionRepository::get_by_session(&conn, &session_id)?.is_none()
@@ -4325,6 +4416,19 @@ impl BotService {
         let conn = self.open()?;
         let mut item = BotItemRepository::get(&conn, item_id)?
             .ok_or_else(|| VibexError::validation("bot_item_not_found", "bot item not found"))?;
+        if status == BotItemStatus::Done
+            && (!item.linked_pr_refs.is_empty() || !item.linked_issue_refs.is_empty())
+            && !crate::ForgeHandle::close_guard_allows_done(&item)
+        {
+            let reasons = crate::ForgeHandle::close_guard_blocking_reasons(&item);
+            let detail = if reasons.is_empty() {
+                "Cannot close Bot item while linked pull requests are unmerged or linked issues remain open"
+                    .to_string()
+            } else {
+                format!("Cannot close Bot item: {}", reasons.join("; "))
+            };
+            return Err(VibexError::conflict("bot_item_close_guard_blocked", detail));
+        }
         item.status = status;
         if let Some(text) = summary {
             let trimmed = text.trim();
@@ -4364,14 +4468,20 @@ impl BotService {
             all_items.extend(BotItemRepository::list_by_bot(&conn, &bot.id, true)?);
         }
         let needs_you = self.list_needs_you(bot_id)?;
-        Ok(build_bot_today_digest(
+        let mut digest = build_bot_today_digest(
             bot_id,
             &bots,
             &all_items,
             &needs_you,
             unix_timestamp_ms(),
             window_hours.unwrap_or(BOT_TODAY_DEFAULT_WINDOW_HOURS),
-        ))
+        );
+        if let Some(forge) = self.forge_handle()
+            && let Ok(highlights) = forge.collect_today_forge_highlights(None)
+        {
+            digest.forge_highlights = highlights;
+        }
+        Ok(digest)
     }
 
     fn register_pr_watch(
@@ -4810,6 +4920,7 @@ impl BotService {
         };
         let prompt = format!(
             "Perform a read-only Look Around scan of your allowed repositories and open work items.\n\
+             When triaging review-requested pull requests, strictly skip external forks, honor rate-limit budgets, and stage local review drafts or --comment notes only — never auto-approve or auto-merge.\n\
              {weekday_note}\
              {history_section}"
         );
@@ -4968,6 +5079,82 @@ impl BotService {
             }
         }
         Ok(offers)
+    }
+
+    async fn run_forge_pre_review_triage_routine(
+        &self,
+        bot_id: &BotId,
+        max_prs_per_workspace: usize,
+    ) -> VibexResult<Vec<crate::PreReviewTriageReport>> {
+        let Some(forge) = self.forge_handle() else {
+            return Ok(Vec::new());
+        };
+        let bot = self.get_bot(bot_id)?;
+        if bot.paused {
+            return Ok(Vec::new());
+        }
+
+        let workspaces: Vec<vibex_core::WorkspaceId> = {
+            let conn = self.open()?;
+            let allowed: HashSet<ProjectId> = bot.allowed_project_ids.iter().cloned().collect();
+            WorkspaceRepository::list(&conn)?
+                .into_iter()
+                .filter(|(project, ws)| {
+                    ws.id != bot.home_workspace_id
+                        && (allowed.is_empty() || allowed.contains(&project.id))
+                })
+                .map(|(_, ws)| ws.id)
+                .collect()
+        };
+
+        let mut seen_repos: HashSet<String> = HashSet::new();
+        let mut reports = Vec::new();
+
+        for ws_id in workspaces {
+            if let Ok((readiness, _, Some(repo))) = forge.probe_readiness(&ws_id).await {
+                if !readiness.is_ready() || !seen_repos.insert(repo.repo_key()) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+
+            let report = forge
+                .run_pre_review_triage(&ws_id, max_prs_per_workspace)
+                .await?;
+            for item in &report.triaged {
+                let offer = BotOfferCard {
+                    offer_id: format!(
+                        "forge:pre-review-triage:{}:{}:{}",
+                        report.repo_key, item.pr_number, item.head_sha
+                    ),
+                    kind: "forge_pre_review_triage".to_string(),
+                    title: format!("Pre-Review Draft Ready: PR #{}", item.pr_number),
+                    description: format!(
+                        "{} ({} changed files). Local review draft staged — inspect in Repo Hub before commenting or approving.",
+                        item.title, item.changed_files
+                    ),
+                    action_label: "Open PR".to_string(),
+                    payload: serde_json::json!({
+                        "repo": report.repo_full_name,
+                        "repoKey": report.repo_key,
+                        "prNumber": item.pr_number,
+                        "headSha": item.head_sha,
+                        "draftId": item.draft_id,
+                        "htmlUrl": item.html_url,
+                    }),
+                    accepted: false,
+                };
+                let _ = self.record_offer(bot_id, offer);
+            }
+            let rate_limited = report.rate_limited;
+            reports.push(report);
+            if rate_limited {
+                break;
+            }
+        }
+
+        Ok(reports)
     }
 
     fn active_turn_context(
@@ -5320,6 +5507,59 @@ impl BotService {
             if bot.paused {
                 // Silently defer non-quota waits while Bot is paused.
                 continue;
+            }
+            if wait.kind == BotWaitKind::WatchPr
+                && let Some(forge) = self.forge_handle()
+                && let Ok(trigger) =
+                    serde_json::from_value::<BotPrWatchTrigger>(wait.trigger.clone())
+                && let Some(repo) = parse_bot_watch_repo_ref(&trigger.repo)
+            {
+                let detail_res = forge
+                    .get_change_request_detail(None, Some(repo.clone()), trigger.pr_number)
+                    .await;
+                if let Ok(detail) = detail_res {
+                    let failed_tail = if detail.summary.check_rollup
+                        == vibex_core::CheckRollupState::Failing
+                    {
+                        if let Some(failed_run) = detail
+                            .checks
+                            .iter()
+                            .find(|c| c.status == vibex_core::CheckRollupState::Failing)
+                            .and_then(|c| c.run_id)
+                        {
+                            forge
+                                .get_failed_log_tail(None, Some(repo.clone()), failed_run, 16_384)
+                                .await
+                                .ok()
+                                .map(|t| t.content)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
+                        &detail,
+                        None,
+                        wait.updated_at_ms,
+                        failed_tail,
+                    ) {
+                        let _ = self.process_pr_watch_signal(&wait.id, signal).await;
+                        processed += 1;
+                        continue;
+                    } else if wait.attempt < wait.max_attempts {
+                        // Still open/pending — defer next poll with exponential backoff instead of firing prematurely.
+                        let next_due = unix_timestamp_ms().saturating_add(60_000);
+                        if let Ok(conn) = self.open() {
+                            let _ = conn.execute(
+                                "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                                rusqlite::params![next_due, unix_timestamp_ms(), wait.id.as_str()],
+                            );
+                        }
+                        processed += 1;
+                        continue;
+                    }
+                }
             }
             let next_status = if wait.attempt >= wait.max_attempts {
                 BotWaitStatus::Expired

@@ -21,8 +21,10 @@ pub mod elicitation;
 pub mod error;
 pub mod event;
 pub mod file;
+pub mod forge;
 pub mod git;
 pub mod goal;
+pub mod helper_ai;
 pub mod ids;
 pub mod im;
 pub mod local_history;
@@ -218,6 +220,7 @@ pub use file::{
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest,
 };
+pub use forge::*;
 pub use git::{
     GitBlameLine, GitBlameRequest, GitBlameResponse, GitBranchCheckoutRequest,
     GitBranchCreateRequest, GitBranchListResponse, GitBranchSummary, GitChange, GitChangeKind,
@@ -248,6 +251,7 @@ pub use goal::{
     GoalAction, GoalActivation, GoalBlockedReason, GoalCapability, GoalChangeKind, GoalPayload,
     GoalPhase, GoalSnapshot, GoalSupport,
 };
+pub use helper_ai::*;
 pub use ids::{
     AgentAuthContextId, AgentAuthenticationOperationId, AgentConfiguredModelBindingId,
     AgentDelegationId, AgentModelProviderBindingId, AgentModelRouteBindingId,

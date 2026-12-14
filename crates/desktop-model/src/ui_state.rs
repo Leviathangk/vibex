@@ -2272,6 +2272,10 @@ pub struct DesktopUiStateV1 {
     /// which route.
     #[serde(default)]
     pub phone: crate::PhoneUiState,
+    /// Utility / Helper AI preferences: where one-shot helper calls go and how
+    /// they run. Off until the user picks a source.
+    #[serde(default)]
+    pub helper_ai: crate::HelperAiUiState,
     pub right_rail: RightRailUiState,
     #[serde(default)]
     pub session: SessionUiState,
@@ -2325,6 +2329,7 @@ impl Default for DesktopUiStateV1 {
             browser: crate::BrowserUiState::default(),
             phone: crate::PhoneUiState::default(),
             computer: crate::ComputerUiState::default(),
+            helper_ai: crate::HelperAiUiState::default(),
             right_rail: RightRailUiState::default(),
             session: SessionUiState::default(),
             desktop_behavior: DesktopBehaviorUiState::default(),
@@ -2356,6 +2361,7 @@ impl DesktopUiStateV1 {
             .ok_or(UiStateError::Validation("source app version is empty"))?;
         self.onboarding.normalize();
         self.computer.normalize();
+        self.helper_ai.normalize();
         self.arena.normalize();
         self.bot_sidebar.normalize();
         self.appearance.window_scale_percent = self.appearance.window_scale_percent.clamp(75, 200);
@@ -4645,6 +4651,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_without_helper_ai_decodes_with_helpers_off() {
+        let mut value = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
+        value.as_object_mut().unwrap().remove("helperAi");
+
+        let decoded = decode_and_migrate(&serde_json::to_vec(&value).unwrap()).unwrap();
+
+        assert_eq!(decoded.helper_ai, crate::HelperAiUiState::default());
+        assert_eq!(decoded.helper_ai.source, crate::HelperAiSource::Off);
+    }
+
+    #[test]
+    fn helper_ai_preferences_round_trip_and_are_clamped_on_load() {
+        let state = DesktopUiStateV1 {
+            helper_ai: crate::HelperAiUiState {
+                source: crate::HelperAiSource::Provider,
+                gateway_model: Some("group/r1/deepseek-chat".to_string()),
+                provider_profile_id: Some("model_provider_1".to_string()),
+                provider_model: Some("deepseek-chat".to_string()),
+                temperature_tenths: 7,
+                max_output_tokens: 2_048,
+                timeout_secs: 45,
+                include_project_context: true,
+            },
+            ..DesktopUiStateV1::default()
+        };
+
+        let decoded = decode_and_migrate(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert_eq!(decoded.helper_ai, state.helper_ai);
+
+        let mut value = serde_json::to_value(&state).unwrap();
+        value["helperAi"]["timeoutSecs"] = serde_json::json!(0);
+        value["helperAi"]["maxOutputTokens"] = serde_json::json!(1_000_000);
+        let mut decoded = decode_and_migrate(&serde_json::to_vec(&value).unwrap()).unwrap();
+        decoded.normalize().unwrap();
+        assert_eq!(decoded.helper_ai.timeout_secs, 5);
+        assert_eq!(decoded.helper_ai.max_output_tokens, 8_192);
+    }
+
+    #[test]
     fn desktop_behavior_round_trips_an_explicit_quit_on_close_preference() {
         let mut state = DesktopUiStateV1::default();
         state.desktop_behavior.close_behavior = CloseBehavior::Quit;
@@ -5953,5 +5998,42 @@ mod tests {
         );
         assert!(!sb.bot_tags.contains_key("bot_2"));
         assert_eq!(sb.inspector_width, Some(560));
+    }
+
+    /// A group's split workspace moved into `PaneLayout`, flattened into the
+    /// group. The saved document must not notice: the same bytes load and
+    /// save back unchanged, in the same key order.
+    #[test]
+    fn session_group_pane_layout_keeps_the_saved_document_byte_for_byte() {
+        let group: crate::SessionGroupUiState =
+            serde_json::from_str(crate::session_group::SESSION_GROUP_DOCUMENT_FIXTURE).unwrap();
+        let mut state = DesktopUiStateV1::default();
+        state
+            .sidebar
+            .organization
+            .groups
+            .insert("group-1".into(), group);
+        state.normalize().unwrap();
+        let compact = serde_json::to_string(&state).unwrap();
+        assert!(
+            compact.contains(&format!(
+                "\"groups\":{{\"group-1\":{}}}",
+                crate::session_group::SESSION_GROUP_DOCUMENT_FIXTURE
+            )),
+            "group document changed: {compact}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+        store.save(&state).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let loaded = store.load_read_only().unwrap().state;
+        assert_eq!(
+            loaded.sidebar.organization.groups,
+            state.sidebar.organization.groups
+        );
+        store.save(&loaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
 }

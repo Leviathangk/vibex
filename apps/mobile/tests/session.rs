@@ -1714,6 +1714,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         phone_control: None,
         voice: None,
         bot: vibex_mobile_ui::screens::session::BotSessionHost::inert(),
+        forge: vibex_mobile_ui::screens::forge::ForgeHost::empty(),
         session_actions,
         session_rename,
         session_busy,
@@ -5266,6 +5267,12 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     assert!(
         !app.screen().matches("role:button[Changes]").unwrap(),
         "swiping left on a Bot chat must not open Workbench"
+    );
+    assert!(
+        !app.screen()
+            .matches("role:button[Back to session]")
+            .unwrap(),
+        "swiping left on a Bot chat must not leave the Sessions drawer mounted over chat"
     );
 
     // 2. Tapping the centered Bot avatar/name opens the full-screen Desktop-aligned Bot Detail page.

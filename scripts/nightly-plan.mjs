@@ -81,10 +81,25 @@ export function nextNightlySequence(existingTags, nextBase) {
   return next;
 }
 
+export function findNightlyTagForDate(tags, dateStamp) {
+  if (!/^\d{8}$/u.test(dateStamp)) return "";
+  const pattern = new RegExp(
+    `^v\\d+\\.\\d+\\.\\d+-nightly\\.[1-9]\\d?\\.${escapeRegExp(dateStamp)}$`,
+    "u"
+  );
+  for (const tag of tags) {
+    if (typeof tag !== "string") continue;
+    const trimmed = tag.trim();
+    if (pattern.test(trimmed)) return trimmed;
+  }
+  return "";
+}
+
 export function computeNightlyPlan({
   baseVersion,
   dateStamp,
   existingTags = [],
+  publishedTags = existingTags,
   targetSha,
   previousSha = "",
   comparisonStatus = "",
@@ -126,6 +141,21 @@ export function computeNightlyPlan({
     return {
       shouldRelease: false,
       reason: `target commit (${normalizedTarget.slice(0, 12)}) is behind last nightly release (${normalizedPrevious.slice(0, 12)})`,
+      version,
+      tag,
+      commitSha: normalizedTarget,
+      previousSha: normalizedPrevious,
+      baseVersion,
+      nextBase,
+      sequence
+    };
+  }
+
+  const sameDayTag = findNightlyTagForDate(publishedTags, dateStamp);
+  if (!force && sameDayTag) {
+    return {
+      shouldRelease: false,
+      reason: `nightly release already published for ${dateStamp} (${sameDayTag})`,
       version,
       tag,
       commitSha: normalizedTarget,
@@ -205,22 +235,63 @@ async function githubJson(path, { token = "", allowNotFound = false } = {}) {
   return response.json();
 }
 
+export function isTrustedGreenRun(run, sourceRepo) {
+  if (!run || run.conclusion !== "success") return false;
+  if (typeof run.head_sha !== "string" || !/^[0-9a-f]{40}$/iu.test(run.head_sha)) return false;
+  if (run.event !== "push" && run.event !== "workflow_dispatch") return false;
+  const headRepo = run.head_repository?.full_name;
+  if (typeof headRepo !== "string" || headRepo.toLowerCase() !== sourceRepo.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+export function isCommitOnBranchComparison(comparison) {
+  if (!comparison || typeof comparison.status !== "string") return false;
+  const status = comparison.status.toLowerCase();
+  return (status === "ahead" || status === "identical") && comparison.behind_by === 0;
+}
+
 async function resolveLatestGreenSha({ sourceRepo, branch, workflow, token }) {
   const pushRuns = await githubJson(
     `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&event=push&per_page=10`,
     { token }
   );
-  const pushRun = pushRuns?.workflow_runs?.find((run) => run.conclusion === "success" && run.head_sha);
+  const pushRun = pushRuns?.workflow_runs?.find((run) => isTrustedGreenRun(run, sourceRepo));
   if (pushRun?.head_sha) return pushRun.head_sha;
 
-  const anyRuns = await githubJson(
-    `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&per_page=10`,
+  const dispatchRuns = await githubJson(
+    `/repos/${sourceRepo}/actions/workflows/${encodeURIComponent(workflow)}/runs?branch=${encodeURIComponent(branch)}&status=success&event=workflow_dispatch&per_page=10`,
     { token }
   );
-  const anyRun = anyRuns?.workflow_runs?.find((run) => run.conclusion === "success" && run.head_sha);
-  if (anyRun?.head_sha) return anyRun.head_sha;
+  const dispatchRun = dispatchRuns?.workflow_runs?.find((run) =>
+    isTrustedGreenRun(run, sourceRepo)
+  );
+  if (dispatchRun?.head_sha) return dispatchRun.head_sha;
 
   fail(`no successful ${workflow} run found on ${sourceRepo}@${branch}`);
+}
+
+async function assertCommitOnBranch({ sourceRepo, branch, targetSha, token }) {
+  if (!/^[0-9a-f]{7,40}$/iu.test(targetSha)) {
+    fail(`invalid target commit SHA: ${targetSha}`);
+  }
+  const comparison = await githubJson(
+    `/repos/${sourceRepo}/compare/${encodeURIComponent(targetSha)}...${encodeURIComponent(branch)}`,
+    { token, allowNotFound: true }
+  );
+  if (!isCommitOnBranchComparison(comparison)) {
+    const status = typeof comparison?.status === "string" ? comparison.status : "not_found";
+    const behindBy = typeof comparison?.behind_by === "number" ? comparison.behind_by : "unknown";
+    fail(
+      `target commit ${targetSha} is not an ancestor of ${sourceRepo}@${branch} (status=${status}, behind_by=${behindBy})`
+    );
+  }
+  const canonical = comparison?.base_commit?.sha;
+  if (typeof canonical === "string" && /^[0-9a-f]{40}$/iu.test(canonical)) {
+    return canonical.toLowerCase();
+  }
+  return targetSha.toLowerCase();
 }
 
 async function resolveCommitComparison({ sourceRepo, previousSha, targetSha, token }) {
@@ -231,27 +302,44 @@ async function resolveCommitComparison({ sourceRepo, previousSha, targetSha, tok
   return typeof comparison?.status === "string" ? comparison.status.toLowerCase() : "";
 }
 
-async function resolvePreviousNightlySha({ nightlyRepo, token }) {
+async function resolveRecentNightlyState({ nightlyRepo, token }) {
   const latest = await githubJson(`/repos/${nightlyRepo}/releases/latest`, {
     token,
     allowNotFound: true
   });
-  if (latest?.body) {
-    const sha = extractSourceSha(latest.body);
-    if (sha) return sha;
+  const publishedTags = new Set();
+  let previousSha = "";
+
+  if (latest && !latest.draft) {
+    if (typeof latest.tag_name === "string" && latest.tag_name.trim()) {
+      publishedTags.add(latest.tag_name.trim());
+    }
+    if (latest.body) {
+      previousSha = extractSourceSha(latest.body);
+    }
   }
-  const releases = await githubJson(`/repos/${nightlyRepo}/releases?per_page=10`, {
+
+  const releases = await githubJson(`/repos/${nightlyRepo}/releases?per_page=20`, {
     token,
     allowNotFound: true
   });
   if (Array.isArray(releases)) {
     for (const release of releases) {
       if (release.draft) continue;
-      const sha = extractSourceSha(release.body);
-      if (sha) return sha;
+      if (typeof release.tag_name === "string" && release.tag_name.trim()) {
+        publishedTags.add(release.tag_name.trim());
+      }
+      if (!previousSha && release.body) {
+        const sha = extractSourceSha(release.body);
+        if (sha) previousSha = sha;
+      }
     }
   }
-  return "";
+
+  return {
+    previousSha,
+    publishedTags: [...publishedTags]
+  };
 }
 
 async function fetchNightlyTags({ nightlyRepo, token }) {
@@ -276,6 +364,7 @@ function writeGithubOutput(outputPath, plan) {
     `reason=${plan.reason}`,
     `version=${plan.version}`,
     `tag=${plan.tag}`,
+    `target_rev=${plan.commitSha}`,
     `commit_sha=${plan.commitSha}`,
     `previous_sha=${plan.previousSha}`
   ];
@@ -340,6 +429,17 @@ function runSelfTest() {
 
   const ahead = computeNightlyPlan({
     baseVersion: "0.1.14",
+    dateStamp: "20261214",
+    existingTags: existing,
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: false
+  });
+  assert(ahead.shouldRelease === true, "ahead commit on a new day releases normally");
+
+  const skippedSameDay = computeNightlyPlan({
+    baseVersion: "0.1.14",
     dateStamp: "20261213",
     existingTags: existing,
     targetSha: "cccccccccccccccccccccccccccccccccccccccc",
@@ -347,7 +447,52 @@ function runSelfTest() {
     comparisonStatus: "ahead",
     force: false
   });
-  assert(ahead.shouldRelease === true, "ahead commit releases normally");
+  assert(skippedSameDay.shouldRelease === false, "same-day published nightly skips release");
+  assert(
+    skippedSameDay.reason.includes("20261213") &&
+      skippedSameDay.reason.includes("v0.1.15-nightly.2.20261213"),
+    `unexpected same-day skip reason: ${skippedSameDay.reason}`
+  );
+
+  const skippedSameDayAfterBump = computeNightlyPlan({
+    baseVersion: "0.1.15",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: false
+  });
+  assert(
+    skippedSameDayAfterBump.shouldRelease === false,
+    "same-day guard holds across base version bumps"
+  );
+
+  const orphanTagAllowed = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    publishedTags: ["v0.1.15-nightly.1.20261212"],
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: false
+  });
+  assert(
+    orphanTagAllowed.shouldRelease === true && orphanTagAllowed.sequence === 13,
+    "orphan tag without published release does not block same-day retry while preserving sequence"
+  );
+
+  const forcedSameDay = computeNightlyPlan({
+    baseVersion: "0.1.14",
+    dateStamp: "20261213",
+    existingTags: existing,
+    targetSha: "cccccccccccccccccccccccccccccccccccccccc",
+    previousSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    comparisonStatus: "ahead",
+    force: true
+  });
+  assert(forcedSameDay.shouldRelease === true, "force overrides same-day guard");
 
   const forced = computeNightlyPlan({
     baseVersion: "0.1.14",
@@ -374,6 +519,61 @@ function runSelfTest() {
     formatShanghaiDate(new Date("2026-12-12T19:05:00Z")) === "20261213",
     "19:05 UTC is next calendar day in Asia/Shanghai"
   );
+
+  const sampleSha = "0123456789abcdef0123456789abcdef01234567";
+  assert(
+    isTrustedGreenRun(
+      {
+        conclusion: "success",
+        head_sha: sampleSha,
+        event: "push",
+        head_repository: { full_name: "vibex-ai/vibex" }
+      },
+      "vibex-ai/vibex"
+    ),
+    "push run on source repo is trusted"
+  );
+  assert(
+    !isTrustedGreenRun(
+      {
+        conclusion: "success",
+        head_sha: sampleSha,
+        event: "pull_request",
+        head_repository: { full_name: "attacker/vibex" }
+      },
+      "vibex-ai/vibex"
+    ),
+    "fork pull_request run must be rejected"
+  );
+  assert(
+    !isTrustedGreenRun(
+      {
+        conclusion: "success",
+        head_sha: sampleSha,
+        event: "push",
+        head_repository: { full_name: "attacker/vibex" }
+      },
+      "vibex-ai/vibex"
+    ),
+    "run from foreign head_repository must be rejected"
+  );
+  assert(
+    isCommitOnBranchComparison({ status: "ahead", behind_by: 0 }),
+    "ancestor commit on branch is accepted"
+  );
+  assert(
+    isCommitOnBranchComparison({ status: "identical", behind_by: 0 }),
+    "branch HEAD commit is accepted"
+  );
+  assert(
+    !isCommitOnBranchComparison({ status: "diverged", behind_by: 1 }),
+    "diverged commit must be rejected"
+  );
+  assert(
+    !isCommitOnBranchComparison({ status: "behind", behind_by: 2 }),
+    "commit ahead of branch must be rejected"
+  );
+  assert(!isCommitOnBranchComparison(null), "missing comparison must be rejected");
   console.log("nightly-plan self-test passed");
 }
 
@@ -388,7 +588,7 @@ async function main() {
   --workflow <file>            CI workflow file (default: ${DEFAULT_WORKFLOW})
   --commit-sha <sha>           Explicit commit SHA override
   --date <YYYYMMDD>            Explicit date stamp override (default: Asia/Shanghai date)
-  --force                      Release even when commit SHA matches previous nightly
+  --force                      Release even when unchanged or already published today
   --github-output <path>       Append key=value outputs to GITHUB_OUTPUT
   --self-test                  Run unit tests and exit`);
     return;
@@ -405,7 +605,7 @@ async function main() {
   const packageJson = JSON.parse(readFileSync(resolve(ROOT, "package.json"), "utf8"));
   const baseVersion = packageJson.version;
   const dateStamp = options.dateStamp || formatShanghaiDate();
-  const targetSha =
+  const rawTargetSha =
     options.commitSha.trim() ||
     (await resolveLatestGreenSha({
       sourceRepo: options.sourceRepo,
@@ -413,7 +613,13 @@ async function main() {
       workflow: options.workflow,
       token: sourceToken
     }));
-  const previousSha = await resolvePreviousNightlySha({
+  const normalizedTarget = await assertCommitOnBranch({
+    sourceRepo: options.sourceRepo,
+    branch: options.branch,
+    targetSha: rawTargetSha,
+    token: sourceToken
+  });
+  const { previousSha, publishedTags } = await resolveRecentNightlyState({
     nightlyRepo: options.nightlyRepo,
     token: nightlyToken
   });
@@ -422,7 +628,6 @@ async function main() {
     token: nightlyToken
   });
 
-  const normalizedTarget = targetSha.trim().toLowerCase();
   const normalizedPrevious = previousSha.trim().toLowerCase();
   const comparisonStatus =
     !options.force && normalizedPrevious && normalizedTarget !== normalizedPrevious
@@ -438,6 +643,7 @@ async function main() {
     baseVersion,
     dateStamp,
     existingTags,
+    publishedTags,
     targetSha: normalizedTarget,
     previousSha: normalizedPrevious,
     comparisonStatus,

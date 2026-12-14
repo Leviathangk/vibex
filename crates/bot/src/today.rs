@@ -205,6 +205,7 @@ pub fn build_bot_today_digest(
         generated_at_ms: now_ms,
         delivered,
         blockers,
+        forge_highlights: Default::default(),
     }
 }
 
@@ -271,6 +272,7 @@ mod tests {
                 url: Some("https://github.com/vibex-ai/vibex/pull/42".to_string()),
                 state: Some("merged".to_string()),
             }],
+            linked_issue_refs: Vec::new(),
             question: None,
             snoozed_until_ms: None,
             dismissed_at_ms: None,
