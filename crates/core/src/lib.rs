@@ -14,6 +14,7 @@ pub mod automation_graph;
 pub mod bot;
 pub mod browser;
 pub mod canonical_json;
+pub mod compute_exec;
 pub mod computer;
 pub mod delegation;
 pub mod diagnostics;
@@ -33,6 +34,7 @@ pub mod model_gateway;
 pub mod model_route;
 pub mod operator;
 pub mod pairing_code_link;
+pub mod path_rewrite;
 pub mod permission;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
@@ -55,6 +57,7 @@ pub mod usage;
 pub mod vibex_use;
 pub mod workbench;
 pub mod workspace;
+pub mod workspace_snapshot;
 
 pub use acp_catalog::{
     ACP_AGENT_HOST_BROWSER_LOGIN_METHODS, ACP_AGENT_MANUAL_VERSION, AcpAgentCatalogEntry,
@@ -162,6 +165,9 @@ pub use browser::{
 };
 
 pub use canonical_json::canonical_json_vec;
+pub use compute_exec::{
+    ComputeExecStatusRequest, ComputeExecStatusResponse, ComputeWorkerCapacity, ComputeWorkerQueue,
+};
 pub use computer::{
     AGENTS_WITH_NATIVE_COMPUTER_USE, AGENTS_WITHOUT_MCP_DELIVERY, COMPUTER_APPROVAL_TTL_MS,
     COMPUTER_CALL_TIMEOUT_CHOICES_MS, COMPUTER_CALL_TIMEOUT_DEFAULT_MS,
@@ -366,12 +372,14 @@ pub use provider_presets::*;
 pub use provider_projection::*;
 pub use recovery::*;
 pub use relay::{
-    OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE, RelayBridgeMessage, RelayControlMessage,
-    RelayDeepLink, RelayEncryptedFrame, RelayError, RelayErrorCode, RelayFrameKind,
-    RelayHandshakeHello, RelayHandshakeReady, RelayHeartbeat, RelayHeartbeatAck,
+    OFFICIAL_RELAY_TRAFFIC_LIMIT_EXCEEDED_CODE, RELAY_ADDRESS_BANNED_MESSAGE,
+    RELAY_ADDRESS_DAILY_TRAFFIC_EXHAUSTED_MESSAGE, RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
+    RELAY_NETWORK_BLOCKED_CODE, RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE, RelayBridgeMessage,
+    RelayControlMessage, RelayDeepLink, RelayEncryptedFrame, RelayError, RelayErrorCode,
+    RelayFrameKind, RelayHandshakeHello, RelayHandshakeReady, RelayHeartbeat, RelayHeartbeatAck,
     RelayNotificationProviderKind, RelayOpaqueNotification, RelayPeerMessage, RelayPeerRole,
     RelayPlaintextEnvelope, RelayProtocolVersion, RelayPushDispatchResult, RelayPushRegistration,
-    RelayRemoteHandshakeContext, RelayTrafficLimitMode, RelayTrafficQuotaStatus,
+    RelayRefusal, RelayRemoteHandshakeContext, RelayTrafficLimitMode, RelayTrafficQuotaStatus,
     RelayTransportMode,
 };
 pub use remote::{
@@ -690,6 +698,9 @@ pub use terminal_agent::{
 };
 pub use time::unix_timestamp_ms;
 pub mod team;
+pub use path_rewrite::{
+    MAX_PATH_REWRITE_PAIRS, PathRewriteMap, PathRewritePair, PathRewriter, PathStyle,
+};
 pub use session_clone::*;
 pub use team::*;
 pub use timeline::{

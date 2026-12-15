@@ -221,6 +221,47 @@ SQLite migration v56 = runtime_identity(display_name)
 - RPC timeout is request-local and per-connection RPC concurrency is bounded.
   Mutation retries require an idempotency key. Revision/generation/cursor gaps
   surface structured resync contracts.
+- RPC slots (`max_in_flight_rpcs_per_connection`, default 32) are owned by the
+  connection, Direct socket or Relay session:
+  - A slot is taken with `try_acquire` (refusal: `remote_rpc_concurrency_limit`,
+    before any handler runs) and released as soon as the response exists. It is
+    never held while the response waits for room in the outbound queue, which
+    it shares with live events.
+  - A second, independent budget bounds what waits for that queue: each
+    admitted RPC also holds a pending permit (2 per slot, so 64 by default)
+    from admission until its response is queued. When a peer stops reading,
+    finished responses use up the budget and new RPCs are refused with
+    `remote_rpc_concurrency_limit`, even with execution slots free, so the
+    tasks and buffered responses a connection holds stay bounded.
+  - One slot in eight (at most four) is reserved for priority RPCs:
+    `RemoteRpcRequestV2::is_priority`, meaning `interactive` requests and
+    non-mutating catalogue reads (`info`, `health`, `handshake`, `catch_up`,
+    `list_sessions`, `list_runtime_options`, `list_workspaces`,
+    `get_sidebar_organization`). A burst of session reads therefore cannot
+    lock out the catalogue.
+  - The timeout class (10 s interactive, 30 s standard/unknown, 120 s
+    long-running, the budgets the client waits) bounds the whole RPC, not only
+    the dispatcher call. At the deadline the client gets `remote_rpc_timeout`
+    and the slot is freed even if the handler is stuck in synchronous work.
+  - RPCs run as tasks the connection owns. When the socket closes, idles out or
+    the Relay session is dropped, every in-flight RPC is aborted. A read is
+    also cancelled at its next await point on its deadline. Anything else is
+    left to finish on its worker, so a mutation is never cut in half and its
+    idempotency record can answer a retry. "Read" is decided on the gateway
+    from the operation (`rpc_is_cancellable`: the request types'
+    `is_read_only`, an exhaustive match), never from whether the client
+    attached a mutation contract; a contract only makes a read run to the end
+    too, and an undecodable or unknown request is never cancelled.
+  - There is no client cancel frame yet. A client that stops waiting only frees
+    its own gate slot, and the gateway's slot frees at the deadline. Adding one
+    needs a capability both sides advertise, because an older gateway closes
+    the socket on an unknown control frame.
+- The client keeps one `RemoteRpcGate` per transport (connection), shared by
+  every `WebRemoteBackend` built over that transport or its clones. It allows 24
+  in flight, below the gateway's 32, so requests the client has abandoned while
+  the gateway finishes them do not push the connection over the limit. Four of
+  the 24 are for priority RPCs. On `remote_rpc_concurrency_limit` it retries at
+  most five times, waiting 250 ms × 2ⁿ (capped at 8 s) ±50 % jitter.
 - Terminal binary frames carry raw bytes and sequence/generation. File binary
   framing is frozen but upload remains capability-gated until its transactional
   sink is implemented. Live attachments reauthenticate and validate their
@@ -254,9 +295,22 @@ introducing a second connection:
   capabilities in `hello`: `android_vscreen.v1` (core phone virtual-screen RPCs),
   `android_vscreen.stream.v1` (live pushed frames), and `android_vscreen.ocr.v1`
   (optional on-device OCR merging `source: "ocr"` nodes into sparse trees).
+  A compute worker (`clientType = compute_worker`) advertises `compute_exec.v1`.
+  The gateway honours `compute_exec.*` capabilities only from a device whose
+  stored role is `compute_worker`, and drops them from any other hello; a
+  worker's hello keeps nothing else, and its device events and phone screen
+  frames are refused. See
+  [Workspace Snapshot, Compute Worker, and Project Port](./workspace-snapshot-compute-port.md)
+  §B.8.
 - **Routing and liveness** (`crates/remote/src/gateway.rs`):
-  - `RemoteGateway::call_device_rpc` dispatches to the authenticated device
-    connection (preferring Direct over Relay when both are connected), tracks the
+  - `RemoteGateway::call_device_rpc` dispatches only to connections of the role
+    the method's namespace names (`device.exec.*` to compute workers, everything
+    else to clients), then to the authenticated device
+    connection that carries the capability the method's namespace needs. For
+    `device.exec.*` that is `compute_exec.v1`, and a call fails with
+    `remote_device_capability_unavailable` when no connection carries it. For
+    `device.phone.*` that is `android_vscreen.v1`, which is preferred but not
+    required. Among equal candidates the gateway picks Direct over Relay. It tracks the
     in-flight call in `pending_device_rpcs` with a bounded timeout, and surfaces
     `remote_device_rpc_timeout` / `remote_device_rpc_aborted` /
     `remote_device_rpc_encode_failed` on failure.
@@ -385,6 +439,16 @@ codes and `Public` deployment mode:
   `connection_registry_routes_reverse_device_rpc_with_frame_and_events`,
   `live_phone_screen_frame_tolerates_sequence_gaps_and_rejects_replays`, and
   `relay_rpc_executes_asynchronously_without_blocking_device_rpc_and_enforces_slots`.
+- RPC slot tests: `rpc_timeout_answers_cancels_the_read_and_frees_its_slot`,
+  `closing_a_direct_socket_aborts_its_in_flight_rpcs`,
+  `ending_a_relay_session_aborts_its_in_flight_rpcs`,
+  `finished_rpc_frees_its_slot_while_the_outbound_queue_is_full`,
+  `stalled_reader_bounds_pending_responses_and_refuses_new_rpcs`,
+  `rpc_cancellability_comes_from_the_operation_not_the_mutation_contract`,
+  `priority_rpcs_keep_reserved_slots_when_ordinary_reads_fill_the_rest`; client:
+  `rpc_burst_from_backends_sharing_a_transport_stays_below_gateway_limit`,
+  `transport_clones_share_one_rpc_gate`,
+  `rpc_gate_keeps_reserved_slots_for_critical_rpcs`.
 - Device-management tests must prove that route-less servers omit
   `device_pairing`, read-only devices cannot create/cancel offers, and a malicious
   client route is replaced by server configuration without appearing in Debug or

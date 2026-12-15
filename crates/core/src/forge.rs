@@ -131,8 +131,8 @@ impl ForgeCapabilities {
             kind,
             pull_requests: true,
             issues: true,
-            ci_runs: true,
-            releases: true,
+            ci_runs: false,
+            releases: false,
             project_boards: false,
             draft_review_threads: false,
             merge_methods: vec![MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase],
@@ -263,6 +263,10 @@ pub struct ChangeRequestSummary {
     pub review_decision: Option<String>,
     pub check_rollup: CheckRollupState,
     #[serde(default)]
+    pub checks_passed: u32,
+    #[serde(default)]
+    pub checks_total: u32,
+    #[serde(default)]
     pub mergeable: Option<String>,
     pub comment_count: u32,
     pub unresolved_thread_count: u32,
@@ -316,6 +320,18 @@ pub struct ForgeComment {
     pub op_marker: Option<String>,
 }
 
+/// Submitted Pull Request review verdict and optional summary comment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReview {
+    pub id: String,
+    pub author_login: String,
+    pub state: String,
+    pub body: String,
+    pub html_url: String,
+    pub submitted_at_ms: i64,
+}
+
 /// Code review thread anchored to a file and line.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -362,6 +378,8 @@ pub struct ChangeRequestDetail {
     pub commits_count: u32,
     #[serde(default)]
     pub checks: Vec<ForgeCheckRun>,
+    #[serde(default)]
+    pub reviews: Vec<ForgeReview>,
     #[serde(default)]
     pub timeline_comments: Vec<ForgeComment>,
     #[serde(default)]
@@ -423,6 +441,36 @@ pub struct ForgeWorkflowRun {
     pub updated_at_ms: i64,
 }
 
+/// Individual step within a CI workflow job.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCiStep {
+    pub number: u32,
+    pub name: String,
+    pub state: CheckRollupState,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+/// Job belonging to a CI workflow / pipeline run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeCiJob {
+    pub job_id: u64,
+    pub name: String,
+    pub state: CheckRollupState,
+    #[serde(default)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: Option<i64>,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub steps: Vec<ForgeCiStep>,
+}
+
 /// Release summary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -436,6 +484,45 @@ pub struct ForgeReleaseSummary {
     pub html_url: String,
     #[serde(default)]
     pub published_at_ms: Option<i64>,
+}
+
+/// Downloadable binary or file asset attached to a release.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReleaseAsset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub size_bytes: u64,
+    pub download_count: u64,
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub digest: Option<String>,
+    pub download_url: String,
+    #[serde(default)]
+    pub updated_at_ms: Option<i64>,
+}
+
+/// Full release detail including Markdown release notes and downloadable assets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgeReleaseDetail {
+    pub summary: ForgeReleaseSummary,
+    pub body: String,
+    #[serde(default)]
+    pub author_login: Option<String>,
+    #[serde(default)]
+    pub target_commitish: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: Option<i64>,
+    #[serde(default)]
+    pub tarball_url: Option<String>,
+    #[serde(default)]
+    pub zipball_url: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<ForgeReleaseAsset>,
 }
 
 /// Redacted & classified failed CI log tail.
@@ -782,6 +869,24 @@ pub struct SubmitReviewInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ReplyReviewThreadInput {
+    pub repo: ForgeRepoRef,
+    pub pr_number: u64,
+    pub thread_id: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetReviewThreadResolvedInput {
+    pub repo: ForgeRepoRef,
+    pub pr_number: u64,
+    pub thread_id: String,
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct PostCommentInput {
     pub repo: ForgeRepoRef,
     pub entity_kind: ForgeEntityKind,
@@ -952,11 +1057,70 @@ pub struct ForgeProjectItem {
     pub assignees: Vec<String>,
 }
 
+/// Request to edit title, body, labels, or assignees on a PR or Issue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateForgeEntityInput {
+    pub repo: ForgeRepoRef,
+    pub entity_kind: ForgeEntityKind,
+    pub number: u64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub add_labels: Vec<String>,
+    #[serde(default)]
+    pub remove_labels: Vec<String>,
+    #[serde(default)]
+    pub add_assignees: Vec<String>,
+    #[serde(default)]
+    pub remove_assignees: Vec<String>,
+}
+
+/// Request to close or reopen an issue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetIssueStateInput {
+    pub repo: ForgeRepoRef,
+    pub number: u64,
+    pub closed: bool,
+}
+
+/// Request to move a GitHub Projects V2 item to a different Status column (or clear it).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectItemStatusInput {
+    pub repo: ForgeRepoRef,
+    pub project_id: String,
+    pub item_id: String,
+    pub field_id: String,
+    #[serde(default)]
+    pub option_id: Option<String>,
+}
+
+/// Request to add a quick draft issue to a GitHub Projects V2 board.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AddProjectDraftIssueInput {
+    pub repo: ForgeRepoRef,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub status_field_id: Option<String>,
+    #[serde(default)]
+    pub status_option_id: Option<String>,
+}
+
 /// Column grouping items by `Status` on a GitHub Projects V2 board.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeProjectColumn {
     pub name: String,
+    #[serde(default)]
+    pub option_id: Option<String>,
     #[serde(default)]
     pub items: Vec<ForgeProjectItem>,
 }
@@ -970,6 +1134,8 @@ pub struct ForgeProjectBoard {
     pub title: String,
     #[serde(default)]
     pub html_url: String,
+    #[serde(default)]
+    pub status_field_id: Option<String>,
     #[serde(default)]
     pub columns: Vec<ForgeProjectColumn>,
 }
@@ -1018,6 +1184,11 @@ pub enum RemoteForgeAction {
     ListCiRuns {
         query: CiRunListQuery,
     },
+    ListCiRunJobs {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    },
     GetFailedLogTail {
         workspace_id: Option<WorkspaceId>,
         repo: Option<ForgeRepoRef>,
@@ -1028,6 +1199,11 @@ pub enum RemoteForgeAction {
         workspace_id: Option<WorkspaceId>,
         repo: Option<ForgeRepoRef>,
         limit: u32,
+    },
+    GetRelease {
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        tag_name: String,
     },
     ListProjectBoards {
         workspace_id: Option<WorkspaceId>,
@@ -1041,6 +1217,14 @@ pub enum RemoteForgeAction {
     SubmitReview {
         idempotency_key: String,
         input: SubmitReviewInput,
+    },
+    ReplyReviewThread {
+        idempotency_key: String,
+        input: ReplyReviewThreadInput,
+    },
+    SetReviewThreadResolved {
+        idempotency_key: String,
+        input: SetReviewThreadResolvedInput,
     },
     MergeChangeRequest {
         idempotency_key: String,
@@ -1057,6 +1241,22 @@ pub enum RemoteForgeAction {
     CreateIssue {
         idempotency_key: String,
         input: CreateIssueInput,
+    },
+    UpdateForgeEntity {
+        idempotency_key: String,
+        input: UpdateForgeEntityInput,
+    },
+    SetIssueState {
+        idempotency_key: String,
+        input: SetIssueStateInput,
+    },
+    UpdateProjectItemStatus {
+        idempotency_key: String,
+        input: UpdateProjectItemStatusInput,
+    },
+    AddProjectDraftIssue {
+        idempotency_key: String,
+        input: AddProjectDraftIssueInput,
     },
     RerunCi {
         idempotency_key: String,
@@ -1123,8 +1323,10 @@ impl RemoteForgeAction {
                 | Self::ListIssues { .. }
                 | Self::GetIssueDetail { .. }
                 | Self::ListCiRuns { .. }
+                | Self::ListCiRunJobs { .. }
                 | Self::GetFailedLogTail { .. }
                 | Self::ListReleases { .. }
+                | Self::GetRelease { .. }
                 | Self::ListProjectBoards { .. }
                 | Self::ListReviewDrafts { .. }
                 | Self::ListSessionLinks { .. }

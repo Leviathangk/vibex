@@ -38,11 +38,16 @@ members = [
   "crates/vibex-mobile-pairing",
   "crates/vibex-locale",
   "crates/vibex-bot-ui",
+  "crates/vibex-forge-ui",
+  "crates/vibex-settings-ui",
+  "crates/vibex-usage-ui",
+  "crates/vibex-topbar-ui",
   "crates/vibex-mobile-ui",
   "crates/vibex-remote-client",
   "crates/vibex-ui",
   "crates/vibex-terminal-ui",
   "crates/vibex-tui",
+  "crates/workspace-snapshot",
   "apps/tui",
 ]
 resolver = "3"

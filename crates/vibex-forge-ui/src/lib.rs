@@ -1,0 +1,673 @@
+//! Native Shell (`nsh`) Repo Hub UI crate for Vibex.
+//!
+//! Embedded directly inside `apps/desktop` via `nsh_platform_gpui::AppView`
+//! using a typed bidirectional [`ForgeHubBridge`]. Owns zero runtime or GPUI
+//! dependencies and renders a calm, Apple / Linear-grade master–detail workbench.
+
+pub mod bridge;
+pub mod ci_release;
+pub mod controls;
+pub mod diff_syntax;
+pub mod header;
+pub mod icons;
+pub mod issue_detail;
+pub mod master_list;
+pub mod overlays;
+pub mod pr_detail;
+pub mod theme;
+
+use std::sync::Arc;
+
+use futures_util::StreamExt as _;
+use nsh_core::prelude::*;
+use vibex_ui::RepoHubTab;
+
+pub use crate::bridge::{
+    CreateComposerMode, DEFAULT_LIST_PANE_WIDTH, ForgeHubAppearance, ForgeHubBridge,
+    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette, MAX_LIST_PANE_WIDTH,
+    MIN_DETAIL_PANE_WIDTH, MIN_LIST_PANE_WIDTH, PendingForkPreviewConfirmation,
+    PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba, clamp_list_pane_width,
+};
+
+use crate::{
+    ci_release::{CiDetailSignals, ProjectsBoardSignals, ReleaseDetailSignals},
+    controls::{empty_state, icon_btn},
+    header::{HeaderPopover, render_header, render_header_popover_overlay},
+    issue_detail::IssueDetailSignals,
+    master_list::CiListFilterSignals,
+    pr_detail::PrDetailSignals,
+    theme::ForgeTheme,
+};
+
+fn use_bridge_snapshot() -> (Arc<ForgeHubBridge>, Signal<ForgeHubSnapshot>) {
+    let bridge: Arc<ForgeHubBridge> = engine_context::<Arc<ForgeHubBridge>>()
+        .map(|ctx| (*ctx).clone())
+        .unwrap_or_else(|| ForgeHubBridge::new(ForgeHubSnapshot::default()).0);
+
+    let snapshot = signal(bridge.latest_snapshot());
+
+    let mut rx = bridge.subscribe_snapshots();
+    spawn(async move {
+        while let Some(mut next) = rx.next().await {
+            while let Ok(newer) = rx.try_recv() {
+                next = newer;
+            }
+            snapshot.set(next);
+        }
+    });
+
+    (bridge, snapshot)
+}
+
+/// Root NSH component mounted inside the desktop Repo Hub stage (`forge-hub-shell`).
+#[component]
+pub fn ForgeHubRoot() -> impl IntoElement {
+    let (bridge, snapshot) = use_bridge_snapshot();
+
+    // Tune Markdown typography rhythm for PR/Issue bodies and comments.
+    provide_context(
+        nsh_base::TextViewParts::new()
+            .part(nsh_base::TextViewPart::Root, |s| {
+                s.line_height(px(21.5)).gap(px(8.0))
+            })
+            .part(nsh_base::TextViewPart::Paragraph, |s| {
+                s.line_height(px(21.5))
+            })
+            .part(nsh_base::TextViewPart::List, |s| s.gap(px(4.0)))
+            .part(nsh_base::TextViewPart::ListItem, |s| {
+                s.line_height(px(21.5))
+            })
+            .part(nsh_base::TextViewPart::Code, move |s| {
+                let app = snapshot.with(|snap| snap.appearance.clone());
+                let mut s = s.text_size(px(app.code_font_base_px()));
+                if let Some(family) = app
+                    .code_font_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                {
+                    s = s.font_family(SharedString::from(family.to_string()));
+                }
+                s
+            })
+            .part(nsh_base::TextViewPart::CodeBlockCode, move |s| {
+                let app = snapshot.with(|snap| snap.appearance.clone());
+                let code_px = app.code_font_base_px();
+                let mut s = s.text_size(px(code_px)).line_height(px(code_px * 1.5));
+                if let Some(family) = app
+                    .code_font_family
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                {
+                    s = s.font_family(SharedString::from(family.to_string()));
+                }
+                s
+            }),
+    );
+
+    let stage_size = signal((1120.0_f32, 720.0_f32));
+    let list_width = signal(DEFAULT_LIST_PANE_WIDTH);
+    let list_resizing = signal(false);
+
+    let header_popover = signal(HeaderPopover::None);
+    let search_draft = signal(String::new());
+    let quick_filter_open = signal(false);
+    let ci_filters = CiListFilterSignals::new();
+    let ci_signals = CiDetailSignals::new();
+    let release_signals = ReleaseDetailSignals::new();
+    let projects_signals = ProjectsBoardSignals::new();
+    let pr_signals = PrDetailSignals::new();
+    let issue_signals = IssueDetailSignals::new();
+    let create_title_draft = signal(String::new());
+    let create_body_draft = signal(String::new());
+
+    let last_pr = stored(Option::<u64>::None);
+    let last_issue = stored(Option::<u64>::None);
+    let last_ci_run = stored(Option::<u64>::None);
+    let last_release_tag = stored(Option::<String>::None);
+    let last_board_id = stored(Option::<String>::None);
+    let last_create_mode = stored(CreateComposerMode::None);
+
+    let theme_memo = computed(move || snapshot.with(ForgeTheme::from_snapshot));
+    let show_inspector_memo = computed(move || {
+        let stage_w = stage_size.get().0;
+        let clamped_list_w = clamp_list_pane_width(list_width.get(), stage_w);
+        (stage_w - clamped_list_w) >= 820.0
+    });
+
+    // Reset transient per-PR, per-Issue, per-CI-run, per-release, and per-board
+    // state when selection changes, and prefill PR template when Create PR modal opens.
+    effect(move || {
+        let (sel_pr, sel_issue, sel_ci, sel_rel, sel_board, create_mode, pr_template) = snapshot
+            .with(|s| {
+                (
+                    s.selected_pr_number,
+                    s.selected_issue_number,
+                    s.selected_ci_run_id,
+                    s.selected_release_tag.clone(),
+                    s.selected_board_id.clone(),
+                    s.create_mode,
+                    s.conventions.pr_template.clone(),
+                )
+            });
+        let prev_pr = last_pr.with(|slot| std::mem::replace(slot, sel_pr));
+        if prev_pr != sel_pr {
+            pr_signals.reset_for_pr();
+        }
+        let prev_issue = last_issue.with(|slot| std::mem::replace(slot, sel_issue));
+        if prev_issue != sel_issue {
+            issue_signals.reset_for_issue();
+        }
+        let prev_ci = last_ci_run.with(|slot| std::mem::replace(slot, sel_ci));
+        if prev_ci != sel_ci {
+            ci_signals.reset_for_run();
+        }
+        let prev_rel = last_release_tag.with(|slot| std::mem::replace(slot, sel_rel.clone()));
+        if prev_rel != sel_rel {
+            release_signals.reset_for_release();
+        }
+        let prev_board = last_board_id.with(|slot| std::mem::replace(slot, sel_board.clone()));
+        if prev_board != sel_board {
+            projects_signals.reset_for_board();
+        }
+        let prev_mode = last_create_mode.with(|slot| std::mem::replace(slot, create_mode));
+        if prev_mode != create_mode && create_mode != CreateComposerMode::None {
+            create_title_draft.set(String::new());
+            create_body_draft.set(if create_mode == CreateComposerMode::CreatePr {
+                pr_template.unwrap_or_default()
+            } else {
+                String::new()
+            });
+        }
+    });
+
+    let b_main = bridge.clone();
+    let b_overlays = bridge.clone();
+    let b_toast = bridge;
+
+    let main_shell = dynamic(move || {
+        let snap = snapshot.get();
+        let theme = ForgeTheme::from_snapshot(&snap);
+        let locale = snap.locale;
+        let show_inspector = show_inspector_memo.get();
+        controls::set_active_avatar_host(
+            snap.capabilities.kind,
+            snap.repo
+                .as_ref()
+                .map(|r| r.host.as_str())
+                .or_else(|| snap.readiness.as_ref().map(|r| r.host.as_str())),
+        );
+
+        let header_el = render_header(&snap, theme, b_main.clone(), header_popover);
+
+        let body_el: AnyElement = if snap.workspace_id.is_none() {
+            empty_state(
+                icons::git_branch(),
+                locale.tr("No Workspace Selected", "未选择工作区", "未選擇工作區"),
+                locale.tr(
+                    "Select a Git workspace or session to browse pull requests, issues, CI runs, and releases.",
+                    "请先选择一个 Git 工作区或会话，以浏览拉取请求、议题、CI 运行与发布版本。",
+                    "請先選擇一個 Git 工作區或會話，以瀏覽拉取請求、議題、CI 執行與發佈版本。",
+                ),
+                theme,
+            )
+            .into_element()
+        } else if let Some(readiness) = snap.readiness.as_ref()
+            && !readiness.is_ready()
+        {
+            overlays::render_readiness_setup(readiness, &snap, theme, b_main.clone()).into_element()
+        } else {
+            let detail_el: AnyElement = match snap.active_tab {
+                RepoHubTab::ChangeRequests => {
+                    let matched_detail = snap.selected_pr_detail.as_ref().filter(|d| {
+                        snap.selected_pr_number
+                            .is_none_or(|num| d.summary.number == num)
+                    });
+                    match matched_detail {
+                        Some(detail) => pr_detail::render_pr_detail(
+                            detail,
+                            &snap,
+                            theme,
+                            b_main.clone(),
+                            pr_signals,
+                            show_inspector,
+                        )
+                        .into_element(),
+                        None if snap.detail_loading || (snap.loading && snap.prs.is_empty()) => {
+                            let summary = snap
+                                .selected_pr_number
+                                .and_then(|num| snap.prs.iter().find(|p| p.number == num));
+                            pr_detail::render_pr_detail_skeleton(summary, &snap, theme)
+                                .into_element()
+                        }
+                        None => empty_state(
+                            icons::git_pull_request(),
+                            locale.tr(
+                                "Select a Pull Request",
+                                "选择一个 Pull Request",
+                                "選擇一個 Pull Request",
+                            ),
+                            locale.tr(
+                                "Inspect checks, changed files, review threads, and agent-assisted fixes.",
+                                "查看检查状态、变更文件、评审讨论，或一键交给 Agent 修复。",
+                                "檢視檢查狀態、變更檔案、評審討論，或一鍵交給 Agent 修復。",
+                            ),
+                            theme,
+                        )
+                        .into_element(),
+                    }
+                }
+                RepoHubTab::Issues => {
+                    let matched_detail = snap.selected_issue_detail.as_ref().filter(|d| {
+                        snap.selected_issue_number
+                            .is_none_or(|num| d.summary.number == num)
+                    });
+                    match matched_detail {
+                        Some(detail) => issue_detail::render_issue_detail(
+                            detail,
+                            &snap,
+                            theme,
+                            b_main.clone(),
+                            issue_signals,
+                            show_inspector,
+                        )
+                        .into_element(),
+                        None if snap.detail_loading || (snap.loading && snap.issues.is_empty()) => {
+                            let summary = snap
+                                .selected_issue_number
+                                .and_then(|num| snap.issues.iter().find(|i| i.number == num));
+                            issue_detail::render_issue_detail_skeleton(summary, &snap, theme)
+                                .into_element()
+                        }
+                        None => empty_state(
+                            icons::circle_dot(),
+                            locale.tr("Select an Issue", "选择一个 Issue", "選擇一個 Issue"),
+                            locale.tr(
+                                "Read full context, discuss updates, or hand off directly to an Agent or Bot.",
+                                "查看完整上下文与讨论记录，或直接交给 Agent / Bot 跟进处理。",
+                                "檢視完整上下文與討論紀錄，或直接交給 Agent / Bot 跟進處理。",
+                            ),
+                            theme,
+                        )
+                        .into_element(),
+                    }
+                }
+                RepoHubTab::CiRuns => {
+                    ci_release::render_ci_detail(&snap, theme, b_main.clone(), ci_signals)
+                }
+                RepoHubTab::Releases => {
+                    ci_release::render_release_detail(&snap, theme, b_main.clone(), release_signals)
+                }
+                RepoHubTab::Projects => ci_release::render_projects_detail(
+                    &snap,
+                    theme,
+                    b_main.clone(),
+                    projects_signals,
+                ),
+            };
+
+            let list_pane = view()
+                .relative()
+                .h_full()
+                .flex_shrink_0()
+                .w(move || px(clamp_list_pane_width(list_width.get(), stage_size.get().0)))
+                .border_r(px(1.0))
+                .border_color(theme.border_subtle)
+                .child(master_list::render_master_list(
+                    &snap,
+                    theme,
+                    b_main.clone(),
+                    search_draft,
+                    quick_filter_open,
+                    ci_filters,
+                ))
+                .child(render_split_handle(
+                    list_width,
+                    list_resizing,
+                    stage_size,
+                    theme_memo,
+                ));
+
+            view()
+                .flex_1()
+                .w_full()
+                .min_h(px(0.0))
+                .flex_row()
+                .child(list_pane)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(0.0))
+                        .h_full()
+                        .child(detail_el),
+                )
+                .into_element()
+        };
+
+        view()
+            .size_full()
+            .flex_col()
+            .bg(theme.canvas_bg)
+            .child(header_el)
+            .child(body_el)
+            .into_element()
+    });
+
+    // Floating popovers & modal dialogs
+    let overlay_layer = dynamic(move || {
+        let snap = snapshot.get();
+        let theme = ForgeTheme::from_snapshot(&snap);
+        let mut stack = view()
+            .absolute()
+            .inset(px(0.0))
+            .pointer_events(PointerEvents::None);
+
+        let has_popover = header_popover.get() != HeaderPopover::None;
+        let has_modal = snap.create_mode != CreateComposerMode::None
+            || snap.pending_merge.is_some()
+            || snap.pending_fork_preview.is_some();
+
+        if !has_popover && !has_modal {
+            return stack.into_element();
+        }
+
+        stack = view().absolute().inset(px(0.0)).z_index(30);
+        if has_popover {
+            stack = stack.child(render_header_popover_overlay(
+                &snap,
+                theme,
+                b_overlays.clone(),
+                header_popover,
+            ));
+        }
+        if snap.create_mode != CreateComposerMode::None {
+            stack = stack.child(overlays::render_create_modal(
+                &snap,
+                theme,
+                b_overlays.clone(),
+                create_title_draft,
+                create_body_draft,
+            ));
+        }
+        if let Some(confirm) = snap.pending_merge.as_ref() {
+            stack = stack.child(overlays::render_merge_modal(
+                confirm,
+                &snap,
+                theme,
+                b_overlays.clone(),
+            ));
+        }
+        if let Some(guard) = snap.pending_fork_preview.as_ref() {
+            stack = stack.child(overlays::render_fork_preview_modal(
+                guard,
+                &snap,
+                theme,
+                b_overlays.clone(),
+            ));
+        }
+        stack.into_element()
+    });
+
+    // Non-layout-shifting floating toast pill for notices & errors
+    let toast_layer = dynamic(move || {
+        let snap = snapshot.get();
+        let theme = ForgeTheme::from_snapshot(&snap);
+        let (raw_msg, is_err) = if let Some(err) = snap.error_message.as_ref() {
+            // Suppress redundant floating toast when the Projects V2 scope card
+            // is already explaining the missing `read:project` permission inline.
+            if snap.active_tab == RepoHubTab::Projects
+                && snap.project_boards.is_empty()
+                && ci_release::is_missing_project_scope_error(err)
+            {
+                return view().into_element();
+            }
+            (err.as_str(), true)
+        } else if let Some(notice) = snap.notice_message.as_ref() {
+            (notice.as_str(), false)
+        } else {
+            return view().into_element();
+        };
+
+        let msg = compact_toast_message(raw_msg, 220);
+        let b_dismiss = b_toast.clone();
+        let border_color = if is_err {
+            theme::with_alpha(theme.danger, if theme.dark { 0.45 } else { 0.35 })
+        } else {
+            theme.border
+        };
+        let indicator_color = if is_err { theme.danger } else { theme.success };
+
+        view()
+            .absolute()
+            .bottom(px(18.0))
+            .right(px(20.0))
+            .z_index(50)
+            .max_w(px(420.0))
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(11.0))
+            .bg(theme.surface_elevated)
+            .border(px(1.0))
+            .border_color(border_color)
+            .shadow_lg()
+            .flex_row()
+            .items_start()
+            .gap(px(10.0))
+            .child(
+                view()
+                    .mt(px(5.0))
+                    .size(px(7.5))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(indicator_color),
+            )
+            .child(
+                text(msg)
+                    .flex_1()
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+            )
+            .child(icon_btn(
+                icons::x_mark(),
+                22.0,
+                12.0,
+                theme.fg_muted,
+                None,
+                false,
+                theme,
+                move || b_dismiss.send(ForgeHubCommand::DismissBanner),
+            ))
+            .into_element()
+    });
+
+    view()
+        .relative()
+        .size_full()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            stage_size.set((bounds.size.width.0, bounds.size.height.0));
+        })
+        .child(main_shell)
+        .child(when(
+            move || list_resizing.get(),
+            move || {
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .z_index(40)
+                    .cursor(Cursor::ColResize)
+            },
+        ))
+        .child(overlay_layer)
+        .child(toast_layer)
+}
+
+/// Tactile col-resize handle on the right edge of the master list pane.
+/// Double-clicking resets the list pane width to [`DEFAULT_LIST_PANE_WIDTH`].
+fn render_split_handle(
+    list_width: Signal<f32>,
+    list_resizing: Signal<bool>,
+    stage_size: Signal<(f32, f32)>,
+    theme_memo: Memo<ForgeTheme>,
+) -> impl IntoElement {
+    let hovered = signal(false);
+    let drag_start = stored(Option::<(f32, f32)>::None);
+    let last_tap_ms = stored(Option::<f64>::None);
+
+    view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .right(px(-4.5))
+        .w(px(9.0))
+        .z_index(12)
+        .cursor(Cursor::ColResize)
+        .items_center()
+        .justify_center()
+        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
+        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
+        .claim_touches(TouchClaim::on_start())
+        .keep_touches(true)
+        .on_responder_grant(move |ev: &ResponderEvent| {
+            let stage_w = stage_size.get_untracked().0;
+            let start_w = clamp_list_pane_width(list_width.get_untracked(), stage_w);
+            drag_start.with(|slot| *slot = Some((ev.page.x.0, start_w)));
+            list_resizing.set(true);
+        })
+        .on_responder_move(move |ev: &ResponderEvent| {
+            let Some((start_x, start_w)) = drag_start.with(|slot| *slot) else {
+                return;
+            };
+            let delta = ev.page.x.0 - start_x;
+            let stage_w = stage_size.get_untracked().0;
+            list_width.set(clamp_list_pane_width(start_w + delta, stage_w));
+        })
+        .on_responder_release(move |ev: &ResponderEvent| {
+            let start = drag_start.with(|slot| slot.take());
+            list_resizing.set(false);
+            let Some((start_x, start_w)) = start else {
+                return;
+            };
+            let moved = (ev.page.x.0 - start_x).abs();
+            let stage_w = stage_size.get_untracked().0;
+            if moved < 3.0 {
+                let is_double_click = last_tap_ms.with(|slot| {
+                    let hit = slot.is_some_and(|prev| ev.timestamp - prev <= 350.0);
+                    *slot = if hit { None } else { Some(ev.timestamp) };
+                    hit
+                });
+                if is_double_click {
+                    list_width.set(clamp_list_pane_width(DEFAULT_LIST_PANE_WIDTH, stage_w));
+                }
+                return;
+            }
+            last_tap_ms.with(|slot| *slot = None);
+            let final_w = clamp_list_pane_width(start_w + (ev.page.x.0 - start_x), stage_w);
+            list_width.set(final_w);
+        })
+        .on_responder_terminate(move |_ev: &ResponderEvent| {
+            drag_start.with(|slot| *slot = None);
+            list_resizing.set(false);
+        })
+        .child(view().w(px(2.0)).h_full().bg(move || {
+            let theme = theme_memo.get();
+            if list_resizing.get() || hovered.get() {
+                theme.border_strong
+            } else {
+                rgba(0x00000000).into()
+            }
+        }))
+}
+
+/// Collapses multi-line / repeated CLI stderr messages into a single bounded
+/// toast string so floating error pills stay compact and readable.
+fn compact_toast_message(raw: &str, max_chars: usize) -> String {
+    let mut unique_lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !unique_lines.contains(&trimmed) {
+            unique_lines.push(trimmed);
+        }
+        if unique_lines.len() >= 2 {
+            break;
+        }
+    }
+    let joined = if unique_lines.is_empty() {
+        raw.trim().to_string()
+    } else {
+        unique_lines.join(" ")
+    };
+    let count = joined.chars().count();
+    if count <= max_chars {
+        return joined;
+    }
+    let cut: String = joined.chars().take(max_chars).collect();
+    if let Some(pos) = cut.rfind(|c: char| c.is_whitespace() || matches!(c, '.' | '。' | ';' | ','))
+        && pos > max_chars / 2
+    {
+        return cut[..pos].trim_end().to_string();
+    }
+    cut.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_list_pane_width_enforces_bounds_and_detail_minimum() {
+        assert_eq!(clamp_list_pane_width(120.0, 1200.0), MIN_LIST_PANE_WIDTH);
+        assert_eq!(clamp_list_pane_width(900.0, 1200.0), MAX_LIST_PANE_WIDTH);
+        assert_eq!(clamp_list_pane_width(340.0, 1200.0), 340.0);
+        // Narrow window (760px) reserves 420px for detail pane -> 340px max list width.
+        assert_eq!(clamp_list_pane_width(420.0, 760.0), 340.0);
+        assert_eq!(
+            clamp_list_pane_width(f32::NAN, 1200.0),
+            DEFAULT_LIST_PANE_WIDTH
+        );
+    }
+
+    #[test]
+    fn bridge_pushes_snapshots_and_delivers_commands() {
+        let (bridge, mut rx) = ForgeHubBridge::new(ForgeHubSnapshot::default());
+        let mut sub = bridge.subscribe_snapshots();
+
+        let next = ForgeHubSnapshot {
+            revision: 42,
+            loading: true,
+            ..Default::default()
+        };
+        bridge.push_snapshot(next.clone());
+
+        assert_eq!(bridge.latest_snapshot().revision, 42);
+        assert!(bridge.latest_snapshot().loading);
+        assert_eq!(sub.try_recv().ok().map(|s| s.revision), Some(42));
+
+        bridge.send(ForgeHubCommand::Refresh);
+        assert!(matches!(rx.try_recv().ok(), Some(ForgeHubCommand::Refresh)));
+    }
+
+    #[test]
+    fn projects_scope_error_detection_and_toast_clamping() {
+        assert!(ci_release::is_missing_project_scope_error(
+            "GitHub token is missing required scope (read:project)."
+        ));
+        assert!(ci_release::is_missing_project_scope_error(
+            "Your token has not been granted the required scopes to execute this query."
+        ));
+        assert!(!ci_release::is_missing_project_scope_error(
+            "network timeout connecting to api.github.com"
+        ));
+
+        let repeated = "line one error\nline one error\nline two error\nline three error";
+        let compact = compact_toast_message(repeated, 220);
+        assert_eq!(compact, "line one error line two error");
+        assert!(compact_toast_message(&"a ".repeat(200), 80).chars().count() <= 80);
+    }
+}

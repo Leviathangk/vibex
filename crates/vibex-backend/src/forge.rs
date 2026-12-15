@@ -69,6 +69,13 @@ pub trait ForgeBackend: BackendBound {
 
     fn list_ci_runs(&self, query: CiRunListQuery) -> BackendFuture<'_, CiRunPage>;
 
+    fn list_ci_run_jobs(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCiJob>>;
+
     fn get_failed_log_tail(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -84,6 +91,13 @@ pub trait ForgeBackend: BackendBound {
         limit: u32,
     ) -> BackendFuture<'_, Vec<ForgeReleaseSummary>>;
 
+    fn get_release(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        tag_name: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReleaseDetail>;
+
     fn create_change_request(
         &self,
         idempotency_key: String,
@@ -94,6 +108,18 @@ pub trait ForgeBackend: BackendBound {
         &self,
         idempotency_key: String,
         input: SubmitReviewInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn reply_review_thread(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::ReplyReviewThreadInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn set_review_thread_resolved(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetReviewThreadResolvedInput,
     ) -> BackendFuture<'_, ForgeActionReceipt>;
 
     fn merge_change_request(
@@ -112,6 +138,30 @@ pub trait ForgeBackend: BackendBound {
         &self,
         idempotency_key: String,
         input: CreateIssueInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn update_forge_entity(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateForgeEntityInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn set_issue_state(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::SetIssueStateInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn update_project_item_status(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::UpdateProjectItemStatusInput,
+    ) -> BackendFuture<'_, ForgeActionReceipt>;
+
+    fn add_project_draft_issue(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddProjectDraftIssueInput,
     ) -> BackendFuture<'_, ForgeActionReceipt>;
 
     fn rerun_ci(

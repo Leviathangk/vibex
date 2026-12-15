@@ -31,12 +31,12 @@ use vibex_core::{
     RelayTransportMode, RemoteAttachRequestV2, RemoteAttachmentAcceptedV2, RemoteAuthProof,
     RemoteBinaryFrame, RemoteClaimPairingCodeRequest, RemoteClaimPairingCodeResponse,
     RemoteClaimPairingOfferRequest, RemoteClaimPairingOfferResponse, RemoteCloseCode,
-    RemoteControlMessageV2, RemoteDeviceEventV2, RemoteDeviceRpcRequestV2,
+    RemoteCloseReason, RemoteControlMessageV2, RemoteDeviceEventV2, RemoteDeviceRpcRequestV2,
     RemoteDeviceRpcResponseV2, RemoteEventV2, RemoteHello, RemoteJsonMessageV2,
-    RemotePhoneFrameAckV2, RemotePing, RemoteProtocolVersionRange, RemoteRpcRequestV2,
-    RemoteRpcResponseV2, RemoteServerInfoV2, RemoteStreamCursor, RemoteSubscribeRequestV2,
-    RemoteSubscriptionAcceptedV2, RemoteTimeoutClass, RemoteWsTicketRequest,
-    RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
+    RemotePhoneFrameAckV2, RemotePing, RemoteProtocolVersionRange, RemoteRetryClass,
+    RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteServerInfoV2, RemoteStreamCursor,
+    RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
+    RemoteWsTicketRequest, RemoteWsTicketResponse, RequestId, VibexError, unix_timestamp_ms,
 };
 use vibex_relay::{
     RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1, RELAY_CRYPTO_SUITE_V2, RelayCryptoSuite, RelayKeypair,
@@ -302,6 +302,11 @@ pub struct RemoteClientConfig {
     pub max_reconnect_attempts: u32,
     pub event_queue_capacity: usize,
     pub binary_queue_capacity: usize,
+    /// Capabilities this connection advertises in its hello on top of the
+    /// built-in set and the process-wide `set_extra_client_capability` list.
+    /// A compute worker uses it for `compute_exec.v1` so the capability is
+    /// scoped to the worker's own connections.
+    pub extra_capabilities: Vec<String>,
 }
 
 impl fmt::Debug for RemoteClientConfig {
@@ -327,6 +332,7 @@ impl fmt::Debug for RemoteClientConfig {
             .field("reconnect_initial", &self.reconnect_initial)
             .field("reconnect_max", &self.reconnect_max)
             .field("max_reconnect_attempts", &self.max_reconnect_attempts)
+            .field("extra_capabilities", &self.extra_capabilities)
             .finish()
     }
 }
@@ -349,7 +355,27 @@ impl RemoteClientConfig {
             max_reconnect_attempts: 8,
             event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
             binary_queue_capacity: DEFAULT_BINARY_QUEUE_CAPACITY,
+            extra_capabilities: Vec::new(),
         }
+    }
+
+    /// The capabilities a hello from this config advertises.
+    fn hello_capabilities(&self) -> Vec<String> {
+        let mut caps = vec![
+            "rpc".to_string(),
+            "server_events".to_string(),
+            "binary_terminal".to_string(),
+            "binary_file_contract".to_string(),
+        ];
+        for cap in extra_client_capabilities()
+            .into_iter()
+            .chain(self.extra_capabilities.iter().cloned())
+        {
+            if !caps.iter().any(|existing| existing == &cap) {
+                caps.push(cap);
+            }
+        }
+        caps
     }
 
     pub fn with_device_identity(mut self, identity: ClientDeviceIdentity) -> Self {
@@ -539,7 +565,7 @@ impl RelayEndpointInfo {
         {
             return Err(BackendError::unsupported(
                 "relay_transport_unavailable",
-                "self-hosted Relay does not expose the required mobile transport surface",
+                "the Relay does not expose the required mobile transport surface",
             ));
         }
         if self.traffic_quota.exceeded {
@@ -738,7 +764,22 @@ pub fn claim_pairing_code_with_pinned_certificate(
     allow_insecure_local_dev: bool,
     pinned_certificate_der: Option<Vec<u8>>,
 ) -> BackendFuture<'static, RemoteClaimPairingCodeResponse> {
-    let base_url = base_url.into();
+    claim_pairing_code_at(
+        base_url.into(),
+        "/api/v2/pairing/code/claim",
+        request,
+        allow_insecure_local_dev,
+        pinned_certificate_der,
+    )
+}
+
+fn claim_pairing_code_at(
+    base_url: String,
+    claim_path: &'static str,
+    request: RemoteClaimPairingCodeRequest,
+    allow_insecure_local_dev: bool,
+    pinned_certificate_der: Option<Vec<u8>>,
+) -> BackendFuture<'static, RemoteClaimPairingCodeResponse> {
     Box::pin(async move {
         if request.pairing_code.trim().is_empty() || request.display_name.trim().is_empty() {
             return Err(BackendError::failed(
@@ -781,7 +822,7 @@ pub fn claim_pairing_code_with_pinned_certificate(
         }
         url.set_query(None);
         url.set_fragment(None);
-        let endpoint = endpoint_url(&url, "/api/v2/pairing/code/claim")?;
+        let endpoint = endpoint_url(&url, claim_path)?;
         http_json(
             remote_http_client_for_claim(&url, pinned_certificate_der.as_deref())?
                 .post(endpoint)
@@ -916,6 +957,7 @@ pub fn claim_pairing_code_with_identity_and_certificate(
             allow_insecure_local_dev,
             pinned_certificate_der,
             previous_identity,
+            PairingClaimant::Client,
         )
         .await
     })
@@ -946,6 +988,58 @@ pub fn claim_pairing_code_link_with_identity(
             allow_insecure_local_dev,
             certificate,
             previous_identity,
+            PairingClaimant::Client,
+        )
+        .await
+    })
+}
+
+/// Which kind of device a pairing-code claim is made for. It selects the
+/// runtime's claim entry point; the role the device ends up with is the one
+/// the runtime stored with the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PairingClaimant {
+    Client,
+    ComputeWorker,
+}
+
+impl PairingClaimant {
+    const fn claim_path(self) -> &'static str {
+        match self {
+            Self::Client => "/api/v2/pairing/code/claim",
+            Self::ComputeWorker => vibex_core::REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+        }
+    }
+}
+
+/// Pair this process as a compute worker with a code the runtime minted for
+/// one (`vibex-server pairing-code --compute-worker`).
+///
+/// The claim goes to the runtime's worker entry point, which refuses a code
+/// minted for a phone, desktop, or terminal client with
+/// `remote_pairing_role_mismatch` without consuming it. `pinned_certificate_der`
+/// is the runtime's certificate when it serves its own (it arrives out of band
+/// in the pairing link); `None` trusts the platform roots.
+pub fn claim_compute_worker_pairing_code(
+    base_url: impl Into<String>,
+    pairing_code: impl Into<String>,
+    display_name: impl Into<String>,
+    allow_insecure_local_dev: bool,
+    pinned_certificate_der: Option<Vec<u8>>,
+    previous_identity: Option<ClientDeviceIdentity>,
+) -> BackendFuture<'static, PairingCodeClientBundle> {
+    let base_url = base_url.into();
+    let pairing_code = pairing_code.into();
+    let display_name = display_name.into();
+    Box::pin(async move {
+        complete_pairing_code_claim(
+            base_url,
+            pairing_code,
+            display_name,
+            allow_insecure_local_dev,
+            pinned_certificate_der,
+            previous_identity,
+            PairingClaimant::ComputeWorker,
         )
         .await
     })
@@ -958,6 +1052,7 @@ async fn complete_pairing_code_claim(
     allow_insecure_local_dev: bool,
     pinned_certificate_der: Option<Vec<u8>>,
     previous_identity: Option<ClientDeviceIdentity>,
+    claimant: PairingClaimant,
 ) -> BackendResult<PairingCodeClientBundle> {
     let provisional = match previous_identity {
         Some(identity) => identity,
@@ -968,8 +1063,9 @@ async fn complete_pairing_code_claim(
         display_name,
         public_key: Some(provisional.public_key_base64()),
     };
-    let response = claim_pairing_code_with_pinned_certificate(
+    let response = claim_pairing_code_at(
         base_url.clone(),
+        claimant.claim_path(),
         request,
         allow_insecure_local_dev,
         pinned_certificate_der.clone(),
@@ -1417,6 +1513,13 @@ pub trait RemoteTransport: BackendBound {
     fn is_relay_route(&self) -> bool {
         false
     }
+    /// The RPC concurrency gate of this connection, shared by every backend
+    /// built over this transport or a clone of it. `None` lets each backend
+    /// keep its own gate.
+    #[cfg(not(target_family = "wasm"))]
+    fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
+        None
+    }
     fn send_device_rpc_response(
         &self,
         _response: RemoteDeviceRpcResponseV2,
@@ -1472,6 +1575,91 @@ pub fn extra_client_capabilities() -> Vec<String> {
         .and_then(|lock| lock.lock().ok())
         .map(|caps| caps.clone())
         .unwrap_or_default()
+}
+
+/// Client-side ceiling for simultaneously in-flight RPCs on one remote
+/// connection. Kept below the gateway's default 32-slot limit, so the few
+/// requests a client has already abandoned on a timeout and the gateway is
+/// still finishing cannot push the connection over the gateway's limit.
+#[cfg(not(target_family = "wasm"))]
+pub const DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS: usize = 24;
+// The gateway's default is 32 slots per connection; stay below it.
+#[cfg(not(target_family = "wasm"))]
+const _: () = assert!(DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS < 32);
+
+/// Slots of `DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS` only priority RPCs may use, so
+/// a burst of session reads can never starve the catalogue reads a client
+/// needs to show anything at all.
+#[cfg(not(target_family = "wasm"))]
+pub const CLIENT_PRIORITY_RESERVED_RPCS: usize = 4;
+
+/// Whether an RPC may use the slots reserved for priority work.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteRpcPriority {
+    /// Ordinary reads and mutations.
+    Normal,
+    /// Catalogue and connection-critical reads (sessions, workspaces, runtime
+    /// options, info) that a client needs before it can show anything.
+    Critical,
+}
+
+/// The client half of the gateway's per-connection RPC limit.
+///
+/// One gate belongs to one connection (transport) and is shared by every
+/// backend that talks over it, so several backends cannot together exceed
+/// what the gateway allows one connection. Normal RPCs share
+/// `max_in_flight - reserved` slots; critical RPCs may also take one of the
+/// `reserved` slots, so they still run while normal work fills the rest.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug)]
+pub struct RemoteRpcGate {
+    general: tokio::sync::Semaphore,
+    reserved: tokio::sync::Semaphore,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Default for RemoteRpcGate {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS,
+            CLIENT_PRIORITY_RESERVED_RPCS,
+        )
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl RemoteRpcGate {
+    pub fn new(max_in_flight: usize, reserved_for_critical: usize) -> Self {
+        let max_in_flight = max_in_flight.max(1);
+        let reserved = reserved_for_critical.min(max_in_flight - 1);
+        Self {
+            general: tokio::sync::Semaphore::new(max_in_flight - reserved),
+            reserved: tokio::sync::Semaphore::new(reserved),
+        }
+    }
+
+    /// Waits for a slot. `None` only if the gate was closed.
+    pub async fn acquire(
+        &self,
+        priority: RemoteRpcPriority,
+    ) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        match priority {
+            RemoteRpcPriority::Normal => self.general.acquire().await.ok(),
+            RemoteRpcPriority::Critical => {
+                tokio::select! {
+                    biased;
+                    permit = self.general.acquire() => permit.ok(),
+                    permit = self.reserved.acquire() => permit.ok(),
+                }
+            }
+        }
+    }
+
+    /// Slots free right now, normal and reserved.
+    pub fn available(&self) -> usize {
+        self.general.available_permits() + self.reserved.available_permits()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1548,6 +1736,8 @@ struct TransportInner {
     /// Relay server policy probed from `/api/info` (`features.phoneLivePreview`).
     /// Always `true` on Direct connections and older Relay servers.
     relay_server_live_preview_allowed: AtomicBool,
+    #[cfg(not(target_family = "wasm"))]
+    rpc_gate: Arc<RemoteRpcGate>,
 }
 
 #[derive(Debug)]
@@ -1634,6 +1824,8 @@ impl TransportInner {
             control_waiter_generation: AtomicU64::new(0),
             reconnect_active: AtomicBool::new(false),
             relay_server_live_preview_allowed: AtomicBool::new(true),
+            #[cfg(not(target_family = "wasm"))]
+            rpc_gate: Arc::new(RemoteRpcGate::default()),
         }
     }
 }
@@ -2120,20 +2312,7 @@ impl DirectWebSocketTransport {
             relay_auth: None,
             transport_endpoint: None,
             permission_context_hash: None,
-            capabilities: {
-                let mut caps = vec![
-                    "rpc".to_string(),
-                    "server_events".to_string(),
-                    "binary_terminal".to_string(),
-                    "binary_file_contract".to_string(),
-                ];
-                for cap in extra_client_capabilities() {
-                    if !caps.iter().any(|existing| existing == &cap) {
-                        caps.push(cap);
-                    }
-                }
-                caps
-            },
+            capabilities: self.config.hello_capabilities(),
             enabled_features: gateway.enabled_features.clone(),
             last_session_epoch,
             cursors,
@@ -2759,13 +2938,13 @@ impl RelayE2eeTransport {
         if info.protocol_version != vibex_core::RelayProtocolVersion::foundation() {
             return Err(BackendError::unsupported(
                 "relay_protocol_incompatible",
-                "self-hosted Relay protocol is incompatible",
+                "the Relay protocol is incompatible",
             ));
         }
         if !info.features.device_websocket || !info.features.websocket_frames {
             return Err(BackendError::unsupported(
                 "relay_websocket_transport_unavailable",
-                "self-hosted Relay does not support full-duplex device WebSocket frames",
+                "the Relay does not support full-duplex device WebSocket frames",
             ));
         }
         if info.traffic_quota.exceeded {
@@ -3022,20 +3201,7 @@ impl RelayE2eeTransport {
             relay_auth: Some(self.config.remote.auth.clone()),
             transport_endpoint: Some(endpoint.clone()),
             permission_context_hash: Some(permission_context_hash),
-            capabilities: {
-                let mut caps = vec![
-                    "rpc".to_string(),
-                    "server_events".to_string(),
-                    "binary_terminal".to_string(),
-                    "binary_file_contract".to_string(),
-                ];
-                for cap in extra_client_capabilities() {
-                    if !caps.iter().any(|existing| existing == &cap) {
-                        caps.push(cap);
-                    }
-                }
-                caps
-            },
+            capabilities: self.config.remote.hello_capabilities(),
             enabled_features: Vec::new(),
             last_session_epoch: self.state().session_epoch,
             cursors: self.cursors(),
@@ -3253,6 +3419,11 @@ where
 }
 
 impl RemoteTransport for DirectWebSocketTransport {
+    #[cfg(not(target_family = "wasm"))]
+    fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
+        Some(self.inner.rpc_gate.clone())
+    }
+
     fn probe_online(&self) -> BackendFuture<'_, bool> {
         Box::pin(async move { self.probe().await.map(|_| true) })
     }
@@ -3581,6 +3752,11 @@ impl RemoteTransport for DirectWebSocketTransport {
 }
 
 impl RemoteTransport for RelayE2eeTransport {
+    #[cfg(not(target_family = "wasm"))]
+    fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
+        Some(self.inner.rpc_gate.clone())
+    }
+
     fn probe_online(&self) -> BackendFuture<'_, bool> {
         Box::pin(async move { self.probe().await.map(|_| true) })
     }
@@ -4321,6 +4497,27 @@ where
     }
 }
 
+/// The error a close sent in place of `server_info` stands for, when it is one
+/// retrying cannot fix. Anything else keeps the historical
+/// `remote_socket_closed`, which callers treat as transient.
+///
+/// A runtime refuses a hello for good either because the device was revoked or
+/// because the hello's client type disagrees with the role the device was
+/// paired with (`PolicyViolation` that must not be retried). Without this the
+/// two read as a dropped socket and a headless caller retries forever.
+fn handshake_close_error(reason: &RemoteCloseReason) -> Option<BackendError> {
+    match (reason.code, reason.retry) {
+        (RemoteCloseCode::DeviceRevoked, _) => Some(BackendError::permission(
+            "remote_device_revoked",
+            reason.message.clone(),
+        )),
+        (RemoteCloseCode::PolicyViolation, RemoteRetryClass::Never) => Some(
+            BackendError::permission("remote_handshake_refused", reason.message.clone()),
+        ),
+        _ => None,
+    }
+}
+
 async fn next_server_info<R>(reader: &mut R) -> BackendResult<RemoteServerInfoV2>
 where
     R: WireReader,
@@ -4336,10 +4533,16 @@ where
                         "remote handshake frame is invalid",
                     )
                 })?;
-                if let RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(info)) =
-                    message
-                {
-                    return Ok(info);
+                match message {
+                    RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(info)) => {
+                        return Ok(info);
+                    }
+                    RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) => {
+                        if let Some(error) = handshake_close_error(&reason) {
+                            return Err(error);
+                        }
+                    }
+                    _ => {}
                 }
             }
             #[cfg(not(target_family = "wasm"))]
@@ -5149,10 +5352,22 @@ fn map_relay_error(error: RelayError) -> BackendError {
         RelayErrorCode::RateLimit
         | RelayErrorCode::BandwidthLimit
         | RelayErrorCode::QueueLimit
-        | RelayErrorCode::ConnectionLimit => BackendError::offline(
-            error.code.as_str(),
-            "self-hosted relay rejected the connection at a configured limit",
-        ),
+        | RelayErrorCode::ConnectionLimit => match error.refusal() {
+            vibex_core::RelayRefusal::NetworkBlocked => BackendError::offline(
+                vibex_core::RELAY_NETWORK_BLOCKED_CODE,
+                "the Relay has temporarily blocked this network after repeated limit violations; \
+                 it lifts the block on its own, so try again later",
+            ),
+            vibex_core::RelayRefusal::DailyAllowanceExhausted => BackendError::offline(
+                vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE,
+                "the Relay's daily traffic allowance for this route is used up; \
+                 it resets at 00:00 UTC",
+            ),
+            _ => BackendError::offline(
+                error.code.as_str(),
+                "the Relay rejected the connection at one of its limits",
+            ),
+        },
         _ => BackendError::offline(error.code.as_str(), "relay transport rejected a frame"),
     };
     mapped.correlation_id = error.correlation_id;
@@ -6028,6 +6243,8 @@ pub struct AutoRemoteTransport {
     app_backgrounded: Shared<AtomicBool>,
     device_rpc_handler: Shared<Mutex<Option<DeviceRpcHandler>>>,
     phone_frame_ack_handler: Shared<Mutex<Option<PhoneFrameAckHandler>>>,
+    #[cfg(not(target_family = "wasm"))]
+    rpc_gate: Arc<RemoteRpcGate>,
 }
 
 impl fmt::Debug for AutoRemoteTransport {
@@ -6074,6 +6291,8 @@ impl AutoRemoteTransport {
             app_backgrounded: Shared::new(AtomicBool::new(false)),
             device_rpc_handler: Shared::new(Mutex::new(None)),
             phone_frame_ack_handler: Shared::new(Mutex::new(None)),
+            #[cfg(not(target_family = "wasm"))]
+            rpc_gate: Arc::new(RemoteRpcGate::default()),
         })
     }
 
@@ -6617,6 +6836,13 @@ impl AutoRemoteTransport {
 }
 
 impl RemoteTransport for AutoRemoteTransport {
+    /// One gate for the Auto connection whichever route it is on, so a
+    /// Direct-to-Relay switch does not hand a backend a second set of slots.
+    #[cfg(not(target_family = "wasm"))]
+    fn rpc_gate(&self) -> Option<Arc<RemoteRpcGate>> {
+        Some(self.rpc_gate.clone())
+    }
+
     fn update_subscription(
         &self,
         request: RemoteSubscribeRequestV2,
@@ -7088,6 +7314,47 @@ mod tests {
     }
 
     #[test]
+    fn a_final_handshake_close_surfaces_instead_of_reading_as_a_dropped_socket() {
+        let close = |code, retry| RemoteCloseReason {
+            code,
+            message: "closed".to_string(),
+            retry,
+        };
+        assert_eq!(
+            handshake_close_error(&close(
+                RemoteCloseCode::PolicyViolation,
+                RemoteRetryClass::Never
+            ))
+            .unwrap()
+            .code,
+            "remote_handshake_refused"
+        );
+        assert_eq!(
+            handshake_close_error(&close(
+                RemoteCloseCode::DeviceRevoked,
+                RemoteRetryClass::Never
+            ))
+            .unwrap()
+            .code,
+            "remote_device_revoked"
+        );
+        // A close that invites a retry keeps the transient path.
+        for (code, retry) in [
+            (
+                RemoteCloseCode::AuthenticationRequired,
+                RemoteRetryClass::RefreshAuthentication,
+            ),
+            (
+                RemoteCloseCode::PolicyViolation,
+                RemoteRetryClass::Reconnect,
+            ),
+            (RemoteCloseCode::ProtocolError, RemoteRetryClass::Never),
+        ] {
+            assert!(handshake_close_error(&close(code, retry)).is_none());
+        }
+    }
+
+    #[test]
     fn remote_client_defaults_to_the_installed_mobile_product_identity() {
         let config = test_config("https://desktop.example");
         assert_eq!(config.client_id, "vibex-mobile");
@@ -7120,6 +7387,114 @@ mod tests {
         // arm a phone takes when it comes back to a socket that had gone away.
         assert_ne!(transport.state().state, RemoteConnectionState::Online);
         transport.apply_lifecycle_signal(RemoteLifecycleSignal::AppResumed);
+    }
+
+    /// A Relay limit error must neither call the Relay "self-hosted" (the
+    /// official one sends the same codes) nor hide an address ban behind a
+    /// generic rate limit.
+    #[test]
+    fn relay_limit_errors_name_the_relay_and_recognise_bans() {
+        let official = "https://relay.peatboy.com";
+        let banned = map_relay_error_for_url(
+            official,
+            RelayError::new(
+                RelayErrorCode::RateLimit,
+                vibex_core::RELAY_ADDRESS_BANNED_MESSAGE,
+            ),
+        );
+        assert_eq!(banned.code, vibex_core::RELAY_NETWORK_BLOCKED_CODE);
+        assert!(banned.message.contains("temporarily blocked this network"));
+
+        let daily = map_relay_error(RelayError::new(
+            RelayErrorCode::BandwidthLimit,
+            vibex_core::RELAY_ROOM_DAILY_TRAFFIC_EXCEEDED_MESSAGE,
+        ));
+        assert_eq!(daily.code, vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE);
+        assert!(daily.message.contains("00:00 UTC"));
+
+        for code in [
+            RelayErrorCode::RateLimit,
+            RelayErrorCode::BandwidthLimit,
+            RelayErrorCode::QueueLimit,
+            RelayErrorCode::ConnectionLimit,
+        ] {
+            let limited = map_relay_error_for_url(
+                official,
+                RelayError::new(code, "relay connection attempts are rate limited"),
+            );
+            assert_eq!(limited.code, code.as_str());
+            assert_eq!(
+                limited.message,
+                "the Relay rejected the connection at one of its limits"
+            );
+            assert!(!limited.message.contains("self-hosted"));
+        }
+    }
+
+    /// Every backend on one connection must draw from one gate: clones of a
+    /// transport share it, and an Auto transport keeps one across routes.
+    #[test]
+    fn transport_clones_share_one_rpc_gate() {
+        let direct = DirectWebSocketTransport::new(test_config("https://desktop.example")).unwrap();
+        let direct_clone = direct.clone();
+        assert!(Arc::ptr_eq(
+            &direct.rpc_gate().unwrap(),
+            &direct_clone.rpc_gate().unwrap()
+        ));
+        let other = DirectWebSocketTransport::new(test_config("https://desktop.example")).unwrap();
+        assert!(!Arc::ptr_eq(
+            &direct.rpc_gate().unwrap(),
+            &other.rpc_gate().unwrap()
+        ));
+
+        let auto = AutoRemoteTransport::new(AutoRemoteTransportConfig {
+            remote: test_config("https://desktop.example"),
+            direct_candidates: vec![DirectCandidate {
+                url: "https://desktop.example".to_string(),
+                label: "direct".to_string(),
+                priority: 0,
+                tls_certificate_der: None,
+            }],
+            relay: None,
+        })
+        .unwrap();
+        let auto_clone = auto.clone();
+        assert!(Arc::ptr_eq(
+            &auto.rpc_gate().unwrap(),
+            &auto_clone.rpc_gate().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn rpc_gate_keeps_reserved_slots_for_critical_rpcs() {
+        let gate = RemoteRpcGate::default();
+        let mut held = Vec::new();
+        for _ in 0..DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS - CLIENT_PRIORITY_RESERVED_RPCS {
+            held.push(gate.acquire(RemoteRpcPriority::Normal).await.unwrap());
+        }
+        // Ordinary work has filled its share; it waits, critical work does not.
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                gate.acquire(RemoteRpcPriority::Normal)
+            )
+            .await
+            .is_err()
+        );
+        for _ in 0..CLIENT_PRIORITY_RESERVED_RPCS {
+            held.push(
+                tokio::time::timeout(
+                    Duration::from_millis(20),
+                    gate.acquire(RemoteRpcPriority::Critical),
+                )
+                .await
+                .expect("a critical RPC must get a reserved slot")
+                .unwrap(),
+            );
+        }
+        assert_eq!(gate.available(), 0);
+        drop(held);
+        assert_eq!(gate.available(), DEFAULT_CLIENT_MAX_IN_FLIGHT_RPCS);
     }
 
     #[test]

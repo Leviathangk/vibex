@@ -1945,6 +1945,29 @@ pub(crate) fn error_text(error: &BackendError) -> SharedString {
             "中继服务不可用：已达最大限额",
             "中繼服務不可用：已達最大限額",
         ),
+        "remote_rpc_timeout" => copy::text(
+            "The request timed out. The connection is still active.",
+            "请求超时，连接仍保持在线。",
+            "請求逾時，連線仍保持在線。",
+        ),
+        vibex_core::RELAY_NETWORK_BLOCKED_CODE => copy::text(
+            "The Relay has temporarily blocked this network. Try again later.",
+            "中继已暂时屏蔽此网络，请稍后再试。",
+            "中繼已暫時封鎖此網路，請稍後再試。",
+        ),
+        vibex_core::RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE => copy::text(
+            "The Relay's daily traffic allowance is used up. Try again after 00:00 UTC.",
+            "中继的每日流量额度已用完，请在 UTC 00:00 后再试。",
+            "中繼的每日流量額度已用完，請在 UTC 00:00 後再試。",
+        ),
+        "relay_rate_limit"
+        | "relay_bandwidth_limit"
+        | "relay_queue_limit"
+        | "relay_connection_limit" => copy::text(
+            "The Relay refused the connection at one of its limits. Try again later.",
+            "中继因触及其限制而拒绝了连接，请稍后再试。",
+            "中繼因觸及其限制而拒絕了連線，請稍後再試。",
+        ),
         _ if error.kind == vibex_backend::BackendErrorKind::Offline => copy::text(
             "The runtime could not be reached.",
             "无法连接到运行时。",
@@ -2286,6 +2309,27 @@ mod tests {
             ),
             "unexpected self-hosted relay error text: {self_hosted_text}"
         );
+        let blocked = error_text(&BackendError::offline(
+            vibex_core::RELAY_NETWORK_BLOCKED_CODE,
+            "the Relay has temporarily blocked this network",
+        ));
+        assert!(
+            matches!(
+                blocked.as_ref(),
+                "The Relay has temporarily blocked this network. Try again later."
+                    | "中继已暂时屏蔽此网络，请稍后再试。"
+                    | "中繼已暫時封鎖此網路，請稍後再試。"
+            ),
+            "unexpected Relay ban error text: {blocked}"
+        );
+        let limited = error_text(&BackendError::offline(
+            vibex_core::RelayErrorCode::RateLimit.as_str(),
+            "the Relay rejected the connection at one of its limits",
+        ));
+        assert!(
+            !limited.contains("self-hosted") && !limited.contains("could not be reached"),
+            "a Relay limit must say the Relay refused it: {limited}"
+        );
         text("relay-traffic-limit-error-text-ok")
     }
 
@@ -2296,5 +2340,36 @@ mod tests {
         >());
         let mut app = nsh_testing::Headless::start(config).unwrap();
         app.wait_for("relay-traffic-limit-error-text-ok").unwrap();
+    }
+
+    #[component]
+    fn RemoteRpcTimeoutErrorTextProbe() -> impl IntoElement {
+        let timeout = BackendError::failed(
+            "remote_rpc_timeout",
+            "remote RPC timed out without changing socket state",
+        );
+        let rendered = error_text(&timeout);
+        assert!(
+            matches!(
+                rendered.as_ref(),
+                "The request timed out. The connection is still active."
+                    | "请求超时，连接仍保持在线。"
+                    | "請求逾時，連線仍保持在線。"
+            ),
+            "unexpected remote_rpc_timeout error text: {rendered}"
+        );
+        assert!(
+            !rendered.contains("without changing socket state"),
+            "internal transport message must not leak into toast text: {rendered}"
+        );
+        text("remote-rpc-timeout-error-text-ok")
+    }
+
+    #[test]
+    fn error_text_formats_remote_rpc_timeout_cleanly() {
+        let config =
+            nsh_engine::EngineConfig::new(nsh_engine::Root::of::<RemoteRpcTimeoutErrorTextProbe>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("remote-rpc-timeout-error-text-ok").unwrap();
     }
 }

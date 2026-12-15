@@ -10,14 +10,17 @@ use chrono::DateTime;
 use semver::Version;
 use serde_json::Value;
 use vibex_core::{
-    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
-    CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities, ForgeCheckRun, ForgeComment,
-    ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail, ForgeIssueSummary, ForgeKind,
-    ForgeProjectBoard, ForgeProjectColumn, ForgeProjectItem, ForgeReadiness, ForgeReleaseSummary,
-    ForgeRepoRef, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
-    MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail, RerunCiInput,
-    ReviewEvent, SubmitReviewInput,
+    AddProjectDraftIssueInput, ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage,
+    ChangeRequestState, ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage,
+    CloseChangeRequestInput, CreateChangeRequestInput, CreateIssueInput, ForgeCapabilities,
+    ForgeCheckRun, ForgeCiJob, ForgeCiStep, ForgeComment, ForgeDiffFile, ForgeEntityKind,
+    ForgeIssueDetail, ForgeIssueSummary, ForgeKind, ForgeProjectBoard, ForgeProjectColumn,
+    ForgeProjectItem, ForgeReadiness, ForgeReleaseAsset, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoRef, ForgeReview, ForgeReviewThread, ForgeWorkflowRun, IssueListQuery, IssuePage,
+    MergeChangeRequestInput, MergeMethod, PostCommentInput, RedactedLogTail,
+    ReplyReviewThreadInput, RerunCiInput, ReviewEvent, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, UpdateForgeEntityInput,
+    UpdateProjectItemStatusInput,
 };
 
 use crate::cli_runner::{CliOutput, CliRequest, CliRunner};
@@ -117,7 +120,14 @@ impl GhForgeProvider {
             req = req.with_stdin(bytes);
         }
         if let Some(key) = dedup_key {
-            req = req.with_dedup_key(key);
+            let scoped = match ctx.account_login.as_deref() {
+                Some(login) => format!("{login}@{key}"),
+                None => key,
+            };
+            req = req.with_dedup_key(scoped);
+        }
+        if !host.eq_ignore_ascii_case("github.com") {
+            req = req.with_env("GH_HOST", host.to_string());
         }
         if let Some(token) = self
             .resolve_transient_token(host, ctx.account_login.as_deref())
@@ -174,6 +184,19 @@ impl GhForgeProvider {
             });
         }
 
+        let raw_message = if output.stderr.trim().is_empty() {
+            output.stdout.trim()
+        } else {
+            output.stderr.trim()
+        };
+        if let Some(concise_scope_err) = summarize_gh_missing_scope_error(host, raw_message) {
+            return Err(ForgeError::CommandFailed {
+                exit_code: output.exit_code,
+                message: concise_scope_err,
+                definitely_not_executed: true,
+            });
+        }
+
         // For 4xx validation errors we know remote state did not mutate.
         let definitely_not_executed = !is_write
             || lower.contains("http 422")
@@ -184,11 +207,7 @@ impl GhForgeProvider {
 
         Err(ForgeError::CommandFailed {
             exit_code: output.exit_code,
-            message: redact_text(if output.stderr.trim().is_empty() {
-                output.stdout.trim()
-            } else {
-                output.stderr.trim()
-            }),
+            message: redact_text(raw_message),
             definitely_not_executed,
         })
     }
@@ -239,6 +258,151 @@ impl GhForgeProvider {
             });
         }
         Ok(parsed)
+    }
+
+    async fn run_graphql_mutation(
+        &self,
+        repo: &ForgeRepoRef,
+        query: &str,
+        variables: Value,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Value> {
+        let payload = serde_json::json!({
+            "query": query,
+            "variables": variables,
+        });
+        let stdin = serde_json::to_vec(&payload).map_err(|e| {
+            ForgeError::ParseError(format!("failed to encode graphql payload: {e}"))
+        })?;
+        let args = vec![
+            "api".to_string(),
+            "graphql".to_string(),
+            "--hostname".to_string(),
+            repo.host.clone(),
+            "--input".to_string(),
+            "-".to_string(),
+        ];
+
+        let out = self
+            .run_gh(&repo.host, args, Some(stdin), None, ctx, true)
+            .await?;
+        let parsed: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid graphql mutation JSON: {e}")))?;
+        if let Some(errors) = parsed.get("errors").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            let msg = errors
+                .iter()
+                .filter_map(|e| e.get("message").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ForgeError::CommandFailed {
+                exit_code: Some(1),
+                message: redact_text(&msg),
+                definitely_not_executed: false,
+            });
+        }
+        Ok(parsed)
+    }
+
+    async fn edit_entity_cli(
+        &self,
+        subcmd: &str,
+        input: &UpdateForgeEntityInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let mut args = vec![
+            subcmd.to_string(),
+            "edit".to_string(),
+            input.number.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+        ];
+        let mut mutated = false;
+
+        if let Some(title) = input.title.as_deref() {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                return Err(ForgeError::PolicyRejected(
+                    "title cannot be empty".to_string(),
+                ));
+            }
+            args.push("--title".to_string());
+            args.push(trimmed.to_string());
+            mutated = true;
+        }
+
+        let stdin_bytes = if let Some(body) = input.body.as_ref() {
+            args.push("--body-file".to_string());
+            args.push("-".to_string());
+            mutated = true;
+            Some(body.as_bytes().to_vec())
+        } else {
+            None
+        };
+
+        for label in &input.add_labels {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                args.push("--add-label".to_string());
+                args.push(trimmed.to_string());
+                mutated = true;
+            }
+        }
+        for label in &input.remove_labels {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                args.push("--remove-label".to_string());
+                args.push(trimmed.to_string());
+                mutated = true;
+            }
+        }
+        for assignee in &input.add_assignees {
+            let normalized = normalize_gh_assignee(assignee);
+            if !normalized.is_empty() {
+                args.push("--add-assignee".to_string());
+                args.push(normalized);
+                mutated = true;
+            }
+        }
+        for assignee in &input.remove_assignees {
+            let normalized = normalize_gh_assignee(assignee);
+            if !normalized.is_empty() {
+                args.push("--remove-assignee".to_string());
+                args.push(normalized);
+                mutated = true;
+            }
+        }
+
+        if !mutated {
+            return Err(ForgeError::PolicyRejected(
+                "no changes specified for edit".to_string(),
+            ));
+        }
+
+        let out = self
+            .run_gh(&input.repo.host, args, stdin_bytes, None, ctx, true)
+            .await?;
+
+        let label = if subcmd == "pr" {
+            "Pull Request updated"
+        } else {
+            "Issue updated"
+        };
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.number),
+            html_url: extract_first_url(&out.stdout),
+            message: Some(label.to_string()),
+        })
+    }
+}
+
+fn normalize_gh_assignee(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("@me") || trimmed.eq_ignore_ascii_case("@copilot") {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.trim_start_matches('@').to_string()
     }
 }
 
@@ -436,7 +600,16 @@ query($q: String!, $first: Int!, $after: String) {
         commits(last: 1) {
           nodes {
             commit {
-              statusCheckRollup { state }
+              statusCheckRollup {
+                state
+                contexts(first: 25) {
+                  totalCount
+                  nodes {
+                    ... on CheckRun { conclusion }
+                    ... on StatusContext { state }
+                  }
+                }
+              }
             }
           }
         }
@@ -530,6 +703,7 @@ query($owner: String!, $name: String!, $number: Int!) {
             statusCheckRollup {
               state
               contexts(first: 50) {
+                totalCount
                 nodes {
                   ... on CheckRun {
                     id
@@ -552,6 +726,16 @@ query($owner: String!, $name: String!, $number: Int!) {
               }
             }
           }
+        }
+      }
+      reviews(first: 50) {
+        nodes {
+          id
+          state
+          body
+          url
+          submittedAt
+          author { login }
         }
       }
       comments(last: 50) {
@@ -631,6 +815,7 @@ query($owner: String!, $name: String!, $number: Int!) {
 
         let commits_count = pr["commits"]["totalCount"].as_u64().unwrap_or(0) as u32;
         let checks = parse_check_runs(&pr["commits"]["nodes"]);
+        let reviews = parse_reviews(&pr["reviews"]["nodes"]);
         let timeline_comments = parse_comments(&pr["comments"]["nodes"]);
         let review_threads = parse_review_threads(&pr["reviewThreads"]["nodes"]);
 
@@ -642,6 +827,7 @@ query($owner: String!, $name: String!, $number: Int!) {
             requested_reviewers,
             commits_count,
             checks,
+            reviews,
             timeline_comments,
             review_threads,
             usage_attribution: None,
@@ -897,6 +1083,132 @@ query($owner: String!, $name: String!, $headRefName: String!) {
         })
     }
 
+    async fn reply_review_thread(
+        &self,
+        input: &ReplyReviewThreadInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let thread_id = input.thread_id.trim();
+        let raw_body = input.body.trim();
+        if thread_id.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "review thread id must not be empty".to_string(),
+            ));
+        }
+        if raw_body.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "review thread reply body must not be empty".to_string(),
+            ));
+        }
+
+        let body = match ctx.op_marker.as_deref() {
+            Some(marker) => append_op_marker(raw_body, marker),
+            None => raw_body.to_string(),
+        };
+
+        const MUTATION_REPLY: &str = r#"
+mutation($threadId: ID!, $body: String!) {
+  addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+    comment {
+      id
+      url
+    }
+  }
+}
+"#;
+        let json = self
+            .run_graphql_mutation(
+                &input.repo,
+                MUTATION_REPLY,
+                serde_json::json!({
+                    "threadId": thread_id,
+                    "body": body,
+                }),
+                ctx,
+            )
+            .await?;
+
+        let html_url = json["data"]["addPullRequestReviewThreadReply"]["comment"]["url"]
+            .as_str()
+            .map(String::from)
+            .or_else(|| {
+                Some(format!(
+                    "https://{}/{}/pull/{}",
+                    input.repo.host,
+                    input.repo.full_name(),
+                    input.pr_number
+                ))
+            });
+
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.pr_number),
+            html_url,
+            message: Some("Review reply posted".to_string()),
+        })
+    }
+
+    async fn set_review_thread_resolved(
+        &self,
+        input: &SetReviewThreadResolvedInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let thread_id = input.thread_id.trim();
+        if thread_id.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "review thread id must not be empty".to_string(),
+            ));
+        }
+
+        const MUTATION_RESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  resolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}
+"#;
+        const MUTATION_UNRESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  unresolveReviewThread(input: { threadId: $threadId }) {
+    thread {
+      id
+      isResolved
+    }
+  }
+}
+"#;
+
+        let query = if input.resolved {
+            MUTATION_RESOLVE
+        } else {
+            MUTATION_UNRESOLVE
+        };
+        self.run_graphql_mutation(
+            &input.repo,
+            query,
+            serde_json::json!({ "threadId": thread_id }),
+            ctx,
+        )
+        .await?;
+
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.pr_number),
+            html_url: Some(format!(
+                "https://{}/{}/pull/{}",
+                input.repo.host,
+                input.repo.full_name(),
+                input.pr_number
+            )),
+            message: Some(if input.resolved {
+                "Review thread resolved".to_string()
+            } else {
+                "Review thread reopened".to_string()
+            }),
+        })
+    }
+
     async fn merge_change_request(
         &self,
         input: &MergeChangeRequestInput,
@@ -998,6 +1310,14 @@ query($owner: String!, $name: String!, $headRefName: String!) {
             )),
             message: Some("Pull Request closed".to_string()),
         })
+    }
+
+    async fn update_change_request(
+        &self,
+        input: &UpdateForgeEntityInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        self.edit_entity_cli("pr", input, ctx).await
     }
 
     async fn post_comment(
@@ -1298,6 +1618,41 @@ query($owner: String!, $name: String!, $number: Int!) {
             message: Some("Issue created".to_string()),
         })
     }
+
+    async fn update_issue(
+        &self,
+        input: &UpdateForgeEntityInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        self.edit_entity_cli("issue", input, ctx).await
+    }
+
+    async fn set_issue_state(
+        &self,
+        input: &SetIssueStateInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let action = if input.closed { "close" } else { "reopen" };
+        let args = vec![
+            "issue".to_string(),
+            action.to_string(),
+            input.number.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(&input.repo),
+        ];
+        let out = self
+            .run_gh(&input.repo.host, args, None, None, ctx, true)
+            .await?;
+        Ok(RemoteWriteOutcome {
+            entity_number: Some(input.number),
+            html_url: extract_first_url(&out.stdout),
+            message: Some(if input.closed {
+                "Issue closed".to_string()
+            } else {
+                "Issue reopened".to_string()
+            }),
+        })
+    }
 }
 
 #[async_trait]
@@ -1363,6 +1718,31 @@ impl CiRunProvider for GhForgeProvider {
             stale: false,
             rate_limit_reset_at_ms: None,
         })
+    }
+
+    async fn list_ci_run_jobs(
+        &self,
+        repo: &ForgeRepoRef,
+        run_id: u64,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<Vec<ForgeCiJob>> {
+        let args = vec![
+            "run".to_string(),
+            "view".to_string(),
+            run_id.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(repo),
+            "--json".to_string(),
+            "jobs".to_string(),
+        ];
+        let dedup = format!("gh:ci_jobs:{}:{run_id}", repo.repo_key());
+        let out = self
+            .run_gh(&repo.host, args, None, Some(dedup), ctx, false)
+            .await?;
+
+        let root: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid gh run view jobs JSON: {e}")))?;
+        Ok(parse_ci_run_jobs(&root["jobs"]))
     }
 
     async fn get_failed_log_tail(
@@ -1487,6 +1867,37 @@ impl ReleaseProvider for GhForgeProvider {
             .collect();
         Ok(items)
     }
+
+    async fn get_release(
+        &self,
+        repo: &ForgeRepoRef,
+        tag_name: &str,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<ForgeReleaseDetail> {
+        let tag = tag_name.trim();
+        if tag.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "release tag name must not be empty".to_string(),
+            ));
+        }
+        let args = vec![
+            "release".to_string(),
+            "view".to_string(),
+            tag.to_string(),
+            "--repo".to_string(),
+            Self::gh_repo_arg(repo),
+            "--json".to_string(),
+            "tagName,name,body,author,assets,isDraft,isPrerelease,createdAt,publishedAt,url,targetCommitish,tarballUrl,zipballUrl".to_string(),
+        ];
+        let dedup = format!("gh:release_detail:{}:{tag}", repo.repo_key());
+        let out = self
+            .run_gh(&repo.host, args, None, Some(dedup), ctx, false)
+            .await?;
+
+        let val: Value = serde_json::from_str(&out.stdout)
+            .map_err(|e| ForgeError::ParseError(format!("invalid gh release view JSON: {e}")))?;
+        parse_release_detail(repo, &val)
+    }
 }
 
 #[async_trait]
@@ -1506,6 +1917,15 @@ impl ProjectBoardProvider for GhForgeProvider {
         number
         title
         url
+        field(name: "Status") {
+          ... on ProjectV2SingleSelectField {
+            id
+            options {
+              id
+              name
+            }
+          }
+        }
         items(first: 40) {
           nodes {
             id
@@ -1543,6 +1963,8 @@ impl ProjectBoardProvider for GhForgeProvider {
         let args = vec![
             "api".to_string(),
             "graphql".to_string(),
+            "--hostname".to_string(),
+            repo.host.clone(),
             "-f".to_string(),
             format!("query={query}"),
             "-f".to_string(),
@@ -1574,10 +1996,34 @@ impl ProjectBoardProvider for GhForgeProvider {
                 .unwrap_or("Untitled Project")
                 .to_string();
             let html_url = node["url"].as_str().unwrap_or_default().to_string();
+            let status_field_id = node["field"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
 
             let mut column_order: Vec<String> = Vec::new();
+            let mut column_option_ids: std::collections::HashMap<String, Option<String>> =
+                std::collections::HashMap::new();
             let mut column_items: std::collections::HashMap<String, Vec<ForgeProjectItem>> =
                 std::collections::HashMap::new();
+
+            // Seed columns from the board's configured Status options so empty columns stay visible.
+            if let Some(opts) = node["field"]["options"].as_array() {
+                for opt in opts {
+                    let Some(name) = opt["name"].as_str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let opt_id = opt["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if !column_option_ids.contains_key(name) {
+                        column_order.push(name.to_string());
+                    }
+                    column_option_ids.insert(name.to_string(), opt_id);
+                    column_items.entry(name.to_string()).or_default();
+                }
+            }
 
             if let Some(item_nodes) = node["items"]["nodes"].as_array() {
                 for item in item_nodes {
@@ -1622,6 +2068,7 @@ impl ProjectBoardProvider for GhForgeProvider {
                     };
                     if !column_items.contains_key(&status) {
                         column_order.push(status.clone());
+                        column_option_ids.entry(status.clone()).or_insert(None);
                     }
                     column_items.entry(status).or_default().push(entry);
                 }
@@ -1630,6 +2077,7 @@ impl ProjectBoardProvider for GhForgeProvider {
             let columns = column_order
                 .into_iter()
                 .map(|name| ForgeProjectColumn {
+                    option_id: column_option_ids.remove(&name).flatten(),
                     items: column_items.remove(&name).unwrap_or_default(),
                     name,
                 })
@@ -1640,10 +2088,164 @@ impl ProjectBoardProvider for GhForgeProvider {
                 number,
                 title,
                 html_url,
+                status_field_id,
                 columns,
             });
         }
         Ok(boards)
+    }
+
+    async fn update_project_item_status(
+        &self,
+        input: &UpdateProjectItemStatusInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let project_id = input.project_id.trim();
+        let item_id = input.item_id.trim();
+        let field_id = input.field_id.trim();
+        if project_id.is_empty() || item_id.is_empty() || field_id.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "project_id, item_id, and field_id are required".to_string(),
+            ));
+        }
+
+        if let Some(option_id) = input
+            .option_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            const MUTATION: &str = r#"
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+  updateProjectV2ItemFieldValue(input: {
+    projectId: $projectId,
+    itemId: $itemId,
+    fieldId: $fieldId,
+    value: { singleSelectOptionId: $optionId }
+  }) {
+    projectV2Item { id }
+  }
+}
+"#;
+            let _ = self
+                .run_graphql_mutation(
+                    &input.repo,
+                    MUTATION,
+                    serde_json::json!({
+                        "projectId": project_id,
+                        "itemId": item_id,
+                        "fieldId": field_id,
+                        "optionId": option_id,
+                    }),
+                    ctx,
+                )
+                .await?;
+        } else {
+            const MUTATION: &str = r#"
+mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!) {
+  clearProjectV2ItemFieldValue(input: {
+    projectId: $projectId,
+    itemId: $itemId,
+    fieldId: $fieldId
+  }) {
+    projectV2Item { id }
+  }
+}
+"#;
+            let _ = self
+                .run_graphql_mutation(
+                    &input.repo,
+                    MUTATION,
+                    serde_json::json!({
+                        "projectId": project_id,
+                        "itemId": item_id,
+                        "fieldId": field_id,
+                    }),
+                    ctx,
+                )
+                .await?;
+        }
+
+        Ok(RemoteWriteOutcome {
+            entity_number: None,
+            html_url: None,
+            message: Some("Project item status updated".to_string()),
+        })
+    }
+
+    async fn add_project_draft_issue(
+        &self,
+        input: &AddProjectDraftIssueInput,
+        ctx: &ForgeCallContext,
+    ) -> ForgeResult<RemoteWriteOutcome> {
+        let project_id = input.project_id.trim();
+        let title = input.title.trim();
+        if project_id.is_empty() || title.is_empty() {
+            return Err(ForgeError::PolicyRejected(
+                "project_id and draft title are required".to_string(),
+            ));
+        }
+
+        const ADD_MUTATION: &str = r#"
+mutation($projectId: ID!, $title: String!, $body: String) {
+  addProjectV2DraftIssue(input: {
+    projectId: $projectId,
+    title: $title,
+    body: $body
+  }) {
+    projectItem { id }
+  }
+}
+"#;
+        let parsed = self
+            .run_graphql_mutation(
+                &input.repo,
+                ADD_MUTATION,
+                serde_json::json!({
+                    "projectId": project_id,
+                    "title": title,
+                    "body": input.body.as_deref().unwrap_or(""),
+                }),
+                ctx,
+            )
+            .await?;
+
+        let new_item_id = parsed["data"]["addProjectV2DraftIssue"]["projectItem"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty());
+
+        if let (Some(item_id), Some(field_id), Some(option_id)) = (
+            new_item_id,
+            input
+                .status_field_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            input
+                .status_option_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            let _ = self
+                .update_project_item_status(
+                    &UpdateProjectItemStatusInput {
+                        repo: input.repo.clone(),
+                        project_id: project_id.to_string(),
+                        item_id: item_id.to_string(),
+                        field_id: field_id.to_string(),
+                        option_id: Some(option_id.to_string()),
+                    },
+                    ctx,
+                )
+                .await?;
+        }
+
+        Ok(RemoteWriteOutcome {
+            entity_number: None,
+            html_url: None,
+            message: Some("Draft issue added to project".to_string()),
+        })
     }
 }
 
@@ -1728,16 +2330,43 @@ fn parse_pr_summary(repo: &ForgeRepoRef, node: &Value) -> Option<ChangeRequestSu
                 .count() as u32
         })
         .unwrap_or(0);
-    let rollup_str = node["commits"]["nodes"]
+    let rollup = node["commits"]["nodes"]
         .as_array()
         .and_then(|arr| arr.last())
-        .and_then(|n| n["commit"]["statusCheckRollup"]["state"].as_str());
+        .map(|n| &n["commit"]["statusCheckRollup"]);
+    let rollup_str = rollup.and_then(|r| r["state"].as_str());
     let check_rollup = match rollup_str {
         Some("SUCCESS") => CheckRollupState::Passing,
         Some("FAILURE") | Some("ERROR") => CheckRollupState::Failing,
         Some("PENDING") | Some("EXPECTED") => CheckRollupState::Pending,
         _ => CheckRollupState::None,
     };
+    let (checks_passed, checks_total) = rollup
+        .map(|r| {
+            let ctx = &r["contexts"];
+            let nodes = ctx["nodes"].as_array();
+            let total = ctx["totalCount"]
+                .as_u64()
+                .or_else(|| nodes.map(|n| n.len() as u64))
+                .unwrap_or(0) as u32;
+            let passed = nodes
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|c| {
+                            if let Some(conc) = c["conclusion"].as_str() {
+                                matches!(conc, "SUCCESS" | "NEUTRAL" | "SKIPPED")
+                            } else if let Some(st) = c["state"].as_str() {
+                                st == "SUCCESS"
+                            } else {
+                                false
+                            }
+                        })
+                        .count() as u32
+                })
+                .unwrap_or(0);
+            (passed, total)
+        })
+        .unwrap_or((0, 0));
 
     Some(ChangeRequestSummary {
         repo: repo.clone(),
@@ -1751,6 +2380,8 @@ fn parse_pr_summary(repo: &ForgeRepoRef, node: &Value) -> Option<ChangeRequestSu
         is_cross_repository: node["isCrossRepository"].as_bool().unwrap_or(false),
         review_decision: node["reviewDecision"].as_str().map(String::from),
         check_rollup,
+        checks_passed,
+        checks_total,
         mergeable: node["mergeable"].as_str().map(String::from),
         comment_count: node["comments"]["totalCount"].as_u64().unwrap_or(0) as u32,
         unresolved_thread_count,
@@ -1795,6 +2426,120 @@ fn extract_string_nodes(val: &Value, field: &str) -> Vec<String> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| item[field].as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_ci_run_jobs(val: &Value) -> Vec<ForgeCiJob> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, job)| {
+                    let job_id = job["databaseId"]
+                        .as_u64()
+                        .unwrap_or_else(|| (idx as u64) + 1);
+                    let name = job["name"].as_str().unwrap_or("Job").to_string();
+                    let state = map_check_state(job["status"].as_str(), job["conclusion"].as_str());
+                    let html_url = job["url"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let started_at_ms = job["startedAt"]
+                        .as_str()
+                        .map(|s| parse_iso_ms(Some(s)))
+                        .filter(|&ms| ms > 0);
+                    let completed_at_ms = job["completedAt"]
+                        .as_str()
+                        .map(|s| parse_iso_ms(Some(s)))
+                        .filter(|&ms| ms > 0);
+                    let duration_ms = match (started_at_ms, completed_at_ms) {
+                        (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                        _ => None,
+                    };
+                    let steps = job["steps"]
+                        .as_array()
+                        .map(|steps_arr| {
+                            steps_arr
+                                .iter()
+                                .enumerate()
+                                .map(|(sidx, step)| {
+                                    let number = step["number"]
+                                        .as_u64()
+                                        .map(|n| n as u32)
+                                        .unwrap_or_else(|| (sidx as u32) + 1);
+                                    let step_name =
+                                        step["name"].as_str().unwrap_or("Step").to_string();
+                                    let step_state = map_check_state(
+                                        step["status"].as_str(),
+                                        step["conclusion"].as_str(),
+                                    );
+                                    let s_start = step["startedAt"]
+                                        .as_str()
+                                        .map(|s| parse_iso_ms(Some(s)))
+                                        .filter(|&ms| ms > 0);
+                                    let s_end = step["completedAt"]
+                                        .as_str()
+                                        .map(|s| parse_iso_ms(Some(s)))
+                                        .filter(|&ms| ms > 0);
+                                    let step_duration = match (s_start, s_end) {
+                                        (Some(s), Some(e)) if e >= s => Some((e - s) as u64),
+                                        _ => None,
+                                    };
+                                    ForgeCiStep {
+                                        number,
+                                        name: step_name,
+                                        state: step_state,
+                                        duration_ms: step_duration,
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    ForgeCiJob {
+                        job_id,
+                        name,
+                        state,
+                        html_url,
+                        started_at_ms,
+                        completed_at_ms,
+                        duration_ms,
+                        steps,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_reviews(val: &Value) -> Vec<ForgeReview> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| {
+                    let state = r["state"].as_str().unwrap_or_default().to_string();
+                    if state.is_empty() || state.eq_ignore_ascii_case("PENDING") {
+                        return None;
+                    }
+                    let body = r["body"].as_str().unwrap_or_default().to_string();
+                    let is_verdict = matches!(
+                        state.as_str(),
+                        "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+                    );
+                    if !is_verdict && body.trim().is_empty() {
+                        return None;
+                    }
+                    Some(ForgeReview {
+                        id: r["id"].as_str().unwrap_or_default().to_string(),
+                        author_login: r["author"]["login"].as_str().unwrap_or("ghost").to_string(),
+                        state,
+                        body,
+                        html_url: r["url"].as_str().unwrap_or_default().to_string(),
+                        submitted_at_ms: parse_iso_ms(r["submittedAt"].as_str()),
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -1944,6 +2689,157 @@ fn extract_trailing_number(url: &str) -> Option<u64> {
         .rsplit('/')
         .next()
         .and_then(|seg| seg.parse::<u64>().ok())
+}
+
+fn summarize_gh_missing_scope_error(host: &str, raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.contains("not been granted the required scopes")
+        && !lower.contains("requires one of the following scopes")
+    {
+        return None;
+    }
+
+    let mut required_scopes: Vec<String> = Vec::new();
+    let marker = "following scopes: [";
+    let mut search_from = 0;
+    while let Some(idx) = lower[search_from..].find(marker) {
+        let start = search_from + idx + marker.len();
+        if let Some(end_rel) = raw[start..].find(']') {
+            let list = &raw[start..start + end_rel];
+            for item in list.split(',') {
+                let scope = item.trim().trim_matches(|c| c == '\'' || c == '"');
+                if !scope.is_empty() && !required_scopes.iter().any(|s| s == scope) {
+                    required_scopes.push(scope.to_string());
+                }
+            }
+            search_from = start + end_rel + 1;
+        } else {
+            break;
+        }
+    }
+
+    let scope_arg = if required_scopes.is_empty() {
+        "read:project".to_string()
+    } else {
+        required_scopes.join(",")
+    };
+    let refresh_cmd = if host.is_empty() || host.eq_ignore_ascii_case("github.com") {
+        format!("gh auth refresh -s {scope_arg}")
+    } else {
+        format!("gh auth refresh --hostname {host} -s {scope_arg}")
+    };
+
+    Some(format!(
+        "GitHub token is missing required scope ({scope_arg}). Run `{refresh_cmd}` and retry."
+    ))
+}
+
+fn parse_release_detail(repo: &ForgeRepoRef, val: &Value) -> ForgeResult<ForgeReleaseDetail> {
+    let tag_name = val["tagName"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ForgeError::ParseError("missing tagName in release detail".to_string()))?
+        .to_string();
+    let name = val["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tag_name)
+        .to_string();
+    let html_url = val["url"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            format!(
+                "https://{}/{}/releases/tag/{tag_name}",
+                repo.host,
+                repo.full_name()
+            )
+        });
+    let published_at_ms = val["publishedAt"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_iso_ms(Some(s)));
+    let created_at_ms = val["createdAt"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_iso_ms(Some(s)));
+    let author_login = val["author"]["login"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let target_commitish = val["targetCommitish"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let tarball_url = val["tarballUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let zipball_url = val["zipballUrl"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let assets = val["assets"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    let name = a["name"].as_str()?.to_string();
+                    let download_url = a["url"].as_str().filter(|s| !s.is_empty())?.to_string();
+                    let id = a["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&name)
+                        .to_string();
+                    Some(ForgeReleaseAsset {
+                        id,
+                        name,
+                        label: a["label"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(String::from),
+                        size_bytes: a["size"].as_u64().unwrap_or(0),
+                        download_count: a["downloadCount"].as_u64().unwrap_or(0),
+                        content_type: a["contentType"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        digest: a["digest"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from),
+                        download_url,
+                        updated_at_ms: a["updatedAt"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| parse_iso_ms(Some(s))),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ForgeReleaseDetail {
+        summary: ForgeReleaseSummary {
+            repo: repo.clone(),
+            tag_name,
+            name,
+            is_draft: val["isDraft"].as_bool().unwrap_or(false),
+            is_prerelease: val["isPrerelease"].as_bool().unwrap_or(false),
+            is_latest: val["isLatest"].as_bool().unwrap_or(false),
+            html_url,
+            published_at_ms,
+        },
+        body: val["body"].as_str().unwrap_or_default().to_string(),
+        author_login,
+        target_commitish,
+        created_at_ms,
+        tarball_url,
+        zipball_url,
+        assets,
+    })
 }
 
 #[cfg(test)]
@@ -2100,5 +2996,450 @@ mod tests {
             tail.failure_categories
                 .contains(&"test_failure".to_string())
         );
+    }
+
+    #[test]
+    fn summarize_missing_scope_error_deduplicates_graphql_fields() {
+        let stderr = "gh: Your token has not been granted the required scopes to execute this query. The 'projectsV2' field requires one of the following scopes: ['read:project'], but your token has only been granted the: ['gist', 'read:org', 'repo', 'workflow'] scopes.\nYour token has not been granted the required scopes to execute this query. The 'id' field requires one of the following scopes: ['read:project'], but your token has only been granted the: ['gist', 'read:org', 'repo', 'workflow'] scopes.";
+        let msg = summarize_gh_missing_scope_error("github.com", stderr).expect("summarized");
+        assert!(msg.contains("read:project"));
+        assert!(msg.contains("gh auth refresh -s read:project"));
+        assert!(!msg.contains('\n'));
+
+        let ghe = summarize_gh_missing_scope_error("git.example.com", stderr).expect("ghe");
+        assert!(ghe.contains("--hostname git.example.com -s read:project"));
+    }
+
+    #[test]
+    fn parse_reviews_filters_pending_and_empty_commented_reviews() {
+        let nodes = serde_json::json!([
+            {
+                "id": "r1",
+                "state": "APPROVED",
+                "body": "",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-1",
+                "submittedAt": "2026-04-15T10:00:00Z",
+                "author": { "login": "alice" }
+            },
+            {
+                "id": "r2",
+                "state": "COMMENTED",
+                "body": "   ",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-2",
+                "submittedAt": "2026-04-15T10:05:00Z",
+                "author": { "login": "bob" }
+            },
+            {
+                "id": "r3",
+                "state": "PENDING",
+                "body": "draft note",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-3",
+                "submittedAt": "2026-04-15T10:06:00Z",
+                "author": { "login": "carol" }
+            },
+            {
+                "id": "r4",
+                "state": "CHANGES_REQUESTED",
+                "body": "Please add a regression test.",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-4",
+                "submittedAt": "2026-04-15T10:10:00Z",
+                "author": { "login": "dave" }
+            },
+            {
+                "id": "r5",
+                "state": "COMMENTED",
+                "body": "Looks promising overall.",
+                "url": "https://github.com/vibex-ai/vibex/pull/65#pullrequestreview-5",
+                "submittedAt": "2026-04-15T10:15:00Z",
+                "author": { "login": "erin" }
+            }
+        ]);
+
+        let parsed = parse_reviews(&nodes);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].author_login, "alice");
+        assert_eq!(parsed[0].state, "APPROVED");
+        assert_eq!(parsed[1].author_login, "dave");
+        assert_eq!(parsed[1].state, "CHANGES_REQUESTED");
+        assert_eq!(parsed[2].author_login, "erin");
+        assert_eq!(parsed[2].state, "COMMENTED");
+        assert!(parsed[0].submitted_at_ms > 0);
+    }
+
+    #[test]
+    fn parse_pr_summary_computes_checks_passed_and_total() {
+        let node = serde_json::json!({
+            "number": 65,
+            "title": "fix(runtime): cleanup reserved switch",
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/vibex-ai/vibex/pull/65",
+            "updatedAt": "2026-04-15T10:00:00Z",
+            "headRefName": "fix/switch",
+            "headRefOid": "abcdef1234567",
+            "baseRefName": "main",
+            "isCrossRepository": false,
+            "additions": 42,
+            "deletions": 8,
+            "changedFiles": 3,
+            "author": { "login": "stillmoon" },
+            "comments": { "totalCount": 2 },
+            "commits": {
+                "nodes": [{
+                    "commit": {
+                        "statusCheckRollup": {
+                            "state": "FAILURE",
+                            "contexts": {
+                                "totalCount": 5,
+                                "nodes": [
+                                    { "conclusion": "SUCCESS" },
+                                    { "conclusion": "NEUTRAL" },
+                                    { "conclusion": "SKIPPED" },
+                                    { "conclusion": "FAILURE" },
+                                    { "state": "SUCCESS" }
+                                ]
+                            }
+                        }
+                    }
+                }]
+            }
+        });
+
+        let summary = parse_pr_summary(&sample_repo(), &node).expect("pr summary");
+        assert_eq!(summary.check_rollup, CheckRollupState::Failing);
+        assert_eq!(summary.checks_passed, 4);
+        assert_eq!(summary.checks_total, 5);
+    }
+
+    #[test]
+    fn parse_ci_run_jobs_extracts_jobs_steps_and_durations() {
+        let jobs_json = serde_json::json!([
+            {
+                "databaseId": 9001,
+                "name": "Rust check",
+                "status": "completed",
+                "conclusion": "failure",
+                "url": "https://github.com/vibex-ai/vibex/actions/runs/42/job/9001",
+                "startedAt": "2026-04-15T10:00:00Z",
+                "completedAt": "2026-04-15T10:02:15Z",
+                "steps": [
+                    {
+                        "number": 1,
+                        "name": "Checkout",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "startedAt": "2026-04-15T10:00:00Z",
+                        "completedAt": "2026-04-15T10:00:05Z"
+                    },
+                    {
+                        "number": 2,
+                        "name": "cargo clippy",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "startedAt": "2026-04-15T10:00:05Z",
+                        "completedAt": "2026-04-15T10:02:15Z"
+                    }
+                ]
+            },
+            {
+                "databaseId": 9002,
+                "name": "License audit",
+                "status": "in_progress",
+                "conclusion": null,
+                "url": "https://github.com/vibex-ai/vibex/actions/runs/42/job/9002",
+                "startedAt": "2026-04-15T10:00:00Z",
+                "completedAt": null,
+                "steps": []
+            }
+        ]);
+
+        let parsed = parse_ci_run_jobs(&jobs_json);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].job_id, 9001);
+        assert_eq!(parsed[0].name, "Rust check");
+        assert_eq!(parsed[0].state, CheckRollupState::Failing);
+        assert_eq!(parsed[0].duration_ms, Some(135_000));
+        assert_eq!(parsed[0].steps.len(), 2);
+        assert_eq!(parsed[0].steps[0].state, CheckRollupState::Passing);
+        assert_eq!(parsed[0].steps[0].duration_ms, Some(5_000));
+        assert_eq!(parsed[0].steps[1].state, CheckRollupState::Failing);
+        assert_eq!(parsed[0].steps[1].duration_ms, Some(130_000));
+
+        assert_eq!(parsed[1].job_id, 9002);
+        assert_eq!(parsed[1].state, CheckRollupState::Pending);
+        assert_eq!(parsed[1].duration_ms, None);
+    }
+
+    #[test]
+    fn parse_release_detail_extracts_body_author_and_assets() {
+        let json = serde_json::json!({
+            "tagName": "v0.1.15",
+            "name": "Vibex v0.1.15",
+            "body": "## Highlights\n- Improved Repo Hub\n",
+            "author": { "login": "stillmoon" },
+            "targetCommitish": "main",
+            "isDraft": false,
+            "isPrerelease": false,
+            "createdAt": "2026-12-13T17:00:00Z",
+            "publishedAt": "2026-12-13T17:31:31Z",
+            "url": "https://github.com/vibex-ai/vibex/releases/tag/v0.1.15",
+            "tarballUrl": "https://api.github.com/repos/vibex-ai/vibex/tarball/v0.1.15",
+            "zipballUrl": "https://api.github.com/repos/vibex-ai/vibex/zipball/v0.1.15",
+            "assets": [
+                {
+                    "id": "RA_1",
+                    "name": "vibex-0.1.15-macos-arm64.dmg",
+                    "label": "macOS Apple Silicon",
+                    "size": 52_428_800,
+                    "downloadCount": 128,
+                    "contentType": "application/x-apple-diskimage",
+                    "digest": "sha256:abcdef123456",
+                    "url": "https://github.com/vibex-ai/vibex/releases/download/v0.1.15/vibex-0.1.15-macos-arm64.dmg",
+                    "updatedAt": "2026-12-13T17:31:33Z"
+                }
+            ]
+        });
+
+        let detail = parse_release_detail(&sample_repo(), &json).expect("release detail");
+        assert_eq!(detail.summary.tag_name, "v0.1.15");
+        assert_eq!(detail.summary.name, "Vibex v0.1.15");
+        assert_eq!(detail.author_login.as_deref(), Some("stillmoon"));
+        assert_eq!(detail.target_commitish.as_deref(), Some("main"));
+        assert!(detail.body.contains("## Highlights"));
+        assert_eq!(detail.assets.len(), 1);
+        assert_eq!(detail.assets[0].name, "vibex-0.1.15-macos-arm64.dmg");
+        assert_eq!(
+            detail.assets[0].label.as_deref(),
+            Some("macOS Apple Silicon")
+        );
+        assert_eq!(detail.assets[0].size_bytes, 52_428_800);
+        assert_eq!(detail.assets[0].download_count, 128);
+        assert_eq!(
+            detail.assets[0].digest.as_deref(),
+            Some("sha256:abcdef123456")
+        );
+    }
+
+    #[tokio::test]
+    async fn review_thread_reply_and_resolve_mutations_validate_and_dispatch() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"PRRC_1","url":"https://github.com/vibex-ai/vibex/pull/65#discussion_r1"}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"resolveReviewThread":{"thread":{"id":"PRRT_1","isResolved":true}}}}"#,
+        );
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+
+        let err = provider
+            .reply_review_thread(
+                &ReplyReviewThreadInput {
+                    repo: sample_repo(),
+                    pr_number: 65,
+                    thread_id: "PRRT_1".to_string(),
+                    body: "   ".to_string(),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::PolicyRejected(_)));
+
+        let reply_outcome = provider
+            .reply_review_thread(
+                &ReplyReviewThreadInput {
+                    repo: sample_repo(),
+                    pr_number: 65,
+                    thread_id: "PRRT_1".to_string(),
+                    body: "Fixed in the latest commit.".to_string(),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("reply outcome");
+        assert_eq!(reply_outcome.entity_number, Some(65));
+        assert_eq!(
+            reply_outcome.html_url.as_deref(),
+            Some("https://github.com/vibex-ai/vibex/pull/65#discussion_r1")
+        );
+
+        let resolve_outcome = provider
+            .set_review_thread_resolved(
+                &SetReviewThreadResolvedInput {
+                    repo: sample_repo(),
+                    pr_number: 65,
+                    thread_id: "PRRT_1".to_string(),
+                    resolved: true,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("resolve outcome");
+        assert_eq!(resolve_outcome.entity_number, Some(65));
+        assert_eq!(
+            resolve_outcome.message.as_deref(),
+            Some("Review thread resolved")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_entity_and_issue_state_build_expected_cli_args() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json("edit", "https://github.com/vibex-ai/vibex/pull/65\n");
+        mock.push_ok_json("close", "https://github.com/vibex-ai/vibex/issues/61\n");
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+
+        let err = provider
+            .update_change_request(
+                &UpdateForgeEntityInput {
+                    repo: sample_repo(),
+                    entity_kind: ForgeEntityKind::Pr,
+                    number: 65,
+                    title: None,
+                    body: None,
+                    add_labels: Vec::new(),
+                    remove_labels: Vec::new(),
+                    add_assignees: Vec::new(),
+                    remove_assignees: Vec::new(),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ForgeError::PolicyRejected(_)));
+
+        let edited = provider
+            .update_change_request(
+                &UpdateForgeEntityInput {
+                    repo: sample_repo(),
+                    entity_kind: ForgeEntityKind::Pr,
+                    number: 65,
+                    title: Some("Updated PR title".to_string()),
+                    body: Some("## Summary\nUpdated body".to_string()),
+                    add_labels: vec!["bug".to_string()],
+                    remove_labels: vec!["wontfix".to_string()],
+                    add_assignees: vec!["@me".to_string(), "@octocat".to_string()],
+                    remove_assignees: vec!["olduser".to_string()],
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("edit pr");
+        assert_eq!(edited.entity_number, Some(65));
+
+        let closed = provider
+            .set_issue_state(
+                &SetIssueStateInput {
+                    repo: sample_repo(),
+                    number: 61,
+                    closed: true,
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("close issue");
+        assert_eq!(closed.entity_number, Some(61));
+        assert_eq!(closed.message.as_deref(), Some("Issue closed"));
+
+        let calls = mock.recorded_requests();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].args.contains(&"--title".to_string()));
+        assert!(calls[0].args.contains(&"--body-file".to_string()));
+        assert!(calls[0].args.contains(&"--add-label".to_string()));
+        assert!(calls[0].args.contains(&"--remove-label".to_string()));
+        assert!(calls[0].args.contains(&"@me".to_string()));
+        assert!(calls[0].args.contains(&"octocat".to_string()));
+        assert_eq!(calls[1].args[0], "issue");
+        assert_eq!(calls[1].args[1], "close");
+    }
+
+    #[tokio::test]
+    async fn projects_v2_parses_status_options_and_dispatches_mutations() {
+        let mock = Arc::new(MockCliRunner::new());
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"repository":{"projectsV2":{"nodes":[{
+                "id":"PVT_1",
+                "number":1,
+                "title":"Roadmap",
+                "url":"https://github.com/orgs/vibex-ai/projects/1",
+                "field":{"id":"PVTSSF_status","options":[
+                    {"id":"opt_todo","name":"Todo"},
+                    {"id":"opt_prog","name":"In Progress"},
+                    {"id":"opt_done","name":"Done"}
+                ]},
+                "items":{"nodes":[{
+                    "id":"PVTI_1",
+                    "fieldValueByName":{"name":"Todo"},
+                    "content":{"__typename":"Issue","number":61,"title":"Fix sync","url":"https://github.com/vibex-ai/vibex/issues/61","repository":{"nameWithOwner":"vibex-ai/vibex"},"assignees":{"nodes":[{"login":"stillmoon"}]}}
+                }]}
+            }]}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_1"}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"addProjectV2DraftIssue":{"projectItem":{"id":"PVTI_new"}}}}"#,
+        );
+        mock.push_ok_json(
+            "graphql",
+            r#"{"data":{"updateProjectV2ItemFieldValue":{"projectV2Item":{"id":"PVTI_new"}}}}"#,
+        );
+
+        let provider = GhForgeProvider::new(mock.clone(), Arc::new(RateLimitBreaker::new()));
+        let boards = provider
+            .list_project_boards(&sample_repo(), 5, &ForgeCallContext::default())
+            .await
+            .expect("boards");
+        assert_eq!(boards.len(), 1);
+        assert_eq!(boards[0].status_field_id.as_deref(), Some("PVTSSF_status"));
+        assert_eq!(boards[0].columns.len(), 3);
+        assert_eq!(boards[0].columns[0].name, "Todo");
+        assert_eq!(boards[0].columns[0].option_id.as_deref(), Some("opt_todo"));
+        assert_eq!(boards[0].columns[0].items.len(), 1);
+        assert_eq!(boards[0].columns[1].name, "In Progress");
+        assert_eq!(boards[0].columns[1].items.len(), 0);
+
+        let moved = provider
+            .update_project_item_status(
+                &UpdateProjectItemStatusInput {
+                    repo: sample_repo(),
+                    project_id: "PVT_1".to_string(),
+                    item_id: "PVTI_1".to_string(),
+                    field_id: "PVTSSF_status".to_string(),
+                    option_id: Some("opt_prog".to_string()),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("move status");
+        assert_eq!(
+            moved.message.as_deref(),
+            Some("Project item status updated")
+        );
+
+        let added = provider
+            .add_project_draft_issue(
+                &AddProjectDraftIssueInput {
+                    repo: sample_repo(),
+                    project_id: "PVT_1".to_string(),
+                    title: "Draft follow-up".to_string(),
+                    body: Some("Notes".to_string()),
+                    status_field_id: Some("PVTSSF_status".to_string()),
+                    status_option_id: Some("opt_todo".to_string()),
+                },
+                &ForgeCallContext::default(),
+            )
+            .await
+            .expect("add draft");
+        assert_eq!(
+            added.message.as_deref(),
+            Some("Draft issue added to project")
+        );
+        assert_eq!(mock.recorded_requests().len(), 4);
     }
 }

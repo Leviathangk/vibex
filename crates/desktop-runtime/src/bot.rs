@@ -110,6 +110,12 @@ impl BotHandle {
         self.service.events.subscribe()
     }
 
+    pub(crate) fn subscribe_offers(
+        &self,
+    ) -> broadcast::Receiver<(BotId, Option<VibexSessionId>, BotOfferCard)> {
+        self.service.offers_tx.subscribe()
+    }
+
     pub fn home_fs(&self) -> &BotHomeFs {
         &self.service.home_fs
     }
@@ -258,6 +264,74 @@ impl BotHandle {
             .await
     }
 
+    /// Remote RPC entry point: returns once the Bot turn is durably admitted
+    /// while the spawned task continues running post-turn memory and expression
+    /// hooks to completion.
+    pub async fn send_bot_message_request_until_dispatched(
+        &self,
+        request: SendBotMessageRequest,
+        sender_label: &str,
+        source_kind: &str,
+        authority: BotInputAuthority,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let service = Arc::clone(&self.service);
+        let bot_id = request.bot_id;
+        let session_id = request.session_id;
+        let text = request.text;
+        let attachments = request.attachments;
+        let desired_runtime = request.desired_runtime;
+        let effective_sender_label = request
+            .sender_label
+            .unwrap_or_else(|| sender_label.to_string());
+        let source_kind = source_kind.to_string();
+        let log_bot_id = bot_id.clone();
+        let mut handle = tokio::spawn(async move {
+            let outcome = service
+                .send_bot_message_internal(
+                    &bot_id,
+                    session_id,
+                    text,
+                    attachments,
+                    desired_runtime,
+                    &effective_sender_label,
+                    &source_kind,
+                    authority,
+                    UserMessageDelivery::Prompt,
+                    None,
+                    None,
+                    Some(tx),
+                )
+                .await;
+            if let Err(ref error) = outcome {
+                tracing::debug!(
+                    target: "vibex_bot",
+                    bot_id = %log_bot_id.as_str(),
+                    error_code = %error.code,
+                    "background remote bot turn finished with error"
+                );
+            }
+            outcome
+        });
+        tokio::select! {
+            dispatched = rx => match dispatched {
+                Ok(items) => Ok(items),
+                Err(_) => handle.await.map_err(|error| {
+                    VibexError::process(
+                        "bot_send_message_task_failed",
+                        format!("remote bot send background task failed: {error}"),
+                    )
+                })?,
+            },
+            joined = &mut handle => joined.map_err(|error| {
+                VibexError::process(
+                    "bot_send_message_task_failed",
+                    format!("remote bot send background task failed: {error}"),
+                )
+            })?,
+        }
+    }
+
     pub async fn send_bot_message_from_agent_request(
         &self,
         bot_id: &BotId,
@@ -279,6 +353,7 @@ impl BotHandle {
                 request.delivery,
                 request.correlation_id,
                 Some(request.message_idempotency_key),
+                None,
             )
             .await
     }
@@ -861,7 +936,7 @@ impl BotHandle {
                 encode(serde_json::to_value(self.list_bot_sessions(&bot_id)?))
             }
             RemoteBotAction::SendBotMessage(request) => encode(serde_json::to_value(
-                self.send_bot_message_request(
+                self.send_bot_message_request_until_dispatched(
                     *request,
                     &sender_label,
                     "remote_chat",
@@ -1319,6 +1394,7 @@ struct BotService {
     authority_host_label: String,
     is_headless_server: bool,
     events: broadcast::Sender<BotEvent>,
+    offers_tx: broadcast::Sender<(BotId, Option<VibexSessionId>, BotOfferCard)>,
     first_look: Mutex<HashMap<BotId, FirstLookTracker>>,
     last_turn_seen_ms: Mutex<HashMap<VibexSessionId, i64>>,
     pending_paused_wakes: Mutex<HashMap<BotId, Vec<QueuedWorkerWake>>>,
@@ -1347,6 +1423,7 @@ impl BotService {
         let home_fs = BotHomeFs::new(home_dir);
         let memory = BotMemoryService::new(home_fs.clone());
         let (events, _) = broadcast::channel(256);
+        let (offers_tx, _) = broadcast::channel(128);
         Self {
             db_path,
             home_fs,
@@ -1357,6 +1434,7 @@ impl BotService {
             authority_host_label,
             is_headless_server,
             events,
+            offers_tx,
             first_look: Mutex::new(HashMap::new()),
             last_turn_seen_ms: Mutex::new(HashMap::new()),
             pending_paused_wakes: Mutex::new(HashMap::new()),
@@ -1377,7 +1455,7 @@ impl BotService {
     }
 }
 
-fn parse_bot_watch_repo_ref(raw: &str) -> Option<vibex_core::ForgeRepoRef> {
+pub(crate) fn parse_bot_watch_repo_ref(raw: &str) -> Option<vibex_core::ForgeRepoRef> {
     let trimmed = raw.trim().trim_end_matches(".git");
     let parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
     match parts.as_slice() {
@@ -2374,6 +2452,7 @@ impl BotService {
             delivery,
             None,
             None,
+            None,
         )
         .await
     }
@@ -2392,6 +2471,7 @@ impl BotService {
         delivery: UserMessageDelivery,
         correlation_id: Option<vibex_core::CorrelationId>,
         idempotency_key: Option<String>,
+        on_dispatched: Option<tokio::sync::oneshot::Sender<Vec<TimelineItem>>>,
     ) -> VibexResult<Vec<TimelineItem>> {
         let bot = self.get_bot(bot_id)?;
         if bot.archived_at_ms.is_some() {
@@ -2575,7 +2655,14 @@ impl BotService {
             prompt_context,
             provenance,
         };
-        let result = self.manager.send_message(request).await;
+        let result = match on_dispatched {
+            Some(tx) => {
+                self.manager
+                    .send_message_with_dispatch_signal(request, tx)
+                    .await
+            }
+            None => self.manager.send_message(request).await,
+        };
 
         let turn_ctx_snapshot = self.active_turn_contexts.lock().ok().and_then(|mut map| {
             let removed = map.get_mut(&target_session_id).and_then(|stack| {
@@ -3411,17 +3498,106 @@ impl BotService {
             handle.spawn(async move {
                 match kind.as_str() {
                     "forge_approve_issue_comment" => {
-                        if let Ok(input) =
-                            serde_json::from_value::<vibex_core::PostCommentInput>(payload)
-                        {
+                        let input =
+                            serde_json::from_value::<vibex_core::PostCommentInput>(payload.clone())
+                                .ok()
+                                .or_else(|| {
+                                    let repo = payload
+                                        .get("repo")
+                                        .and_then(serde_json::Value::as_str)
+                                        .and_then(parse_bot_watch_repo_ref)?;
+                                    let entity_number = payload
+                                        .get("issueNumber")
+                                        .and_then(serde_json::Value::as_u64)?;
+                                    let body = payload
+                                        .get("body")
+                                        .or_else(|| payload.get("preview"))
+                                        .and_then(serde_json::Value::as_str)?
+                                        .to_string();
+                                    Some(vibex_core::PostCommentInput {
+                                        repo,
+                                        entity_kind: vibex_core::ForgeEntityKind::Issue,
+                                        entity_number,
+                                        body,
+                                    })
+                                });
+                        if let Some(input) = input {
                             let _ = forge.post_comment(&idempotency_key, input).await;
                         }
                     }
                     "forge_approve_pr_merge" => {
-                        if let Ok(input) =
-                            serde_json::from_value::<vibex_core::MergeChangeRequestInput>(payload)
-                        {
+                        let input = serde_json::from_value::<vibex_core::MergeChangeRequestInput>(
+                            payload.clone(),
+                        )
+                        .ok()
+                        .or_else(|| {
+                            let repo = payload
+                                .get("repo")
+                                .and_then(serde_json::Value::as_str)
+                                .and_then(parse_bot_watch_repo_ref)?;
+                            let pr_number = payload
+                                .get("prNumber")
+                                .and_then(serde_json::Value::as_u64)?;
+                            let expected_head_sha = payload
+                                .get("expectedHeadSha")
+                                .and_then(serde_json::Value::as_str)?
+                                .to_string();
+                            let method = payload
+                                .get("method")
+                                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                .unwrap_or(vibex_core::MergeMethod::Squash);
+                            let delete_branch = payload
+                                .get("deleteBranch")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                            Some(vibex_core::MergeChangeRequestInput {
+                                repo,
+                                pr_number,
+                                method,
+                                expected_head_sha,
+                                delete_branch,
+                                commit_title: None,
+                                commit_message: None,
+                            })
+                        });
+                        if let Some(input) = input {
                             let _ = forge.merge_change_request(&idempotency_key, input).await;
+                        }
+                    }
+                    "forge_cleanup_worktree" => {
+                        let decision_input = serde_json::from_value::<
+                            vibex_core::MergeCleanupDecisionInput,
+                        >(payload.clone())
+                        .ok()
+                        .or_else(|| {
+                            let repo_key = payload
+                                .get("repoKey")
+                                .and_then(serde_json::Value::as_str)
+                                .map(String::from)
+                                .or_else(|| {
+                                    payload
+                                        .get("repo")
+                                        .and_then(serde_json::Value::as_str)
+                                        .and_then(parse_bot_watch_repo_ref)
+                                        .map(|r| r.repo_key())
+                                })?;
+                            let pr_number = payload
+                                .get("prNumber")
+                                .and_then(serde_json::Value::as_u64)?;
+                            let worktree_path = payload
+                                .get("worktreePath")
+                                .and_then(serde_json::Value::as_str)?
+                                .to_string();
+                            Some(vibex_core::MergeCleanupDecisionInput {
+                                repo_key,
+                                pr_number,
+                                worktree_path,
+                                decision: vibex_core::MergeCleanupStatus::Cleaned,
+                                client_id: Some("bot-offer".to_string()),
+                            })
+                        });
+                        if let Some(input) = decision_input {
+                            let _ = forge.decide_cleanup_offer(input);
                         }
                     }
                     _ => {}
@@ -4623,6 +4799,28 @@ impl BotService {
                     if let Some(updated) = BotWaitRepository::get(&conn, &wait.id)? {
                         self.emit(BotEvent::WaitUpdated { wait: updated });
                     }
+                    if let Some(item_id) = &wait.item_id
+                        && let Some(new_pr_state) = match &signal {
+                            BotPrWatchSignal::Merged => Some("merged"),
+                            BotPrWatchSignal::Closed => Some("closed"),
+                            _ => None,
+                        }
+                        && let Ok(Some(mut item)) = BotItemRepository::get(&conn, item_id)
+                    {
+                        let mut touched = false;
+                        for pr_ref in &mut item.linked_pr_refs {
+                            if pr_ref.number == trigger.pr_number
+                                && pr_ref.repo.eq_ignore_ascii_case(&trigger.repo)
+                            {
+                                pr_ref.state = Some(new_pr_state.to_string());
+                                touched = true;
+                            }
+                        }
+                        if touched {
+                            item.updated_at_ms = unix_timestamp_ms();
+                            let _ = BotItemRepository::update(&conn, &item);
+                        }
+                    }
                 }
                 if let Some(item_id) = &wait.item_id {
                     let _ = self.update_item_status(
@@ -4630,6 +4828,34 @@ impl BotService {
                         BotItemStatus::Done,
                         Some(summary.clone()),
                     );
+                }
+                if matches!(signal, BotPrWatchSignal::Merged)
+                    && let Some(forge) = self.forge_handle()
+                    && let Ok(pending) = forge.list_pending_cleanup_offers()
+                {
+                    let expected_repo_key =
+                        parse_bot_watch_repo_ref(&trigger.repo).map(|r| r.repo_key());
+                    if let Some(offer) = pending.into_iter().find(|o| {
+                        o.pr_number == trigger.pr_number
+                            && expected_repo_key
+                                .as_deref()
+                                .is_none_or(|rk| o.repo_key.eq_ignore_ascii_case(rk))
+                    }) && let Ok(bot) = self.get_bot(&wait.bot_id)
+                    {
+                        let mut card = vibex_bot::BotOfferSpec::CleanupMergedWorktree {
+                            repo: trigger.repo.clone(),
+                            pr_number: trigger.pr_number,
+                            worktree_path: offer.worktree_path.clone(),
+                        }
+                        .to_card(&bot.accepted_offers);
+                        if let Some(obj) = card.payload.as_object_mut() {
+                            obj.insert(
+                                "repoKey".to_string(),
+                                serde_json::Value::String(offer.repo_key),
+                            );
+                        }
+                        let _ = self.record_offer(&wait.bot_id, card);
+                    }
                 }
             }
             PrWatchDecision::EmitWaitEndedCard { title, detail } => {
@@ -5066,7 +5292,13 @@ impl BotService {
             }
         }
         self.write_offers_for_slug(&bot.slug, &offers)?;
+        let home_session_id = bot.home_session_id.clone();
         self.emit(BotEvent::BotUpdated { bot });
+        if !card.accepted {
+            let _ = self
+                .offers_tx
+                .send((bot_id.clone(), home_session_id, card.clone()));
+        }
         Ok(card)
     }
 
@@ -5514,42 +5746,73 @@ impl BotService {
                     serde_json::from_value::<BotPrWatchTrigger>(wait.trigger.clone())
                 && let Some(repo) = parse_bot_watch_repo_ref(&trigger.repo)
             {
+                let active_bot_login = forge.bound_account_login_for_repo(&repo);
                 let detail_res = forge
                     .get_change_request_detail(None, Some(repo.clone()), trigger.pr_number)
                     .await;
-                if let Ok(detail) = detail_res {
-                    let failed_tail = if detail.summary.check_rollup
-                        == vibex_core::CheckRollupState::Failing
-                    {
-                        if let Some(failed_run) = detail
-                            .checks
-                            .iter()
-                            .find(|c| c.status == vibex_core::CheckRollupState::Failing)
-                            .and_then(|c| c.run_id)
+                match detail_res {
+                    Ok(detail) => {
+                        let failed_tail = if detail.summary.check_rollup
+                            == vibex_core::CheckRollupState::Failing
                         {
-                            forge
-                                .get_failed_log_tail(None, Some(repo.clone()), failed_run, 16_384)
-                                .await
-                                .ok()
-                                .map(|t| t.content)
+                            if let Some(failed_run) = detail
+                                .checks
+                                .iter()
+                                .find(|c| c.status == vibex_core::CheckRollupState::Failing)
+                                .and_then(|c| c.run_id)
+                            {
+                                forge
+                                    .get_failed_log_tail(
+                                        None,
+                                        Some(repo.clone()),
+                                        failed_run,
+                                        16_384,
+                                    )
+                                    .await
+                                    .ok()
+                                    .map(|t| t.content)
+                            } else {
+                                None
+                            }
                         } else {
                             None
+                        };
+                        if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
+                            &detail,
+                            active_bot_login.as_deref(),
+                            wait.updated_at_ms,
+                            failed_tail,
+                        ) {
+                            let _ = self.process_pr_watch_signal(&wait.id, signal).await;
+                            processed += 1;
+                            continue;
+                        } else if wait.attempt < wait.max_attempts {
+                            // Still open/pending — adaptive backoff instead of firing prematurely.
+                            let backoff_ms = 60_000_i64.saturating_mul((wait.attempt as i64) + 1);
+                            let next_due =
+                                unix_timestamp_ms().saturating_add(backoff_ms.min(300_000));
+                            if let Ok(conn) = self.open() {
+                                let _ = conn.execute(
+                                    "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                                    rusqlite::params![next_due, unix_timestamp_ms(), wait.id.as_str()],
+                                );
+                            }
+                            processed += 1;
+                            continue;
+                        } else {
+                            let _ = self
+                                .process_pr_watch_signal(&wait.id, BotPrWatchSignal::TimedOut)
+                                .await;
+                            processed += 1;
+                            continue;
                         }
-                    } else {
-                        None
-                    };
-                    if let Some(signal) = crate::ForgeHandle::evaluate_pr_watch_detail(
-                        &detail,
-                        None,
-                        wait.updated_at_ms,
-                        failed_tail,
-                    ) {
-                        let _ = self.process_pr_watch_signal(&wait.id, signal).await;
-                        processed += 1;
-                        continue;
-                    } else if wait.attempt < wait.max_attempts {
-                        // Still open/pending — defer next poll with exponential backoff instead of firing prematurely.
-                        let next_due = unix_timestamp_ms().saturating_add(60_000);
+                    }
+                    Err(err) => {
+                        // Pause/defer watch on rate-limit or transient CLI/network failure rather than expiring.
+                        let is_rate_limited = err.code.contains("rate_limit")
+                            || err.message.to_ascii_lowercase().contains("rate limit");
+                        let backoff_ms = if is_rate_limited { 120_000 } else { 60_000 };
+                        let next_due = unix_timestamp_ms().saturating_add(backoff_ms);
                         if let Ok(conn) = self.open() {
                             let _ = conn.execute(
                                 "UPDATE bot_waits SET due_at_ms = ?1, updated_at_ms = ?2 WHERE id = ?3",

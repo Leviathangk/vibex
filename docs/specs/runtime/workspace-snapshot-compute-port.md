@@ -1,10 +1,11 @@
 # Workspace Snapshot, Ephemeral Compute Worker, and Project Port
 
-> Draft design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
-> complete project between machines). Intended home:
-> `docs/specs/runtime/workspace-snapshot-compute-port.md`, indexed under
-> "Remote, Relay & SSH Runtime" in `docs/specs/README.md`. Status: **proposal,
-> no code yet**.
+> Design for vibex-ai/vibex#45 (ephemeral compute worker) and #46 (port a
+> complete project between machines), indexed under "Remote, Relay & SSH
+> Runtime" in `docs/specs/README.md`. Status: **#45 Phase 1 & #46 Phase 1
+> implemented** (worker role/pairing/`device.exec.status`, see §B.8; local →
+> local snapshot + multi-root path rewriting, see §10); everything else is still
+> a proposal.
 
 Related references: [Remote Protocol v2](./remote-protocol.md), [Remote Domain APIs](./remote-domain-apis.md),
 [Remote Relay](./remote-relay.md), [Vibex Use](./vibex-use.md), [Worktree Coordinator](./worktree-coordinator.md),
@@ -112,7 +113,7 @@ WorkspaceSnapshotManifest {
   exclusions: SnapshotExclusionSummary, secretFindings: [SecretFinding], limits: SnapshotLimits }
 SnapshotRoot { rootId, kind: primary | managed_worktree | external_worktree,
   path, branch?, head?, managedWorktreeName? }
-SnapshotGit { mode: none | head | all, bundlePart?: partId, refs: [{name, oid}],
+SnapshotGit { mode: none | head | all, objectFormat: sha1 | sha256, bundlePart?: partId, refs: [{name, oid}],
   prerequisites: [oid], stashes: [{index, oid, message}],
   indexTrees: [{rootId, treeOid}], worktrees: [{rootId, path, branch?, head, detached, locked}] }
 SnapshotRootFiles { rootId, entries: [FileEntry], deletions: [relPath] }
@@ -532,6 +533,114 @@ a `lost` job; treating `exec.job_output` events as complete output.
 - Acceptance (from #45): worker paired to two desktops; `cargo test` live output +
   exit code; no source after job; desktop cancel kills the process tree.
 
+### 8. Phase 1 Implementation Notes (#45)
+
+What shipped in the first #45 PR, and where it refines the sections above. No job
+runs yet.
+
+**Wire.** `RemoteClientType::ComputeWorker` (`compute_worker`) joins the unknown-safe
+client types, and `RemoteDeviceRole { Client (default), ComputeWorker, Unknown }` is
+a new unknown-safe enum in `crates/core/src/remote_v2.rs`. An unknown role grants
+nothing. The constants are `REMOTE_CAPABILITY_COMPUTE_EXEC_V1`, the
+`compute_exec.` prefix, `REMOTE_DEVICE_RPC_EXEC_STATUS` and
+`REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH`. `ComputeExecStatusRequest`/`Response`
+(`crates/core/src/compute_exec.rs`) carry `workerVersion`, `protocol`, `os`,
+`arch`, `shells`, `capacity { cpus?, maxConcurrentJobs, acceptingJobs }` and
+`queue { running, queued, mine }`. Toolchains, memory, disk, isolation modes,
+caches and limits from §B.3 come with the job engine; every DTO tolerates
+unknown fields, so adding them later is not a breaking change.
+`RemoteAuthContext.deviceRole` is additive and is omitted for clients.
+`RemoteDeviceDetail` and the pairing offer DTOs are unchanged, so the role
+appears in no offer or device list in this phase.
+
+**Storage.** Migration 99 `remote_device_roles` adds
+`device_role TEXT NOT NULL DEFAULT 'client'` to `remote_devices` and to
+`remote_pairing_codes`, which holds both codes and offers. The field lives on the
+DB records (`RemoteDeviceRecord`, `RemotePairingCodeRecord`,
+`RemotePairingOfferRecord`), not on a wire DTO.
+
+**Minting and claiming.** Two entry points mint a worker code:
+`RemoteTrustService::create_compute_worker_pairing_code`, which the CLI exposes as
+`vibex-server pairing-code --compute-worker` and `RemoteHandle` as
+`create_compute_worker_pairing_code` for a later desktop "Add compute worker"
+action. Offers are always `client` in this phase. The claimant's kind comes from
+the **entry point** it posts to, not from a field in the claim body: workers post to
+`POST /api/v2/pairing/worker/claim` and clients keep `/api/v2/pairing/code/claim`.
+So existing claim bodies are unchanged. A code minted for the other kind fails
+`remote_pairing_role_mismatch` (HTTP 403) before anything is written, and the
+refusal is audited as `PairingCodeRejected`. The device row takes its role from
+the pairing record. This replaces the "worker claim presents `client_type` in its
+hello" wording in §B.4. The hello is still checked on every connection (next
+paragraph).
+
+**Enforcement.**
+
+- `remote_permissions_for_device(level, role)` returns no action classes for any
+  role but `client`. `ServerInfo.devicePermissions` uses it, and
+  `RemoteTrustService::authorize_action` denies all action classes for those roles.
+- The gateway also refuses every v2 RPC from such a device before dispatch, with
+  `remote_permission_denied`. It accepts no subscription topic from it.
+- At connect, `verify_hello_device_identity` requires the hello's `clientType` to
+  match the stored role in both directions (`remote_device_role_mismatch`). On
+  Direct the socket closes with `PolicyViolation` and retry `Never`, which the
+  client surfaces as `remote_handshake_refused`. On Relay the error evicts the
+  session, as does a hello whose identity proof fails, and a Relay hello changes
+  the connection's capabilities only after both checks pass.
+- The two roles advertise disjoint capability sets, on both Direct and Relay:
+  `compute_exec.*` is dropped from any hello that is not a worker's, and a
+  worker keeps nothing else (no `android_vscreen.*` or `phone_frame_ack.v1`).
+- A worker's `DeviceEvent` frames and `PhoneScreenFrame` binaries are refused
+  (`remote_device_role_frame_forbidden` on Relay, a `PolicyViolation` close for
+  a Direct device event), so it cannot mark itself phone-ready or feed the phone
+  tooling. The phone device list shows client devices only.
+- A worker connection starts no agent event pumps.
+- A role never changes once a device row exists. A claim whose identity key
+  already belongs to a device of the other role fails
+  `remote_pairing_role_mismatch` without writing anything, and
+  `RemoteDeviceRepository::upsert` never rewrites `device_role` on conflict.
+- `POST /api/v2/pairing/worker/claim` shares the per-peer unauthenticated
+  request budget with the other claim endpoints.
+
+**Connection selection.** `remote_device_rpc_target_role(method)` names the one
+role a device RPC may reach: `device.exec.*` goes to compute workers only, and every
+other namespace, `device.phone.*` included, to clients only.
+`remote_device_rpc_capability_requirement(method)` maps
+`device.exec.*` to `compute_exec.v1`, which is *required*: with no capable connection
+the call fails at once with `remote_device_capability_unavailable`, and with no
+connection at all with `remote_device_offline`. A device that is connected but has
+the wrong role fails the same way. `device.phone.*` maps to
+`android_vscreen.v1`, which is only *preferred*, as before. The capable connection
+ranks first, then Direct before Relay, then the most recent activity.
+
+**Worker skeleton.** The worker lives in `apps/server/src/worker/` (the
+`vibex-server worker` subcommands `pair`, `run`, `status` and `runtimes`), not in its
+own crate yet. It can move into a crate when the job engine needs one. `worker pair`
+takes the `--link` printed by `pairing-code --compute-worker`, which carries the
+pinned certificate, or `--runtime URL --code CODE`. It stores each runtime's grant
+and identity key in `<worker home>/runtimes.json`: mode `0600` in a `0700` home on
+Unix, keyed by `serverId`. The worker home is `--home`, else `VIBEX_WORKER_HOME`,
+else `<VIBEX_HOME>/compute-worker`.
+
+`worker run` holds one Direct connection per runtime and reconnects with capped
+backoff. It stops for a runtime that revoked, deleted, superseded or refused its
+grant, and exits with `worker_runtimes_stopped` once no runtime is left. `worker
+pair` presents the identity key already stored for a runtime at the same URL, so
+re-pairing replaces the grant on the existing device row instead of orphaning it. It connects with
+`clientType = compute_worker` and a per-connection `compute_exec.v1` capability,
+through the new `RemoteClientConfig.extra_capabilities` field, so the
+process-wide capability list is untouched. It answers only `device.exec.status`.
+Other `device.exec.*` methods get `compute_exec_method_unsupported`, and anything
+else gets `remote_device_rpc_method_unsupported`. `WorkerPlatform` has only `os`,
+`arch`, `shells` and `cpus` for now; `spawn`, `private_dir` and `wipe` join it in
+Phase 2. Shells are probed on `PATH`: `sh` is always listed, then `bash` and
+`zsh` on POSIX; on Windows `pwsh` and `powershell` come first and `cmd` is always
+listed.
+
+**Deferred from the first PR row.** Worker pairing and connection over Relay
+(the gateway side already enforces role and capability there), desktop UI for
+"Add compute worker" and a role badge in device lists, a `ComputeRuntime` and
+per-worker enable flag on the client runtime, and `compute-worker.json`.
+
 ---
 
 ## Scenario C: Project Port (#46)
@@ -727,8 +836,10 @@ in move mode; importing sessions before files commit.
 - **Secrets.** Scan before send; findings carry no values; ignored secret-bearing files
   need human approval for workers; `Debug` redacts `dataBase64`, env values, and commands
   (as `SessionCloneUploadArtifactChunkRequest` does **[V]**).
-- **Path safety.** Reject absolute/`..`/NUL paths and case collisions; never follow
-  symlinks when packing, materialising, collecting artifacts, or wiping.
+- **Path safety.** Reject absolute/`..`/NUL paths, any `.git` segment (case-insensitive,
+  including NTFS/HFS+ aliases such as `.git.`, `GIT~1`, `.git::$DATA`) and case
+  collisions; never follow symlinks when packing, materialising, collecting artifacts,
+  or wiping. Restore bounds every manifest-declared size by the hard limits.
 - **Relay.** All payloads stay inside the existing E2EE envelope; chunk sizing
   respects the 2 MiB frame and 16 MiB/s room bandwidth defaults **[V]**; the Relay
   sees only ciphertext sizes (a size side channel — documented, not mitigated in v1).
@@ -783,3 +894,86 @@ in move mode; importing sessions before files commit.
     `FullControl` + `MutateFile` + `MutateGit`.
 11. **Temporary git refs.** Created only in a private alternates-backed staging repo,
     namespaced by `snapshotId` (§A.3); the source repository's refs are never written.
+
+---
+
+## 10. Phase 1 Implementation Notes (#46)
+
+What shipped, and where it deliberately differs from the sections above.
+
+**Crate and DTOs.** `crates/workspace-snapshot` (`pack_workspace_snapshot`,
+`restore_workspace_snapshot`, `read_manifest`, `validate_manifest_paths`,
+`sweep_stale_staging_repos`) with the manifest DTOs in
+`crates/core/src/workspace_snapshot.rs`. A local snapshot is a directory:
+`manifest.json` plus `parts/git-bundle` and `parts/blob-pack-NNNN`. The crate
+depends on `vibex-core` and `vibex-bot`; it carries its own minimal git runner
+instead of `vibex-git` because it needs raw stdout bytes, stdin, per-call
+environment, and `-c` overrides that `vibex-git` keeps private.
+
+**Git `all` mode.** As in §A.3, with these refinements:
+
+- Index trees are written with a *copy* of the root's index (`GIT_INDEX_FILE`)
+  and `GIT_OBJECT_DIRECTORY` pointing at the staging repository, so the source
+  repository gains no objects either. If the copy cannot be used (for example a
+  split index), the packer falls back to the source index, whose only side effect
+  is the unreferenced tree objects §A.3 already allows. Unmerged indexes fail
+  with `snapshot_index_unmerged`.
+- Each root's `HEAD` also gets a `refs/vibex-port/<snapshotId>/head/<rootId>`
+  ref in staging, so detached worktree commits that no branch references still
+  travel in the bundle.
+- `refs/stash` is not copied; stashes travel only as the `stash/<n>` refs and
+  are rebuilt with `git stash store` (oldest first).
+- `head` mode packs the primary root only, because its bundle carries no other
+  branch.
+
+**Overlay detection.** Tracked files are compared by their *raw* git blob id
+(computed in process, SHA-1 or SHA-256 to match the repository) against `HEAD`,
+not by `git diff`. A file that git treats as clean but whose working-tree bytes
+differ from the blob because of `autocrlf`/`eol`/filters is therefore shipped in
+the overlay, which is what makes the restore byte-for-byte. Restore makes
+checkout raw by writing `* -text -eol -filter -ident -working-tree-encoding` to
+`$GIT_DIR/info/attributes` (highest precedence) for the duration of the restore,
+together with the `-c core.autocrlf=false -c core.eol=lf -c core.longpaths=true`
+overrides and `GIT_ATTR_NOSYSTEM=1`; the index is refreshed before that file is
+removed so the target's own config does not see phantom changes. On Windows,
+tracked symlinks stored as plain files (`core.symlinks=false`) are packed as
+`symlink` entries.
+
+**Not yet covered.** Non-git workspaces (`snapshot_not_a_git_repository`) and
+submodules (excluded with reason `submodule`). Blob compression is zstd level 3
+per blob; unchanged tracked files are still read once to hash them.
+
+**Restore.** Staging directory `<target parent>/.vibex-port-<importId>/`,
+renamed into place; any failure removes everything restore created. Worktrees
+are recreated after the rename with `git worktree add --no-checkout` at the
+caller's path or `<primary parent>/<source basename>`. Registering a managed
+worktree through `WorktreeCoordinator` (and its `git_managed_worktrees` row) is
+left to the runtime wiring in Phase 2. The restore report lists each root's
+kind and target path, and `RestoreReport::path_rewrite_map()` builds the root
+map for session import. `symlinks: skip` skips only the links that fail to
+create and lists them as `skipped_symlinks`. Post-verify failures set
+`verified = false` but keep the restored copy.
+
+**Secret scan.** The content rules stay in `crates/bot/src/redaction.rs`; a new
+value-free `find_secret_matches` returns rule id + line. They are not moved into
+`vibex-core`, which would then need `regex` and also builds for wasm. Filename
+rules (`filename.dotenv`, `.pem`, `.p12`/`.pfx`, `id_*` without an extension,
+`credentials*.json`) live in the snapshot crate. Findings live only in the
+manifest; nothing in Phase 1 blocks on them.
+
+**Path rewriting.** `PathRewriteMap` and its matcher live in
+`crates/core/src/path_rewrite.rs`, because `SessionCloneImportRequest` carries the
+map. They are applied by `crates/agent/src/session_clone/path_rewrite.rs`.
+Additive serde fields: `ExportedCloneSession.sourceWorkspaceRoot`, plus
+`SessionCloneImportRequest.rootMap` and `.rewriteProse`. Bundles and requests
+written before these fields existed still decode. Each session is rewritten
+against the request's root map plus its *own* source root, so worktree sessions
+no longer map against the bundle's primary root. `remap_workspace_path_string`
+is now a single-pair wrapper over the map, used by the OpenCode, Antigravity,
+and extended importers (multi-root for those stays in Phase 3). For Codex,
+every string leaf of non-prose payloads is rewritten (`session_meta`,
+`turn_context`, tool calls/outputs, `exec_command_*`, `patch_apply_*` keys)
+rather than an enumerated field list. For Claude, `toolUseResult` is rewritten
+too. Deferred: `workspaceBySourceRoot` (sessions still land in the single
+target workspace and their native transcript is placed under it), and the
+hidden root-map `SystemNotice`, which needs a hidden notice variant first.

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use crate::typography::{apply_code_font_weight, apply_terminal_visuals};
 use gpui::{App, Hsla, Window, WindowAppearance, px};
 use gpui_component::{
-    Theme, ThemeMode as ComponentThemeMode,
+    IconName, Theme, ThemeMode as ComponentThemeMode,
     highlighter::{HighlightTheme, HighlightThemeStyle},
 };
 use vibex_desktop_model::{AppearanceUiState, ThemeMode, ThemeSelection};
@@ -184,6 +184,79 @@ pub fn default_mono_font_family() -> gpui::SharedString {
     }
 }
 
+/// Virtual family GPUI maps to the active platform's native UI font
+/// (`Segoe UI` / `Microsoft YaHei UI` on Windows via DirectWrite,
+/// `.AppleSystemUIFont` on macOS, and the bounded sans fallback on Linux).
+pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
+
+/// Filters a persisted interface-font selection against the families available
+/// on the current platform.
+///
+/// On Windows, DirectWrite rejects the bundled WOFF2 `Inter Variable` faces.
+/// When persisted state from an earlier install (or a Linux headless runtime)
+/// still names `"Inter Variable"` and no family by that name is installed,
+/// treat the selection as `None` (System UI) rather than letting GPUI's
+/// missing-font cascade hijack the UI onto `Lilex`.
+pub fn effective_interface_font_selection<'a>(
+    configured: Option<&'a str>,
+    available_families: &[String],
+) -> Option<&'a str> {
+    effective_interface_font_selection_with(
+        configured,
+        cfg!(target_os = "windows"),
+        available_families,
+    )
+}
+
+fn effective_interface_font_selection_with<'a>(
+    configured: Option<&'a str>,
+    require_installed_bundled_inter: bool,
+    available_families: &[String],
+) -> Option<&'a str> {
+    let family = configured?.trim();
+    if family.is_empty() {
+        return None;
+    }
+    if require_installed_bundled_inter
+        && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family)
+        && !available_families
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(family))
+    {
+        return None;
+    }
+    Some(family)
+}
+
+fn resolve_interface_font_family_with(
+    configured: Option<&str>,
+    require_installed_bundled_inter: bool,
+    available_families: &[String],
+) -> gpui::SharedString {
+    effective_interface_font_selection_with(
+        configured,
+        require_installed_bundled_inter,
+        available_families,
+    )
+    .unwrap_or(SYSTEM_UI_FONT_FAMILY)
+    .to_string()
+    .into()
+}
+
+fn resolve_interface_font_family(configured: Option<&str>, cx: &App) -> gpui::SharedString {
+    let Some(family) = configured
+        .map(str::trim)
+        .filter(|family| !family.is_empty())
+    else {
+        return SYSTEM_UI_FONT_FAMILY.into();
+    };
+    if cfg!(target_os = "windows") && family.eq_ignore_ascii_case(INTERFACE_TYPOGRAPHY.family) {
+        let available = cx.text_system().all_font_names();
+        return resolve_interface_font_family_with(Some(family), true, &available);
+    }
+    family.to_string().into()
+}
+
 fn shared_code_font_family() -> gpui::SharedString {
     match CODE_TYPOGRAPHY.family {
         "platform_monospace" => default_mono_font_family(),
@@ -292,16 +365,42 @@ fn state_wash(is_dark: bool, alpha: f32) -> Hsla {
 /// the wash in the theme's family, low enough that it never reads as a color.
 const WASH_CHROMA_SCALE: f32 = 0.35;
 
+/// Appearance-calibrated wash alphas. Light surfaces turn muddy under dark-mode
+/// scrim opacities, so light stays subtle while dark keeps clear elevation.
+const HOVER_WASH_ALPHA_LIGHT: f32 = 0.045;
+const HOVER_WASH_ALPHA_DARK: f32 = 0.065;
+const ACTIVE_WASH_ALPHA_LIGHT: f32 = 0.075;
+const ACTIVE_WASH_ALPHA_DARK: f32 = 0.105;
+
 /// Hover wash for interactive rows, buttons, and tabs (theme-independent —
 /// callers blending it per-frame through `motion::hover_blend` need a value,
 /// not a borrow of the global theme).
 pub fn hover_wash(is_dark: bool) -> Hsla {
-    state_wash(is_dark, 0.11)
+    state_wash(
+        is_dark,
+        if is_dark {
+            HOVER_WASH_ALPHA_DARK
+        } else {
+            HOVER_WASH_ALPHA_LIGHT
+        },
+    )
 }
 
 /// Active/pressed and selected wash.
 pub fn active_wash(is_dark: bool) -> Hsla {
-    state_wash(is_dark, 0.16)
+    state_wash(
+        is_dark,
+        if is_dark {
+            ACTIVE_WASH_ALPHA_DARK
+        } else {
+            ACTIVE_WASH_ALPHA_LIGHT
+        },
+    )
+}
+
+/// Shared semantic glyph for refresh/reload controls across desktop surfaces.
+pub fn refresh_icon() -> IconName {
+    IconName::RefreshCw
 }
 
 /// How far the tab-strip plate leans from the page toward `muted`.
@@ -328,6 +427,11 @@ pub fn tab_strip_plate(theme: &Theme) -> Hsla {
         .background
         .blend(theme.muted.opacity(TAB_STRIP_PLATE_MIX))
 }
+
+/// The shared top-bar baseline height across workbench panes (Session Group tab
+/// strip, Editor tab strip, Terminal header, and Right Rail header), so their
+/// horizontal dividers align on a single 36px baseline.
+pub const WORKBENCH_PANE_HEADER_HEIGHT: f32 = 36.0;
 
 /// The fill a module panel paints behind its rows.
 ///
@@ -366,6 +470,21 @@ pub fn module_surface(is_dark: bool) -> Hsla {
 /// the cards laid on it.
 pub fn module_tile_surface(is_dark: bool) -> Hsla {
     semantic_color("card", is_dark)
+}
+
+/// Shared grouped card container for secondary surfaces (Usage, Remote Access,
+/// Operator Access, Management), keeping corner radius, border hairline, and
+/// surface tone uniform across the desktop app.
+pub fn grouped_card(cx: &App) -> gpui::Div {
+    use gpui::Styled as _;
+    let theme = Theme::global(cx);
+    gpui_component::v_flex()
+        .w_full()
+        .min_w_0()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(module_surface(theme.is_dark()))
 }
 
 /// The native appearance a theme asks the platform's window chrome to adopt.
@@ -455,18 +574,14 @@ pub fn apply_appearance(
     set_user_reduced_motion(appearance.reduced_motion, cx);
     set_pause_inactive_animation(appearance.pause_inactive_animation, cx);
     let cursor_blink = cursor_blink_policy(appearance);
+    let interface_font_family =
+        resolve_interface_font_family(appearance.interface_font.family.as_deref(), cx);
     Theme::update(cx, |theme| {
         // The caret is the one animation the user cannot see turned off
         // anywhere else: every input draws it, so the reduce-motion preference
         // has to reach the kit's own policy rather than the app's transitions.
         theme.cursor_blink = cursor_blink;
-        theme.font_family = appearance
-            .interface_font
-            .family
-            .as_deref()
-            .unwrap_or(INTERFACE_TYPOGRAPHY.family)
-            .to_string()
-            .into();
+        theme.font_family = interface_font_family;
         theme.font_size = scaled_font_size(
             appearance.interface_font.size,
             appearance.window_scale_percent,
@@ -1105,14 +1220,30 @@ mod tests {
 
     #[test]
     fn state_washes_flip_tone_between_appearances() {
-        for (is_dark, wash_channel) in [(true, 0.92_f32), (false, 0.10)] {
+        for (is_dark, wash_channel, hover_alpha, active_alpha) in [
+            (
+                true,
+                0.92_f32,
+                HOVER_WASH_ALPHA_DARK,
+                ACTIVE_WASH_ALPHA_DARK,
+            ),
+            (
+                false,
+                0.10_f32,
+                HOVER_WASH_ALPHA_LIGHT,
+                ACTIVE_WASH_ALPHA_LIGHT,
+            ),
+        ] {
             let hover = hover_wash(is_dark);
             assert_eq!(hover.l, wash_channel);
-            assert!((hover.a - 0.11).abs() < 1e-6);
+            assert!((hover.a - hover_alpha).abs() < 1e-6);
             let active = active_wash(is_dark);
             assert_eq!(active.l, wash_channel);
-            assert!((active.a - 0.16).abs() < 1e-6);
+            assert!((active.a - active_alpha).abs() < 1e-6);
+            assert!(active.a > hover.a);
         }
+        assert!(hover_wash(false).a < hover_wash(true).a);
+        assert!(active_wash(false).a < active_wash(true).a);
     }
 
     /// A folder tab is filled with the page color, so a strip plate that lands
@@ -1186,9 +1317,54 @@ mod tests {
         // guard: a test that points them at a named variant would otherwise
         // make the locked defaults look like that variant's block.
         let _guard = slot_guard();
-        assert_eq!(
-            shared_highlight_theme(GpuiThemeMode::Light).style,
-            HighlightTheme::default_light().style
+        let light_theme = shared_highlight_theme(GpuiThemeMode::Light);
+        let light = &light_theme.style;
+        assert_ne!(
+            *light,
+            HighlightTheme::default_light().style,
+            "vibex-light uses Vibex's modern syntax palette rather than gpui-component's legacy TextMate colors"
+        );
+        let fg = light.editor_foreground.expect("light editor foreground");
+        assert!(
+            fg.l > 0.10 && fg.l < 0.25,
+            "light editor foreground should be soft charcoal rather than pure black: {fg:?}"
+        );
+        let comment = light
+            .syntax
+            .comment
+            .and_then(|s| gpui::HighlightStyle::from(s).color)
+            .expect("light comment color");
+        assert!(
+            comment.s < 0.20,
+            "light comments should stay muted neutral rather than saturated blue: {comment:?}"
+        );
+        assert!(
+            light
+                .syntax
+                .keyword
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
+        );
+        assert!(
+            light
+                .syntax
+                .function
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
+        );
+        assert!(
+            light
+                .syntax
+                .string
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
+        );
+        assert!(
+            light
+                .syntax
+                .type_
+                .and_then(|s| gpui::HighlightStyle::from(s).color)
+                .is_some()
         );
         assert_eq!(
             shared_highlight_theme(GpuiThemeMode::Dark).style,
@@ -1269,6 +1445,59 @@ mod tests {
         assert_eq!(
             crate::platform::bounded_text::bundled_code_family(),
             default.as_ref()
+        );
+    }
+
+    #[test]
+    fn system_ui_selection_resolves_to_virtual_system_font() {
+        assert_eq!(
+            resolve_interface_font_family_with(None, false, &[]).as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+        assert_eq!(
+            resolve_interface_font_family_with(Some("   "), true, &[]).as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+    }
+
+    #[test]
+    fn windows_upgrade_fallback_maps_missing_inter_variable_to_system_ui() {
+        let stock_windows = vec!["Segoe UI".to_string(), "Microsoft YaHei UI".to_string()];
+        assert_eq!(
+            effective_interface_font_selection_with(Some("Inter Variable"), true, &stock_windows),
+            None
+        );
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Inter Variable"), true, &stock_windows)
+                .as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+        // Explicit user-selected Windows fonts remain untouched.
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Segoe UI"), true, &stock_windows).as_ref(),
+            "Segoe UI"
+        );
+
+        // If a Windows user manually installed Inter Variable (TTF), respect it.
+        let with_installed_inter = vec!["Segoe UI".to_string(), "Inter Variable".to_string()];
+        assert_eq!(
+            effective_interface_font_selection_with(
+                Some("Inter Variable"),
+                true,
+                &with_installed_inter
+            ),
+            Some("Inter Variable")
+        );
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Inter Variable"), true, &with_installed_inter)
+                .as_ref(),
+            "Inter Variable"
+        );
+
+        // Non-Windows platforms keep bundled Inter Variable unconditionally.
+        assert_eq!(
+            resolve_interface_font_family_with(Some("Inter Variable"), false, &[]).as_ref(),
+            "Inter Variable"
         );
     }
 }

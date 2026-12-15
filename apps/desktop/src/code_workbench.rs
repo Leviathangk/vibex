@@ -1,3 +1,4 @@
+mod commit_message;
 mod editor_commands;
 mod formatter;
 mod outline;
@@ -110,7 +111,9 @@ use crate::app::{VibexWorkbench, session_search_keyword_highlight, session_searc
 use crate::assets::{BUNDLED_SANS_FAMILY, agent_brand_icon, file_icon, open_tool_brand_icon};
 use crate::browser_surface::{BrowserSurface, BrowserSurfaceEvent, OrphanTextures};
 use crate::directory_picker::{DirectoryPickHandler, DirectoryPickerDialog};
-use crate::gpui_ext::{ScrollGutter as _, solid_empty_border, tab_strip_drop_cue};
+use crate::gpui_ext::{
+    PinnedScrollbar as _, ScrollGutter as _, solid_empty_border, tab_strip_drop_cue,
+};
 use crate::hint_layer::{self, hint_notification};
 use crate::image_editor::ImageEditSession;
 use crate::locale;
@@ -127,6 +130,12 @@ use crate::skeleton;
 use crate::spinner::Spinner;
 use crate::terminal_surface::TerminalSurface;
 use crate::theme;
+use commit_message::{
+    COMMIT_DIFF_CONCURRENCY, COMMIT_RECENT_SUBJECTS, CommitAssistRun, CommitDiffRead,
+    CommitMessageAssist, SuggestionPlacement, build_commit_prompt, clean_commit_reply,
+    commit_assist_failure, commit_assist_run, commit_diff_reads, commit_prompt_files, read_bounded,
+    suggestion_placement,
+};
 
 const FILE_ROW_HEIGHT: f32 = 28.0;
 const FILE_TREE_INDENT: f32 = 20.0;
@@ -147,6 +156,8 @@ const GIT_HISTORY_LOAD_MORE_THRESHOLD_PX: f32 = 192.0;
 /// guessing it.
 const GIT_HISTORY_LOADING_ROWS: usize = 8;
 const GIT_COMMIT_MESSAGE_HEIGHT: f32 = 80.0;
+/// The tallest the Helper AI's suggested message gets before it scrolls.
+const COMMIT_SUGGESTION_MAX_HEIGHT: f32 = 120.0;
 /// A commit tab shows a shortened subject. The strip keeps a fixed budget per
 /// commit tab instead of widening with an arbitrarily long message.
 const COMMIT_TAB_LABEL_MAX_CHARS: usize = 48;
@@ -1446,6 +1457,7 @@ struct CodeRightRailRevision {
     auto_reveal_active_file: bool,
     active_file_path: Option<String>,
     is_local_authority: bool,
+    commit_assist: CommitMessageAssist,
 }
 
 #[derive(Clone)]
@@ -1549,6 +1561,8 @@ struct CodeRightRailProjection {
     workspace_root_available: bool,
     commit_message: Entity<TextareaState>,
     amend_commit: bool,
+    /// The commit box's Helper AI state: running, a notice or a suggestion.
+    commit_assist: CommitMessageAssist,
     selected_git_path: Option<String>,
     lifecycle_view: Option<WorktreeLifecycleView>,
     lifecycle_confirmation: Option<WorktreeLifecycleConfirmation>,
@@ -2012,6 +2026,10 @@ pub struct CodeWorkbench {
     pub(crate) commit_message: Entity<TextareaState>,
     pub(crate) amend_commit: bool,
     commit_reset_window: Option<AnyWindowHandle>,
+    /// What the commit box shows about an AI-generated message.
+    commit_assist: CommitMessageAssist,
+    /// The running generation; dropping it cancels the request.
+    commit_assist_task: Option<Task<()>>,
     /// The failure the workbench still owes the hint layer.
     ///
     /// There is no fixed error band to fill: a failure this workbench reports is
@@ -2298,6 +2316,8 @@ impl CodeWorkbench {
             commit_message,
             amend_commit: false,
             commit_reset_window: None,
+            commit_assist: CommitMessageAssist::Idle,
+            commit_assist_task: None,
             pending_error: None,
             pending_note: None,
             pending_warning: None,
@@ -2721,6 +2741,7 @@ impl CodeWorkbench {
             auto_reveal_active_file: self.auto_reveal_active_file,
             active_file_path: self.active_preview_file_path(),
             is_local_authority: self.is_local_authority,
+            commit_assist: self.commit_assist.clone(),
         }
     }
 
@@ -2772,6 +2793,7 @@ impl CodeWorkbench {
             workspace_root_available: self.workspace_root_available,
             commit_message: self.commit_message.clone(),
             amend_commit: self.amend_commit,
+            commit_assist: self.commit_assist.clone(),
             selected_git_path: self.selected_git_path.clone(),
             lifecycle_view: self.worktree_lifecycle_view(),
             lifecycle_confirmation: self.lifecycle_confirmation.clone(),
@@ -4096,6 +4118,9 @@ impl CodeWorkbench {
             return;
         }
         self.is_local_authority = is_local;
+        // The Helper AI runs only on a local runtime, and whatever it was
+        // writing was for the runtime the workbench just left.
+        self.discard_commit_assist();
         if !is_local {
             self.local_workspace_root = None;
             self.file_watch = None;
@@ -4413,6 +4438,9 @@ impl CodeWorkbench {
         self.preview_layout_generation = self.preview_layout_generation.wrapping_add(1);
         self.set_preview_panel_fullscreen(false, cx);
         self.workspace_generation = self.workspace_generation.wrapping_add(1).max(1);
+        // A commit message written for the previous workspace's changes is
+        // not one for this workspace.
+        self.discard_commit_assist();
         self.workspace = None;
         self.pending_workspace = None;
         self.restored_workspace_id = None;
@@ -4561,6 +4589,9 @@ impl CodeWorkbench {
         self.clear_pending_feedback();
         self.restored_workspace_id = None;
         self.workspace_generation = self.workspace_generation.saturating_add(1).max(1);
+        // A commit message written for the previous workspace's changes is
+        // not one for this workspace.
+        self.discard_commit_assist();
         self.mutation_task = None;
         self.file_mutation_pending = false;
         // The file browser reads the local disk, so a project that is not on
@@ -5987,7 +6018,7 @@ impl CodeWorkbench {
                 let Some(status) = self.branch_forge_status.as_ref() else {
                     return;
                 };
-                let Some(pr) = status.active_pr.as_ref() else {
+                let Some(pr) = status.active_pr.clone() else {
                     cx.emit(CodeWorkbenchEvent::OpenForgeHub {
                         workspace_id,
                         pr_number: Some(pr_number),
@@ -5995,31 +6026,108 @@ impl CodeWorkbench {
                     });
                     return;
                 };
-                let prompt = vibex_ui::build_fix_ci_prompt(
-                    pr,
-                    &vibex_core::RedactedLogTail {
-                        repo: pr.repo.clone(),
-                        run_id: 0,
+                let Some(backend) = self.backend.clone() else {
+                    return;
+                };
+                let repo = pr.repo.clone();
+                let ws_for_fetch = workspace_id.clone();
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    let detail = backend
+                        .forge()
+                        .get_change_request_detail(
+                            ws_for_fetch.clone(),
+                            Some(repo.clone()),
+                            pr_number,
+                        )
+                        .await
+                        .ok();
+                    let failed_run_id = detail.as_ref().and_then(|d| {
+                        d.checks
+                            .iter()
+                            .find(|c| c.status == vibex_core::CheckRollupState::Failing)
+                            .and_then(|c| c.run_id)
+                    });
+                    if let Some(run_id) = failed_run_id
+                        && let Ok(tail) = backend
+                            .forge()
+                            .get_failed_log_tail(ws_for_fetch, Some(repo.clone()), run_id, 65_536)
+                            .await
+                    {
+                        return tail;
+                    }
+                    vibex_core::RedactedLogTail {
+                        repo,
+                        run_id: failed_run_id.unwrap_or(0),
                         failure_categories: Vec::new(),
                         content: "Inspect failing checks via Repo Hub or local test suite."
                             .to_string(),
                         truncated: false,
                         redacted_secrets_count: 0,
-                    },
-                );
-                cx.emit(CodeWorkbenchEvent::OpenNewSessionWithPrompt {
-                    workspace_id,
-                    prompt,
+                    }
                 });
+                cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                    if let Ok(log_tail) = runner.await {
+                        let prompt = vibex_ui::build_fix_ci_prompt(&pr, &log_tail);
+                        let _ = entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenNewSessionWithPrompt {
+                                workspace_id,
+                                prompt,
+                            });
+                        });
+                    }
+                })
+                .detach();
             }
-            vibex_ui::BranchForgeCardAction::CleanupWorktree { pr_number, .. } => {
-                self.load_worktree_lifecycle(cx);
-                self.load_branch_forge_status(true, cx);
-                cx.emit(CodeWorkbenchEvent::OpenForgeHub {
-                    workspace_id,
-                    pr_number: Some(pr_number),
-                    open_create_pr: false,
+            action @ (vibex_ui::BranchForgeCardAction::CleanupWorktree { .. }
+            | vibex_ui::BranchForgeCardAction::KeepWorktree { .. }) => {
+                let (decision, pr_number, worktree_path) = match action {
+                    vibex_ui::BranchForgeCardAction::CleanupWorktree {
+                        pr_number,
+                        worktree_path,
+                    } => (
+                        vibex_core::MergeCleanupStatus::Cleaned,
+                        pr_number,
+                        worktree_path,
+                    ),
+                    vibex_ui::BranchForgeCardAction::KeepWorktree {
+                        pr_number,
+                        worktree_path,
+                    } => (
+                        vibex_core::MergeCleanupStatus::Kept,
+                        pr_number,
+                        worktree_path,
+                    ),
+                    _ => unreachable!(),
+                };
+                let Some(repo_key) = self
+                    .branch_forge_status
+                    .as_ref()
+                    .and_then(|s| s.repo.as_ref())
+                    .map(vibex_core::ForgeRepoRef::repo_key)
+                else {
+                    return;
+                };
+                let Some(backend) = self.backend.clone() else {
+                    return;
+                };
+                let input = vibex_core::MergeCleanupDecisionInput {
+                    repo_key,
+                    pr_number,
+                    worktree_path,
+                    decision,
+                    client_id: Some("desktop".to_string()),
+                };
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    backend.forge().decide_cleanup_offer(input).await
                 });
+                cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                    let _ = runner.await;
+                    let _ = entity.update(cx, |this, cx| {
+                        this.load_worktree_lifecycle(cx);
+                        this.load_branch_forge_status(true, cx);
+                    });
+                })
+                .detach();
             }
         }
     }
@@ -14016,6 +14124,175 @@ impl CodeWorkbench {
         );
     }
 
+    /// Asks the Helper AI for a message describing the changes selected for
+    /// this commit and fills the commit box with it.
+    ///
+    /// A press while a request runs cancels it. With the Helper AI off,
+    /// incomplete or on a remote runtime nothing is sent: the box explains why
+    /// and links to its settings instead.
+    pub(crate) fn generate_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_assist_task.take().is_some() {
+            self.commit_assist = CommitMessageAssist::Idle;
+            cx.notify();
+            return;
+        }
+        let preferences = self
+            .parent
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(|parent| parent.read(cx).helper_ai_preferences().clone());
+        let run = match commit_assist_run(preferences.as_ref(), self.is_local_authority) {
+            Ok(run) => run,
+            Err(blocked) => {
+                self.commit_assist = blocked.notice();
+                cx.notify();
+                return;
+            }
+        };
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        let changes = self.commit_message_changes();
+        if changes.is_empty() {
+            self.commit_assist =
+                commit_assist_failure(commit_message::COMMIT_MESSAGE_NOTHING_SELECTED);
+            cx.notify();
+            return;
+        }
+        let at_request = self.commit_message.read(cx).value().to_string();
+        let window_handle = window.window_handle();
+        let workspace_fence = WorkspaceGenerationFence::capture(&workspace);
+        let runner = gpui_tokio::Tokio::spawn(
+            cx,
+            generate_commit_message_text(backend, workspace.id, changes, run),
+        );
+        self.commit_assist = CommitMessageAssist::Running;
+        self.commit_assist_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let outcome = runner.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.commit_assist_task = None;
+                this.commit_assist = CommitMessageAssist::Idle;
+                if workspace_fence.matches(this.workspace.as_ref()) {
+                    match outcome {
+                        Ok(Ok(message)) => {
+                            this.place_commit_suggestion(&at_request, message, window_handle, cx)
+                        }
+                        Ok(Err(code)) => this.commit_assist = commit_assist_failure(&code),
+                        Err(_) => this.commit_assist = commit_assist_failure(""),
+                    }
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Puts a generated message in the commit box — unless the user changed
+    /// the box while it was being written, in which case it is only offered.
+    fn place_commit_suggestion(
+        &mut self,
+        at_request: &str,
+        message: String,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.commit_message.read(cx).value().to_string();
+        if suggestion_placement(at_request, &now) == SuggestionPlacement::Fill {
+            let input = self.commit_message.clone();
+            let text = message.clone();
+            // `replace_all` records the change, so Ctrl+Z brings back the
+            // text the box held before.
+            let filled = cx
+                .update_window(window, |_, window, cx| {
+                    input.update(cx, |input, cx| input.replace_all(text, window, cx));
+                })
+                .is_ok();
+            if filled {
+                self.commit_assist = CommitMessageAssist::Idle;
+                return;
+            }
+        }
+        self.commit_assist = CommitMessageAssist::Suggestion(message);
+    }
+
+    /// Replaces the commit box with the suggestion it was offered.
+    pub(crate) fn accept_commit_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let CommitMessageAssist::Suggestion(message) = &self.commit_assist else {
+            return;
+        };
+        let message = message.clone();
+        self.commit_assist = CommitMessageAssist::Idle;
+        self.commit_message
+            .update(cx, |input, cx| input.replace_all(message, window, cx));
+        cx.notify();
+    }
+
+    /// Drops everything the commit box holds from the Helper AI: a running
+    /// request is cancelled (dropping its task aborts the call, so no late
+    /// answer can land) and a notice or suggestion is cleared.
+    ///
+    /// Called whenever the changes a message was written for stop being the
+    /// ones the box will commit: a commit starting or finishing, a revert, a
+    /// workspace switch, a switch between local and remote runtimes.
+    fn discard_commit_assist(&mut self) {
+        self.commit_assist_task = None;
+        self.commit_assist = CommitMessageAssist::Idle;
+    }
+
+    /// Empties the commit form after a commit or amend went through: the
+    /// amend toggle, the box and anything the Helper AI offered for it.
+    ///
+    /// The box is emptied only when `commit()` recorded the window to do it
+    /// in; the Helper AI state is cleared regardless.
+    fn reset_commit_form(&mut self, cx: &mut Context<Self>) {
+        self.amend_commit = false;
+        self.discard_commit_assist();
+        if let Some(window_handle) = self.commit_reset_window.take() {
+            let input = self.commit_message.clone();
+            let _ = cx.update_window(window_handle, |_, window, cx| {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            });
+        }
+    }
+
+    /// Clears a notice or an offered suggestion. A running request stays.
+    pub(crate) fn dismiss_commit_assist(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.commit_assist,
+            CommitMessageAssist::Notice { .. } | CommitMessageAssist::Suggestion(_)
+        ) {
+            self.commit_assist = CommitMessageAssist::Idle;
+            cx.notify();
+        }
+    }
+
+    /// Opens Settings on the Helper AI page.
+    pub(crate) fn open_helper_ai_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_assist = CommitMessageAssist::Idle;
+        if let Some(parent) = self.parent.as_ref().and_then(WeakEntity::upgrade) {
+            parent.update(cx, |parent, cx| parent.open_helper_ai_settings(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The changes the next commit takes: the selected rows of the panel.
+    fn commit_message_changes(&self) -> Vec<GitChange> {
+        let selected = self
+            .git
+            .selected_change_paths()
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        self.git
+            .status
+            .as_ref()
+            .into_iter()
+            .flat_map(|status| status.changes.iter())
+            .filter(|change| selected.contains(&commit_change_path_key(&change.path)))
+            .cloned()
+            .collect()
+    }
+
     /// The refresh control fetches, so the panel sees upstream commits without
     /// moving the branch; a workspace with no repository to fetch from still
     /// reloads what it has locally instead of failing on a fetch it cannot run.
@@ -14246,6 +14523,8 @@ impl CodeWorkbench {
         };
         let reset_commit_form =
             matches!(scope.kind, GitMutationKind::Commit | GitMutationKind::Amend);
+        // A revert throws away the very changes a message would describe.
+        let discards_commit_assist = reset_commit_form || scope.kind == GitMutationKind::Revert;
         if !self.git.begin_mutation(scope.clone()) {
             if reset_commit_form {
                 self.commit_reset_window = None;
@@ -14253,6 +14532,13 @@ impl CodeWorkbench {
             self.pending_error = Some("Another Git mutation is already running".into());
             cx.notify();
             return;
+        }
+        if discards_commit_assist {
+            // The commit takes the box as it stands: a message still being
+            // generated, or one offered under the box, describes changes that
+            // are about to be committed (or reverted) and must not reach the
+            // box.
+            self.discard_commit_assist();
         }
         let notification_window = window.map(|window| window.window_handle());
         let workspace_generation = self.workspace_generation;
@@ -14349,13 +14635,7 @@ impl CodeWorkbench {
                         let status = outcome.status;
                         this.git.finish_mutation(&operation_id, status.clone());
                         if reset_commit_form {
-                            this.amend_commit = false;
-                            if let Some(window_handle) = this.commit_reset_window.take() {
-                                let input = this.commit_message.clone();
-                                let _ = cx.update_window(window_handle, |_, window, cx| {
-                                    input.update(cx, |input, cx| input.set_value("", window, cx));
-                                });
-                            }
+                            this.reset_commit_form(cx);
                         }
                         if let Some(status) = status {
                             this.file_tree.set_git_changes(&status.changes);
@@ -14480,11 +14760,14 @@ impl CodeWorkbench {
     fn render_preview_node(
         &mut self,
         node: PreviewSplitNode,
+        show_editor_chrome: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            PreviewSplitNode::Pane { pane } => self.render_preview_pane(pane, window, cx),
+            PreviewSplitNode::Pane { pane } => {
+                self.render_preview_pane(pane, show_editor_chrome, window, cx)
+            }
             PreviewSplitNode::Split {
                 id,
                 direction,
@@ -14493,6 +14776,7 @@ impl CodeWorkbench {
             } => {
                 let weak = cx.weak_entity();
                 let resize_id = id.clone();
+                let child_count = children.len();
                 let mut group = match direction {
                     vibex_desktop_model::SplitDirection::Horizontal => h_resizable(id),
                     vibex_desktop_model::SplitDirection::Vertical => v_resizable(id),
@@ -14517,11 +14801,18 @@ impl CodeWorkbench {
                 });
                 for (index, child) in children.into_iter().enumerate() {
                     let ratio = sizes.get(index).copied().unwrap_or(0.5).clamp(0.05, 0.95);
+                    let child_owns_chrome = show_editor_chrome
+                        && match direction {
+                            vibex_desktop_model::SplitDirection::Horizontal => {
+                                index + 1 == child_count
+                            }
+                            vibex_desktop_model::SplitDirection::Vertical => index == 0,
+                        };
                     group = group.child(
                         resizable_panel()
                             .size(px(600.0 * ratio))
                             .size_range(px(140.0)..gpui::Pixels::MAX)
-                            .child(self.render_preview_node(child, window, cx)),
+                            .child(self.render_preview_node(child, child_owns_chrome, window, cx)),
                     );
                 }
                 group.into_any_element()
@@ -14532,6 +14823,7 @@ impl CodeWorkbench {
     fn render_preview_pane(
         &mut self,
         pane: PreviewPane,
+        show_editor_chrome: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -14588,6 +14880,9 @@ impl CodeWorkbench {
         let tabs_menu_pane_id = pane_id.clone();
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
         let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
+        let is_detached = self.preview_detached;
+        let is_fullscreen = self.preview_panel_fullscreen;
+        let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
         // The file browser reads this machine's disk, so it is only offered
         // while the project itself is on this machine.
         let file_browser_available = self.local_workspace_root.is_some();
@@ -14625,12 +14920,15 @@ impl CodeWorkbench {
                     if !event.bounds.contains(&event.event.position) {
                         return;
                     }
-                    let header_bottom = event.bounds.origin.y + px(36.0);
+                    let header_bottom =
+                        event.bounds.origin.y + px(theme::WORKBENCH_PANE_HEADER_HEIGHT);
                     if event.event.position.y < header_bottom {
                         return;
                     }
                     let content_top = header_bottom;
-                    let content_height = (event.bounds.size.height - px(36.0)).max(px(1.0));
+                    let content_height = (event.bounds.size.height
+                        - px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
+                    .max(px(1.0));
                     let rel_x = (event.event.position.x - event.bounds.origin.x)
                         / event.bounds.size.width.max(px(1.0));
                     let rel_y = (event.event.position.y - content_top) / content_height;
@@ -14702,9 +15000,10 @@ impl CodeWorkbench {
             .child(
                 tab_strip
                     .id(format!("preview-tab-strip:{pane_id}"))
-                    .h(px(36.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
                     .min_w_0()
+                    .items_center()
                     .overflow_hidden()
                     // The strip draws no bottom border. A border owns a layout
                     // row, and the strip paints its plate across that row, so
@@ -14950,6 +15249,129 @@ impl CodeWorkbench {
                                     )
                             }),
                     )
+                    .when(show_editor_chrome, |strip| {
+                        strip.child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .pr_1p5()
+                                .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
+                                .child(
+                                    Button::new("preview-new-terminal")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(IconName::SquareTerminal)
+                                        .tooltip(locale::text(
+                                            "New terminal",
+                                            "新建终端",
+                                            "新增終端",
+                                        ))
+                                        .debug_selector(|| "preview-new-terminal".to_string())
+                                        .disabled(!terminal_available)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.request_new_preview_terminal(
+                                                window.window_handle(),
+                                                None,
+                                                None,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                                .child(
+                                    Button::new("preview-new-browser")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(IconName::Globe)
+                                        .tooltip(new_browser_label)
+                                        .accessibility_label(new_browser_label)
+                                        .debug_selector(|| "preview-new-browser".to_string())
+                                        .disabled(!browser_available)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_browser_new_tab(None, window, cx)
+                                        })),
+                                )
+                                .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
+                                .child(
+                                    Button::new("toggle-preview-window")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(if is_detached {
+                                            IconName::PanelRightClose
+                                        } else {
+                                            IconName::ExternalLink
+                                        })
+                                        .tooltip(if is_detached {
+                                            locale::text(
+                                                "Dock editor into the main window",
+                                                "将编辑器嵌入主窗口",
+                                                "將編輯器嵌入主視窗",
+                                            )
+                                        } else {
+                                            locale::text(
+                                                "Pop out editor window",
+                                                "弹出编辑器窗口",
+                                                "彈出編輯器視窗",
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.request_preview_window(
+                                                window.window_handle(),
+                                                !is_detached,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                                .when(!is_detached, |this| {
+                                    this.child(
+                                        Button::new("toggle-preview-fullscreen")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .size(px(26.0))
+                                            .icon(if is_fullscreen {
+                                                IconName::Minimize
+                                            } else {
+                                                IconName::Maximize
+                                            })
+                                            .tooltip(if is_fullscreen {
+                                                locale::text(
+                                                    "Exit full screen",
+                                                    "退出全屏",
+                                                    "退出全螢幕",
+                                                )
+                                            } else {
+                                                locale::text("Full screen", "全屏", "全螢幕")
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_fullscreen(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("close-preview-panel")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .size(px(26.0))
+                                        .icon(IconName::Close)
+                                        .tooltip(locale::text(
+                                            "Close editor",
+                                            "关闭编辑器",
+                                            "關閉編輯器",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_close_preview_panel(cx)
+                                        })),
+                                ),
+                        )
+                    })
                     // The drop cue is painted over the strip's bottom edge, not
                     // as a border, so it costs the tabs no height.
                     .when(tab_group_drop_active, |this| {
@@ -15183,12 +15605,6 @@ impl CodeWorkbench {
                     .get(browser_tab_id)
                     .is_some_and(|label| label.loading)
         );
-        let parent_label = match &tab.target {
-            PreviewTarget::File { path } | PreviewTarget::GitDiff { path, .. } => {
-                relative_parent_path(path).to_string()
-            }
-            _ => String::new(),
-        };
         let browser_favicon = match &tab.target {
             PreviewTarget::Browser { browser_tab_id, .. } => self
                 .browser_tab_labels
@@ -15501,27 +15917,6 @@ impl CodeWorkbench {
                             .when_some(target_status_color, |this, color| this.text_color(color))
                             .when(target_deleted, |this| this.line_through())
                             .child(label),
-                    )
-                    .when_some(
-                        (!parent_label.is_empty()).then_some(parent_label.clone()),
-                        |this, parent_label| {
-                            this.child(
-                                div()
-                                    .min_w_0()
-                                    .flex_none()
-                                    .max_w(px(96.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(
-                                        cx.theme().muted_foreground.opacity(if active_tab {
-                                            0.85
-                                        } else {
-                                            0.6
-                                        }),
-                                    )
-                                    .child(parent_label),
-                            )
-                        },
                     )
                     .when(!pinned, |this| {
                         this.child(
@@ -17200,12 +17595,16 @@ impl CodeWorkbench {
                 preview_pane.into_any_element()
             };
 
+            let md_external_file = is_local_external_path(&path);
+            let (md_parent_path, md_breadcrumb_segments) =
+                Self::breadcrumb_segments(&path, md_external_file);
+
             return v_flex()
                 .size_full()
                 .min_h_0()
                 .child(
                     h_flex()
-                        .h(px(38.0))
+                        .h(px(30.0))
                         .flex_none()
                         .items_center()
                         .justify_between()
@@ -17218,16 +17617,25 @@ impl CodeWorkbench {
                             h_flex()
                                 .min_w_0()
                                 .flex_1()
+                                .items_center()
                                 .gap_2()
-                                .child(
-                                    div().min_w_0().truncate().text_xs().font_medium().child(
-                                        Path::new(&path)
-                                            .file_name()
-                                            .and_then(|name| name.to_str())
-                                            .unwrap_or(path.as_str())
-                                            .to_string(),
-                                    ),
-                                )
+                                .when(!md_breadcrumb_segments.is_empty(), |this| {
+                                    this.child(self.render_editor_breadcrumbs(
+                                        &format!("md:{path}"),
+                                        md_breadcrumb_segments,
+                                        cx,
+                                    ))
+                                })
+                                .when(md_external_file && !md_parent_path.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(md_parent_path.clone()),
+                                    )
+                                })
                                 .child(preview_badge(locale::text("Preview", "预览", "預覽"), cx)),
                         )
                         .child(
@@ -17365,29 +17773,8 @@ impl CodeWorkbench {
                     .map(editor_status)
                     .unwrap_or_else(|| "Loading".to_string())
             };
-            let file_name = Path::new(&path)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path.as_str())
-                .to_string();
-            let parent_path = relative_parent_path(&path).to_string();
-            let breadcrumb_segments: Vec<(String, String)> =
-                if external_file || parent_path.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut acc = String::new();
-                    parent_path
-                        .split('/')
-                        .filter(|s| !s.is_empty())
-                        .map(|seg| {
-                            if !acc.is_empty() {
-                                acc.push('/');
-                            }
-                            acc.push_str(seg);
-                            (seg.to_string(), acc.clone())
-                        })
-                        .collect()
-                };
+            let (parent_path, breadcrumb_segments) =
+                Self::breadcrumb_segments(&path, external_file);
             let input_state = binding.input.read(cx);
             let cursor = input_state.cursor_position();
             let line_count = input_state.text().lines_len().max(1);
@@ -17442,7 +17829,7 @@ impl CodeWorkbench {
                 .relative()
                 .child(
                     h_flex()
-                        .h(px(38.0))
+                        .h(px(30.0))
                         .flex_none()
                         .items_center()
                         .justify_between()
@@ -17458,41 +17845,11 @@ impl CodeWorkbench {
                                 .gap_2()
                                 .items_center()
                                 .child(
-                                    v_flex()
+                                    h_flex()
                                         .min_w_0()
                                         .flex_1()
-                                        .gap_0p5()
-                                        .child(
-                                            h_flex()
-                                                .min_w_0()
-                                                .gap_1p5()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_medium()
-                                                        .text_color(cx.theme().foreground)
-                                                        .child(file_name),
-                                                )
-                                                .when(dirty, |this| {
-                                                    this.child(
-                                                        div()
-                                                            .size(px(6.0))
-                                                            .flex_none()
-                                                            .rounded_full()
-                                                            .bg(cx.theme().warning),
-                                                    )
-                                                })
-                                                .when(external_conflict, |this| {
-                                                    this.child(
-                                                        Icon::new(IconName::TriangleAlert)
-                                                            .size(px(13.0))
-                                                            .text_color(cx.theme().warning),
-                                                    )
-                                                }),
-                                        )
+                                        .gap_1p5()
+                                        .items_center()
                                         .when(!breadcrumb_segments.is_empty(), |this| {
                                             this.child(self.render_editor_breadcrumbs(
                                                 &path,
@@ -17512,7 +17869,23 @@ impl CodeWorkbench {
                                                         .child(parent_path.clone()),
                                                 )
                                             },
-                                        ),
+                                        )
+                                        .when(dirty, |this| {
+                                            this.child(
+                                                div()
+                                                    .size(px(6.0))
+                                                    .flex_none()
+                                                    .rounded_full()
+                                                    .bg(cx.theme().warning),
+                                            )
+                                        })
+                                        .when(external_conflict, |this| {
+                                            this.child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .size(px(13.0))
+                                                    .text_color(cx.theme().warning),
+                                            )
+                                        }),
                                 )
                                 .when(agent_edited_notice, |this| {
                                     this.child(
@@ -18041,6 +18414,27 @@ impl CodeWorkbench {
                 cx,
             ),
         }
+    }
+
+    fn breadcrumb_segments(path: &str, external_file: bool) -> (String, Vec<(String, String)>) {
+        let parent_path = relative_parent_path(path).to_string();
+        let segments = if external_file || parent_path.is_empty() {
+            Vec::new()
+        } else {
+            let mut acc = String::new();
+            parent_path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|seg| {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(seg);
+                    (seg.to_string(), acc.clone())
+                })
+                .collect()
+        };
+        (parent_path, segments)
     }
 
     #[inline(never)]
@@ -19324,11 +19718,7 @@ impl CodeWorkbench {
                 cx,
             )
         };
-        let title = Path::new(&path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(path.as_str())
-            .to_string();
+        let (_, diff_breadcrumb_segments) = Self::breadcrumb_segments(&path, false);
         let edit_path = path.clone();
         let edit_tab_id = tab_id.to_string();
         let locate_path = path.clone();
@@ -19348,55 +19738,42 @@ impl CodeWorkbench {
             .min_h_0()
             .child(
                 h_flex()
-                    .min_h(px(48.0))
+                    .h(px(30.0))
                     .flex_none()
                     .items_center()
                     .justify_between()
-                    .gap_3()
-                    .px_4()
-                    .py_2()
+                    .gap_2()
+                    .px_2()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().muted.opacity(0.20))
+                    .bg(cx.theme().muted.opacity(0.18))
                     .child(
-                        v_flex()
+                        // The staged/unstaged badge names the document,
+                        // so it reads with the path breadcrumbs on the
+                        // information side; the action side stays buttons only.
+                        h_flex()
                             .min_w_0()
                             .flex_1()
-                            .child(
-                                // The staged/unstaged badge names the document,
-                                // so it reads with the title on the information
-                                // side; the action side stays buttons only.
-                                h_flex()
-                                    .min_w_0()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(title),
-                                    )
-                                    .child(preview_badge(
-                                        if key.staged {
-                                            locale::text("staged", "已暂存", "已暫存")
-                                        } else {
-                                            locale::text("unstaged", "未暂存", "未暫存")
-                                        },
-                                        cx,
-                                    ))
-                                    .when(truncated, |this| {
-                                        this.child(preview_destructive_badge("truncated", cx))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(path.clone()),
-                            ),
+                            .items_center()
+                            .gap_2()
+                            .when(!diff_breadcrumb_segments.is_empty(), |this| {
+                                this.child(self.render_editor_breadcrumbs(
+                                    tab_id,
+                                    diff_breadcrumb_segments,
+                                    cx,
+                                ))
+                            })
+                            .child(preview_badge(
+                                if key.staged {
+                                    locale::text("staged", "已暂存", "已暫存")
+                                } else {
+                                    locale::text("unstaged", "未暂存", "未暫存")
+                                },
+                                cx,
+                            ))
+                            .when(truncated, |this| {
+                                this.child(preview_destructive_badge("truncated", cx))
+                            }),
                     )
                     .child(
                         h_flex()
@@ -20153,12 +20530,6 @@ impl Render for CodeWorkbench {
         self.diff_view_options
             .retain(|tab_id, _| tab_ids.contains(tab_id));
         let is_fullscreen = self.preview_panel_fullscreen;
-        let is_detached = self.preview_detached;
-        let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
-        let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
-        // The browser entry is an icon, so the pointer reads the tooltip and
-        // assistive technology reads the same words as its name.
-        let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
         let root = self.preview.root.clone();
         let side_preview = self.preview.side_preview_tab_id.clone();
         v_flex()
@@ -20276,151 +20647,6 @@ impl Render for CodeWorkbench {
                     }
                 }
             }))
-            .child(
-                h_flex()
-                    .h(px(44.0))
-                    .flex_none()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .text_sm()
-                            .font_medium()
-                            .child(locale::text("Editor", "编辑器", "編輯器")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new("preview-new-terminal")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(IconName::SquareTerminal)
-                                    .tooltip(locale::text(
-                                        "New terminal",
-                                        "新建终端",
-                                        "新增終端",
-                                    ))
-                                    .debug_selector(|| "preview-new-terminal".to_string())
-                                    .disabled(!terminal_available)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.request_new_preview_terminal(
-                                            window.window_handle(),
-                                            None,
-                                            None,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            // The header keeps the browser one click away, the
-                            // way it already does for the terminal: a reader
-                            // should not have to find the tab strip's "+" menu
-                            // to start a page in the pane in front of them.
-                            .child(
-                                Button::new("preview-new-browser")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(IconName::Globe)
-                                    .tooltip(new_browser_label)
-                                    .accessibility_label(new_browser_label)
-                                    .debug_selector(|| "preview-new-browser".to_string())
-                                    .disabled(!browser_available)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_browser_new_tab(None, window, cx)
-                                    })),
-                            )
-                            .child(div().mx_1().h(px(20.0)).w(px(1.0)).bg(cx.theme().border))
-                            .child(
-                                Button::new("toggle-preview-window")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(if is_detached {
-                                        IconName::PanelRightClose
-                                    } else {
-                                        IconName::ExternalLink
-                                    })
-                                    .tooltip(if is_detached {
-                                        locale::text(
-                                            "Dock editor into the main window",
-                                            "将编辑器嵌入主窗口",
-                                            "將編輯器嵌入主視窗",
-                                        )
-                                    } else {
-                                        locale::text(
-                                            "Pop out editor window",
-                                            "弹出编辑器窗口",
-                                            "彈出編輯器視窗",
-                                        )
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.request_preview_window(
-                                            window.window_handle(),
-                                            !is_detached,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                            .when(!is_detached, |this| {
-                                this.child(
-                                    Button::new("toggle-preview-fullscreen")
-                                        .small()
-                                        .ghost()
-                                        .compact()
-                                        .size(px(28.0))
-                                        .icon(if is_fullscreen {
-                                            IconName::Minimize
-                                        } else {
-                                            IconName::Maximize
-                                        })
-                                        .tooltip(if is_fullscreen {
-                                            locale::text(
-                                                "Exit full screen",
-                                                "退出全屏",
-                                                "退出全螢幕",
-                                            )
-                                        } else {
-                                            locale::text(
-                                                "Full screen",
-                                                "全屏",
-                                                "全螢幕",
-                                            )
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_fullscreen(cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("close-preview-panel")
-                                    .small()
-                                    .ghost()
-                                    .compact()
-                                    .size(px(28.0))
-                                    .icon(IconName::Close)
-                                    .tooltip(locale::text(
-                                        "Close editor",
-                                        "关闭编辑器",
-                                        "關閉編輯器",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.request_close_preview_panel(cx)
-                                    })),
-                            ),
-                    ),
-            )
             .when_some(self.pending_workspace.clone(), |this, pending| {
                 this.child(
                     h_flex()
@@ -20471,14 +20697,14 @@ impl Render for CodeWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .child(if is_fullscreen {
-                        self.render_preview_node(root, window, cx)
+                        self.render_preview_node(root, true, window, cx)
                     } else if let Some(side_tab) = side_preview {
                         h_resizable("preview-side-layout")
                             .child(
                                 resizable_panel()
                                     .size(px(420.0))
                                     .size_range(px(180.0)..gpui::Pixels::MAX)
-                                    .child(self.render_preview_node(root, window, cx)),
+                                    .child(self.render_preview_node(root, true, window, cx)),
                             )
                             .child(
                                 resizable_panel()
@@ -20488,7 +20714,7 @@ impl Render for CodeWorkbench {
                             )
                             .into_any_element()
                     } else {
-                        self.render_preview_node(root, window, cx)
+                        self.render_preview_node(root, true, window, cx)
                     }),
             )
             .when_some(self.render_quick_open_overlay(cx), |this, overlay| {
@@ -20624,6 +20850,8 @@ pub struct CodeRightRail {
     file_search_generation: u64,
     file_search_task: Option<Task<()>>,
     file_search_scroll: ScrollHandle,
+    /// The Helper AI suggestion preview's scroll position.
+    commit_assist_scroll: ScrollHandle,
     history_search_input: Entity<InputState>,
     history_search_generation: u64,
     history_search_task: Option<Task<()>>,
@@ -20914,6 +21142,7 @@ impl CodeRightRail {
             file_search_generation: 0,
             file_search_task: None,
             file_search_scroll: ScrollHandle::new(),
+            commit_assist_scroll: ScrollHandle::new(),
             history_search_input,
             history_search_generation: 0,
             history_search_task: None,
@@ -25796,12 +26025,16 @@ impl CodeRightRail {
         let history_search_input = self.history_search_input.clone();
         let (pull_count, push_count) = git_sync_counts(&git.branches);
 
+        let toolbar_icon_color = cx.theme().sidebar_foreground.opacity(0.85);
+        let pull_menu_workbench = self.workbench.downgrade();
+        let pull_dropdown_workbench = self.workbench.downgrade();
+
         v_flex()
             .size_full()
             .min_h_0()
             .child(
                 h_flex()
-                    .h(px(40.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
                     .border_b_1()
                     .border_color(cx.theme().border)
@@ -25820,7 +26053,6 @@ impl CodeRightRail {
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .justify_center()
                                             .gap_1()
                                             .child(locale::text("Changes", "更改", "變更"))
                                             .when(pull_count > 0, |this| {
@@ -25923,38 +26155,34 @@ impl CodeRightRail {
             })
             .child(
                 h_flex()
-                    .h(px(40.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
-                    .gap_2()
-                    .px_3()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
                     .border_b_1()
                     .border_color(if changes_active {
                         cx.theme().border.opacity(0.45)
                     } else {
                         cx.theme().border.opacity(0.70)
                     })
-                    .child({
-                        let pull_menu_workbench = self.workbench.downgrade();
+                    .child(
                         h_flex()
                             .id("git-pull-action")
                             .flex_none()
                             .items_center()
-                            .gap_1()
                             .child(
                                 Button::new("git-pull")
-                                    .small()
+                                    .xsmall()
                                     .ghost()
                                     .compact()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
                                     .p_0()
                                     .icon(Icon::default().path("icons/vibex/download.svg"))
-                                    .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                                    .tooltip(locale::text(
-                                        "Pull (right-click for Rebase / Merge)",
-                                        "拉取（右键可选变基 / 合并）",
-                                        "拉取（右鍵可選變基 / 合併）",
-                                    ))
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(locale::text("Pull", "拉取", "拉取"))
                                     .loading(pending_kind == Some(GitMutationKind::Pull))
                                     .disabled(pending)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -25966,6 +26194,76 @@ impl CodeRightRail {
                                             )
                                         })
                                     })),
+                            )
+                            .child(
+                                Button::new("git-pull-strategy")
+                                    .xsmall()
+                                    .ghost()
+                                    .compact()
+                                    .w(px(18.0))
+                                    .h(px(26.0))
+                                    .p_0()
+                                    .icon(Icon::new(IconName::ChevronDown).xsmall())
+                                    .text_color(toolbar_icon_color)
+                                    .tooltip(locale::text("Pull strategy", "拉取策略", "拉取策略"))
+                                    .disabled(pending)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let wb_ff = pull_dropdown_workbench.clone();
+                                        let wb_rebase = pull_dropdown_workbench.clone();
+                                        let wb_merge = pull_dropdown_workbench.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Pull (Fast-forward only)",
+                                                "拉取（仅快进）",
+                                                "拉取（僅快進）",
+                                            ))
+                                            .disabled(pending)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = wb_ff.update(cx, |workbench, cx| {
+                                                    workbench.pull_with_strategy(
+                                                        GitPullStrategy::FastForwardOnly,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Pull with Rebase",
+                                                "变基拉取 (Rebase)",
+                                                "變基拉取 (Rebase)",
+                                            ))
+                                            .disabled(pending)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = wb_rebase.update(cx, |workbench, cx| {
+                                                    workbench.pull_with_strategy(
+                                                        GitPullStrategy::Rebase,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Pull with Merge",
+                                                "合并拉取 (Merge)",
+                                                "合併拉取 (Merge)",
+                                            ))
+                                            .disabled(pending)
+                                            .on_click(move |_, window, cx| {
+                                                let _ = wb_merge.update(cx, |workbench, cx| {
+                                                    workbench.pull_with_strategy(
+                                                        GitPullStrategy::Merge,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                    })
+                                    .anchor(gpui::Anchor::TopLeft),
                             )
                             .context_menu(move |menu, _, _| {
                                 let wb_ff = pull_menu_workbench.clone();
@@ -26028,43 +26326,37 @@ impl CodeRightRail {
                                         },
                                     ),
                                 )
-                            })
-                    })
+                            }),
+                    )
                     .child(
-                        h_flex().flex_none().items_center().gap_1().child(
-                            Button::new("git-push")
-                                .small()
-                                .ghost()
-                                .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .p_0()
-                                .icon(Icon::default().path("icons/vibex/upload.svg"))
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
-                                .tooltip(locale::text("Push", "推送", "推送"))
-                                .loading(pending_kind == Some(GitMutationKind::Push))
-                                .disabled(pending)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.remote_action(
-                                            GitRemoteActionKind::Push,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                })),
-                        ),
+                        Button::new("git-push")
+                            .xsmall()
+                            .ghost()
+                            .compact()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .p_0()
+                            .icon(Icon::default().path("icons/vibex/upload.svg"))
+                            .text_color(toolbar_icon_color)
+                            .tooltip(locale::text("Push", "推送", "推送"))
+                            .loading(pending_kind == Some(GitMutationKind::Push))
+                            .disabled(pending)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.update_workbench(cx, |workbench, cx| {
+                                    workbench.remote_action(GitRemoteActionKind::Push, window, cx)
+                                })
+                            })),
                     )
                     .child(
                         Button::new("refresh-git")
-                            .small()
+                            .xsmall()
                             .ghost()
                             .compact()
-                            .w(px(20.0))
-                            .h(px(20.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .p_0()
-                            .icon(Icon::default().path("icons/vibex/rotate-ccw.svg"))
-                            .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                            .icon(crate::theme::refresh_icon())
+                            .text_color(toolbar_icon_color)
                             .tooltip(locale::text("Refresh Git", "刷新 Git", "重新整理 Git"))
                             .loading(status_loading || pending_kind == Some(GitMutationKind::Fetch))
                             .disabled(pending)
@@ -26078,11 +26370,11 @@ impl CodeRightRail {
                         this.child(
                             Input::new(&history_search_input)
                                 .small()
-                                .h(px(28.0))
-                                .min_w_0()
+                                .h(px(26.0))
                                 .ml_auto()
-                                .flex_none()
-                                .w(px(260.0))
+                                .flex_1()
+                                .min_w(px(110.0))
+                                .max_w(px(260.0))
                                 .prefix(
                                     Icon::new(IconName::Search)
                                         .xsmall()
@@ -26112,14 +26404,14 @@ impl CodeRightRail {
                     .when(changes_active, |this| {
                         this.child(
                             Button::new("revert-selected-toolbar")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(26.0))
+                                .h(px(26.0))
                                 .p_0()
                                 .icon(IconName::Undo2)
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                                .text_color(toolbar_icon_color)
                                 .tooltip(locale::text(
                                     "Rollback selected changes",
                                     "回滚所选更改",
@@ -26156,24 +26448,24 @@ impl CodeRightRail {
                         .child(
                             div()
                                 .w(px(1.0))
-                                .h(px(24.0))
+                                .h(px(18.0))
                                 .flex_none()
                                 .bg(cx.theme().border.opacity(0.70)),
                         )
                         .child(
                             Button::new("toggle-all-git-directories")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(26.0))
+                                .h(px(26.0))
                                 .p_0()
                                 .icon(if all_directories_expanded {
                                     Icon::default().path("icons/vibex/chevrons-down-up.svg")
                                 } else {
                                     Icon::new(IconName::ChevronsUpDown)
                                 })
-                                .text_color(cx.theme().sidebar_foreground.opacity(0.48))
+                                .text_color(toolbar_icon_color)
                                 .tooltip(if all_directories_expanded {
                                     locale::text(
                                         "Collapse all changes",
@@ -26201,20 +26493,21 @@ impl CodeRightRail {
             .when(changes_active, |this| {
                 this.child(
                     h_flex()
-                        .h(px(48.0))
+                        .h(px(40.0))
                         .flex_none()
                         .min_w_0()
+                        .items_center()
                         .gap_2()
                         .px_3()
                         .border_b_1()
                         .border_color(cx.theme().border.opacity(0.70))
                         .child(
                             Button::new("select-all-git-changes")
-                                .small()
+                                .xsmall()
                                 .ghost()
                                 .compact()
-                                .w(px(20.0))
-                                .h(px(20.0))
+                                .w(px(22.0))
+                                .h(px(22.0))
                                 .p_0()
                                 .tooltip(locale::text(
                                     "Select all changes",
@@ -26234,12 +26527,13 @@ impl CodeRightRail {
                             div().min_w_0().flex_1().child(
                                 h_flex()
                                     .min_w_0()
-                                    .gap_2()
+                                    .items_center()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_base()
+                                            .text_sm()
                                             .font_medium()
                                             .child(workspace_name),
                                     )
@@ -26247,7 +26541,8 @@ impl CodeRightRail {
                                         div()
                                             .flex_none()
                                             .text_xs()
-                                            .text_color(cx.theme().sidebar_foreground.opacity(0.45))
+                                            .font_features(crate::typography::tabular_numerals())
+                                            .text_color(cx.theme().sidebar_foreground.opacity(0.50))
                                             .child(match locale::current_locale() {
                                                 locale::ResolvedLocale::En => {
                                                     format!("({change_count} files)")
@@ -26268,9 +26563,11 @@ impl CodeRightRail {
                         .child(
                             h_flex()
                                 .flex_none()
-                                .gap_3()
+                                .items_center()
+                                .gap_2()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .font_weight(code_font_weight(cx))
+                                .font_features(crate::typography::tabular_numerals())
                                 .text_xs()
                                 .font_semibold()
                                 .child(
@@ -26306,6 +26603,8 @@ impl CodeRightRail {
         let pending_kind = self.projection.git.pending_kind;
         let commit_message = self.projection.commit_message.clone();
         let amend = self.projection.amend_commit;
+        let commit_assist = self.projection.commit_assist.clone();
+        let commit_assist_running = commit_assist == CommitMessageAssist::Running;
         let selected_count = self.projection.git.selected_count;
         let scroll_handle = self.projection.git.scroll.clone();
         let conflict_context = self
@@ -26422,42 +26721,99 @@ impl CodeRightRail {
                     .bg(rail_surface(cx).opacity(0.95))
                     .p_3()
                     .child(
-                        h_flex().gap_2().mb_2().child(
-                            Button::new("toggle-amend")
-                                .small()
-                                .ghost()
-                                .compact()
-                                .tooltip(locale::text(
-                                    "Amend last commit",
-                                    "修正上次提交",
-                                    "修正上次提交",
-                                ))
-                                .child(git_selection_indicator(
-                                    if amend {
-                                        GitPathSelectionState::Checked
-                                    } else {
-                                        GitPathSelectionState::Unchecked
-                                    },
-                                    cx,
-                                ))
-                                .child(
+                        h_flex()
+                            .gap_2()
+                            .mb_2()
+                            .items_center()
+                            .child(
+                                Button::new("toggle-amend")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .tooltip(locale::text(
+                                        "Amend last commit",
+                                        "修正上次提交",
+                                        "修正上次提交",
+                                    ))
+                                    .child(git_selection_indicator(
+                                        if amend {
+                                            GitPathSelectionState::Checked
+                                        } else {
+                                            GitPathSelectionState::Unchecked
+                                        },
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().sidebar_foreground.opacity(0.70))
+                                            .child("amend"),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.amend_commit = !workbench.amend_commit;
+                                            cx.notify();
+                                        })
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .when(commit_assist_running, |this| {
+                                this.child(
                                     div()
                                         .text_xs()
-                                        .text_color(cx.theme().sidebar_foreground.opacity(0.70))
-                                        .child("amend"),
+                                        .text_color(cx.theme().sidebar_foreground.opacity(0.55))
+                                        .child(locale::text(
+                                            "Writing message…",
+                                            "正在生成提交信息…",
+                                            "正在產生提交訊息…",
+                                        )),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_workbench(cx, |workbench, cx| {
-                                        workbench.amend_commit = !workbench.amend_commit;
-                                        cx.notify();
+                            })
+                            .child(
+                                // The Helper AI writes the message from the
+                                // selected changes; a second press cancels.
+                                Button::new("generate-commit-message")
+                                    .small()
+                                    .ghost()
+                                    .compact()
+                                    .when(commit_assist_running, |this| {
+                                        this.child(Spinner::new().with_size(Size::Small))
                                     })
-                                })),
-                        ),
+                                    .when(!commit_assist_running, |this| {
+                                        this.icon(Icon::default().path("icons/vibex/sparkles.svg"))
+                                    })
+                                    .tooltip(if commit_assist_running {
+                                        locale::text(
+                                            "Cancel generating the commit message",
+                                            "取消生成提交信息",
+                                            "取消產生提交訊息",
+                                        )
+                                    } else {
+                                        locale::text(
+                                            "Generate commit message",
+                                            "生成提交信息",
+                                            "產生提交訊息",
+                                        )
+                                    })
+                                    .disabled(
+                                        !commit_assist_running
+                                            && (action_pending || selected_count == 0),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.generate_commit_message(window, cx)
+                                        })
+                                    })),
+                            ),
                     )
                     .child(
                         Textarea::new(&commit_message)
                             .h(px(GIT_COMMIT_MESSAGE_HEIGHT))
                             .w_full(),
+                    )
+                    .when_some(
+                        self.render_commit_assist(&commit_assist, cx),
+                        |this, notice| this.child(notice),
                     )
                     .child(
                         h_flex()
@@ -26561,6 +26917,156 @@ impl CodeRightRail {
                     ),
             )
             .into_any_element()
+    }
+
+    /// What the commit box says about the Helper AI under the message: why
+    /// nothing was generated, or a suggestion the user has not taken yet.
+    /// The suggested message under the commit box, scrolling once it is
+    /// taller than [`COMMIT_SUGGESTION_MAX_HEIGHT`] so the whole message can
+    /// be read before it replaces the box.
+    ///
+    /// The frame around it is an auto-height column, so this is plain overflow
+    /// on a tracked handle rather than `overflow_y_scrollbar()`: that wraps the
+    /// body in a `size_full()` root, whose percentage height against an
+    /// auto-height parent resolves to zero and collapses the preview.
+    fn render_commit_suggestion_preview(
+        message: String,
+        scroll: &ScrollHandle,
+        cx: &App,
+    ) -> AnyElement {
+        div()
+            .id("commit-assist-suggestion")
+            .w_full()
+            .min_w_0()
+            .max_h(px(COMMIT_SUGGESTION_MAX_HEIGHT))
+            // Keep the bar off the message's line ends.
+            .scroll_gutter()
+            .track_scroll(scroll)
+            .overflow_y_scroll()
+            .pinned_scrollbar(scroll, ScrollbarAxis::Vertical)
+            .debug_selector(|| "commit-assist-suggestion".to_string())
+            .text_xs()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_color(cx.theme().foreground)
+            .child(message)
+            .into_any_element()
+    }
+
+    fn render_commit_assist(
+        &self,
+        assist: &CommitMessageAssist,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let muted = cx.theme().sidebar_foreground.opacity(0.70);
+        let dismiss = Button::new("commit-assist-dismiss")
+            .xsmall()
+            .ghost()
+            .compact()
+            .icon(IconName::Close)
+            .tooltip(locale::text("Dismiss", "关闭", "關閉"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_workbench(cx, |workbench, cx| workbench.dismiss_commit_assist(cx))
+            }));
+        let frame = v_flex()
+            .mt_2()
+            .gap_1p5()
+            .p_2()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(cx.theme().border);
+        if !matches!(assist, CommitMessageAssist::Suggestion(_)) {
+            // A new suggestion only ever follows a run, so the next one opens
+            // at its first line rather than where the last one was left.
+            self.commit_assist_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        match assist {
+            CommitMessageAssist::Idle | CommitMessageAssist::Running => None,
+            CommitMessageAssist::Notice {
+                text,
+                settings_link,
+            } => Some(
+                frame
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(text.clone()),
+                            )
+                            .child(dismiss),
+                    )
+                    .when(*settings_link, |this| {
+                        this.child(
+                            h_flex().child(
+                                Button::new("commit-assist-open-settings")
+                                    .xsmall()
+                                    .link()
+                                    .label(locale::text(
+                                        "Open Helper AI settings",
+                                        "打开辅助 AI 设置",
+                                        "開啟輔助 AI 設定",
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.update_workbench(cx, |workbench, cx| {
+                                            workbench.open_helper_ai_settings(window, cx)
+                                        })
+                                    })),
+                            ),
+                        )
+                    })
+                    .into_any_element(),
+            ),
+            CommitMessageAssist::Suggestion(message) => Some(
+                frame
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(locale::text(
+                                        "You edited the message while it was being written, so it was left as is. Suggested message:",
+                                        "生成期间你修改了提交信息，因此未覆盖。建议的提交信息：",
+                                        "產生期間你修改了提交訊息，因此未覆寫。建議的提交訊息：",
+                                    )),
+                            )
+                            .child(dismiss),
+                    )
+                    .child(Self::render_commit_suggestion_preview(
+                        message.clone(),
+                        &self.commit_assist_scroll,
+                        cx,
+                    ))
+                    .child(
+                        h_flex().child(
+                            Button::new("commit-assist-use")
+                                .xsmall()
+                                .secondary()
+                                .label(locale::text(
+                                    "Replace message",
+                                    "替换提交信息",
+                                    "取代提交訊息",
+                                ))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.update_workbench(cx, |workbench, cx| {
+                                        workbench.accept_commit_suggestion(window, cx)
+                                    })
+                                })),
+                        ),
+                    )
+                    .into_any_element(),
+            ),
+        }
     }
 
     fn render_git_tree_row(
@@ -28137,7 +28643,7 @@ impl Render for CodeRightRail {
             .bg(rail_surface(cx))
             .child(
                 h_flex()
-                    .h(px(48.0))
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
                     .flex_none()
                     .items_center()
                     .justify_between()
@@ -28156,19 +28662,23 @@ impl Render for CodeRightRail {
                     .child(
                         h_flex()
                             .flex_none()
+                            .items_center()
                             .gap_1()
                             .when(mode == RightRailMode::Files, |this| {
                                 this.child(self.render_file_header_actions(cx))
                             })
                             .child(
                                 Button::new("close-right-rail")
+                                    .xsmall()
                                     .ghost()
-                                    .w_8()
+                                    .compact()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
                                     .px_0()
                                     .child(
                                         Icon::default()
                                             .path("icons/vibex/chevrons-right.svg")
-                                            .size(px(20.0)),
+                                            .size(px(16.0)),
                                     )
                                     .tooltip(locale::text("Close panel", "关闭面板", "關閉面板"))
                                     .on_click(cx.listener(|this, _, _, cx| this.close_panel(cx))),
@@ -28704,6 +29214,7 @@ fn git_sync_badge(count: u32, arrow: &'static str, color: Hsla, cx: &App) -> Any
         .bg(color.opacity(0.12))
         .text_color(color)
         .font_family(cx.theme().mono_font_family.clone())
+        .font_features(crate::typography::tabular_numerals())
         .text_xs()
         .child(format!("{arrow} {count}"))
         .into_any_element()
@@ -30211,6 +30722,90 @@ const COMMIT_FILE_ROW_HEIGHT: f32 = 36.0;
 /// The left rail that marks a changed row. It sits at the row's very edge so
 /// additions and deletions are readable while scanning the gutter.
 const DIFF_CHANGE_RAIL_WIDTH: f32 = 3.0;
+
+/// A status path spelled the way the panel's selection spells it.
+fn commit_change_path_key(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .trim_start_matches("./")
+        .to_string()
+}
+
+/// Reads what a commit-message request needs and runs it: the recent commit
+/// subjects, each selected file's diff, then the Helper AI call. Errors come
+/// back as their code.
+///
+/// Every Git read is a synchronous `git` process, so the reads run on Tokio's
+/// blocking pool — the history beside the diffs, the diffs
+/// [`COMMIT_DIFF_CONCURRENCY`] at a time — instead of one after another on an
+/// async worker.
+async fn generate_commit_message_text(
+    backend: BackendFacade,
+    workspace_id: WorkspaceId,
+    changes: Vec<GitChange>,
+    run: CommitAssistRun,
+) -> Result<String, String> {
+    let runtime = tokio::runtime::Handle::current();
+    let history = {
+        let git = backend.git().clone();
+        let runtime = runtime.clone();
+        let request = GitHistoryRequest {
+            workspace_id: workspace_id.clone(),
+            limit: Some(COMMIT_RECENT_SUBJECTS),
+            before_commit: None,
+            ref_name: None,
+            author: None,
+            query: None,
+            authored_after_ms: None,
+            authored_before_ms: None,
+        };
+        tokio::task::spawn_blocking(move || runtime.block_on(git.git_history(request)))
+    };
+    let reads = commit_diff_reads(&changes);
+    let texts = {
+        let git = backend.git().clone();
+        read_bounded(
+            reads.clone(),
+            COMMIT_DIFF_CONCURRENCY,
+            move |read: CommitDiffRead| {
+                let request = GitDiffRequest {
+                    workspace_id: workspace_id.clone(),
+                    path: read.path,
+                    staged: read.staged,
+                };
+                runtime
+                    .block_on(git.git_diff(request))
+                    .ok()
+                    .map(|diff| (diff.diff, diff.truncated))
+            },
+        )
+        .await
+        .into_iter()
+        .map(Option::flatten)
+        .collect::<Vec<_>>()
+    };
+    let subjects = history
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|history| {
+            history
+                .commits
+                .into_iter()
+                .map(|commit| commit.subject)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let files = commit_prompt_files(changes, &reads, texts);
+    let prompt = build_commit_prompt(&files, &subjects).map_err(str::to_string)?;
+    let completion = backend
+        .management()
+        .helper_complete(run.request(prompt))
+        .await
+        .map_err(|error| error.code)?;
+    clean_commit_reply(&completion.text).ok_or_else(|| vibex_core::HELPER_EMPTY_REPLY.to_string())
+}
 
 /// The body lines worth drawing: the message without its subject line and
 /// without the blank separator git leaves between the two. A folded body that
@@ -32430,6 +33025,253 @@ mod tests {
     }
 
     #[test]
+    fn the_commit_message_button_sits_beside_the_commit_box() {
+        let source = include_str!("code_workbench.rs");
+        let changes = source
+            .split_once("    fn render_git_changes(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_commit_assist("))
+            .map(|(body, _)| body)
+            .expect("the Git changes footer should remain inspectable");
+        let amend = changes.find("Button::new(\"toggle-amend\")").unwrap();
+        let generate = changes
+            .find("Button::new(\"generate-commit-message\")")
+            .expect("the commit box keeps its sparkle button");
+        let textarea = changes.find("Textarea::new(&commit_message)").unwrap();
+        let notice = changes.find("self.render_commit_assist(").unwrap();
+        let commit = changes
+            .find("DropdownButton::new(\"commit-actions\")")
+            .unwrap();
+        // The button rides the row above the box, after the amend toggle; the
+        // notice or suggestion sits under the box, before the commit action.
+        assert!(amend < generate && generate < textarea);
+        assert!(textarea < notice && notice < commit);
+        let button = &changes[generate..textarea];
+        assert!(button.contains("icons/vibex/sparkles.svg"));
+        assert!(button.contains("\"Generate commit message\""));
+        assert!(button.contains("Spinner::new()"));
+        assert!(button.contains("!commit_assist_running"));
+        assert!(button.contains("selected_count == 0"));
+        assert!(button.contains("workbench.generate_commit_message(window, cx)"));
+
+        // A generated message keeps the box's undo history.
+        let place = source
+            .split_once("    fn place_commit_suggestion(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn accept_commit_suggestion("))
+            .map(|(body, _)| body)
+            .expect("the commit suggestion path should remain inspectable");
+        assert!(place.contains("input.replace_all("));
+        assert!(!place.contains("set_value("));
+        assert!(place.contains("suggestion_placement(at_request, &now)"));
+    }
+
+    #[gpui::test]
+    fn the_commit_message_button_explains_an_unconfigured_helper(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = fixture_workbench(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.generate_commit_message(window, cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            // No settings to read means Off: nothing is sent, the box says why
+            // and links to the Helper AI page.
+            assert!(workbench.commit_assist_task.is_none());
+            assert!(matches!(
+                &workbench.commit_assist,
+                CommitMessageAssist::Notice {
+                    settings_link: true,
+                    ..
+                }
+            ));
+            assert_eq!(
+                workbench.right_rail_projection().commit_assist,
+                workbench.commit_assist
+            );
+        });
+        workbench.update(cx, |workbench, cx| workbench.dismiss_commit_assist(cx));
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+    }
+
+    #[gpui::test]
+    fn the_commit_message_button_on_a_remote_runtime_offers_no_settings_link(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.is_local_authority = false;
+            workbench.generate_commit_message(window, cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            // No setting makes helpers run remotely, so the hint only explains.
+            assert!(workbench.commit_assist_task.is_none());
+            assert_eq!(
+                workbench.commit_assist,
+                commit_message::CommitAssistBlocked::Remote.notice()
+            );
+            assert!(matches!(
+                &workbench.commit_assist,
+                CommitMessageAssist::Notice {
+                    settings_link: false,
+                    ..
+                }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn a_commit_drops_the_helper_ai_state_so_no_late_message_lands(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let window = cx.update(|window, _| window.window_handle());
+        let input = workbench.read_with(cx, |workbench, _| workbench.commit_message.clone());
+        let box_text = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |input, _| input.value().to_string())
+        };
+
+        // Generate was pressed on an empty box; the request is still out when
+        // the user types their own message and commits it.
+        let (answer, answered) = futures_channel::oneshot::channel::<String>();
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_assist = CommitMessageAssist::Running;
+            workbench.commit_assist_task = Some(cx.spawn(
+                async move |entity: WeakEntity<CodeWorkbench>, cx| {
+                    let Ok(message) = answered.await else {
+                        return;
+                    };
+                    let _ = entity.update(cx, |this, cx| {
+                        this.commit_assist_task = None;
+                        this.place_commit_suggestion("", message, window, cx);
+                    });
+                },
+            ));
+            workbench.amend_commit = true;
+        });
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.set_value("fix: typed by hand", window, cx)
+            })
+        });
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_reset_window = Some(window);
+            workbench.reset_commit_form(cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert!(
+                workbench.commit_assist_task.is_none(),
+                "the request is cancelled"
+            );
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+            assert!(!workbench.amend_commit);
+        });
+        assert_eq!(box_text(cx), "");
+
+        // The answer for the committed changes finds nobody listening, and the
+        // emptied box stays empty. A cancelled task's future, and with it the
+        // request's receiver, is dropped once the executor next runs.
+        cx.run_until_parked();
+        assert!(
+            answer.send("feat: stale".to_string()).is_err(),
+            "dropping the task drops the request's receiver"
+        );
+        cx.run_until_parked();
+        assert_eq!(box_text(cx), "");
+
+        // A suggestion still offered when the commit lands goes with it, even
+        // when there is no window left to empty the box in.
+        workbench.update(cx, |workbench, cx| {
+            workbench.commit_assist = CommitMessageAssist::Suggestion("feat: old".to_string());
+            workbench.reset_commit_form(cx);
+        });
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+    }
+
+    #[test]
+    fn a_commit_discards_the_helper_ai_state_when_it_starts_and_finishes() {
+        let source = include_str!("code_workbench.rs");
+        let mutation = source
+            .split_once("    fn run_git_mutation(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn "))
+            .map(|(body, _)| body)
+            .expect("run_git_mutation should remain inspectable");
+        let begun = mutation.find("self.git.begin_mutation(").unwrap();
+        let discard = mutation
+            .find("self.discard_commit_assist();")
+            .expect("starting a commit discards the Helper AI state");
+        let spawn = mutation.find("gpui_tokio::Tokio::spawn(").unwrap();
+        // Only once the commit really starts, before anything runs.
+        assert!(begun < discard && discard < spawn);
+        assert!(mutation[..discard].contains("if discards_commit_assist {"));
+        assert!(mutation.contains("reset_commit_form || scope.kind == GitMutationKind::Revert"));
+        assert!(mutation.contains("this.reset_commit_form(cx);"));
+
+        let reset = source
+            .split_once("    fn reset_commit_form(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn dismiss_commit_assist("))
+            .map(|(body, _)| body)
+            .expect("reset_commit_form should remain inspectable");
+        assert!(reset.contains("self.discard_commit_assist();"));
+
+        let authority = source
+            .split_once("    pub(crate) fn set_local_authority(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn "))
+            .map(|(body, _)| body)
+            .expect("set_local_authority should remain inspectable");
+        assert!(
+            authority.contains("self.discard_commit_assist();"),
+            "leaving a runtime drops what the Helper AI was writing for it"
+        );
+    }
+
+    #[gpui::test]
+    fn a_generated_commit_message_never_overwrites_text_typed_meanwhile(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let window = cx.update(|window, _| window.window_handle());
+        let input = workbench.read_with(cx, |workbench, _| workbench.commit_message.clone());
+        let set_box = |text: &'static str, cx: &mut gpui::VisualTestContext| {
+            let input = input.clone();
+            cx.update(|window, cx| input.update(cx, |input, cx| input.set_value(text, window, cx)));
+        };
+        let box_text = |cx: &mut gpui::VisualTestContext| {
+            input.read_with(cx, |input, _| input.value().to_string())
+        };
+
+        // Unchanged since the request left: the message fills the box.
+        set_box("draft", cx);
+        workbench.update(cx, |workbench, cx| {
+            workbench.place_commit_suggestion("draft", "feat: add x".to_string(), window, cx)
+        });
+        assert_eq!(box_text(cx), "feat: add x");
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+
+        // Typed meanwhile: the text stays, the message is only offered.
+        set_box("fix: my own words", cx);
+        workbench.update(cx, |workbench, cx| {
+            workbench.place_commit_suggestion("feat: add x", "feat: add y".to_string(), window, cx)
+        });
+        assert_eq!(box_text(cx), "fix: my own words");
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(
+                workbench.commit_assist,
+                CommitMessageAssist::Suggestion("feat: add y".to_string())
+            );
+        });
+
+        // Taking the offer replaces the box.
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.accept_commit_suggestion(window, cx)
+        });
+        assert_eq!(box_text(cx), "feat: add y");
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.commit_assist, CommitMessageAssist::Idle);
+        });
+    }
+
+    #[test]
     fn git_changes_toolbar_uses_the_commit_action_above_the_trigger() {
         let source = include_str!("code_workbench.rs");
         let changes = source
@@ -32812,6 +33654,36 @@ mod tests {
 
     struct FileSearchScrollProbe {
         scroll: ScrollHandle,
+    }
+
+    struct CommitSuggestionScrollProbe {
+        message: String,
+        scroll: ScrollHandle,
+    }
+
+    impl Render for CommitSuggestionScrollProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // The same auto-height frame `render_commit_assist` puts the
+            // preview in: nothing above it gives the preview a definite height.
+            div().w(px(280.0)).child(
+                v_flex()
+                    .mt_2()
+                    .gap_1p5()
+                    .p_2()
+                    .border_1()
+                    .child(div().text_xs().child("Suggested message:"))
+                    .child(CodeRightRail::render_commit_suggestion_preview(
+                        self.message.clone(),
+                        &self.scroll,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .h(px(24.0))
+                            .debug_selector(|| "commit-assist-after-preview".to_string()),
+                    ),
+            )
+        }
     }
 
     impl Render for FileSearchScrollProbe {
@@ -34171,6 +35043,87 @@ mod tests {
             Some((tab_id.as_str().to_string(), "src/App.tsx".to_string(), 40)),
             "a hit still goes through and does not need a banner"
         );
+    }
+
+    /// The suggestion preview sits in an auto-height column. It must keep a
+    /// real height there — content-sized, capped at 120px — and scroll a
+    /// longer message instead of collapsing to nothing or spilling over the
+    /// Replace button below it.
+    #[gpui::test]
+    fn commit_suggestion_preview_is_capped_and_scrolls_in_an_auto_height_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let scroll = ScrollHandle::new();
+        let observed_scroll = scroll.clone();
+        let long_message = (0..60)
+            .map(|index| format!("- change number {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (probe, cx) = cx.add_window_view(|_, _| CommitSuggestionScrollProbe {
+            message: long_message,
+            scroll,
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        };
+
+        draw(cx);
+        let preview = cx
+            .debug_bounds("commit-assist-suggestion")
+            .expect("the suggestion preview should be laid out");
+        assert!(
+            preview.size.height > px(0.0),
+            "the preview collapsed: {preview:?}"
+        );
+        assert!(
+            preview.size.height <= px(COMMIT_SUGGESTION_MAX_HEIGHT),
+            "the preview outgrew its cap: {preview:?}"
+        );
+        assert!(
+            observed_scroll.max_offset().y > px(0.0),
+            "a long message must leave something to scroll"
+        );
+        let after = cx
+            .debug_bounds("commit-assist-after-preview")
+            .expect("the row under the preview should be laid out");
+        assert!(
+            after.origin.y >= preview.bottom(),
+            "the row under the preview must not be painted over: {preview:?} / {after:?}"
+        );
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: preview.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-60.0))),
+            modifiers: Default::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw(cx);
+        assert!(
+            observed_scroll.offset().y < px(0.0),
+            "the wheel must scroll the preview"
+        );
+
+        // A short message is content-sized, not stretched to the cap.
+        probe.update(cx, |probe, cx| {
+            probe.message = "feat: add x".to_string();
+            probe.scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        });
+        draw(cx);
+        let preview = cx
+            .debug_bounds("commit-assist-suggestion")
+            .expect("the suggestion preview should be laid out");
+        assert!(preview.size.height > px(0.0), "{preview:?}");
+        assert!(
+            preview.size.height < px(COMMIT_SUGGESTION_MAX_HEIGHT),
+            "a one-line message must not take the whole cap: {preview:?}"
+        );
+        assert_eq!(observed_scroll.max_offset().y, px(0.0));
     }
 
     #[gpui::test]
@@ -35955,10 +36908,10 @@ mod tests {
             .expect("the diff header should remain inspectable");
 
         // The staged/unstaged badge names the document, so it rides the
-        // information side after the title; the action side stays buttons.
-        let title = diff
-            .find(".child(title),")
-            .expect("the diff header should keep its title");
+        // information side after the path breadcrumbs; the action side stays buttons.
+        let breadcrumbs = diff
+            .find("self.render_editor_breadcrumbs(")
+            .expect("the diff header should render path breadcrumbs");
         let badge = diff
             .find("if key.staged {")
             .expect("the diff header should keep its staged badge");
@@ -35968,7 +36921,7 @@ mod tests {
         let locate = diff
             .find("format!(\"git-diff-reveal:")
             .expect("the diff header should offer a locate button");
-        assert!(title < badge && badge < open && open < locate);
+        assert!(breadcrumbs < badge && badge < open && open < locate);
         assert!(diff.contains("preview_destructive_badge(\"truncated\", cx)"));
     }
 

@@ -16,6 +16,11 @@ pub struct ToggleRightRail;
 #[action(namespace = vibex, no_json)]
 pub struct ToggleComposerMode;
 
+/// Opens the Composer's prompt rephraser, or runs it when it is already open.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct RephraseComposerDraft;
+
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = vibex, no_json)]
 pub struct OpenSettings;
@@ -118,3 +123,23 @@ pub struct SendSelectionToChat;
 #[derive(Action, Clone, PartialEq)]
 #[action(namespace = vibex, no_json)]
 pub struct CloseSessionPane;
+
+/// Splits the active session pane horizontally (opening a pane to the right).
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct SplitSessionRight;
+
+/// Splits the active session pane vertically (opening a pane below).
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct SplitSessionDown;
+
+/// Moves focus to the next split pane in reading order.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct FocusNextSessionPane;
+
+/// Moves focus to the previous split pane in reading order.
+#[derive(Action, Clone, PartialEq)]
+#[action(namespace = vibex, no_json)]
+pub struct FocusPrevSessionPane;

@@ -510,6 +510,97 @@ mod tests {
     }
 
     #[test]
+    fn commit_message_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let commit_message_keys = [
+            "Writing message…",
+            "Cancel generating the commit message",
+            "Generate commit message",
+            "Open Helper AI settings",
+            "You edited the message while it was being written, so it was left as is. Suggested message:",
+            "Turn on the Helper AI in Settings → Helper AI to generate commit messages.",
+            "Choose a model for the Helper AI in Settings → Helper AI.",
+            "The Helper AI runs only on a local runtime, so commit messages can't be generated for this remote workspace.",
+            "Select the changes to commit first.",
+            "The Helper AI isn't fully set up. Check its model or Provider in Settings → Helper AI.",
+            "The Model Gateway isn't running. Start it, or choose a Provider in Settings → Helper AI.",
+            "The Helper AI took too long to answer. Try again, or allow more time in Settings → Helper AI.",
+            "The model couldn't be reached or refused the request. Try again later.",
+            "The model answered with an empty message. Try again.",
+            "The Helper AI runs only on a local runtime.",
+            "Couldn't generate a commit message. Try again.",
+        ];
+
+        for key in commit_message_keys {
+            let row = crate::locale_copy::row_for(key).unwrap_or_else(|| {
+                panic!("missing locale_copy row for commit-message key {key:?}")
+            });
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn relay_refusal_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Blocked by the Relay",
+            "Daily limit reached",
+            "The Relay has temporarily blocked this network. Vibex will retry automatically",
+            "The Relay has temporarily blocked this network. Try again later.",
+            "The Relay refused the connection at one of its limits",
+            "The Relay refused the connection at one of its limits. Try again later.",
+            "The Relay's daily traffic allowance is used up. Try again after 00:00 UTC.",
+            "The Relay's daily traffic allowance is used up. Vibex will reconnect after it resets at 00:00 UTC",
+        ];
+
+        for key in keys {
+            let row = crate::locale_copy::row_for(key)
+                .unwrap_or_else(|| panic!("missing locale_copy row for Relay key {key:?}"));
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                assert!(
+                    !translated.to_lowercase().contains("self-hosted"),
+                    "{key:?} must not call the Relay self-hosted for {locale:?}"
+                );
+                if key.contains("00:00 UTC") {
+                    assert!(
+                        translated.contains("00:00"),
+                        "{key:?} must keep the reset time for {locale:?}: {translated:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ad_hoc_split_copy_rows_cover_all_shipped_languages() {
         let added_locales = [
             Locale::Ja,
@@ -542,6 +633,66 @@ mod tests {
                     assert!(
                         translated.contains("{limit}"),
                         "{key:?} must preserve {{limit}} placeholder for {locale:?}: {translated:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composer_rephrase_copy_rows_cover_all_shipped_languages() {
+        let added_locales = [
+            Locale::Ja,
+            Locale::Ko,
+            Locale::De,
+            Locale::Fr,
+            Locale::Es,
+            Locale::PtBr,
+            Locale::Ru,
+        ];
+        let keys = [
+            "Rephrase draft with Helper AI",
+            "Choose a Helper AI model in Settings → Helper AI first.",
+            "The Model Gateway isn't running. Start it, or point the Helper AI at a Provider.",
+            "The Helper AI took too long to answer. Try again.",
+            "The model refused the request or couldn't be reached.",
+            "The model returned an empty answer. Try again.",
+            "Fix spelling",
+            "Rephrase",
+            "Improve with context",
+            "Optional: how to rewrite it (e.g. more concise)",
+            "Rephrasing runs on a local runtime only.",
+            "The rewrite dropped or changed a mention or attachment, so it wasn't applied. Try again.",
+            "This draft has mentions or attachments and also contains ⟦ ⟧ brackets, which the rephraser reserves for them.",
+            "The draft changed while the rewrite was running. Run it again.",
+            "There's no text to rewrite, only mentions and attachments.",
+            "Rephrasing failed: {message}",
+            "Rephrase prompt with Helper AI",
+            "Sends CLAUDE.md and AGENTS.md from this workspace as reference (up to 8 KB each). They are never added to your message.",
+            "The Helper AI is off. Choose where helper requests go in Settings → Helper AI.",
+            "Open Helper AI settings",
+            "Rephrasing…",
+            "No changes suggested.",
+            "Try again",
+            "Rephrase prompt",
+            "Draft rephrased",
+        ];
+
+        for key in keys {
+            let row = crate::locale_copy::row_for(key).unwrap_or_else(|| {
+                panic!("missing locale_copy row for composer rephrase key {key:?}")
+            });
+            for locale in added_locales {
+                let translated = row.get(locale);
+                assert!(
+                    !translated.trim().is_empty(),
+                    "{key:?} must not be empty for {locale:?}"
+                );
+                assert_ne!(translated, key, "{key:?} must be translated for {locale:?}");
+                if key.contains("{message}") {
+                    assert!(
+                        translated.contains("{message}"),
+                        "{key:?} must preserve {{message}} placeholder for {locale:?}: {translated:?}"
                     );
                 }
             }

@@ -5,25 +5,27 @@
 //! session linking, AI usage attribution rollups, post-merge worktree cleanup
 //! offers, and Bot Issue/PR orchestration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use vibex_core::{
-    BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal, BotTodayForgeHighlights,
-    BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus, ChangeRequestDetail,
-    ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState, ChangeRequestSummary,
-    CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput, CreateChangeRequestInput,
-    CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary, ForgeActionReceipt,
-    ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind, ForgeIssueDetail,
-    ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength, ForgeProjectBoard,
-    ForgeReadiness, ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft,
-    ForgeWorkspaceBinding, GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery,
-    IssuePage, LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput,
-    MergeCleanupOffer, MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome,
-    RedactedLogTail, RequestId, RerunCiInput, SessionForgeLink, SubmitReviewInput,
-    TeardownPrPreviewInput, VibexError, VibexResult, VibexSessionId, WorkspaceId,
-    managed_worktree_name_slug, unix_timestamp_ms,
+    AddProjectDraftIssueInput, BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal,
+    BotTodayForgeHighlights, BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus,
+    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
+    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
+    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary,
+    ForgeActionReceipt, ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
+    ForgeIssueDetail, ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkspaceBinding,
+    GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery, IssuePage,
+    LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer,
+    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail,
+    ReplyReviewThreadInput, RequestId, RerunCiInput, SessionForgeLink, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
+    UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
     BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
@@ -41,6 +43,21 @@ use crate::worktree::{WorktreeCoordinator, WorktreeCreateContext};
 const LIST_CACHE_TTL_MS: i64 = 30_000;
 const DETAIL_CACHE_TTL_MS: i64 = 20_000;
 const BRANCH_CACHE_TTL_MS: i64 = 15_000;
+/// Ready CLI + auth probes rarely change; cache in-memory so every tab/filter
+/// switch doesn't re-spawn `gh --version` and `gh auth status`.
+const READINESS_READY_CACHE_TTL_MS: i64 = 180_000;
+/// Commit-addressed PR diffs (`pr:{number}:{head_sha}`) are immutable for a
+/// given commit SHA; cache persistently in SQLite for instant reopening.
+const DIFF_CACHE_TTL_MS: i64 = 86_400_000;
+
+type ReadinessCacheKey = (ForgeKind, String, Option<String>);
+
+#[derive(Clone)]
+struct CachedReadiness {
+    readiness: ForgeReadiness,
+    capabilities: ForgeCapabilities,
+    expires_at_ms: i64,
+}
 
 /// Clonable handle mounted on `DesktopRuntime` and exposed to local/remote
 /// backends, Bot orchestration, IM channels, and Operator MCP tools.
@@ -54,6 +71,7 @@ struct ForgeService {
     runner: Arc<dyn CliRunner>,
     breaker: Arc<RateLimitBreaker>,
     registry: ForgeRegistry,
+    readiness_cache: Mutex<HashMap<ReadinessCacheKey, CachedReadiness>>,
 }
 
 impl ForgeHandle {
@@ -75,6 +93,7 @@ impl ForgeHandle {
                 runner,
                 breaker,
                 registry,
+                readiness_cache: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -208,6 +227,7 @@ impl ForgeHandle {
 
         binding.account_login = normalized;
         binding.updated_at_ms = unix_timestamp_ms();
+        self.invalidate_readiness_for_host(&binding.repo.host);
         Ok(binding)
     }
 
@@ -238,32 +258,57 @@ impl ForgeHandle {
         &self,
         workspace_id: &WorkspaceId,
     ) -> VibexResult<(ForgeReadiness, ForgeCapabilities, Option<ForgeRepoRef>)> {
-        let binding = match self.resolve_workspace_binding(workspace_id).await {
-            Ok(b) => b,
-            Err(_) => {
-                let provider = self
-                    .inner
-                    .registry
-                    .get(ForgeKind::GitHub)
-                    .map_err(ForgeError::into_vibex_error)?;
-                let readiness = provider
-                    .probe_readiness("github.com", None)
-                    .await
-                    .map_err(ForgeError::into_vibex_error)?;
-                return Ok((readiness, provider.capabilities(), None));
-            }
-        };
+        let (kind, host, account_login, repo) =
+            match self.resolve_workspace_binding(workspace_id).await {
+                Ok(b) => (
+                    b.repo.kind,
+                    b.repo.host.clone(),
+                    b.account_login,
+                    Some(b.repo),
+                ),
+                Err(_) => (ForgeKind::GitHub, "github.com".to_string(), None, None),
+            };
+
+        let cache_key: ReadinessCacheKey = (kind, host.clone(), account_login.clone());
+        let now_ms = unix_timestamp_ms();
+        if let Ok(guard) = self.inner.readiness_cache.lock()
+            && let Some(cached) = guard.get(&cache_key)
+            && now_ms < cached.expires_at_ms
+        {
+            return Ok((cached.readiness.clone(), cached.capabilities.clone(), repo));
+        }
 
         let provider = self
             .inner
             .registry
-            .get(binding.repo.kind)
+            .get(kind)
             .map_err(ForgeError::into_vibex_error)?;
         let readiness = provider
-            .probe_readiness(&binding.repo.host, binding.account_login.as_deref())
+            .probe_readiness(&host, account_login.as_deref())
             .await
             .map_err(ForgeError::into_vibex_error)?;
-        Ok((readiness, provider.capabilities(), Some(binding.repo)))
+        let capabilities = provider.capabilities();
+
+        if readiness.is_ready()
+            && let Ok(mut guard) = self.inner.readiness_cache.lock()
+        {
+            guard.insert(
+                cache_key,
+                CachedReadiness {
+                    readiness: readiness.clone(),
+                    capabilities: capabilities.clone(),
+                    expires_at_ms: unix_timestamp_ms() + READINESS_READY_CACHE_TTL_MS,
+                },
+            );
+        }
+
+        Ok((readiness, capabilities, repo))
+    }
+
+    fn invalidate_readiness_for_host(&self, host: &str) {
+        if let Ok(mut guard) = self.inner.readiness_cache.lock() {
+            guard.retain(|(_, h, _), _| !h.eq_ignore_ascii_case(host));
+        }
     }
 
     pub async fn get_branch_status(
@@ -598,23 +643,45 @@ impl ForgeHandle {
         head_sha: Option<String>,
     ) -> VibexResult<Vec<ForgeDiffFile>> {
         let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
-        let provider = self
-            .inner
-            .registry
-            .get(repo.kind)
-            .map_err(ForgeError::into_vibex_error)?;
-        let cr = provider
-            .change_requests()
-            .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
-        let mut files = cr
-            .get_change_request_diff(&repo, number, &ctx)
-            .await
-            .map_err(ForgeError::into_vibex_error)?;
+        let repo_key = repo.repo_key();
+        let clean_sha = head_sha.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-        if let Some(sha) = head_sha.as_deref().filter(|s| !s.is_empty())
+        let mut files = if let Some(sha) = clean_sha
+            && let Some(cached) = self.load_fresh_cached::<Vec<ForgeDiffFile>>(
+                &repo_key,
+                "pr_diff",
+                &format!("pr:{number}:{sha}"),
+            ) {
+            cached
+        } else {
+            let provider = self
+                .inner
+                .registry
+                .get(repo.kind)
+                .map_err(ForgeError::into_vibex_error)?;
+            let cr = provider
+                .change_requests()
+                .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+            let fetched = cr
+                .get_change_request_diff(&repo, number, &ctx)
+                .await
+                .map_err(ForgeError::into_vibex_error)?;
+            if let Some(sha) = clean_sha {
+                self.save_snapshot(
+                    &repo_key,
+                    "pr_diff",
+                    &format!("pr:{number}:{sha}"),
+                    &fetched,
+                    DIFF_CACHE_TTL_MS,
+                );
+            }
+            fetched
+        };
+
+        if let Some(sha) = clean_sha
             && let Ok(conn) = open_database(&self.inner.db_path)
             && let Ok(viewed_list) =
-                ForgeRepository::list_viewed_files(&conn, &repo.repo_key(), number, sha)
+                ForgeRepository::list_viewed_files(&conn, &repo_key, number, sha)
         {
             let viewed: HashSet<String> = viewed_list.into_iter().collect();
             for f in &mut files {
@@ -644,18 +711,13 @@ impl ForgeHandle {
 
         let mut page = match issue_provider.list_issues(&repo, &query, &ctx).await {
             Ok(p) => {
-                if let Ok(json) = serde_json::to_string(&p)
-                    && let Ok(conn) = open_database(&self.inner.db_path)
-                {
-                    let _ = ForgeRepository::put_snapshot(
-                        &conn,
-                        &repo.repo_key(),
-                        "issue_list",
-                        &cache_key,
-                        &json,
-                        LIST_CACHE_TTL_MS,
-                    );
-                }
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "issue_list",
+                    &cache_key,
+                    &p,
+                    LIST_CACHE_TTL_MS,
+                );
                 p
             }
             Err(err) => {
@@ -703,10 +765,22 @@ impl ForgeHandle {
         let issue_provider = provider
             .issues()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Issues not supported"))?;
-        let mut detail = issue_provider
-            .get_issue_detail(&repo, number, &ctx)
-            .await
-            .map_err(ForgeError::into_vibex_error)?;
+        let cache_key = format!("issue:{number}");
+        let mut detail = match issue_provider.get_issue_detail(&repo, number, &ctx).await {
+            Ok(d) => {
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "issue_detail",
+                    &cache_key,
+                    &d,
+                    DETAIL_CACHE_TTL_MS,
+                );
+                d
+            }
+            Err(err) => self
+                .load_cached::<ForgeIssueDetail>(&repo.repo_key(), "issue_detail", &cache_key)
+                .ok_or_else(|| err.into_vibex_error())?,
+        };
 
         if let Ok(conn) = open_database(&self.inner.db_path) {
             if let Ok(links) = ForgeRepository::list_links_for_entity(
@@ -745,9 +819,66 @@ impl ForgeHandle {
         let ci = provider
             .ci_runs()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "CI runs not supported"))?;
-        ci.list_ci_runs(&repo, &query, &ctx)
-            .await
-            .map_err(ForgeError::into_vibex_error)
+        let cache_key = format!("ci:{:?}:{}:{:?}", query.branch, query.limit, query.cursor);
+        match ci.list_ci_runs(&repo, &query, &ctx).await {
+            Ok(page) => {
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "ci_runs",
+                    &cache_key,
+                    &page,
+                    LIST_CACHE_TTL_MS,
+                );
+                Ok(page)
+            }
+            Err(err) => {
+                if let Some(mut cached) =
+                    self.load_cached::<CiRunPage>(&repo.repo_key(), "ci_runs", &cache_key)
+                {
+                    cached.stale = true;
+                    Ok(cached)
+                } else {
+                    Err(err.into_vibex_error())
+                }
+            }
+        }
+    }
+
+    pub async fn list_ci_run_jobs(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    ) -> VibexResult<Vec<vibex_core::ForgeCiJob>> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider
+            .ci_runs()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "CI runs not supported"))?;
+        let cache_key = format!("ci_jobs:{run_id}");
+        match ci.list_ci_run_jobs(&repo, run_id, &ctx).await {
+            Ok(jobs) => {
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "ci_run_jobs",
+                    &cache_key,
+                    &jobs,
+                    DETAIL_CACHE_TTL_MS,
+                );
+                Ok(jobs)
+            }
+            Err(err) => self
+                .load_cached::<Vec<vibex_core::ForgeCiJob>>(
+                    &repo.repo_key(),
+                    "ci_run_jobs",
+                    &cache_key,
+                )
+                .ok_or_else(|| err.into_vibex_error()),
+        }
     }
 
     pub async fn get_failed_log_tail(
@@ -786,9 +917,55 @@ impl ForgeHandle {
         let rel = provider
             .releases()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Releases not supported"))?;
-        rel.list_releases(&repo, limit, &ctx)
-            .await
-            .map_err(ForgeError::into_vibex_error)
+        let cache_key = format!("releases:{limit}");
+        match rel.list_releases(&repo, limit, &ctx).await {
+            Ok(list) => {
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "releases",
+                    &cache_key,
+                    &list,
+                    LIST_CACHE_TTL_MS,
+                );
+                Ok(list)
+            }
+            Err(err) => self
+                .load_cached::<Vec<ForgeReleaseSummary>>(&repo.repo_key(), "releases", &cache_key)
+                .ok_or_else(|| err.into_vibex_error()),
+        }
+    }
+
+    pub async fn get_release(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        tag_name: &str,
+    ) -> VibexResult<ForgeReleaseDetail> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let rel = provider
+            .releases()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "Releases not supported"))?;
+        let cache_key = format!("release_detail:{tag_name}");
+        match rel.get_release(&repo, tag_name, &ctx).await {
+            Ok(detail) => {
+                self.save_snapshot(
+                    &repo.repo_key(),
+                    "release_detail",
+                    &cache_key,
+                    &detail,
+                    DETAIL_CACHE_TTL_MS,
+                );
+                Ok(detail)
+            }
+            Err(err) => self
+                .load_cached::<ForgeReleaseDetail>(&repo.repo_key(), "release_detail", &cache_key)
+                .ok_or_else(|| err.into_vibex_error()),
+        }
     }
 
     pub async fn list_project_boards(
@@ -904,6 +1081,7 @@ impl ForgeHandle {
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
 
+        let call_ctx = self.call_context_for_repo(&repo);
         let receipt = self
             .execute_ledger_write(
                 idempotency_key,
@@ -912,7 +1090,7 @@ impl ForgeHandle {
                 Some(pr_number),
                 None,
                 ForgeEntityKind::Pr,
-                &ForgeCallContext::default(),
+                &call_ctx,
                 |ctx| {
                     let input_ref = &input;
                     Box::pin(async move { cr.submit_review(input_ref, &ctx).await })
@@ -945,6 +1123,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -953,7 +1132,7 @@ impl ForgeHandle {
             Some(pr_number),
             Some(sha.as_str()),
             ForgeEntityKind::Pr,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.merge_change_request(input_ref, &ctx).await })
@@ -977,6 +1156,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -985,10 +1165,81 @@ impl ForgeHandle {
             Some(pr_number),
             None,
             ForgeEntityKind::Pr,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.close_change_request(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn reply_review_thread(
+        &self,
+        idempotency_key: &str,
+        input: ReplyReviewThreadInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let pr_number = input.pr_number;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let cr = provider
+            .change_requests()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "reply_review_thread",
+            &repo,
+            Some(pr_number),
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { cr.reply_review_thread(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn set_review_thread_resolved(
+        &self,
+        idempotency_key: &str,
+        input: SetReviewThreadResolvedInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let pr_number = input.pr_number;
+        let action_name = if input.resolved {
+            "resolve_review_thread"
+        } else {
+            "unresolve_review_thread"
+        };
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let cr = provider
+            .change_requests()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "PRs not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            action_name,
+            &repo,
+            Some(pr_number),
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { cr.set_review_thread_resolved(input_ref, &ctx).await })
             },
         )
         .await
@@ -1010,6 +1261,7 @@ impl ForgeHandle {
         let cr = provider
             .change_requests()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Comments not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1018,7 +1270,7 @@ impl ForgeHandle {
             Some(number),
             None,
             kind,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { cr.post_comment(input_ref, &ctx).await })
@@ -1042,6 +1294,7 @@ impl ForgeHandle {
         let issue_provider = provider
             .issues()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Issues not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         let receipt = self
             .execute_ledger_write(
@@ -1051,7 +1304,7 @@ impl ForgeHandle {
                 None,
                 None,
                 ForgeEntityKind::Issue,
-                &ForgeCallContext::default(),
+                &call_ctx,
                 |ctx| {
                     let input_ref = &input;
                     Box::pin(async move { issue_provider.create_issue(input_ref, &ctx).await })
@@ -1090,6 +1343,7 @@ impl ForgeHandle {
         let ci = provider
             .ci_runs()
             .ok_or_else(|| VibexError::capability("forge_unsupported", "CI rerun not supported"))?;
+        let call_ctx = self.call_context_for_repo(&repo);
 
         self.execute_ledger_write(
             idempotency_key,
@@ -1098,10 +1352,172 @@ impl ForgeHandle {
             Some(run_id),
             None,
             ForgeEntityKind::Pr,
-            &ForgeCallContext::default(),
+            &call_ctx,
             |ctx| {
                 let input_ref = &input;
                 Box::pin(async move { ci.rerun_ci(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn update_forge_entity(
+        &self,
+        idempotency_key: &str,
+        input: UpdateForgeEntityInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let entity_kind = input.entity_kind;
+        let number = input.number;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        match entity_kind {
+            ForgeEntityKind::Pr => {
+                let cr = provider.change_requests().ok_or_else(|| {
+                    VibexError::capability(
+                        "forge_unsupported",
+                        "Pull request editing not supported",
+                    )
+                })?;
+                self.execute_ledger_write(
+                    idempotency_key,
+                    "update_change_request",
+                    &repo,
+                    Some(number),
+                    None,
+                    ForgeEntityKind::Pr,
+                    &call_ctx,
+                    |ctx| {
+                        let input_ref = &input;
+                        Box::pin(async move { cr.update_change_request(input_ref, &ctx).await })
+                    },
+                )
+                .await
+            }
+            ForgeEntityKind::Issue => {
+                let issues = provider.issues().ok_or_else(|| {
+                    VibexError::capability("forge_unsupported", "Issue editing not supported")
+                })?;
+                self.execute_ledger_write(
+                    idempotency_key,
+                    "update_issue",
+                    &repo,
+                    Some(number),
+                    None,
+                    ForgeEntityKind::Issue,
+                    &call_ctx,
+                    |ctx| {
+                        let input_ref = &input;
+                        Box::pin(async move { issues.update_issue(input_ref, &ctx).await })
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn set_issue_state(
+        &self,
+        idempotency_key: &str,
+        input: SetIssueStateInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let number = input.number;
+        let action_name = if input.closed {
+            "close_issue"
+        } else {
+            "reopen_issue"
+        };
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let issues = provider.issues().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Issue state update not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            action_name,
+            &repo,
+            Some(number),
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { issues.set_issue_state(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn update_project_item_status(
+        &self,
+        idempotency_key: &str,
+        input: UpdateProjectItemStatusInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let projects = provider.project_boards().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Project boards not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "update_project_item_status",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { projects.update_project_item_status(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn add_project_draft_issue(
+        &self,
+        idempotency_key: &str,
+        input: AddProjectDraftIssueInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let projects = provider.project_boards().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Project boards not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "add_project_draft_issue",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { projects.add_project_draft_issue(input_ref, &ctx).await })
             },
         )
         .await
@@ -1362,7 +1778,7 @@ impl ForgeHandle {
             ForgeKind::GitLab => format!("merge-requests/{}/head", input.pr_number),
             _ => format!("pull/{}/head", input.pr_number),
         };
-        let _ = self
+        let fetch_out = self
             .inner
             .runner
             .run(CliRequest {
@@ -1370,7 +1786,7 @@ impl ForgeHandle {
                 args: vec![
                     "fetch".to_string(),
                     remote_name.clone(),
-                    format!("{fetch_refspec}:refs/heads/{local_preview_branch}"),
+                    format!("+{fetch_refspec}:refs/heads/{local_preview_branch}"),
                 ],
                 cwd: Some(workspace_path),
                 extra_env: Vec::new(),
@@ -1381,13 +1797,26 @@ impl ForgeHandle {
                 host_key: None,
                 dedup_key: None,
             })
-            .await;
+            .await
+            .map_err(ForgeError::into_vibex_error)?;
+        if !fetch_out.success() {
+            return Err(VibexError::process(
+                "forge_preview_fetch_failed",
+                format!(
+                    "failed to fetch PR #{} ref '{}' from remote '{}': {}",
+                    input.pr_number,
+                    fetch_refspec,
+                    remote_name,
+                    fetch_out.stderr.trim()
+                ),
+            ));
+        }
 
         let coordinator = WorktreeCoordinator::new(self.inner.db_path.clone());
         let create_req = GitWorktreeCreateRequest {
             workspace_id: input.workspace_id.clone(),
             branch_name: local_preview_branch.clone(),
-            base_ref: Some(format!("{remote_name}/{}", input.head_ref)),
+            base_ref: Some(local_preview_branch.clone()),
             name: Some(format!("pr-{}", input.pr_number)),
             worktree_path: None,
             target_workspace_id: None,
@@ -1477,13 +1906,9 @@ impl ForgeHandle {
             } else {
                 ForgeEntityKind::Pr
             };
+            let call_ctx = self.call_context_for_repo(&repo);
             match self
-                .try_reconcile_ledger_entry(
-                    &entry,
-                    &repo,
-                    entity_kind,
-                    &ForgeCallContext::default(),
-                )
+                .try_reconcile_ledger_entry(&entry, &repo, entity_kind, &call_ctx)
                 .await
             {
                 ReconcileOutcome::Committed(_) => summary.reconciled_committed += 1,
@@ -1503,8 +1928,9 @@ impl ForgeHandle {
         let conn = open_database(&self.inner.db_path)?;
         let mut stmt = conn
             .prepare(
-                "SELECT cache_key, payload_json
+                "SELECT entity_kind, payload_json
                  FROM forge_snapshot_cache
+                 WHERE entity_kind IN ('pr_list', 'issue_list')
                  ORDER BY fetched_at_ms DESC
                  LIMIT 64",
             )
@@ -1520,8 +1946,8 @@ impl ForgeHandle {
         let mut seen_issues: HashSet<(String, u64)> = HashSet::new();
 
         for row in rows.flatten() {
-            let (key, payload) = row;
-            if key.starts_with("prs:") {
+            let (entity_kind, payload) = row;
+            if entity_kind == "pr_list" {
                 if let Ok(page) = serde_json::from_str::<ChangeRequestPage>(&payload) {
                     for pr in page.items {
                         if !matches!(
@@ -1567,7 +1993,7 @@ impl ForgeHandle {
                         }
                     }
                 }
-            } else if key.starts_with("issues:")
+            } else if entity_kind == "issue_list"
                 && let Ok(page) = serde_json::from_str::<IssuePage>(&payload)
             {
                 for issue in page.items {
@@ -1765,8 +2191,11 @@ impl ForgeHandle {
                     .as_deref()
                     .is_some_and(|r| r.eq_ignore_ascii_case("CHANGES_REQUESTED"))
                 {
+                    // Conservatively attribute CHANGES_REQUESTED without an explicit
+                    // comment author to an external reviewer so `watch_pr` escalates
+                    // to `NeedsYou` rather than misclassifying it as an owner comment.
                     Some(BotPrWatchSignal::ReviewComment {
-                        author_login: pr.author_login.clone(),
+                        author_login: "external-reviewer".to_string(),
                         body: summary,
                     })
                 } else if pr.check_rollup == CheckRollupState::Passing
@@ -2287,6 +2716,20 @@ impl ForgeHandle {
         ForgeCallContext::default()
     }
 
+    pub fn bound_account_login_for_repo(&self, repo: &ForgeRepoRef) -> Option<String> {
+        let conn = open_database(&self.inner.db_path).ok()?;
+        ForgeRepository::find_account_login_for_repo(&conn, &repo.host, &repo.owner, &repo.name)
+            .ok()
+            .flatten()
+    }
+
+    fn call_context_for_repo(&self, repo: &ForgeRepoRef) -> ForgeCallContext {
+        ForgeCallContext {
+            account_login: self.bound_account_login_for_repo(repo),
+            op_marker: None,
+        }
+    }
+
     async fn detect_current_branch(&self, ws_path: &PathBuf) -> Option<String> {
         let out = self
             .inner
@@ -2320,6 +2763,43 @@ impl ForgeHandle {
         let snap =
             ForgeRepository::get_snapshot(&conn, repo_key, entity_kind, entity_key).ok()??;
         serde_json::from_str(&snap.payload_json).ok()
+    }
+
+    fn load_fresh_cached<T: serde::de::DeserializeOwned>(
+        &self,
+        repo_key: &str,
+        entity_kind: &str,
+        entity_key: &str,
+    ) -> Option<T> {
+        let conn = open_database(&self.inner.db_path).ok()?;
+        let snap =
+            ForgeRepository::get_snapshot(&conn, repo_key, entity_kind, entity_key).ok()??;
+        if snap.is_expired(unix_timestamp_ms()) {
+            return None;
+        }
+        serde_json::from_str(&snap.payload_json).ok()
+    }
+
+    fn save_snapshot<T: serde::Serialize>(
+        &self,
+        repo_key: &str,
+        entity_kind: &str,
+        entity_key: &str,
+        value: &T,
+        ttl_ms: i64,
+    ) {
+        if let Ok(json) = serde_json::to_string(value)
+            && let Ok(conn) = open_database(&self.inner.db_path)
+        {
+            let _ = ForgeRepository::put_snapshot(
+                &conn,
+                repo_key,
+                entity_kind,
+                entity_key,
+                &json,
+                ttl_ms,
+            );
+        }
     }
 }
 
@@ -2572,6 +3052,14 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             A::ListCiRuns { query } => {
                 encode(serde_json::to_value(self.list_ci_runs(query).await?))
             }
+            A::ListCiRunJobs {
+                workspace_id,
+                repo,
+                run_id,
+            } => encode(serde_json::to_value(
+                self.list_ci_run_jobs(workspace_id.as_ref(), repo, run_id)
+                    .await?,
+            )),
             A::GetFailedLogTail {
                 workspace_id,
                 repo,
@@ -2587,6 +3075,14 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 limit,
             } => encode(serde_json::to_value(
                 self.list_releases(workspace_id.as_ref(), repo, limit)
+                    .await?,
+            )),
+            A::GetRelease {
+                workspace_id,
+                repo,
+                tag_name,
+            } => encode(serde_json::to_value(
+                self.get_release(workspace_id.as_ref(), repo, &tag_name)
                     .await?,
             )),
             A::ListProjectBoards {
@@ -2608,6 +3104,19 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.submit_review(&idempotency_key, input).await?,
+            )),
+            A::ReplyReviewThread {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.reply_review_thread(&idempotency_key, input).await?,
+            )),
+            A::SetReviewThreadResolved {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.set_review_thread_resolved(&idempotency_key, input)
+                    .await?,
             )),
             A::MergeChangeRequest {
                 idempotency_key,
@@ -2638,6 +3147,32 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.rerun_ci(&idempotency_key, input).await?,
+            )),
+            A::UpdateForgeEntity {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.update_forge_entity(&idempotency_key, input).await?,
+            )),
+            A::SetIssueState {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.set_issue_state(&idempotency_key, input).await?,
+            )),
+            A::UpdateProjectItemStatus {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.update_project_item_status(&idempotency_key, input)
+                    .await?,
+            )),
+            A::AddProjectDraftIssue {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.add_project_draft_issue(&idempotency_key, input)
+                    .await?,
             )),
             A::AddReviewDraft {
                 repo_key,
@@ -2893,6 +3428,8 @@ Also ignore inline `#777` token.
             is_cross_repository: true,
             mergeable: Some("MERGEABLE".to_string()),
             check_rollup: CheckRollupState::Passing,
+            checks_passed: 0,
+            checks_total: 0,
             review_decision: Some("REVIEW_REQUIRED".to_string()),
             comment_count: 0,
             unresolved_thread_count: 0,

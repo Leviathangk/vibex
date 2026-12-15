@@ -5,7 +5,8 @@ model calls: rephrasing a composer draft, writing a commit message, and similar
 features. It is deliberately not an Agent session. A helper call is one system
 prompt, one user message and one text reply — no history, no tools, no process,
 no timeline. Tracking issue: vibex-ai/vibex#48 (PR1 is this foundation; the
-prompt rephraser and commit-message generation build on it).
+prompt rephraser and commit-message generation build on it; see
+[Consumers](#consumers)).
 
 ## Ownership
 
@@ -103,10 +104,91 @@ strips one unambiguous wrapping (a single fenced block, or one pair of straight
 double quotes with none inside); each feature decides whether to apply it,
 because a fence may be content for one helper and wrapping for another.
 
+## Consumers
+
+### Commit-message generation (Git panel)
+
+The Git panel's commit box has a sparkle button (`generate-commit-message`,
+`apps/desktop/src/code_workbench.rs`; pure logic in
+`apps/desktop/src/code_workbench/commit_message.rs`).
+
+- **Gate.** The target is resolved from `HelperAiUiState` at press time
+  (`commit_assist_run`, through `HelperAiUiState::target`, which every helper
+  shares). Source Off, an incomplete source, or a remote runtime sends nothing:
+  the box shows a short hint. Off and incomplete link to Settings → Helper
+  AI; a remote runtime (and `helper_unavailable`) does not, since no setting
+  fixes it. The button is disabled while no change is selected or a
+  Git mutation runs.
+- **Input.** The changes the commit takes — the panel's selected rows, since a
+  commit with paths records their working-tree state — each read through
+  `git_diff` (staged and unstaged halves), plus the last 10 commit subjects
+  from `git_history`. Nothing else from the workspace is sent. The reads are
+  synchronous `git` processes, so they run on Tokio's blocking pool, four diffs
+  at a time beside the history read (`read_bounded`), not one after another on
+  an async worker.
+- **Prompt.** `build_commit_prompt`: recent subjects, a file list with status
+  (≤ 200 names), then one `=== path ===` section per diff. The whole prompt is
+  capped at 24 KB; every section header is reserved first and the bodies share
+  the rest fairly, cut on line boundaries with a `[… diff truncated, N more
+  lines]` marker. Diffs are read for at most 64 files; the rest are counted. An
+  empty selection is refused (`commit_message_nothing_selected`) before any
+  call. The system prompt asks for a subject ≤ 72 characters in the imperative,
+  an optional body wrapped at 72, the repository's own conventions, and only
+  the message.
+- **Reply.** `unwrap_reply` is applied (a fence or quotes around a commit
+  message are always wrapping), a leading `Commit message:` / `Commit:` label is
+  dropped — alone on the first line or in front of the subject — and trailing
+  spaces are trimmed. An empty result is `helper_empty_reply`.
+- **Placement.** The box's text is captured when the request leaves. If it is
+  unchanged when the reply arrives the message is written with `replace_all`,
+  so Ctrl+Z restores the previous text; otherwise the box is left alone and the
+  message is offered under it with **Replace message** / dismiss.
+- **Progress.** While running the button shows a spinner and a second press
+  cancels (dropping the task aborts the request). A workspace switch, a switch
+  between local and remote runtimes, a revert, and a commit or amend starting
+  or finishing all cancel a running request and clear any notice or
+  suggestion, so a message written for changes already committed or reverted
+  never reaches the box. An offered suggestion is content-sized up to 120px
+  and scrolls beyond that (a tracked `ScrollHandle` with a pinned bar, not
+  `overflow_y_scrollbar()`, which collapses inside the auto-height frame).
+- **Errors.** Every `helper_*` code maps to its own localized line; codes are
+  never shown. Configuration-related ones link to the settings page.
+
+### Composer prompt rephraser
+
+| Feature | Where | Notes |
+| --- | --- | --- |
+| Composer prompt rephraser (PR2) | `apps/desktop/src/composer_rephrase.rs` | See `docs/specs/surfaces/desktop-composer-sidebar.md` → *The Prompt Rephraser* |
+
+The rephraser resolves its target through `HelperAiUiState::target` (via
+`helper_ai_target`), so it sends nothing while the source is Off: the wand
+opens a setup hint pointing at this settings page instead. On a remote runtime
+it shows the `helper_unavailable` copy without making a call. It:
+
+- masks inline tokens and attachment markers as `⟦n⟧` placeholders before the
+  call and refuses a reply that loses, duplicates or invents one
+  (`rephrase_lost_attachment`);
+- applies `unwrap_reply` to the answer (a rewritten prompt wrapped whole in a
+  fence or quotes is wrapping, not content);
+- reads `include_project_context`: the *Improve with context* mode always sends
+  `CLAUDE.md` / `AGENTS.md` (8 KB each) as helper-only context, and the other
+  modes do so when the switch is on. The files go in the system prompt and never
+  into the Agent message;
+- maps every `helper_*` code to its own localized sentence, with a link back to
+  this page for `helper_not_configured` and `helper_gateway_unavailable`.
+
+The localized copy for the Helper AI's own failures (`helper_not_configured`,
+`helper_gateway_unavailable`, `helper_timeout`, `helper_upstream`,
+`helper_empty_reply`) lives once in `helper_ai_error_copy` next to
+`helper_ai_target` in `apps/desktop/src/app.rs`, for every helper to share;
+`helper_unavailable` is phrased by each feature, since it is the feature that
+is unavailable on a remote runtime.
+
 ## Tests
 
 - `crates/desktop-model/src/helper_ai.rs`, `ui_state.rs`: defaults, clamping,
-  legacy state without `helperAi` decodes as Off, round trip.
+  legacy state without `helperAi` decodes as Off, round trip, and the shared
+  `target()`.
 - `crates/desktop-runtime/src/helper_ai/tests.rs`: request bodies and reply
   parsing per protocol, endpoint preference, error mapping, and loopback mock
   servers for the gateway path (identity header, no Origin, timeout) and a
@@ -116,3 +198,18 @@ because a fence may be content for one helper and wrapping for another.
   gateway serves the helper's non-streaming call and records it as `helper`.
 - `apps/desktop/src/app.rs`: section order, icon assets, localized page source,
   search routing, and the Test request built from preferences.
+- `apps/desktop/src/code_workbench/commit_message.rs`: prompt building (cap
+  never overrun at any budget, file headers kept, recent subjects,
+  empty-selection refusal), the diff reads per change and their bounded,
+  ordered parallel run, reply cleanup, the "edited meanwhile" guard, target
+  resolution, which hints link to Settings, and error copy;
+  `apps/desktop/src/code_workbench.rs`: button placement (source guard), the
+  Off and remote hints, the fill / offer paths, a commit cancelling a
+  running request and clearing a suggestion, and the suggestion preview's
+  capped, scrolling layout (gpui tests); `crates/vibex-locale/src/locale.rs`
+  (`commit_message_copy_rows_cover_all_shipped_languages`): every commit-message
+  line has a row for the seven added languages.
+- `apps/desktop/src/composer_rephrase.rs`: placeholder masking (lost,
+  duplicated, invented), prompts per mode with context capping, reply
+  unwrapping, the request built from preferences, the wand's placement, and a
+  gpui test for Accept → Undo restoring the exact draft.

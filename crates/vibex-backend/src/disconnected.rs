@@ -2358,6 +2358,15 @@ impl crate::ForgeBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn list_ci_run_jobs(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCiJob>> {
+        disconnected_future!()
+    }
+
     fn get_failed_log_tail(
         &self,
         _workspace_id: Option<vibex_core::WorkspaceId>,
@@ -2377,6 +2386,15 @@ impl crate::ForgeBackend for DisconnectedBackend {
         disconnected_future!()
     }
 
+    fn get_release(
+        &self,
+        _workspace_id: Option<vibex_core::WorkspaceId>,
+        _repo: Option<vibex_core::ForgeRepoRef>,
+        _tag_name: String,
+    ) -> BackendFuture<'_, vibex_core::ForgeReleaseDetail> {
+        disconnected_future!()
+    }
+
     fn create_change_request(
         &self,
         _idempotency_key: String,
@@ -2389,6 +2407,22 @@ impl crate::ForgeBackend for DisconnectedBackend {
         &self,
         _idempotency_key: String,
         _input: vibex_core::SubmitReviewInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn reply_review_thread(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::ReplyReviewThreadInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn set_review_thread_resolved(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::SetReviewThreadResolvedInput,
     ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
         disconnected_future!()
     }
@@ -2413,6 +2447,38 @@ impl crate::ForgeBackend for DisconnectedBackend {
         &self,
         _idempotency_key: String,
         _input: vibex_core::CreateIssueInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn update_forge_entity(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::UpdateForgeEntityInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn set_issue_state(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::SetIssueStateInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn update_project_item_status(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::UpdateProjectItemStatusInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        disconnected_future!()
+    }
+
+    fn add_project_draft_issue(
+        &self,
+        _idempotency_key: String,
+        _input: vibex_core::AddProjectDraftIssueInput,
     ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
         disconnected_future!()
     }
