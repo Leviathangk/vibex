@@ -47,7 +47,6 @@ use gpui_component::{
     h_flex,
     input::{
         Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent,
-        InputGroup, InputGroupAddon, InputGroupAddonAlignment, InputGroupButton, InputGroupInput,
         InputState, LineDecoration, LineDecorationCollection, LineDecorationProvider,
         OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Position,
         Replace, Search, TabSize, TextDecoration, TextDecorationCollection, Textarea,
@@ -156,6 +155,11 @@ const GIT_HISTORY_LOAD_MORE_THRESHOLD_PX: f32 = 192.0;
 /// guessing it.
 const GIT_HISTORY_LOADING_ROWS: usize = 8;
 const GIT_COMMIT_MESSAGE_HEIGHT: f32 = 80.0;
+const GIT_COMMIT_MESSAGE_MIN_HEIGHT: f32 = 56.0;
+const GIT_COMMIT_MESSAGE_MAX_HEIGHT: f32 = 480.0;
+const GIT_COMMIT_MESSAGE_KEYBOARD_STEP: f32 = 24.0;
+const GIT_CHANGES_LIST_MIN_HEIGHT: f32 = 120.0;
+const GIT_COMMIT_FORM_CHROME_HEIGHT: f32 = 124.0;
 /// The tallest the Helper AI's suggested message gets before it scrolls.
 const COMMIT_SUGGESTION_MAX_HEIGHT: f32 = 120.0;
 /// A commit tab shows a shortened subject. The strip keeps a fixed budget per
@@ -514,6 +518,10 @@ pub(crate) enum CodeWorkbenchEvent {
     },
     /// Ask the right rail to reveal the Files tab and focus the workspace search bar.
     FocusWorkspaceSearchRequested,
+    /// Ask the right rail to open the given integrated panel (Files or Git).
+    OpenRightRailRequested(RightRailMode),
+    /// Ask the workbench to open the global command palette.
+    OpenCommandPaletteRequested,
     /// Open the new-session composer targeted at `workspace_id` with a prefilled prompt for the user to send.
     OpenNewSessionWithPrompt {
         workspace_id: Option<WorkspaceId>,
@@ -526,6 +534,15 @@ pub(crate) enum CodeWorkbenchEvent {
         open_create_pr: bool,
     },
 }
+
+#[derive(Clone, Copy)]
+enum PreviewEmptyTrailing {
+    None,
+    Shortcut(&'static str),
+    Hint(&'static str),
+}
+
+type PreviewEmptyActivateHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 const MAX_INLINE_UI_BROWSER_SURFACES: usize = 3;
 /// Grace period before off-screen inline HTML/MCP App browser tabs from a
@@ -668,10 +685,13 @@ struct PendingWorkspace {
 #[derive(Clone)]
 struct MarkdownPreviewState {
     state: Entity<TextViewState>,
-    /// The source the state was last handed, so a reloaded file replaces the
+    /// The raw source the state was last handed, so a reloaded file replaces the
     /// document and an unchanged one costs nothing.
     source: Arc<str>,
-    /// How many bytes of `source` the view has been handed so far.
+    /// The prepared Markdown handed to the text view (shares `source` when no
+    /// CJK emphasis normalization was needed).
+    rendered_source: Arc<str>,
+    /// How many bytes of `rendered_source` the view has been handed so far.
     fed_bytes: usize,
     /// The block count the view reported when the last chunk was pushed, so the
     /// next chunk waits for that one to land. `None` before the first push.
@@ -1357,6 +1377,47 @@ impl Render for GitHistoryDrawerResizeDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GitCommitMessageResizeState {
+    start_window_y: f32,
+    start_height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GitCommitMessageResizeDrag;
+
+impl Render for GitCommitMessageResizeDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+fn max_git_commit_message_height(changes_body_height: f32) -> f32 {
+    if changes_body_height.is_finite() && changes_body_height > 0.0 {
+        (changes_body_height - GIT_CHANGES_LIST_MIN_HEIGHT - GIT_COMMIT_FORM_CHROME_HEIGHT)
+            .clamp(GIT_COMMIT_MESSAGE_MIN_HEIGHT, GIT_COMMIT_MESSAGE_MAX_HEIGHT)
+    } else {
+        GIT_COMMIT_MESSAGE_MAX_HEIGHT
+    }
+}
+
+fn branch_forge_card_dismiss_key(status: &vibex_core::BranchForgeStatus) -> String {
+    let repo_key = status
+        .repo
+        .as_ref()
+        .map(vibex_core::ForgeRepoRef::repo_key)
+        .unwrap_or_default();
+    let pr_number = status.active_pr.as_ref().map(|pr| pr.number).unwrap_or(0);
+    let cleanup_pending = status
+        .cleanup_offer
+        .as_ref()
+        .is_some_and(|offer| offer.status == vibex_core::MergeCleanupStatus::Pending);
+    format!(
+        "{repo_key}:{}:{:?}:{pr_number}:{cleanup_pending}",
+        status.branch, status.lifecycle
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2077,6 +2138,7 @@ pub struct CodeWorkbench {
     lifecycle_loading: bool,
     lifecycle_reload_requested: bool,
     lifecycle_action_pending: bool,
+    repo_hub_enabled: bool,
     branch_forge_task: Option<Task<()>>,
     branch_forge_status: Option<vibex_core::BranchForgeStatus>,
     branch_forge_revision: u64,
@@ -2346,6 +2408,7 @@ impl CodeWorkbench {
             lifecycle_loading: false,
             lifecycle_reload_requested: false,
             lifecycle_action_pending: false,
+            repo_hub_enabled: false,
             branch_forge_task: None,
             branch_forge_status: None,
             branch_forge_revision: 0,
@@ -5938,8 +6001,28 @@ impl CodeWorkbench {
         }));
     }
 
+    pub(crate) fn set_repo_hub_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.repo_hub_enabled == enabled {
+            return;
+        }
+        self.repo_hub_enabled = enabled;
+        if !enabled {
+            self.branch_forge_task = None;
+            if self.branch_forge_status.take().is_some() {
+                self.branch_forge_revision = self.branch_forge_revision.wrapping_add(1);
+            }
+            cx.notify();
+        } else {
+            self.load_branch_forge_status(true, cx);
+            cx.notify();
+        }
+    }
+
     fn load_branch_forge_status(&mut self, force: bool, cx: &mut Context<Self>) {
-        if !self.workspace_root_available || !self.git_repository_available {
+        if !self.repo_hub_enabled
+            || !self.workspace_root_available
+            || !self.git_repository_available
+        {
             return;
         }
         let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
@@ -5970,7 +6053,7 @@ impl CodeWorkbench {
         self.branch_forge_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
-                if !workspace_fence.matches(this.workspace.as_ref()) {
+                if !this.repo_hub_enabled || !workspace_fence.matches(this.workspace.as_ref()) {
                     return;
                 }
                 if let Ok(Ok(status)) = outcome
@@ -5989,6 +6072,9 @@ impl CodeWorkbench {
         action: vibex_ui::BranchForgeCardAction,
         cx: &mut Context<Self>,
     ) {
+        if !self.repo_hub_enabled {
+            return;
+        }
         let workspace_id = self.workspace.as_ref().map(|w| w.id.clone());
         match action {
             vibex_ui::BranchForgeCardAction::OpenSetupGuide
@@ -14872,10 +14958,6 @@ impl CodeWorkbench {
         let new_browser_pane_id = pane_id.clone();
         let open_file_entity = cx.weak_entity();
         let open_file_pane_id = pane_id.clone();
-        let empty_terminal_entity = cx.weak_entity();
-        let empty_terminal_pane_id = pane_id.clone();
-        let empty_browser_entity = cx.weak_entity();
-        let empty_browser_pane_id = pane_id.clone();
         let tabs_menu_entity = cx.weak_entity();
         let tabs_menu_pane_id = pane_id.clone();
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
@@ -14915,8 +14997,8 @@ impl CodeWorkbench {
             .min_w_0()
             .overflow_hidden()
             .bg(cx.theme().background)
-            .on_drag_move(cx.listener(
-                move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
+            .on_drag_move(
+                cx.listener(move |this, event: &DragMoveEvent<PreviewTabDrag>, _, cx| {
                     if !event.bounds.contains(&event.event.position) {
                         return;
                     }
@@ -14954,8 +15036,8 @@ impl CodeWorkbench {
                         }
                         cx.notify();
                     }
-                },
-            ))
+                }),
+            )
             .on_drop(cx.listener(move |this, drag: &PreviewTabDrag, _, cx| {
                 cx.stop_propagation();
                 this.preview_tab_drop_target = None;
@@ -15045,11 +15127,9 @@ impl CodeWorkbench {
                             .bg(cx.theme().transparent)
                             .track_scroll(&tab_scroll)
                             .when_some(active_index, |bar, index| bar.selected_index(index))
-                            .children(
-                                tabs.into_iter().map(|tab| {
-                                    self.render_preview_tab(&pane_id, tab, active.as_deref(), cx)
-                                }),
-                            ),
+                            .children(tabs.into_iter().map(|tab| {
+                                self.render_preview_tab(&pane_id, tab, active.as_deref(), cx)
+                            })),
                     )
                     .child(
                         Button::new(format!("preview-pane-new:{pane_id}"))
@@ -15060,7 +15140,11 @@ impl CodeWorkbench {
                             .flex_none()
                             .icon(IconName::Plus)
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(locale::text("New preview tab", "新建预览标签", "新增預覽標籤"))
+                            .tooltip(locale::text(
+                                "New preview tab",
+                                "新建预览标签",
+                                "新增預覽標籤",
+                            ))
                             .dropdown_menu(move |menu, _, _| {
                                 let terminal_entity = new_terminal_entity.clone();
                                 let terminal_pane_id = new_terminal_pane_id.clone();
@@ -15068,7 +15152,8 @@ impl CodeWorkbench {
                                 let browser_pane_id = new_browser_pane_id.clone();
                                 let file_entity = open_file_entity.clone();
                                 let file_pane_id = open_file_pane_id.clone();
-                                menu.min_w(px(176.0)).max_w(px(176.0))
+                                menu.min_w(px(176.0))
+                                    .max_w(px(176.0))
                                     .item(
                                         PopupMenuItem::new(locale::text(
                                             "New terminal",
@@ -15098,15 +15183,17 @@ impl CodeWorkbench {
                                         ))
                                         .icon(IconName::Globe)
                                         .disabled(!browser_available)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = browser_entity.update(cx, |this, cx| {
-                                                this.open_browser_new_tab(
-                                                    Some(browser_pane_id.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = browser_entity.update(cx, |this, cx| {
+                                                    this.open_browser_new_tab(
+                                                        Some(browser_pane_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
                                     )
                                     .item(
                                         PopupMenuItem::new(locale::text(
@@ -15116,15 +15203,17 @@ impl CodeWorkbench {
                                         ))
                                         .icon(IconName::File)
                                         .disabled(!file_browser_available)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = file_entity.update(cx, |this, cx| {
-                                                this.open_preview_file_picker(
-                                                    Some(file_pane_id.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = file_entity.update(cx, |this, cx| {
+                                                    this.open_preview_file_picker(
+                                                        Some(file_pane_id.clone()),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
                                     )
                             }),
                     )
@@ -15141,11 +15230,7 @@ impl CodeWorkbench {
                             .flex_none()
                             .icon(IconName::Ellipsis)
                             .text_color(cx.theme().muted_foreground)
-                            .tooltip(locale::text(
-                                "Tab actions",
-                                "标签操作",
-                                "標籤操作",
-                            ))
+                            .tooltip(locale::text("Tab actions", "标签操作", "標籤操作"))
                             .dropdown_menu(move |menu, _, _| {
                                 let entity = tabs_menu_entity.clone();
                                 let menu_pane_id = tabs_menu_pane_id.clone();
@@ -15155,32 +15240,36 @@ impl CodeWorkbench {
                                 let menu_left_pane_id = tabs_menu_pane_id.clone();
                                 let close_right_entity = tabs_menu_entity.clone();
                                 let menu_right_pane_id = tabs_menu_pane_id.clone();
-                                menu.min_w(px(208.0)).max_w(px(208.0))
+                                menu.min_w(px(208.0))
+                                    .max_w(px(208.0))
                                     .item(
                                         PopupMenuItem::new(locale::text(
                                             "Close other tabs",
                                             "关闭其他标签",
                                             "關閉其他標籤",
                                         ))
-                                        .icon(Icon::default().path(
-                                            "icons/vibex/chevrons-right-left.svg",
-                                        ))
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/chevrons-right-left.svg"),
+                                        )
                                         .disabled(!can_close_other_tabs)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = entity.update(cx, |this, cx| {
-                                                let active = this
-                                                    .preview
-                                                    .active_tab_id(&menu_pane_id)
-                                                    .map(str::to_string);
-                                                if let Some(active) = active {
-                                                    this.close_other_tabs(
-                                                        active,
-                                                        menu_pane_id.clone(),
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = entity.update(cx, |this, cx| {
+                                                    let active = this
+                                                        .preview
+                                                        .active_tab_id(&menu_pane_id)
+                                                        .map(str::to_string);
+                                                    if let Some(active) = active {
+                                                        this.close_other_tabs(
+                                                            active,
+                                                            menu_pane_id.clone(),
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            },
+                                        ),
                                     )
                                     .item(
                                         PopupMenuItem::new(locale::text(
@@ -15188,15 +15277,21 @@ impl CodeWorkbench {
                                             "关闭所有标签",
                                             "關閉所有標籤",
                                         ))
-                                        .icon(Icon::default().path(
-                                            "icons/vibex/chevrons-down-up.svg",
-                                        ))
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/chevrons-down-up.svg"),
+                                        )
                                         .disabled(!can_close_all_tabs)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = close_all_entity.update(cx, |this, cx| {
-                                                this.close_all_tabs(close_all_pane_id.clone(), cx)
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = close_all_entity.update(cx, |this, cx| {
+                                                    this.close_all_tabs(
+                                                        close_all_pane_id.clone(),
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        ),
                                     )
                                     .separator()
                                     .item(
@@ -15206,22 +15301,24 @@ impl CodeWorkbench {
                                             "關閉左側標籤",
                                         ))
                                         .icon(IconName::ChevronLeft)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = close_left_entity.update(cx, |this, cx| {
-                                                let active = this
-                                                    .preview
-                                                    .active_tab_id(&menu_left_pane_id)
-                                                    .map(str::to_string);
-                                                if let Some(active) = active {
-                                                    this.close_tabs_to_side(
-                                                        active,
-                                                        menu_left_pane_id.clone(),
-                                                        true,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = close_left_entity.update(cx, |this, cx| {
+                                                    let active = this
+                                                        .preview
+                                                        .active_tab_id(&menu_left_pane_id)
+                                                        .map(str::to_string);
+                                                    if let Some(active) = active {
+                                                        this.close_tabs_to_side(
+                                                            active,
+                                                            menu_left_pane_id.clone(),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            },
+                                        ),
                                     )
                                     .item(
                                         PopupMenuItem::new(locale::text(
@@ -15230,22 +15327,25 @@ impl CodeWorkbench {
                                             "關閉右側標籤",
                                         ))
                                         .icon(IconName::ChevronRight)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = close_right_entity.update(cx, |this, cx| {
-                                                let active = this
-                                                    .preview
-                                                    .active_tab_id(&menu_right_pane_id)
-                                                    .map(str::to_string);
-                                                if let Some(active) = active {
-                                                    this.close_tabs_to_side(
-                                                        active,
-                                                        menu_right_pane_id.clone(),
-                                                        false,
-                                                        cx,
-                                                    );
-                                                }
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ =
+                                                    close_right_entity.update(cx, |this, cx| {
+                                                        let active = this
+                                                            .preview
+                                                            .active_tab_id(&menu_right_pane_id)
+                                                            .map(str::to_string);
+                                                        if let Some(active) = active {
+                                                            this.close_tabs_to_side(
+                                                                active,
+                                                                menu_right_pane_id.clone(),
+                                                                false,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                            },
+                                        ),
                                     )
                             }),
                     )
@@ -15387,103 +15487,7 @@ impl CodeWorkbench {
                     .overflow_hidden()
                     .child(match active {
                         Some(tab_id) => self.render_tab_content(&tab_id, window, cx),
-                        None => EmptyState::new()
-                            .size_full()
-                            .p_4()
-                            .header(
-                                EmptyHeader::new()
-                                    .max_w(px(320.0))
-                                    .media(
-                                        EmptyMedia::new()
-                                            .mb_0()
-                                            .size(px(48.0))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(cx.theme().background)
-                                            .child(
-                                                Icon::new(IconName::PanelLeftOpen).size(px(20.0)),
-                                            ),
-                                    )
-                                    .title(
-                                        EmptyTitle::new()
-                                            .text_size(px(16.0))
-                                            .text_color(cx.theme().foreground)
-                                            .child(locale::text(
-                                                "No preview tabs",
-                                                "暂无预览标签",
-                                                "暫無預覽標籤",
-                                            )),
-                                    )
-                                    .description(
-                                        EmptyDescription::new()
-                                            .line_height(gpui::relative(1.5))
-                                            .child(locale::text(
-                                                "Open a file, terminal or browser here while keeping the Agent visible.",
-                                                "在这里打开文件、终端或浏览器，同时保留 Agent 对话。",
-                                                "在這裡開啟檔案、終端機或瀏覽器，同時保留 Agent 對話。",
-                                            )),
-                                    ),
-                            )
-                            .content(
-                                EmptyContent::new().child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .justify_center()
-                                        .gap_2()
-                                        .child(
-                                            Button::new(format!(
-                                                "preview-empty-new-terminal:{pane_id}"
-                                            ))
-                                            .secondary()
-                                            .icon(IconName::SquareTerminal)
-                                            .label(locale::text(
-                                                "New terminal",
-                                                "新建终端",
-                                                "新增終端",
-                                            ))
-                                            .on_click(move |_, window, cx| {
-                                                let _ = empty_terminal_entity.update(
-                                                    cx,
-                                                    |this, cx| {
-                                                        this.request_new_preview_terminal(
-                                                            window.window_handle(),
-                                                            Some(empty_terminal_pane_id.clone()),
-                                                            None,
-                                                            cx,
-                                                        )
-                                                    },
-                                                );
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new(format!(
-                                                "preview-empty-new-browser:{pane_id}"
-                                            ))
-                                            .secondary()
-                                            .icon(IconName::Globe)
-                                            .label(locale::text(
-                                                "New browser",
-                                                "新建浏览器",
-                                                "新增瀏覽器",
-                                            ))
-                                            .disabled(!browser_available)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = empty_browser_entity.update(
-                                                    cx,
-                                                    |this, cx| {
-                                                        this.open_browser_new_tab(
-                                                            Some(empty_browser_pane_id.clone()),
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    },
-                                                );
-                                            }),
-                                        ),
-                                ),
-                            )
-                            .into_any_element(),
+                        None => self.render_preview_empty_state(&pane_id, cx),
                     })
                     .when_some(content_drop_region, |this, region| {
                         this.child(
@@ -15549,6 +15553,318 @@ impl CodeWorkbench {
                         )
                     }),
             )
+            .into_any_element()
+    }
+
+    fn render_preview_empty_state(&self, pane_id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let workspace_available = self.workspace.is_some();
+        let terminal_available = workspace_available && self.terminal_transport.is_some();
+        let browser_available = workspace_available && self.browser_transport.is_some();
+        let file_browser_available = self.local_workspace_root.is_some();
+        let git_available = workspace_available && self.git_repository_available;
+        let is_detached = self.preview_detached;
+
+        let quick_open_shortcut = if cfg!(target_os = "macos") {
+            "⌘P"
+        } else {
+            "Ctrl+P"
+        };
+        let command_palette_shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        let no_workspace_hint = locale::text("No workspace", "未连接工作区", "未連接工作區");
+
+        let terminal_entity = cx.weak_entity();
+        let terminal_pane_id = pane_id.to_string();
+        let browser_entity = cx.weak_entity();
+        let browser_pane_id = pane_id.to_string();
+        let quick_open_entity = cx.weak_entity();
+        let open_file_entity = cx.weak_entity();
+        let open_file_pane_id = pane_id.to_string();
+        let files_entity = cx.weak_entity();
+        let git_entity = cx.weak_entity();
+        let palette_entity = cx.weak_entity();
+
+        let mut actions = v_flex()
+            .w_full()
+            .gap_2()
+            .child(Self::render_preview_empty_action_row(
+                format!("preview-empty-new-terminal:{pane_id}"),
+                Icon::new(IconName::SquareTerminal),
+                locale::text("Terminal", "终端", "終端"),
+                if terminal_available {
+                    PreviewEmptyTrailing::None
+                } else {
+                    PreviewEmptyTrailing::Hint(no_workspace_hint)
+                },
+                terminal_available,
+                Rc::new(move |window, cx| {
+                    let _ = terminal_entity.update(cx, |this, cx| {
+                        this.request_new_preview_terminal(
+                            window.window_handle(),
+                            Some(terminal_pane_id.clone()),
+                            None,
+                            cx,
+                        );
+                    });
+                }),
+                cx,
+            ))
+            .child(Self::render_preview_empty_action_row(
+                format!("preview-empty-new-browser:{pane_id}"),
+                Icon::new(IconName::Globe),
+                locale::text("Browser", "浏览器", "瀏覽器"),
+                if browser_available {
+                    PreviewEmptyTrailing::None
+                } else {
+                    PreviewEmptyTrailing::Hint(locale::text("Unavailable", "暂不可用", "暫不可用"))
+                },
+                browser_available,
+                Rc::new(move |window, cx| {
+                    let _ = browser_entity.update(cx, |this, cx| {
+                        this.open_browser_new_tab(Some(browser_pane_id.clone()), window, cx);
+                    });
+                }),
+                cx,
+            ))
+            .child(Self::render_preview_empty_action_row(
+                format!("preview-empty-quick-open:{pane_id}"),
+                Icon::new(IconName::File),
+                locale::text("Open file", "快速打开文件", "快速開啟檔案"),
+                if workspace_available {
+                    PreviewEmptyTrailing::Shortcut(quick_open_shortcut)
+                } else {
+                    PreviewEmptyTrailing::Hint(no_workspace_hint)
+                },
+                workspace_available,
+                Rc::new(move |window, cx| {
+                    let _ = quick_open_entity.update(cx, |this, cx| {
+                        this.open_quick_open(window, cx);
+                    });
+                }),
+                cx,
+            ));
+
+        if file_browser_available {
+            actions = actions.child(Self::render_preview_empty_action_row(
+                format!("preview-empty-open-file:{pane_id}"),
+                Icon::new(IconName::FolderOpen),
+                locale::text("Browse local file", "打开本地文件", "開啟本地檔案"),
+                PreviewEmptyTrailing::None,
+                true,
+                Rc::new(move |window, cx| {
+                    let _ = open_file_entity.update(cx, |this, cx| {
+                        this.open_preview_file_picker(Some(open_file_pane_id.clone()), window, cx);
+                    });
+                }),
+                cx,
+            ));
+        }
+
+        if !is_detached {
+            actions = actions
+                .child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-open-files:{pane_id}"),
+                    Icon::new(IconName::Folder),
+                    locale::text("Files", "文件", "檔案"),
+                    if workspace_available {
+                        PreviewEmptyTrailing::None
+                    } else {
+                        PreviewEmptyTrailing::Hint(no_workspace_hint)
+                    },
+                    workspace_available,
+                    Rc::new(move |_, cx| {
+                        let _ = files_entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
+                                RightRailMode::Files,
+                            ));
+                        });
+                    }),
+                    cx,
+                ))
+                .child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-open-git:{pane_id}"),
+                    Icon::default().path("icons/vibex/git-branch.svg"),
+                    "Git",
+                    if git_available {
+                        PreviewEmptyTrailing::None
+                    } else {
+                        PreviewEmptyTrailing::Hint(locale::text(
+                            "Not a Git repo",
+                            "非 Git 仓库",
+                            "非 Git 倉庫",
+                        ))
+                    },
+                    git_available,
+                    Rc::new(move |_, cx| {
+                        let _ = git_entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenRightRailRequested(
+                                RightRailMode::Git,
+                            ));
+                        });
+                    }),
+                    cx,
+                ))
+                .child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-command-palette:{pane_id}"),
+                    Icon::new(IconName::Search),
+                    locale::text("Global search", "全局搜索", "全域搜尋"),
+                    PreviewEmptyTrailing::Shortcut(command_palette_shortcut),
+                    true,
+                    Rc::new(move |_, cx| {
+                        let _ = palette_entity.update(cx, |_, cx| {
+                            cx.emit(CodeWorkbenchEvent::OpenCommandPaletteRequested);
+                        });
+                    }),
+                    cx,
+                ));
+        }
+
+        EmptyState::new()
+            .size_full()
+            .px_5()
+            .py_6()
+            .header(
+                EmptyHeader::new()
+                    .max_w(px(280.0))
+                    .gap_2()
+                    .media(
+                        EmptyMedia::new().mb_0().child(
+                            Icon::default()
+                                .path("icons/vibex/sidebar-right.svg")
+                                .size(px(22.0))
+                                .text_color(cx.theme().muted_foreground),
+                        ),
+                    )
+                    .title(
+                        EmptyTitle::new()
+                            .text_size(px(15.0))
+                            .font_medium()
+                            .text_color(cx.theme().foreground)
+                            .child(locale::text(
+                                "Open in editor",
+                                "在编辑器里打开",
+                                "在編輯器中開啟",
+                            )),
+                    ),
+            )
+            .content(EmptyContent::new().w_full().max_w(px(300.0)).child(actions))
+            .into_any_element()
+    }
+
+    fn render_preview_empty_action_row(
+        id: impl Into<gpui::ElementId>,
+        icon: Icon,
+        label: &'static str,
+        trailing: PreviewEmptyTrailing,
+        enabled: bool,
+        on_activate: PreviewEmptyActivateHandler,
+        cx: &App,
+    ) -> AnyElement {
+        let is_dark = cx.theme().is_dark();
+        let row_bg = cx.theme().secondary;
+        let hover_bg = cx.theme().secondary_hover;
+        let active_bg = cx.theme().button_active;
+        let focus_ring = cx.theme().ring;
+        let pill_tint = cx
+            .theme()
+            .foreground
+            .opacity(if is_dark { 0.08 } else { 0.06 });
+        let pill_bg = row_bg.blend(pill_tint);
+        let icon_color = if enabled {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().muted_foreground.opacity(0.45)
+        };
+        let label_color = if enabled {
+            cx.theme().foreground
+        } else {
+            cx.theme().muted_foreground.opacity(0.55)
+        };
+        let click_handler = on_activate.clone();
+        let key_handler = on_activate;
+
+        h_flex()
+            .id(id.into())
+            .role(Role::Button)
+            .aria_label(label)
+            .w_full()
+            .h(px(40.0))
+            .px_3p5()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .rounded(px(10.0))
+            .bg(if enabled {
+                row_bg
+            } else {
+                row_bg.opacity(0.55)
+            })
+            .when(enabled, |this| {
+                this.focusable()
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .active(move |style| style.bg(active_bg))
+                    .focus_visible(move |style| {
+                        style.bg(hover_bg).shadow(vec![
+                            gpui::BoxShadow::new(px(0.0), px(0.0), focus_ring)
+                                .spread_radius(px(2.0)),
+                        ])
+                    })
+                    .on_click(move |_, window, cx| {
+                        click_handler(window, cx);
+                    })
+                    .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                            key_handler(window, cx);
+                            cx.stop_propagation();
+                        }
+                    })
+            })
+            .when(!enabled, |this| this.cursor_default())
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2p5()
+                    .child(icon.size(px(15.0)).flex_none().text_color(icon_color))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(label_color)
+                            .child(label),
+                    ),
+            )
+            .map(|row| match trailing {
+                PreviewEmptyTrailing::None => row,
+                PreviewEmptyTrailing::Shortcut(keycap) => row.child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(22.0))
+                        .px_2p5()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .font_features(crate::typography::tabular_numerals())
+                        .text_size(px(11.5))
+                        .text_color(cx.theme().muted_foreground)
+                        .child(keycap),
+                ),
+                PreviewEmptyTrailing::Hint(hint) => row.child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground.opacity(0.6))
+                        .child(hint),
+                ),
+            })
             .into_any_element()
     }
 
@@ -16727,7 +17043,6 @@ impl CodeWorkbench {
         source: &Arc<str>,
         cx: &mut Context<Self>,
     ) -> Entity<TextViewState> {
-        let first_chunk = markdown_preview_chunk_end(source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
         if let Some(entry) = self.markdown_previews.get_mut(path) {
             let state = entry.state.clone();
             // The pointer answers for the frame-by-frame path; the scan behind a
@@ -16737,16 +17052,25 @@ impl CodeWorkbench {
             let unchanged = entry.source.len() == source.len()
                 && (Arc::ptr_eq(&entry.source, source) || entry.source == *source);
             if !unchanged {
+                let (rendered_source, _) = crate::markdown::prepare_markdown_source(source);
+                let first_chunk =
+                    markdown_preview_chunk_end(&rendered_source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
                 entry.source = source.clone();
+                entry.rendered_source = rendered_source.clone();
                 entry.fed_bytes = first_chunk;
                 entry.blocks_last_pushed = None;
                 entry.frames_waited = 0;
-                state.update(cx, |state, cx| state.set_text(&source[..first_chunk], cx));
+                state.update(cx, |state, cx| {
+                    state.set_text(&rendered_source[..first_chunk], cx)
+                });
             }
             return state;
         }
 
-        let state = cx.new(|cx| TextViewState::markdown(&source[..first_chunk], cx));
+        let (rendered_source, _) = crate::markdown::prepare_markdown_source(source);
+        let first_chunk =
+            markdown_preview_chunk_end(&rendered_source, 0, MARKDOWN_PREVIEW_CHUNK_BYTES);
+        let state = cx.new(|cx| TextViewState::markdown(&rendered_source[..first_chunk], cx));
         if self.markdown_previews.len() >= MARKDOWN_PREVIEW_STATE_LIMIT
             && let Some(evicted) = self
                 .markdown_previews
@@ -16763,6 +17087,7 @@ impl CodeWorkbench {
             MarkdownPreviewState {
                 state: state.clone(),
                 source: source.clone(),
+                rendered_source,
                 fed_bytes: first_chunk,
                 blocks_last_pushed: None,
                 frames_waited: 0,
@@ -16783,7 +17108,7 @@ impl CodeWorkbench {
         let Some(entry) = self.markdown_previews.get_mut(path) else {
             return;
         };
-        let source = entry.source.clone();
+        let source = entry.rendered_source.clone();
         if entry.fed_bytes >= source.len() {
             return;
         }
@@ -20861,6 +21186,10 @@ pub struct CodeRightRail {
     history_drawer_height: f32,
     history_body_height: f32,
     history_drawer_resize: Option<GitHistoryDrawerResizeState>,
+    commit_message_height: f32,
+    changes_body_height: f32,
+    commit_message_resize: Option<GitCommitMessageResizeState>,
+    branch_forge_card_dismissed_key: Option<String>,
     inline_path_input: Entity<InputState>,
     inline_file_action: Option<InlineFileAction>,
     inline_file_error: Option<String>,
@@ -21001,8 +21330,8 @@ impl CodeRightRail {
         let workbench_event_subscription = cx.subscribe_in(
             &workbench,
             window,
-            |this, _, event: &CodeWorkbenchEvent, window, cx| {
-                if matches!(event, CodeWorkbenchEvent::FocusWorkspaceSearchRequested) {
+            |this, _, event: &CodeWorkbenchEvent, window, cx| match event {
+                CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
                     this.set_mode(RightRailMode::Files, cx);
                     this.set_file_search_mode(FileSearchMode::Content, cx);
                     let search_input = this.file_search_input.clone();
@@ -21010,6 +21339,14 @@ impl CodeRightRail {
                         search_input.update(cx, |input, cx| input.focus(window, cx));
                     });
                 }
+                CodeWorkbenchEvent::OpenRightRailRequested(RightRailMode::Files) => {
+                    this.set_mode(RightRailMode::Files, cx);
+                    let search_input = this.file_search_input.clone();
+                    window.defer(cx, move |window, cx| {
+                        search_input.update(cx, |input, cx| input.focus(window, cx));
+                    });
+                }
+                _ => {}
             },
         );
         let file_search_subscription = cx.subscribe_in(
@@ -21152,6 +21489,10 @@ impl CodeRightRail {
             history_drawer_height: GIT_HISTORY_DRAWER_DEFAULT_HEIGHT,
             history_body_height: GIT_HISTORY_DRAWER_DEFAULT_HEIGHT,
             history_drawer_resize: None,
+            commit_message_height: GIT_COMMIT_MESSAGE_HEIGHT,
+            changes_body_height: 0.0,
+            commit_message_resize: None,
+            branch_forge_card_dismissed_key: None,
             inline_path_input,
             inline_file_action: None,
             inline_file_error: None,
@@ -21353,6 +21694,66 @@ impl CodeRightRail {
                 self.history_drawer_height = drawer_height;
                 cx.notify();
             }
+        }
+    }
+
+    fn set_commit_message_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        let max_height = max_git_commit_message_height(self.changes_body_height);
+        let height = height
+            .round()
+            .clamp(GIT_COMMIT_MESSAGE_MIN_HEIGHT, max_height);
+        if (height - self.commit_message_height).abs() < f32::EPSILON {
+            return;
+        }
+        self.commit_message_height = height;
+        cx.notify();
+    }
+
+    fn update_commit_message_resize(&mut self, window_y: f32, cx: &mut Context<Self>) {
+        let Some(drag) = self.commit_message_resize else {
+            return;
+        };
+        self.set_commit_message_height(drag.start_height + drag.start_window_y - window_y, cx);
+    }
+
+    fn finish_commit_message_resize(&mut self, cx: &mut Context<Self>) {
+        if self.commit_message_resize.take().is_none() {
+            return;
+        }
+        cx.notify();
+    }
+
+    fn record_changes_body_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        if height.is_finite() && height > 0.0 {
+            self.changes_body_height = height;
+            let max_height = max_git_commit_message_height(height);
+            let clamped = self
+                .commit_message_height
+                .clamp(GIT_COMMIT_MESSAGE_MIN_HEIGHT, max_height);
+            if (clamped - self.commit_message_height).abs() >= f32::EPSILON {
+                self.commit_message_height = clamped;
+                cx.notify();
+            }
+        }
+    }
+
+    fn is_branch_forge_card_dismissed(&self, status: &vibex_core::BranchForgeStatus) -> bool {
+        self.branch_forge_card_dismissed_key.as_deref()
+            == Some(branch_forge_card_dismiss_key(status).as_str())
+    }
+
+    fn dismiss_branch_forge_card(
+        &mut self,
+        status: &vibex_core::BranchForgeStatus,
+        cx: &mut Context<Self>,
+    ) {
+        self.branch_forge_card_dismissed_key = Some(branch_forge_card_dismiss_key(status));
+        cx.notify();
+    }
+
+    fn restore_branch_forge_card(&mut self, cx: &mut Context<Self>) {
+        if self.branch_forge_card_dismissed_key.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -23201,14 +23602,11 @@ impl CodeRightRail {
         let replace_disabled = self.file_search_replace_in_progress
             || self.file_search_results.is_empty()
             || self.file_search_mode != FileSearchMode::Content;
-        // The field and its inline search options are one `InputGroup`: the
-        // group draws the border, background and focus ring around the whole
-        // frame, and its addon buttons take the kit's compact in-field
-        // presentation instead of the toolbar treatment they would get as
-        // standalone `Button`s.
+        // The search bar sits flush across the Files rail without an inner
+        // box border, matching the header rhythm directly above it.
         let trailing = h_flex()
-            .min_w_0()
-            .gap_1()
+            .flex_none()
+            .gap_0p5()
             .items_center()
             .when(self.file_search_loading, |this| {
                 this.child(
@@ -23219,7 +23617,10 @@ impl CodeRightRail {
             })
             .when(query_present, |this| {
                 this.child(
-                    InputGroupButton::new("clear-file-search")
+                    Button::new("clear-file-search")
+                        .xsmall()
+                        .ghost()
+                        .compact()
                         .icon(IconName::Close)
                         .accessibility_label(locale::text("Clear search", "清除搜索", "清除搜尋"))
                         .tooltip(locale::text("Clear search", "清除搜索", "清除搜尋"))
@@ -23229,7 +23630,10 @@ impl CodeRightRail {
                 )
             })
             .child(
-                InputGroupButton::new("file-search-case-sensitive")
+                Button::new("file-search-case-sensitive")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .label("Aa")
                     .selected(options.case_sensitive)
                     .tooltip(locale::text("Match case", "区分大小写", "區分大小寫"))
@@ -23239,7 +23643,10 @@ impl CodeRightRail {
             )
             .when(mode == FileSearchMode::Content, |this| {
                 this.child(
-                    InputGroupButton::new("file-search-whole-word")
+                    Button::new("file-search-whole-word")
+                        .xsmall()
+                        .ghost()
+                        .compact()
                         .label("ab")
                         .selected(options.whole_word)
                         .tooltip(locale::text("Match whole word", "匹配整个词", "符合整個詞"))
@@ -23250,7 +23657,10 @@ impl CodeRightRail {
             })
             .when(mode == FileSearchMode::Name, |this| {
                 this.child(
-                    InputGroupButton::new("file-search-fuzzy")
+                    Button::new("file-search-fuzzy")
+                        .xsmall()
+                        .ghost()
+                        .compact()
                         .label("~")
                         .selected(options.fuzzy)
                         .tooltip(locale::text("Fuzzy match", "模糊匹配", "模糊比對"))
@@ -23260,7 +23670,10 @@ impl CodeRightRail {
                 )
             })
             .child(
-                InputGroupButton::new("file-search-regex")
+                Button::new("file-search-regex")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .label(".*")
                     .selected(options.regex)
                     .tooltip(locale::text(
@@ -23273,7 +23686,10 @@ impl CodeRightRail {
                     })),
             )
             .child(
-                InputGroupButton::new("file-search-toggle-drawer")
+                Button::new("file-search-toggle-drawer")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .icon(Icon::default().path("icons/vibex/funnel.svg"))
                     .selected(drawer_open || has_filters)
                     .tooltip(locale::text(
@@ -23287,7 +23703,10 @@ impl CodeRightRail {
                     })),
             )
             .child(
-                InputGroupButton::new("toggle-file-search-mode")
+                Button::new("toggle-file-search-mode")
+                    .xsmall()
+                    .ghost()
+                    .compact()
                     .label(mode.title())
                     .tooltip(mode.toggle_label())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_file_search_mode(cx))),
@@ -23295,118 +23714,133 @@ impl CodeRightRail {
         v_flex()
             .w_full()
             .flex_none()
-            .gap_1p5()
-            .p_2()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                InputGroup::new("file-search-field")
+                h_flex()
+                    .id("file-search-field")
                     .w_full()
-                    .input(
-                        InputGroupInput::new(&self.file_search_input).aria_label(locale::text(
-                            "Search files",
-                            "搜索文件",
-                            "搜尋檔案",
-                        )),
+                    .h(px(theme::WORKBENCH_PANE_HEADER_HEIGHT))
+                    .items_center()
+                    .gap_1p5()
+                    .pl_3()
+                    .pr_2()
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .flex_none()
+                            .text_color(cx.theme().muted_foreground),
                     )
-                    .addon(
-                        InputGroupAddon::new("file-search-leading")
-                            .align(InputGroupAddonAlignment::InlineStart)
-                            .child(
-                                Icon::new(IconName::Search)
-                                    .xsmall()
-                                    .text_color(cx.theme().muted_foreground),
-                            ),
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.file_search_input)
+                                .small()
+                                .appearance(false)
+                                .w_full()
+                                .aria_label(locale::text("Search files", "搜索文件", "搜尋檔案")),
+                        ),
                     )
-                    .addon(
-                        InputGroupAddon::new("file-search-options")
-                            .align(InputGroupAddonAlignment::InlineEnd)
-                            .child(trailing),
-                    ),
+                    .child(trailing),
             )
             .when_some(self.file_search_path_prefix.clone(), |this, prefix| {
                 this.child(
-                    h_flex().w_full().items_center().gap_1().child(
-                        h_flex()
-                            .min_w_0()
-                            .max_w_full()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(cx.theme().primary.opacity(0.12))
-                            .text_xs()
-                            .text_color(cx.theme().primary)
-                            .child(div().min_w_0().truncate().child(format!("in: {prefix}")))
-                            .child(
-                                Button::new("clear-file-search-prefix")
-                                    .xsmall()
-                                    .ghost()
-                                    .compact()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.file_search_path_prefix = None;
-                                        this.schedule_file_search(cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .pb_2()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .max_w_full()
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(cx.theme().primary.opacity(0.12))
+                                .text_xs()
+                                .text_color(cx.theme().primary)
+                                .child(div().min_w_0().truncate().child(format!("in: {prefix}")))
+                                .child(
+                                    Button::new("clear-file-search-prefix")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.file_search_path_prefix = None;
+                                            this.schedule_file_search(cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 )
             })
             .when(drawer_open, |this| {
-                this.when(mode == FileSearchMode::Content, |this| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.file_search_replace_input).small()),
-                            )
-                            .child(
-                                Button::new("file-search-replace-all")
-                                    .xsmall()
-                                    .outline()
-                                    .disabled(replace_disabled)
-                                    .label(if self.file_search_replace_in_progress {
-                                        locale::text("Replacing...", "替换中...", "取代中...")
-                                    } else {
-                                        locale::text("Replace All", "全部替换", "全部取代")
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_replace_in_files(window, cx);
-                                    })),
-                            ),
-                    )
-                })
-                .child(
+                this.child(
                     v_flex()
                         .w_full()
-                        .gap_1()
-                        .child(Input::new(&self.file_search_include_input).small())
-                        .child(Input::new(&self.file_search_exclude_input).small())
+                        .gap_1p5()
+                        .px_3()
+                        .pb_2()
+                        .when(mode == FileSearchMode::Content, |this| {
+                            this.child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.file_search_replace_input).small(),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("file-search-replace-all")
+                                            .xsmall()
+                                            .outline()
+                                            .disabled(replace_disabled)
+                                            .label(if self.file_search_replace_in_progress {
+                                                locale::text(
+                                                    "Replacing...",
+                                                    "替换中...",
+                                                    "取代中...",
+                                                )
+                                            } else {
+                                                locale::text("Replace All", "全部替换", "全部取代")
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.confirm_replace_in_files(window, cx);
+                                            })),
+                                    ),
+                            )
+                        })
                         .child(
-                            h_flex().w_full().items_center().justify_between().child(
-                                Button::new("file-search-include-ignored")
-                                    .xsmall()
-                                    .ghost()
-                                    .selected(options.include_ignored)
-                                    .label(locale::text(
-                                        "Include gitignored",
-                                        "包含忽略文件",
-                                        "包含忽略檔案",
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_file_search_option(
-                                            FileSearchOption::IncludeIgnored,
-                                            cx,
-                                        )
-                                    })),
-                            ),
+                            v_flex()
+                                .w_full()
+                                .gap_1()
+                                .child(Input::new(&self.file_search_include_input).small())
+                                .child(Input::new(&self.file_search_exclude_input).small())
+                                .child(
+                                    h_flex().w_full().items_center().justify_between().child(
+                                        Button::new("file-search-include-ignored")
+                                            .xsmall()
+                                            .ghost()
+                                            .selected(options.include_ignored)
+                                            .label(locale::text(
+                                                "Include gitignored",
+                                                "包含忽略文件",
+                                                "包含忽略檔案",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_file_search_option(
+                                                    FileSearchOption::IncludeIgnored,
+                                                    cx,
+                                                )
+                                            })),
+                                    ),
+                                ),
                         ),
                 )
             })
@@ -26121,14 +26555,22 @@ impl CodeRightRail {
                     ),
             )
             .when(changes_active, |this| {
-                let branch_forge_status = self.projection.branch_forge_status.clone();
+                let branch_forge_status = self
+                    .projection
+                    .branch_forge_status
+                    .clone()
+                    .filter(|status| !self.is_branch_forge_card_dismissed(status));
                 this.when_some(branch_forge_status, |this, status| {
+                    let dismiss_status = status.clone();
                     this.child(crate::forge_hub::render_compact_branch_forge_card(
                         &status,
                         |action, rail: &mut Self, _, cx| {
                             rail.update_workbench(cx, |workbench, cx| {
                                 workbench.handle_branch_forge_card_action(action, cx);
                             });
+                        },
+                        move |rail: &mut Self, _, cx| {
+                            rail.dismiss_branch_forge_card(&dismiss_status, cx);
                         },
                         cx,
                     ))
@@ -26445,6 +26887,37 @@ impl CodeRightRail {
                                 })),
                         )
                         .child(div().flex_1())
+                        .when(
+                            self.projection
+                                .branch_forge_status
+                                .as_ref()
+                                .is_some_and(|status| self.is_branch_forge_card_dismissed(status)),
+                            |this| {
+                                this.child(
+                                    Button::new("git-rail-forge-restore")
+                                        .xsmall()
+                                        .ghost()
+                                        .compact()
+                                        .w(px(26.0))
+                                        .h(px(26.0))
+                                        .p_0()
+                                        .icon(
+                                            Icon::default()
+                                                .path("icons/vibex/git-branch.svg")
+                                                .size(px(14.0)),
+                                        )
+                                        .text_color(toolbar_icon_color)
+                                        .tooltip(locale::text(
+                                            "Show Repo Hub card",
+                                            "显示仓库中心卡片",
+                                            "顯示倉庫中心卡片",
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.restore_branch_forge_card(cx);
+                                        })),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .w(px(1.0))
@@ -26638,10 +27111,17 @@ impl CodeRightRail {
             .is_some_and(|(conflicts, _, _)| !conflicts.is_empty());
         let lifecycle_fenced = conflict_context.is_some();
         let action_pending = pending || lifecycle_pending || lifecycle_fenced;
+        let commit_message_height = self.commit_message_height;
+        let body_size_target = cx.weak_entity();
 
         v_flex()
             .flex_1()
             .min_h_0()
+            .on_prepaint(move |bounds, _, cx| {
+                let _ = body_size_target.update(cx, |this, cx| {
+                    this.record_changes_body_height(f32::from(bounds.size.height), cx)
+                });
+            })
             .when_some(conflict_context, |this, (conflicts, source, target)| {
                 this.child(self.render_worktree_conflicts(
                     conflicts,
@@ -26715,11 +27195,13 @@ impl CodeRightRail {
             })
             .child(
                 v_flex()
+                    .relative()
                     .flex_none()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .bg(rail_surface(cx).opacity(0.95))
                     .p_3()
+                    .child(self.render_git_commit_message_resize_handle(cx))
                     .child(
                         h_flex()
                             .gap_2()
@@ -26808,7 +27290,7 @@ impl CodeRightRail {
                     )
                     .child(
                         Textarea::new(&commit_message)
-                            .h(px(GIT_COMMIT_MESSAGE_HEIGHT))
+                            .h(px(commit_message_height))
                             .w_full(),
                     )
                     .when_some(
@@ -27724,6 +28206,108 @@ impl CodeRightRail {
                     .left_0()
                     .right_0()
                     .bottom_0()
+                    .h(px(1.0)),
+            )
+            .into_any_element()
+    }
+
+    fn render_git_commit_message_resize_handle(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.commit_message_resize.is_some();
+        let max_height = max_git_commit_message_height(self.changes_body_height);
+        let increment_target = cx.weak_entity();
+        let decrement_target = cx.weak_entity();
+        let seam_key = resize_seam::seam_hover_key("git-commit-message");
+        h_flex()
+            .id("git-commit-message-resize")
+            .role(Role::Splitter)
+            .aria_label(locale::text(
+                "Resize commit message area",
+                "调整提交信息区域高度",
+                "調整提交訊息區域高度",
+            ))
+            .aria_orientation(Orientation::Horizontal)
+            .aria_numeric_value(self.commit_message_height as f64)
+            .aria_numeric_value_step(GIT_COMMIT_MESSAGE_KEYBOARD_STEP as f64)
+            .aria_min_numeric_value(GIT_COMMIT_MESSAGE_MIN_HEIGHT as f64)
+            .aria_max_numeric_value(max_height as f64)
+            .focusable()
+            .tab_index(0)
+            .absolute()
+            .top(px(-5.0))
+            .left_0()
+            .right_0()
+            .h(px(11.0))
+            .cursor_ns_resize()
+            .occlude()
+            .on_hover(hover_listener(cx.entity_id(), seam_key.clone()))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let next = match event.keystroke.key.as_str() {
+                    "up" => this.commit_message_height + GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                    "down" => this.commit_message_height - GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                    "home" => GIT_COMMIT_MESSAGE_MIN_HEIGHT,
+                    "end" => max_git_commit_message_height(this.changes_body_height),
+                    _ => return,
+                };
+                this.set_commit_message_height(next, cx);
+                cx.stop_propagation();
+            }))
+            .on_a11y_action(AccessibleAction::Increment, move |_, _, cx| {
+                let _ = increment_target.update(cx, |this, cx| {
+                    this.set_commit_message_height(
+                        this.commit_message_height + GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                        cx,
+                    )
+                });
+            })
+            .on_a11y_action(AccessibleAction::Decrement, move |_, _, cx| {
+                let _ = decrement_target.update(cx, |this, cx| {
+                    this.set_commit_message_height(
+                        this.commit_message_height - GIT_COMMIT_MESSAGE_KEYBOARD_STEP,
+                        cx,
+                    )
+                });
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    if event.click_count >= 2 {
+                        this.commit_message_resize = None;
+                        this.set_commit_message_height(GIT_COMMIT_MESSAGE_HEIGHT, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    this.commit_message_resize = Some(GitCommitMessageResizeState {
+                        start_window_y: f32::from(event.position.y),
+                        start_height: this.commit_message_height,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
+            .on_drag(GitCommitMessageResizeDrag, |_, _, _, cx| {
+                cx.new(|_| GitCommitMessageResizeDrag)
+            })
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<GitCommitMessageResizeDrag>, _, cx| {
+                    cx.stop_propagation();
+                    this.update_commit_message_resize(f32::from(event.event.position.y), cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_commit_message_resize(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_commit_message_resize(cx)),
+            )
+            .child(
+                resize_seam::seam_line(&seam_key, cx.theme().border, false, active, true)
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(5.0))
                     .h(px(1.0)),
             )
             .into_any_element()
@@ -28737,16 +29321,24 @@ impl Render for CodeWorkbenchFixture {
                     .into_any_element(),
             }
         } else {
+            let surface = rail_surface(cx);
             h_flex()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
+                .p_2()
+                .gap_2()
                 .child(
                     div()
                         .flex_1()
                         .h_full()
                         .min_w_0()
                         .min_h_0()
+                        .rounded(px(10.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(surface)
+                        .bg(surface)
                         .child(self.workbench.clone()),
                 )
                 .child(
@@ -28754,8 +29346,11 @@ impl Render for CodeWorkbenchFixture {
                         .w(px(360.0))
                         .h_full()
                         .flex_none()
-                        .border_l_1()
-                        .border_color(cx.theme().border)
+                        .rounded(px(10.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(surface)
+                        .bg(surface)
                         .child(
                             self.right_rail
                                 .clone()
@@ -33288,6 +33883,56 @@ mod tests {
         assert!(!changes.contains("更多提交操作"));
         assert!(source.contains("toggle-all-git-directories"));
         assert!(source.contains("select-git-tree-row-wrapper:"));
+    }
+
+    #[test]
+    fn commit_message_resize_clamps_to_available_changes_body_height() {
+        assert_eq!(
+            max_git_commit_message_height(0.0),
+            GIT_COMMIT_MESSAGE_MAX_HEIGHT
+        );
+        assert_eq!(
+            max_git_commit_message_height(180.0),
+            GIT_COMMIT_MESSAGE_MIN_HEIGHT
+        );
+        assert_eq!(
+            max_git_commit_message_height(500.0),
+            500.0 - GIT_CHANGES_LIST_MIN_HEIGHT - GIT_COMMIT_FORM_CHROME_HEIGHT
+        );
+        assert_eq!(
+            max_git_commit_message_height(1400.0),
+            GIT_COMMIT_MESSAGE_MAX_HEIGHT
+        );
+    }
+
+    #[test]
+    fn branch_forge_card_dismiss_key_tracks_branch_and_lifecycle() {
+        let mut status = vibex_core::BranchForgeStatus {
+            workspace_id: vibex_core::WorkspaceId::new(),
+            branch: "main".to_string(),
+            lifecycle: vibex_core::BranchForgeLifecycle::DefaultBranch,
+            repo: Some(vibex_core::ForgeRepoRef {
+                kind: vibex_core::ForgeKind::GitHub,
+                host: "github.com".to_string(),
+                owner: "vibex-ai".to_string(),
+                name: "vibex".to_string(),
+                remote_name: "origin".to_string(),
+            }),
+            capabilities: None,
+            readiness: None,
+            active_pr: None,
+            open_pr_count: 0,
+            cleanup_offer: None,
+            stale: false,
+            rate_limit_reset_at_ms: None,
+        };
+        let main_key = branch_forge_card_dismiss_key(&status);
+        status.stale = true;
+        assert_eq!(branch_forge_card_dismiss_key(&status), main_key);
+
+        status.branch = "feat/demo".to_string();
+        status.lifecycle = vibex_core::BranchForgeLifecycle::NoPr;
+        assert_ne!(branch_forge_card_dismiss_key(&status), main_key);
     }
 
     #[test]

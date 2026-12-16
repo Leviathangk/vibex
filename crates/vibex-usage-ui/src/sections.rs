@@ -4,13 +4,14 @@
 
 use std::sync::Arc;
 
+use chrono::{Duration, NaiveDate};
 use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
     AgentQuotaWindow, AgentSubscriptionQuota, AgentUsageAggregate, AgentUsageDimension,
-    AgentUsageDimensionRow, AgentUsageFilterOption, AgentUsageMetricCoverage,
-    AgentUsageMetricValue, AgentUsageRankedEntry, AgentUsageSortDirection, AgentUsageSortMetric,
-    AgentUsageStatistics, AgentUsageTrendBucket, AgentUsageTrendMetric,
+    AgentUsageDimensionRow, AgentUsageMetricCoverage, AgentUsageMetricValue, AgentUsageRange,
+    AgentUsageRankedEntry, AgentUsageSortDirection, AgentUsageSortMetric, AgentUsageStatistics,
+    AgentUsageTrendBucket, AgentUsageTrendMetric,
 };
 
 use crate::{
@@ -23,18 +24,19 @@ use crate::{
         render_token_composition_donut, render_trend_bar_chart, trend_series_catalog,
     },
     controls::{
-        SegmentItem, active_filter_chips_bar, filter_dimension_label, filter_dropdown_popover,
+        SegmentItem, active_filter_chips_bar, custom_range_popover, filter_dropdown_popover,
         filter_trigger_btn, ghost_btn, secondary_btn, segmented_control, skeleton_bar,
         status_badge, usage_card, usage_tooltip,
     },
     format::{
         cache_hit_detail, compute_period_trend_delta, coverage_compact_label, coverage_detail,
         dimension_label, dimension_tab_label, format_balance_amount, format_basis_points,
-        format_compact_number, format_full_number, format_reset_countdown, format_timestamp,
-        metric_coverage_label, metric_detail, metric_full_value, quota_grid_columns,
-        quota_is_active, quota_status_label, sorted_visible_quotas, summary_columns,
-        usage_filter_trigger_label, usage_metric_compact_text, usage_range_index,
-        usage_range_label, visible_output_tokens_without_thought_double_count,
+        format_compact_number, format_custom_range_trigger_label, format_full_number,
+        format_iso_date, format_reset_countdown, format_timestamp, metric_coverage_label,
+        metric_detail, metric_full_value, month_first_day, parse_iso_date, quota_grid_columns,
+        quota_is_active, quota_status_label, resolve_today_date, sorted_visible_quotas,
+        summary_columns, usage_metric_compact_text, usage_range_label,
+        visible_output_tokens_without_thought_double_count,
     },
     icons,
     theme::{UsageTheme, with_alpha},
@@ -45,6 +47,12 @@ use crate::{
 pub struct UsageUiSignals {
     pub open_filter: Signal<Option<UsageFilterKind>>,
     pub filter_search: Signal<String>,
+    pub custom_range_open: Signal<bool>,
+    pub custom_range_month: Signal<NaiveDate>,
+    pub custom_draft_start: Signal<Option<NaiveDate>>,
+    pub custom_draft_end: Signal<Option<NaiveDate>>,
+    pub custom_start_text: Signal<String>,
+    pub custom_end_text: Signal<String>,
     pub trend_view: Signal<UsageTrendView>,
     pub enabled_trend_metrics: Signal<Vec<AgentUsageTrendMetric>>,
     pub heatmap_metric: Signal<UsageHeatmapMetric>,
@@ -66,161 +74,314 @@ pub struct UsageUiSignals {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Toolbar (Range selector + 5 cross-filters + refresh + active chips)
+// 1. Toolbar (Range selector + 5 cross-filters + active chips)
 // ---------------------------------------------------------------------------
 
 pub fn render_toolbar(
-    snap: &UsageSnapshot,
+    snapshot: Signal<UsageSnapshot>,
     signals: UsageUiSignals,
-    theme: UsageTheme,
     bridge: Arc<UsageBridge>,
 ) -> View {
-    let locale = snap.locale;
-    let empty_opts = vibex_core::AgentUsageFilterOptions::default();
-    let filter_opts = snap
-        .statistics
-        .as_ref()
-        .map(|s| &s.filter_options)
-        .unwrap_or(&empty_opts);
+    // Unified range segmented track: preset ranges + stably anchored Custom date range trigger
+    let custom_range_ref = element_ref();
+    let custom_open_sig = signals.custom_range_open;
+    let open_filter_for_range = signals.open_filter;
+    let filter_search_for_range = signals.filter_search;
 
-    // Range segmented control
-    let range_items: Vec<SegmentItem> = USAGE_RANGES
-        .iter()
-        .map(|r| SegmentItem {
-            label: usage_range_label(*r, locale).to_string(),
-            icon: None,
-        })
-        .collect();
-    let active_range_idx = usage_range_index(snap.request.range);
-    let b_range = bridge.clone();
-    let range_ctrl = segmented_control(
-        range_items,
-        active_range_idx,
-        false,
-        28.0,
-        theme,
-        move |idx| {
-            if let Some(&range) = USAGE_RANGES.get(idx) {
-                b_range.send(UsageCommand::ChooseRange(range));
+    let b_range_outer = bridge.clone();
+    let preset_segments = dynamic(move || {
+        let (locale, active_range, theme) = snapshot.with(|snap| {
+            (
+                snap.locale,
+                snap.request.range,
+                UsageTheme::from_snapshot(snap),
+            )
+        });
+        let mut row = view().flex_row().items_center().flex_shrink_0();
+        for &range in &USAGE_RANGES {
+            let selected = active_range == range;
+            let bg = if selected {
+                theme.surface_tile
+            } else {
+                rgba(0x00000000).into()
+            };
+            let hover_bg = if selected {
+                theme.surface_tile
+            } else {
+                theme.surface_hover
+            };
+            let fg = if selected { theme.fg } else { theme.fg_muted };
+            let b_range = b_range_outer.clone();
+
+            let mut seg = button()
+                .on_press(move || {
+                    custom_open_sig.set(false);
+                    open_filter_for_range.set(None);
+                    filter_search_for_range.set(String::new());
+                    b_range.send(UsageCommand::ChooseRange(range));
+                })
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .h(px(24.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .flex_shrink_0()
+                .bg(bg)
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
+                .active(|s| s.opacity(0.86));
+
+            if selected {
+                seg = seg.shadow_sm();
             }
-        },
-    );
 
-    // Selected string IDs per filter
-    let selected_agents: Vec<String> = snap
-        .request
-        .agent_ids
-        .iter()
-        .map(|id| id.as_str().to_string())
-        .collect();
-    let selected_providers: Vec<String> = snap.request.auth_source_ids.clone();
-    let selected_models: Vec<String> = snap.request.model_ids.clone();
-    let selected_projects: Vec<String> = snap
-        .request
-        .project_ids
-        .iter()
-        .map(|id| id.as_str().to_string())
-        .collect();
-    let selected_sessions: Vec<String> = snap
-        .request
-        .session_ids
-        .iter()
-        .map(|id| id.as_str().to_string())
-        .collect();
+            seg = seg.child(
+                text(usage_range_label(range, locale))
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(fg)
+                    .truncate(),
+            );
+            row = row.child(seg);
+        }
+        row.into_element()
+    });
 
-    let open_filter = signals.open_filter.get();
+    let custom_month_sig = signals.custom_range_month;
+    let custom_draft_start_sig = signals.custom_draft_start;
+    let custom_draft_end_sig = signals.custom_draft_end;
+    let custom_start_text_sig = signals.custom_start_text;
+    let custom_end_text_sig = signals.custom_end_text;
 
-    let filter_specs: [(UsageFilterKind, &[AgentUsageFilterOption], &[String]); 5] = [
-        (
-            UsageFilterKind::Agent,
-            &filter_opts.agents,
-            &selected_agents,
-        ),
-        (
-            UsageFilterKind::ModelSource,
-            &filter_opts.auth_sources,
-            &selected_providers,
-        ),
-        (
-            UsageFilterKind::Model,
-            &filter_opts.models,
-            &selected_models,
-        ),
-        (
-            UsageFilterKind::Project,
-            &filter_opts.projects,
-            &selected_projects,
-        ),
-        (
-            UsageFilterKind::Session,
-            &filter_opts.sessions,
-            &selected_sessions,
-        ),
+    let custom_segment_btn = dynamic(move || {
+        let is_open = custom_open_sig.get();
+        let (is_custom_active, label, tooltip_text, theme) = snapshot.with(|snap| {
+            let theme = UsageTheme::from_snapshot(snap);
+            let is_custom = snap.request.range == AgentUsageRange::Custom;
+            let today = resolve_today_date(snap.now_ms);
+            let label = if is_custom {
+                format_custom_range_trigger_label(
+                    snap.request.custom_start_date.as_deref(),
+                    snap.request.custom_end_date.as_deref(),
+                    today,
+                    snap.locale,
+                )
+            } else {
+                usage_range_label(AgentUsageRange::Custom, snap.locale).to_string()
+            };
+            let tooltip_text = if is_custom {
+                match (
+                    snap.request.custom_start_date.as_deref(),
+                    snap.request.custom_end_date.as_deref(),
+                ) {
+                    (Some(s), Some(e)) => Some(format!("{s} ~ {e}")),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (is_custom, label, tooltip_text, theme)
+        });
+
+        let bg = if is_custom_active {
+            theme.surface_tile
+        } else if is_open {
+            theme.surface_hover
+        } else {
+            rgba(0x00000000).into()
+        };
+        let hover_bg = if is_custom_active {
+            theme.surface_tile
+        } else {
+            theme.surface_hover
+        };
+        let fg = if is_custom_active || is_open {
+            theme.fg
+        } else {
+            theme.fg_muted
+        };
+
+        let mut seg = button()
+            .on_press(move || {
+                open_filter_for_range.set(None);
+                filter_search_for_range.set(String::new());
+                if custom_open_sig.get_untracked() {
+                    custom_open_sig.set(false);
+                } else {
+                    let (start, end, month) = snapshot.with_untracked(|snap| {
+                        let today = resolve_today_date(snap.now_ms);
+                        let existing = if snap.request.range == AgentUsageRange::Custom {
+                            snap.request
+                                .custom_start_date
+                                .as_deref()
+                                .and_then(parse_iso_date)
+                                .zip(
+                                    snap.request
+                                        .custom_end_date
+                                        .as_deref()
+                                        .and_then(parse_iso_date),
+                                )
+                                .filter(|(s, e)| s <= e)
+                        } else {
+                            None
+                        };
+                        let (s, e) = existing.unwrap_or((today - Duration::days(6), today));
+                        (s, e, month_first_day(e))
+                    });
+                    custom_draft_start_sig.set(Some(start));
+                    custom_draft_end_sig.set(Some(end));
+                    custom_start_text_sig.set(format_iso_date(start));
+                    custom_end_text_sig.set(format_iso_date(end));
+                    custom_month_sig.set(month);
+                    custom_open_sig.set(true);
+                }
+            })
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .h(px(24.0))
+            .px(px(9.0))
+            .rounded(px(6.0))
+            .flex_shrink_0()
+            .bg(bg)
+            .transition_all()
+            .duration(120.0)
+            .ease_out()
+            .hover(move |s| s.bg(hover_bg))
+            .active(|s| s.opacity(0.86))
+            .child(
+                svg(icons::calendar())
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(fg),
+            )
+            .child(
+                text(label)
+                    .text_size(px(11.5))
+                    .font_weight(if is_custom_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .tabular_nums()
+                    .text_color(fg)
+                    .truncate(),
+            );
+
+        if is_custom_active {
+            seg = seg.shadow_sm();
+        }
+        if let Some(tip) = tooltip_text {
+            seg = seg.tooltip(usage_tooltip(tip, theme));
+        }
+
+        seg.into_element()
+    });
+
+    // Keep the anchor wrapper stably mounted across snapshot & popover changes
+    // so NSH's root overlay stays locked to the Custom segment trigger.
+    let custom_segment_anchor = view()
+        .element_ref(&custom_range_ref)
+        .flex_shrink_0()
+        .child(custom_segment_btn);
+
+    let b_custom = bridge.clone();
+    let custom_popover_slot = dynamic(move || {
+        if !custom_open_sig.get() {
+            return view().size(px(0.0)).into_element();
+        }
+        custom_range_popover(
+            &custom_range_ref,
+            snapshot,
+            custom_month_sig,
+            custom_draft_start_sig,
+            custom_draft_end_sig,
+            custom_start_text_sig,
+            custom_end_text_sig,
+            b_custom.clone(),
+            move || custom_open_sig.set(false),
+        )
+    });
+
+    let range_ctrl = view()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(28.0))
+                .p(px(2.0))
+                .rounded(px(8.0))
+                .bg(move || {
+                    snapshot
+                        .with(UsageTheme::from_snapshot)
+                        .segmented_track(false)
+                })
+                .child(preset_segments)
+                .child(custom_segment_anchor),
+        )
+        .child(custom_popover_slot);
+
+    let filter_kinds = [
+        UsageFilterKind::Agent,
+        UsageFilterKind::ModelSource,
+        UsageFilterKind::Model,
+        UsageFilterKind::Project,
+        UsageFilterKind::Session,
     ];
 
     let mut filters_row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
 
-    for (kind, options, selected) in filter_specs {
-        let dim_label = filter_dimension_label(kind, locale);
-        let trigger_label = usage_filter_trigger_label(dim_label, options, selected);
-        let is_open = open_filter == Some(kind);
-        let is_filtered = !selected.is_empty();
+    for kind in filter_kinds {
+        let trigger_ref = element_ref();
         let open_sig = signals.open_filter;
         let search_sig = signals.filter_search;
+        let b_popover = bridge.clone();
 
-        let mut wrapper = view().relative().flex_shrink_0().child(filter_trigger_btn(
-            kind,
-            trigger_label,
-            is_filtered,
-            is_open,
-            theme,
-            move || {
-                search_sig.set(String::new());
-                if open_sig.get_untracked() == Some(kind) {
-                    open_sig.set(None);
-                } else {
-                    open_sig.set(Some(kind));
-                }
-            },
-        ));
-
-        if is_open {
-            let close_sig = signals.open_filter;
-            let clear_search = signals.filter_search;
-            let popover = filter_dropdown_popover(
-                kind,
-                options,
-                selected,
-                signals.filter_search,
-                locale,
-                theme,
-                bridge.clone(),
-                move || {
-                    close_sig.set(None);
-                    clear_search.set(String::new());
-                },
-            );
-            // Right-anchor the trailing filter popovers so wide menus never
-            // overflow past the right edge of the dashboard.
-            let positioned = if matches!(kind, UsageFilterKind::Project | UsageFilterKind::Session)
-            {
-                view()
-                    .absolute()
-                    .top(px(33.0))
-                    .right(px(0.0))
-                    .z_index(40)
-                    .child(popover)
+        let trigger = filter_trigger_btn(&trigger_ref, kind, snapshot, open_sig, move || {
+            custom_open_sig.set(false);
+            search_sig.set(String::new());
+            if open_sig.get_untracked() == Some(kind) {
+                open_sig.set(None);
             } else {
-                view()
-                    .absolute()
-                    .top(px(33.0))
-                    .left(px(0.0))
-                    .z_index(40)
-                    .child(popover)
-            };
-            wrapper = wrapper.child(positioned);
-        }
+                open_sig.set(Some(kind));
+            }
+        });
 
+        let popover_slot = dynamic(move || {
+            if open_sig.get() != Some(kind) {
+                return view().size(px(0.0)).into_element();
+            }
+            let close_sig = open_sig;
+            let clear_search = search_sig;
+            filter_dropdown_popover(
+                kind,
+                &trigger_ref,
+                snapshot,
+                search_sig,
+                b_popover.clone(),
+                move || {
+                    if close_sig.get_untracked() == Some(kind) {
+                        close_sig.set(None);
+                        clear_search.set(String::new());
+                    }
+                },
+            )
+        });
+
+        let wrapper = view().flex_shrink_0().child(trigger).child(popover_slot);
         filters_row = filters_row.child(wrapper);
     }
 
@@ -234,17 +395,31 @@ pub fn render_toolbar(
         .child(range_ctrl)
         .child(filters_row);
 
-    let mut col = view()
-        .flex_col()
-        .w_full()
-        .gap(px(8.0))
-        .z_index(30)
-        .child(main_bar);
-    if let Some(chips) = active_filter_chips_bar(&snap.request, filter_opts, locale, theme, bridge)
-    {
-        col = col.child(chips);
-    }
-    col
+    let b_chips = bridge;
+    let chips_slot = dynamic(move || {
+        let chips = snapshot.with(|snap| {
+            let empty_opts = vibex_core::AgentUsageFilterOptions::default();
+            let filter_opts = snap
+                .statistics
+                .as_ref()
+                .map(|s| &s.filter_options)
+                .unwrap_or(&empty_opts);
+            let theme = UsageTheme::from_snapshot(snap);
+            active_filter_chips_bar(
+                &snap.request,
+                filter_opts,
+                snap.locale,
+                theme,
+                b_chips.clone(),
+            )
+        });
+        match chips {
+            Some(row) => row.mt(px(8.0)).into_element(),
+            None => view().h(px(0.0)).into_element(),
+        }
+    });
+
+    view().flex_col().w_full().child(main_bar).child(chips_slot)
 }
 
 // ---------------------------------------------------------------------------
@@ -1946,7 +2121,7 @@ const TABLE_MIN_WIDTH: f32 = 1084.0;
 
 pub fn render_dimensions_table_card(
     snap: &UsageSnapshot,
-    statistics: &AgentUsageStatistics,
+    statistics: Arc<AgentUsageStatistics>,
     table_search: Signal<String>,
     theme: UsageTheme,
     bridge: Arc<UsageBridge>,
@@ -1984,26 +2159,38 @@ pub fn render_dimensions_table_card(
         }
     });
 
-    // Client-side search box (zero backend round-trip)
-    let raw_query = table_search.get();
-    let query_lower = raw_query.trim().to_ascii_lowercase();
+    // Client-side search box (zero backend round-trip, reactive without rebuilding input)
+    let search_ref = element_ref();
+    let focus_after_clear = search_ref;
     let total_rows = statistics.dimension_rows.len();
-    let filtered_rows: Vec<&AgentUsageDimensionRow> = statistics
-        .dimension_rows
-        .iter()
-        .filter(|row| {
-            query_lower.is_empty()
-                || row.label.to_ascii_lowercase().contains(&query_lower)
-                || row.id.to_ascii_lowercase().contains(&query_lower)
-        })
-        .collect();
+    let search_suffix = dynamic(move || {
+        if !table_search.get().is_empty() {
+            button()
+                .on_press(move || {
+                    table_search.set(String::new());
+                    focus_after_clear.focus();
+                })
+                .size(px(18.0))
+                .rounded(px(4.0))
+                .items_center()
+                .justify_center()
+                .hover(move |s| s.bg(theme.surface_hover))
+                .child(
+                    svg(icons::x_mark())
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_secondary),
+                )
+                .into_element()
+        } else {
+            text(format!("{total_rows}"))
+                .text_size(px(10.5))
+                .tabular_nums()
+                .text_color(theme.fg_muted)
+                .into_element()
+        }
+    });
 
-    let count_badge = if query_lower.is_empty() {
-        format!("{total_rows}")
-    } else {
-        format!("{}/{total_rows}", filtered_rows.len())
-    };
-    let has_query = !raw_query.is_empty();
     let search_input = view()
         .flex_row()
         .items_center()
@@ -2022,8 +2209,9 @@ pub fn render_dimensions_table_card(
         .child(
             view().flex_1().min_w(px(0.0)).child(
                 input()
+                    .element_ref(&search_ref)
                     .w_full()
-                    .value(raw_query)
+                    .value(move || table_search.get())
                     .placeholder(locale.tr("Filter rows…", "筛选行…", "篩選列…"))
                     .placeholder_color(theme.fg_muted)
                     .caret_color(theme.fg)
@@ -2032,28 +2220,7 @@ pub fn render_dimensions_table_card(
                     .on_change(move |v: &str| table_search.set(v.to_string())),
             ),
         )
-        .child(if has_query {
-            button()
-                .on_press(move || table_search.set(String::new()))
-                .size(px(18.0))
-                .rounded(px(4.0))
-                .items_center()
-                .justify_center()
-                .hover(move |s| s.bg(theme.surface_hover))
-                .child(
-                    svg(icons::x_mark())
-                        .size(px(12.0))
-                        .flex_shrink_0()
-                        .text_color(theme.fg_secondary),
-                )
-                .into_element()
-        } else {
-            text(count_badge)
-                .text_size(px(10.5))
-                .tabular_nums()
-                .text_color(theme.fg_muted)
-                .into_element()
-        });
+        .child(search_suffix);
 
     let header_bar = view()
         .flex_row()
@@ -2216,180 +2383,196 @@ pub fn render_dimensions_table_card(
         AgentUsageDimension::Model => Some(UsageFilterKind::Model),
     };
 
-    let mut tbody = view().flex_col().w_full().min_w(px(TABLE_MIN_WIDTH));
-    if filtered_rows.is_empty() {
-        tbody = tbody.child(
-            view()
-                .w_full()
-                .h(px(96.0))
-                .items_center()
-                .justify_center()
-                .child(
-                    text(locale.tr(
-                        "No usage facts match these filters",
-                        "没有符合筛选条件的用量记录",
-                        "沒有符合篩選條件的用量記錄",
-                    ))
-                    .text_size(px(12.0))
-                    .text_color(theme.fg_muted),
-                ),
-        );
-    } else {
-        for (row_ix, row) in filtered_rows.iter().enumerate() {
-            let agg = &row.aggregate;
-            let row_bg = if row_ix % 2 == 1 {
-                theme.table_zebra_bg()
-            } else {
-                rgba(0x00000000).into()
-            };
+    let b_rows = bridge;
+    let tbody = dynamic(move || {
+        let query_lower = table_search.get().trim().to_ascii_lowercase();
+        let filtered_rows: Vec<&AgentUsageDimensionRow> = statistics
+            .dimension_rows
+            .iter()
+            .filter(|row| {
+                query_lower.is_empty()
+                    || row.label.to_ascii_lowercase().contains(&query_lower)
+                    || row.id.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
 
-            let label_cell: AnyElement = if let Some(fk) = drilldown_kind {
-                let row_id = row.id.clone();
-                let b_row = bridge.clone();
-                let tip = format!(
-                    "{} · {}",
-                    row.label,
-                    locale.tr("Click to filter", "点击按此筛选", "點擊依此篩選")
-                );
-                button()
-                    .on_press(move || {
-                        b_row.send(UsageCommand::ToggleFilter {
-                            kind: fk,
-                            id: row_id.clone(),
-                        });
-                    })
-                    .flex_1()
-                    .min_w(px(COL_WIDTHS[0]))
-                    .h_full()
-                    .flex_row()
-                    .items_center()
-                    .px(px(14.0))
-                    .tooltip(usage_tooltip(tip, theme))
-                    .child(
-                        text(row.label.clone())
-                            .min_w(px(0.0))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    )
-                    .into_element()
-            } else {
+        let mut tbody = view().flex_col().w_full().min_w(px(TABLE_MIN_WIDTH));
+        if filtered_rows.is_empty() {
+            tbody = tbody.child(
                 view()
-                    .flex_1()
-                    .min_w(px(COL_WIDTHS[0]))
-                    .h_full()
-                    .flex_row()
+                    .w_full()
+                    .h(px(96.0))
                     .items_center()
-                    .px(px(14.0))
-                    .tooltip(usage_tooltip(row.label.clone(), theme))
+                    .justify_center()
                     .child(
-                        text(row.label.clone())
-                            .min_w(px(0.0))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
+                        text(locale.tr(
+                            "No usage facts match these filters",
+                            "没有符合筛选条件的用量记录",
+                            "沒有符合篩選條件的用量記錄",
+                        ))
+                        .text_size(px(12.0))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
+        } else {
+            for (row_ix, row) in filtered_rows.iter().enumerate() {
+                let agg = &row.aggregate;
+                let row_bg = if row_ix % 2 == 1 {
+                    theme.table_zebra_bg()
+                } else {
+                    rgba(0x00000000).into()
+                };
+
+                let label_cell: AnyElement = if let Some(fk) = drilldown_kind {
+                    let row_id = row.id.clone();
+                    let b_row = b_rows.clone();
+                    let tip = format!(
+                        "{} · {}",
+                        row.label,
+                        locale.tr("Click to filter", "点击按此筛选", "點擊依此篩選")
+                    );
+                    button()
+                        .on_press(move || {
+                            b_row.send(UsageCommand::ToggleFilter {
+                                kind: fk,
+                                id: row_id.clone(),
+                            });
+                        })
+                        .flex_1()
+                        .min_w(px(COL_WIDTHS[0]))
+                        .h_full()
+                        .flex_row()
+                        .items_center()
+                        .px(px(14.0))
+                        .tooltip(usage_tooltip(tip, theme))
+                        .child(
+                            text(row.label.clone())
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .into_element()
+                } else {
+                    view()
+                        .flex_1()
+                        .min_w(px(COL_WIDTHS[0]))
+                        .h_full()
+                        .flex_row()
+                        .items_center()
+                        .px(px(14.0))
+                        .tooltip(usage_tooltip(row.label.clone(), theme))
+                        .child(
+                            text(row.label.clone())
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        )
+                        .into_element()
+                };
+
+                let requests_tip = format!(
+                    "{}: {}. {}",
+                    locale.tr("Requests", "请求", "請求"),
+                    format_full_number(agg.requests),
+                    locale.tr(
+                        "Dispatched prompt executions",
+                        "实际发送的 prompt 执行数",
+                        "實際傳送的 prompt 執行數",
                     )
-                    .into_element()
-            };
-
-            let requests_tip = format!(
-                "{}: {}. {}",
-                locale.tr("Requests", "请求", "請求"),
-                format_full_number(agg.requests),
-                locale.tr(
-                    "Dispatched prompt executions",
-                    "实际发送的 prompt 执行数",
-                    "實際傳送的 prompt 執行數",
-                )
-            );
-            let hit_tip = format!(
-                "{}: {}. {}",
-                locale.tr("Cache hit rate", "缓存命中率", "快取命中率"),
-                format_basis_points(agg.cache_hit_rate.basis_points),
-                cache_hit_detail(&agg.cache_hit_rate, locale)
-            );
-            let last_act_val = agg
-                .last_activity_at_ms
-                .map(format_timestamp)
-                .unwrap_or_else(|| "-".to_string());
-            let last_act_tip = agg.last_activity_at_ms.map(|ts| {
-                format!(
-                    "{}: {}",
-                    locale.tr("Last activity", "最近活动", "最近活動"),
-                    format_timestamp(ts)
-                )
-            });
-
-            let tr = view()
-                .flex_row()
-                .w_full()
-                .h(px(40.0))
-                .items_center()
-                .bg(row_bg)
-                .hover(move |s| s.bg(theme.surface_hover))
-                .child(label_cell)
-                .child(table_value_cell(
-                    COL_WIDTHS[1],
-                    format_compact_number(agg.requests),
-                    false,
-                    Some(requests_tip),
-                    theme,
-                ))
-                .child(table_metric_cell(
-                    COL_WIDTHS[2],
-                    locale.tr("Total tokens", "总 Token", "總 Token"),
-                    &agg.total_tokens,
-                    locale,
-                    theme,
-                ))
-                .child(table_metric_cell(
-                    COL_WIDTHS[3],
-                    locale.tr("Input tokens", "输入 Token", "輸入 Token"),
-                    &agg.input_tokens,
-                    locale,
-                    theme,
-                ))
-                .child(table_metric_cell(
-                    COL_WIDTHS[4],
-                    locale.tr("Output tokens", "输出 Token", "輸出 Token"),
-                    &agg.output_tokens,
-                    locale,
-                    theme,
-                ))
-                .child(table_metric_cell(
-                    COL_WIDTHS[5],
-                    locale.tr("Cached read tokens", "缓存读取 Token", "快取讀取 Token"),
-                    &agg.cached_tokens,
-                    locale,
-                    theme,
-                ))
-                .child(table_value_cell(
-                    COL_WIDTHS[6],
+                );
+                let hit_tip = format!(
+                    "{}: {}. {}",
+                    locale.tr("Cache hit rate", "缓存命中率", "快取命中率"),
                     format_basis_points(agg.cache_hit_rate.basis_points),
-                    agg.cache_hit_rate.basis_points.is_none(),
-                    Some(hit_tip),
-                    theme,
-                ))
-                .child(table_value_cell(
-                    COL_WIDTHS[7],
-                    last_act_val,
-                    agg.last_activity_at_ms.is_none(),
-                    last_act_tip,
-                    theme,
-                ))
-                .child(table_value_cell(
-                    COL_WIDTHS[8],
-                    coverage_compact_label(&agg.coverage, locale),
-                    true,
-                    Some(coverage_detail(agg, locale)),
-                    theme,
-                ));
+                    cache_hit_detail(&agg.cache_hit_rate, locale)
+                );
+                let last_act_val = agg
+                    .last_activity_at_ms
+                    .map(format_timestamp)
+                    .unwrap_or_else(|| "-".to_string());
+                let last_act_tip = agg.last_activity_at_ms.map(|ts| {
+                    format!(
+                        "{}: {}",
+                        locale.tr("Last activity", "最近活动", "最近活動"),
+                        format_timestamp(ts)
+                    )
+                });
 
-            tbody = tbody.child(tr);
+                let tr = view()
+                    .flex_row()
+                    .w_full()
+                    .h(px(40.0))
+                    .items_center()
+                    .bg(row_bg)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(label_cell)
+                    .child(table_value_cell(
+                        COL_WIDTHS[1],
+                        format_compact_number(agg.requests),
+                        false,
+                        Some(requests_tip),
+                        theme,
+                    ))
+                    .child(table_metric_cell(
+                        COL_WIDTHS[2],
+                        locale.tr("Total tokens", "总 Token", "總 Token"),
+                        &agg.total_tokens,
+                        locale,
+                        theme,
+                    ))
+                    .child(table_metric_cell(
+                        COL_WIDTHS[3],
+                        locale.tr("Input tokens", "输入 Token", "輸入 Token"),
+                        &agg.input_tokens,
+                        locale,
+                        theme,
+                    ))
+                    .child(table_metric_cell(
+                        COL_WIDTHS[4],
+                        locale.tr("Output tokens", "输出 Token", "輸出 Token"),
+                        &agg.output_tokens,
+                        locale,
+                        theme,
+                    ))
+                    .child(table_metric_cell(
+                        COL_WIDTHS[5],
+                        locale.tr("Cached read tokens", "缓存读取 Token", "快取讀取 Token"),
+                        &agg.cached_tokens,
+                        locale,
+                        theme,
+                    ))
+                    .child(table_value_cell(
+                        COL_WIDTHS[6],
+                        format_basis_points(agg.cache_hit_rate.basis_points),
+                        agg.cache_hit_rate.basis_points.is_none(),
+                        Some(hit_tip),
+                        theme,
+                    ))
+                    .child(table_value_cell(
+                        COL_WIDTHS[7],
+                        last_act_val,
+                        agg.last_activity_at_ms.is_none(),
+                        last_act_tip,
+                        theme,
+                    ))
+                    .child(table_value_cell(
+                        COL_WIDTHS[8],
+                        coverage_compact_label(&agg.coverage, locale),
+                        true,
+                        Some(coverage_detail(agg, locale)),
+                        theme,
+                    ));
+
+                tbody = tbody.child(tr);
+            }
         }
-    }
+
+        tbody.into_element()
+    });
 
     let table_scroll = scroll().horizontal().w_full().child(
         view()

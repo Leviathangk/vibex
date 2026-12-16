@@ -34,7 +34,7 @@ use vibex_topbar_ui::{
     ConnectionEntryItem, LanPairingRequestItem, LanPairingWindowSnapshot,
     MobileConnectionEntryKind, MobilePairingBridge, MobilePairingCommand, MobilePairingPage,
     MobilePairingPermission, MobilePairingRoot, MobilePairingSnapshot, PairedDeviceItem,
-    PairingOfferSnapshot, PairingOfferTransportOption, PairingTone, QrCodeMatrix,
+    PairedDeviceKind, PairingOfferSnapshot, PairingOfferTransportOption, PairingTone, QrCodeMatrix,
 };
 
 use crate::{
@@ -97,10 +97,7 @@ enum RemoteAccessEntry {
     SelfHostedRelay,
 }
 
-/// The entries the setup list keeps folded behind "Other ways".
-///
-/// Both need an address the operator runs themselves, so they stay out of the
-/// way of the entries that work from a fresh install.
+/// Connection methods that require an operator-supplied origin URL.
 const ADVANCED_CONNECTION_ENTRIES: [RemoteAccessEntry; 2] = [
     RemoteAccessEntry::Direct,
     RemoteAccessEntry::SelfHostedRelay,
@@ -389,9 +386,6 @@ struct PairingViewState {
     page: RemoteAccessPage,
     selected_method: RemoteConnectivityMethod,
     selected_entry: RemoteAccessEntry,
-    /// Whether the operator folded-out "Other ways" section is open. It starts
-    /// closed so the dialog leads with the two ways that need no setup.
-    advanced_methods_expanded: bool,
     /// True when the built-in official relay reports its traffic quota is exhausted.
     official_relay_limit_exceeded: bool,
     permission: RemoteDevicePermissionLevel,
@@ -466,7 +460,6 @@ impl Default for PairingViewState {
             page: RemoteAccessPage::Setup,
             selected_method: RemoteConnectivityMethod::SelfHostedRelay,
             selected_entry: RemoteAccessEntry::OfficialRelay,
-            advanced_methods_expanded: false,
             official_relay_limit_exceeded: false,
             permission: RemoteDevicePermissionLevel::ReadOnly,
             zero_config_permission: RemoteDevicePermissionLevel::ReadOnly,
@@ -555,9 +548,6 @@ impl PairingViewState {
         self.official_relay_limit_exceeded = exceeded;
         if exceeded && self.selected_entry == RemoteAccessEntry::OfficialRelay {
             let fallback = self.fallback_connection_entry();
-            if ADVANCED_CONNECTION_ENTRIES.contains(&fallback) {
-                self.advanced_methods_expanded = true;
-            }
             self.select_connection_entry(fallback);
         }
     }
@@ -838,6 +828,8 @@ pub(crate) struct RemoteAccessPairing {
     direct_origin_input: String,
     relay_origin_input: String,
     nsh_host: Option<MobilePairingNshHost>,
+    measured_content_height: Option<(RemoteAccessPage, f32)>,
+    last_applied_dialog_height: f32,
     close_dialog_requested: bool,
     refresh_task: Option<Task<()>>,
     official_relay_probe_task: Option<Task<()>>,
@@ -864,6 +856,8 @@ impl RemoteAccessPairing {
             direct_origin_input: String::new(),
             relay_origin_input: String::new(),
             nsh_host: None,
+            measured_content_height: None,
+            last_applied_dialog_height: 0.0,
             close_dialog_requested: false,
             refresh_task: None,
             official_relay_probe_task: None,
@@ -919,11 +913,6 @@ impl RemoteAccessPairing {
             RemoteAccessAction::SelectConnectionEntry(entry) => {
                 if !self.state.is_connection_entry_selectable(entry) {
                     return;
-                }
-                // Selecting a folded entry means the user wants to see it, so
-                // the section opens rather than hiding the selection again.
-                if ADVANCED_CONNECTION_ENTRIES.contains(&entry) {
-                    self.state.advanced_methods_expanded = true;
                 }
                 self.state.select_connection_entry(entry);
                 cx.notify()
@@ -2360,52 +2349,54 @@ impl RemoteAccessPairing {
             });
 
         let mutation_busy = self.state.device_mutation_pending();
-        let devices = self
-            .state
-            .device_page_slice()
-            .iter()
-            .map(|device| {
-                let device_id = device.device_id.as_str().to_string();
-                let online = self.state.connected_devices.contains(&device_id);
-                let revoked = device.status == RemoteDeviceStatus::Revoked;
-                let phone_info = self.state.phone_devices.get(&device_id);
-                let phone_control_present = phone_info.is_some() && !revoked;
-                let phone_control_allowed = phone_info.is_some_and(|info| info.allowed_on_desktop);
-                let phone_vscreen_pill = phone_info
-                    .and_then(phone_vscreen_pill)
-                    .map(|(label, color)| (label.to_string(), color_name_to_pairing_tone(color)));
-                let (status_label, status_tone) = if online && !revoked {
-                    (
-                        locale::text("Online", "在线", "上線").to_string(),
-                        PairingTone::Success,
-                    )
-                } else {
-                    (
-                        device_status_label(device.status).to_string(),
-                        color_name_to_pairing_tone(device_status_color(device.status)),
-                    )
-                };
-                let activity_label = if online && !revoked {
-                    locale::text("Connected now", "当前在线", "目前上線").to_string()
-                } else {
-                    device_activity_label(device)
-                };
-                PairedDeviceItem {
-                    device_id,
-                    name: device.display_name.clone(),
-                    permission_label: permission_label(device.permission_level).to_string(),
-                    status_label,
-                    status_tone,
-                    activity_label,
-                    online,
-                    revoked,
-                    phone_control_present,
-                    phone_control_allowed,
-                    phone_vscreen_pill,
-                    mutation_busy,
-                }
-            })
-            .collect();
+        let devices =
+            self.state
+                .device_page_slice()
+                .iter()
+                .map(|device| {
+                    let device_id = device.device_id.as_str().to_string();
+                    let online = self.state.connected_devices.contains(&device_id);
+                    let revoked = device.status == RemoteDeviceStatus::Revoked;
+                    let phone_info = self.state.phone_devices.get(&device_id);
+                    let (
+                        device_kind,
+                        phone_control_present,
+                        phone_control_allowed,
+                        phone_vscreen_pill,
+                    ) = paired_device_phone_control(&device.display_name, revoked, phone_info);
+                    let (status_label, status_tone) = if online && !revoked {
+                        (
+                            locale::text("Online", "在线", "上線").to_string(),
+                            PairingTone::Success,
+                        )
+                    } else {
+                        (
+                            device_status_label(device.status).to_string(),
+                            color_name_to_pairing_tone(device_status_color(device.status)),
+                        )
+                    };
+                    let activity_label = if online && !revoked {
+                        locale::text("Connected now", "当前在线", "目前上線").to_string()
+                    } else {
+                        device_activity_label(device)
+                    };
+                    PairedDeviceItem {
+                        device_id,
+                        name: device.display_name.clone(),
+                        device_kind,
+                        permission_label: permission_label(device.permission_level).to_string(),
+                        status_label,
+                        status_tone,
+                        activity_label,
+                        online,
+                        revoked,
+                        phone_control_present,
+                        phone_control_allowed,
+                        phone_vscreen_pill,
+                        mutation_busy,
+                    }
+                })
+                .collect();
 
         let paired_count = self
             .state
@@ -2782,7 +2773,68 @@ impl RemoteAccessPairing {
             MobilePairingCommand::DeleteDevice(device_id) => {
                 self.dispatch_action(RemoteAccessAction::DeleteDevice(device_id), cx);
             }
+            MobilePairingCommand::ReportContentHeight { page, height_px } => {
+                let target_page = from_nsh_page(page);
+                let next_h = f32::from(height_px);
+                let changed = self
+                    .measured_content_height
+                    .is_none_or(|(prev_page, prev_h)| {
+                        prev_page != target_page || (prev_h - next_h).abs() >= 1.5
+                    });
+                if changed {
+                    self.measured_content_height = Some((target_page, next_h));
+                    cx.notify();
+                }
+            }
         }
+    }
+
+    fn preferred_dialog_height(&self, dialog_width: f32) -> f32 {
+        if let Some((measured_page, height)) = self.measured_content_height
+            && measured_page == self.state.page
+        {
+            return height;
+        }
+        self.estimated_dialog_height(dialog_width)
+    }
+
+    fn estimated_dialog_height(&self, dialog_width: f32) -> f32 {
+        let header_and_padding = if dialog_width >= 600.0 { 92.0 } else { 134.0 };
+        let body = match self.state.page {
+            RemoteAccessPage::Setup => {
+                if dialog_width >= 580.0 {
+                    284.0
+                } else {
+                    490.0
+                }
+            }
+            RemoteAccessPage::Pairing => {
+                if let Some(offer) = self.state.active_offer.as_ref() {
+                    if dialog_width >= 600.0 && offer.qr_size_px <= 300 {
+                        (offer.qr_size_px as f32 + 124.0).max(340.0)
+                    } else {
+                        offer.qr_size_px as f32 + 280.0
+                    }
+                } else {
+                    340.0
+                }
+            }
+            RemoteAccessPage::Devices => {
+                let rows = self.state.device_page_slice().len();
+                if rows == 0 {
+                    240.0
+                } else {
+                    let row_h = if dialog_width < 560.0 { 86.0 } else { 58.0 };
+                    let pager_h = if self.state.device_page_count() > 1 {
+                        44.0
+                    } else {
+                        0.0
+                    };
+                    38.0 + (rows as f32 * row_h) + pager_h
+                }
+            }
+        };
+        header_and_padding + body
     }
 
     fn ensure_nsh_host(
@@ -3023,6 +3075,18 @@ impl Render for RemoteAccessPairing {
                 window.close_dialog(cx);
             });
         }
+        let viewport = window.viewport_size();
+        let dialog_width = (f32::from(viewport.width) - 32.0).clamp(280.0, DIALOG_MAX_WIDTH);
+        let target_height = pairing_dialog_height(
+            self.preferred_dialog_height(dialog_width),
+            f32::from(viewport.height),
+        );
+        if (self.last_applied_dialog_height - target_height).abs() >= 1.0 {
+            self.last_applied_dialog_height = target_height;
+            window.defer(cx, |window, _| {
+                window.refresh();
+            });
+        }
         let nsh_view = self.ensure_nsh_host(window, cx);
         div()
             .id("remote-access-pairing")
@@ -3049,18 +3113,19 @@ pub(crate) fn open_remote_access_pairing(
         view.dispatch_action(RemoteAccessAction::Refresh, cx)
     });
     let close_view = view.clone();
-    let viewport = window.viewport_size();
-    let dialog_width = (f32::from(viewport.width) - 32.0).clamp(280.0, DIALOG_MAX_WIDTH);
-    let dialog_max_height = pairing_dialog_max_height(f32::from(viewport.height));
-    let dialog_height = dialog_max_height
-        .min(640.0)
-        .max(360.0_f32.min(dialog_max_height));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    let height_view = view.clone();
+    window.open_dialog(cx, move |dialog, window, cx| {
         let close_view = close_view.clone();
+        let viewport = window.viewport_size();
+        let dialog_width = (f32::from(viewport.width) - 32.0).clamp(280.0, DIALOG_MAX_WIDTH);
+        let dialog_max_height = pairing_dialog_max_height(f32::from(viewport.height));
+        let preferred_height = height_view.read(cx).preferred_dialog_height(dialog_width);
+        let dialog_height = pairing_dialog_height(preferred_height, f32::from(viewport.height));
         let is_dark = cx.theme().is_dark();
         let popover = theme::semantic_color("popover", is_dark);
         let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
         dialog
+            .centered()
             .p_0()
             .border_0()
             .close_button(false)
@@ -3085,6 +3150,12 @@ pub(crate) fn open_remote_access_pairing(
 
 fn pairing_dialog_max_height(viewport_height: f32) -> f32 {
     (viewport_height - 32.0).max(1.0)
+}
+
+fn pairing_dialog_height(preferred_height: f32, viewport_height: f32) -> f32 {
+    let max_height = pairing_dialog_max_height(viewport_height);
+    let min_height = 240.0_f32.min(max_height);
+    preferred_height.clamp(min_height, max_height)
 }
 
 fn compose_private_offer(
@@ -3202,6 +3273,14 @@ fn from_nsh_permission(permission: MobilePairingPermission) -> RemoteDevicePermi
         MobilePairingPermission::ReadOnly => RemoteDevicePermissionLevel::ReadOnly,
         MobilePairingPermission::ApproveOnly => RemoteDevicePermissionLevel::ApproveOnly,
         MobilePairingPermission::FullControl => RemoteDevicePermissionLevel::FullControl,
+    }
+}
+
+fn from_nsh_page(page: MobilePairingPage) -> RemoteAccessPage {
+    match page {
+        MobilePairingPage::Setup => RemoteAccessPage::Setup,
+        MobilePairingPage::Pairing => RemoteAccessPage::Pairing,
+        MobilePairingPage::Devices => RemoteAccessPage::Devices,
     }
 }
 
@@ -3427,6 +3506,32 @@ fn phone_device_map(devices: Vec<PhoneDeviceInfo>) -> BTreeMap<String, PhoneDevi
         .into_iter()
         .map(|info| (info.device_id.clone(), info))
         .collect()
+}
+
+fn paired_device_phone_control(
+    display_name: &str,
+    revoked: bool,
+    phone_info: Option<&PhoneDeviceInfo>,
+) -> (PairedDeviceKind, bool, bool, Option<(String, PairingTone)>) {
+    let vscreen_supported = phone_info.is_some_and(|info| info.vscreen_supported);
+    let device_kind = PairedDeviceKind::classify(display_name, vscreen_supported);
+    let phone_control_present =
+        device_kind == PairedDeviceKind::Phone && phone_info.is_some() && !revoked;
+    let phone_control_allowed =
+        phone_control_present && phone_info.is_some_and(|info| info.allowed_on_desktop);
+    let phone_vscreen_pill = if phone_control_present {
+        phone_info
+            .and_then(phone_vscreen_pill)
+            .map(|(label, color)| (label.to_string(), color_name_to_pairing_tone(color)))
+    } else {
+        None
+    };
+    (
+        device_kind,
+        phone_control_present,
+        phone_control_allowed,
+        phone_vscreen_pill,
+    )
 }
 
 fn phone_vscreen_pill(info: &PhoneDeviceInfo) -> Option<(&'static str, ColorName)> {
@@ -4196,6 +4301,10 @@ mod tests {
         assert_eq!(wide, DIALOG_MAX_WIDTH);
         assert_eq!(pairing_dialog_max_height(900.0), 868.0);
         assert_eq!(pairing_dialog_max_height(24.0), 1.0);
+        assert_eq!(pairing_dialog_height(380.0, 900.0), 380.0);
+        assert_eq!(pairing_dialog_height(120.0, 900.0), 240.0);
+        assert_eq!(pairing_dialog_height(1_200.0, 900.0), 868.0);
+        assert_eq!(pairing_dialog_height(380.0, 24.0), 1.0);
     }
 
     #[test]
@@ -4250,9 +4359,10 @@ mod tests {
             RemoteConnectivityMethod::SelfHostedRelay,
             "the official relay runs through the relay method"
         );
+        let nsh_source = include_str!("../../../crates/vibex-topbar-ui/src/mobile_pairing.rs");
         assert!(
-            !state.advanced_methods_expanded,
-            "the entries that need setup stay folded until asked for"
+            !nsh_source.contains("Other ways to connect"),
+            "all connection methods should appear directly in one unified list without folding"
         );
 
         state.select_connection_entry(RemoteAccessEntry::Direct);
@@ -4764,5 +4874,66 @@ mod tests {
                 "legacy GPUI-kit pairing symbol still present: {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn phone_control_is_only_shown_for_phone_type_paired_devices() {
+        let sample_info = |name: &str, vscreen_supported: bool, allowed: bool| PhoneDeviceInfo {
+            device_id: "dev-1".to_string(),
+            display_name: name.to_string(),
+            online: true,
+            vscreen_supported,
+            enabled_on_phone: false,
+            allowed_on_desktop: allowed,
+            ready: false,
+            privilege: vibex_phone::PhonePrivilegeMode::None,
+            control_state: PhoneControlState::Idle,
+            active_session_id: None,
+            foreground_package: None,
+            foreground_app_label: None,
+        };
+
+        let phone = sample_info("PJD110", false, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("PJD110", false, Some(&phone));
+        assert_eq!(kind, PairedDeviceKind::Phone);
+        assert!(present);
+        assert!(allowed);
+        assert!(pill.is_some());
+
+        // Revoked phones must not show phone control.
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("PJD110", true, Some(&phone));
+        assert_eq!(kind, PairedDeviceKind::Phone);
+        assert!(!present);
+        assert!(!allowed);
+        assert!(pill.is_none());
+
+        // Desktop and TUI connections must not show phone control or vscreen pills
+        // even when present in the runtime's client snapshot with a stale allowlist flag.
+        let desktop = sample_info("Vibex Desktop", false, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("Vibex Desktop", false, Some(&desktop));
+        assert_eq!(kind, PairedDeviceKind::Desktop);
+        assert!(!present);
+        assert!(!allowed);
+        assert!(pill.is_none());
+
+        let tui = sample_info("Vibex TUI", false, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("Vibex TUI", false, Some(&tui));
+        assert_eq!(kind, PairedDeviceKind::Terminal);
+        assert!(!present);
+        assert!(!allowed);
+        assert!(pill.is_none());
+
+        // A renamed Android phone advertising live vscreen support remains a Phone.
+        let renamed_phone = sample_info("Vibex Desktop", true, true);
+        let (kind, present, allowed, pill) =
+            paired_device_phone_control("Vibex Desktop", false, Some(&renamed_phone));
+        assert_eq!(kind, PairedDeviceKind::Phone);
+        assert!(present);
+        assert!(allowed);
+        assert!(pill.is_some());
     }
 }

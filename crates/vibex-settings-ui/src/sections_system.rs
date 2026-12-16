@@ -132,7 +132,10 @@ pub fn render_data_section(
         Some(refresh_btn),
         vec![card_block(
             storage_body,
-            is_highlighted(loc.tr("Storage usage", "存储空间占用", "儲存空間占用"), signals),
+            is_highlighted(
+                loc.tr("Storage & data cleanup", "存储与数据清理", "儲存與資料清理"),
+                signals,
+            ) || is_highlighted(loc.tr("Storage usage", "存储空间占用", "儲存空間占用"), signals),
             theme,
         )],
         theme,
@@ -140,7 +143,8 @@ pub fn render_data_section(
 
     // 2. Cleanup & Data management card
     let mut data_rows: Vec<AnyElement> = Vec::new();
-    let cleanup_disabled = snap.storage_pending;
+    let cleanup_disabled =
+        snap.storage_pending || !matches!(snap.storage_usage, StorageUsageSnapshot::Ready(_));
 
     {
         let title = loc.tr(
@@ -255,7 +259,7 @@ pub fn render_data_section(
             secondary_btn(
                 loc.tr("Open folder", "打开目录", "開啟資料夾"),
                 Some(icons::folder()),
-                false,
+                !snap.has_data_dir,
                 true,
                 28.0,
                 theme,
@@ -465,7 +469,11 @@ pub fn render_developer_section(
                 b.send(SettingsCommand::SetImChannelsBeta(!cur));
             }),
             false,
-            is_highlighted(title, signals),
+            is_highlighted(title, signals)
+                || is_highlighted(
+                    loc.tr("Experimental features", "实验性功能", "實驗性功能"),
+                    signals,
+                ),
             theme,
         ));
     }
@@ -488,6 +496,32 @@ pub fn render_developer_section(
             }),
             false,
             is_highlighted(title, signals),
+            theme,
+        ));
+    }
+    {
+        let title = loc.tr("Repo Hub (Beta)", "仓库中心（Beta）", "倉庫中心（Beta）");
+        let cur = dev.repo_hub_beta;
+        let b = bridge.clone();
+        exp_rows.push(setting_row(
+            title,
+            Some(
+                loc.tr(
+                    "Enable the experimental Repo Hub entry on desktop and mobile.",
+                    "启用实验性仓库中心，在桌面端与移动端显示入口。",
+                    "啟用實驗性倉庫中心，在桌面端與行動端顯示入口。",
+                )
+                .to_string(),
+            ),
+            toggle_switch(cur, false, theme, move || {
+                b.send(SettingsCommand::SetRepoHubBeta(!cur));
+            }),
+            false,
+            is_highlighted(title, signals)
+                || is_highlighted(
+                    loc.tr("Experimental features", "实验性功能", "實驗性功能"),
+                    signals,
+                ),
             theme,
         ));
     }
@@ -840,15 +874,21 @@ pub fn render_about_section(
                 theme,
             ));
         } else {
-            let cur_pref = snap
-                .desktop_behavior
-                .update_channel
-                .unwrap_or(UpdateChannelPreference::Stable);
+            let cur_pref =
+                snap.desktop_behavior
+                    .update_channel
+                    .unwrap_or(if about.running_nightly {
+                        UpdateChannelPreference::Nightly
+                    } else {
+                        UpdateChannelPreference::Stable
+                    });
             let cur_idx = match cur_pref {
                 UpdateChannelPreference::Stable => 0,
                 UpdateChannelPreference::Nightly => 1,
             };
-            let chan_desc = if about.running_nightly && cur_idx == 0 {
+            let chan_desc = if about.running_nightly
+                && snap.desktop_behavior.update_channel == Some(UpdateChannelPreference::Stable)
+            {
                 loc.tr(
                     "Staying on Nightly until the next Stable release is newer than this build. Switching channels will not downgrade.",
                     "已切回稳定版通道；下一个高于当前版本的正式版发布后将自动切换，不会降级。",
@@ -1155,7 +1195,11 @@ pub fn render_about_section(
             ),
             muted_pill(format!("{raw_version} · {channel_label}"), true, theme).into_element(),
             false,
-            is_highlighted(title, signals),
+            is_highlighted(title, signals)
+                || is_highlighted(
+                    loc.tr("About & feedback", "关于与反馈", "關於與回饋"),
+                    signals,
+                ),
             theme,
         ));
     }

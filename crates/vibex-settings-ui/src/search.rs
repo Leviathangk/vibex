@@ -33,13 +33,13 @@ pub fn settings_search_candidates(
         },
         SettingsSearchCandidate {
             section: SettingsSection::General,
-            title: t("When closing Vibex", "关闭 Vibex 时", "關閉 Vibex 時"),
+            title: t("When closing the window", "关闭窗口时", "關閉視窗時"),
             description: t(
                 "Keep running in system tray or quit Vibex",
                 "保留在系统托盘后台运行或退出 Vibex",
                 "保留在系統匣背景執行或結束 Vibex",
             ),
-            keywords: &["close", "tray", "quit", "托盘", "关闭", "退出"],
+            keywords: &["close", "tray", "quit", "vibex", "托盘", "关闭", "退出"],
         },
         SettingsSearchCandidate {
             section: SettingsSection::General,
@@ -687,7 +687,7 @@ pub fn settings_search_candidates(
         // Developer
         SettingsSearchCandidate {
             section: SettingsSection::Developer,
-            title: t("FPS monitor", "FPS 帧率监视器", "FPS 幀率監視器"),
+            title: t("FPS monitor", "帧率监控 (FPS)", "影格率監控 (FPS)"),
             description: t(
                 "Show real-time frame rate overlay on the workbench",
                 "在工作台界面叠加显示实时帧率",
@@ -699,9 +699,9 @@ pub fn settings_search_candidates(
             section: SettingsSection::Developer,
             title: t("Experimental features", "实验性功能", "實驗性功能"),
             description: t(
-                "IM channels (beta) and Vibex Bot (beta) switches",
-                "IM 渠道 (Beta) 与 Vibex Bot (Beta) 开关",
-                "IM 頻道 (Beta) 與 Vibex Bot (Beta) 開關",
+                "IM channels (beta), Vibex Bot (beta), and Repo Hub (beta) switches",
+                "IM 渠道 (Beta)、Vibex Bot (Beta) 与仓库中心 (Beta) 开关",
+                "IM 頻道 (Beta)、Vibex Bot (Beta) 與倉庫中心 (Beta) 開關",
             ),
             keywords: &[
                 "beta",
@@ -709,6 +709,12 @@ pub fn settings_search_candidates(
                 "bot",
                 "im",
                 "channels",
+                "repo",
+                "hub",
+                "forge",
+                "pr",
+                "仓库中心",
+                "實驗",
                 "实验",
                 "开发者",
             ],

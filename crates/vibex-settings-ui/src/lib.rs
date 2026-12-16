@@ -24,10 +24,11 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use nsh_base::{button, input};
 use nsh_core::{
-    LayoutCurve, LayoutTransition, RevealOptions, ScrollAlignment,
+    RevealOptions, ScrollAlignment,
     animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec},
     element::ImageSrc,
     geometry::{Point, Points},
+    keymap::{OverFocused, When},
     prelude::*,
 };
 
@@ -60,7 +61,6 @@ use crate::controls::{begin_page_render, ghost_btn, icon_btn};
 use crate::state::{ActiveSettingsModal, OperatorListenerDraft, SettingsUiSignals};
 use crate::theme::{mix_hsla, with_alpha};
 
-const SETTINGS_DIALOG_RADIUS: f32 = 14.0;
 const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
 const SETTINGS_NAVIGATION_WIDTH: f32 = 236.0;
 const SETTINGS_NAVIGATION_SEARCH_HEIGHT: f32 = 32.0;
@@ -131,11 +131,13 @@ fn effective_section_for(snap: &SettingsSnapshot) -> SettingsSection {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_search_selection(
     query: &str,
     index: usize,
     loc: SettingsLocale,
     im_visible: bool,
+    active_section_sig: Signal<SettingsSection>,
     signals: SettingsUiSignals,
     bridge: &Arc<SettingsBridge>,
 ) {
@@ -157,11 +159,17 @@ fn preview_search_selection(
             .highlighted_title
             .set(Some(chosen.title.to_string()));
         signals.bump_highlight_reveal();
+        if active_section_sig.get_untracked() != chosen.section {
+            active_section_sig.set(chosen.section);
+        }
         bridge.send(SettingsCommand::SelectSection(chosen.section));
     } else {
         signals.search_selected_index.set(0);
         signals.highlighted_title.set(None);
         if let Some(section) = section_for_query(trimmed, loc, im_visible) {
+            if active_section_sig.get_untracked() != section {
+                active_section_sig.set(section);
+            }
             bridge.send(SettingsCommand::SelectSection(section));
         }
     }
@@ -199,6 +207,7 @@ pub fn SettingsRoot() -> impl IntoElement {
     let locale_sig = signal(initial.locale);
     let im_visible_sig = signal(initial.developer.im_channels_beta);
     let active_section_sig = signal(effective_section_for(&initial));
+    let last_snap_section = signal(effective_section_for(&initial));
     let can_undo_sig = signal(initial.can_undo);
     let ui_font_sig = signal(
         initial
@@ -213,6 +222,7 @@ pub fn SettingsRoot() -> impl IntoElement {
     let page_motion = motion();
     let page_scroll_ref = element_ref();
     let last_animated_section = signal(effective_section_for(&initial));
+    let suppress_page_motion_for_reopen = signal(false);
     let last_consumed_reveal_seq = signal(0_u64);
 
     let last_open_seq = signal(initial.open_seq);
@@ -222,38 +232,46 @@ pub fn SettingsRoot() -> impl IntoElement {
     let last_shortcut_close_seq = signal(initial.shortcuts.modal_close_seq);
     let last_wsl_close_seq = signal(initial.connections.wsl_dialog_close_seq);
     let last_pair_close_seq = signal(initial.connections.pairing_dialog_close_seq);
+    let last_op_config_sync_seq = signal(initial.operator_access.config_sync_seq);
+    let last_op_token_close_seq = signal(initial.operator_access.token_form_close_seq);
+    let last_im_create_close_seq = signal(initial.im_channels.create_close_seq);
     let last_proxy_url = signal(initial_proxy_url);
     let last_proxy_bypass = signal(initial.network_proxy.bypass.clone());
     let last_browser_start = signal(initial.browser.start_page_url.clone());
     let last_browser_search = signal(initial.browser.search_engine_url.clone());
 
-    // Keep lightweight shell signals, sequences, drafts, and page-switch motion
-    // synchronized without tearing down the persistent sidebar or search input.
+    // Keep lightweight shell signals, sequences, and drafts synchronized
+    // without tearing down the persistent sidebar or search input.
     {
         effect(move || {
             let snap = snap_sig.get();
+            let mut reopened = false;
 
             if snap.open_seq != last_open_seq.get_untracked() {
+                reopened = true;
                 last_open_seq.set(snap.open_seq);
                 signals.search_query.set(String::new());
                 signals.search_selected_index.set(0);
                 signals.search_focused.set(false);
+                signals.search_input_ref.blur();
                 signals.highlighted_title.set(None);
                 signals.close_popovers();
                 signals.active_modal.set(None);
                 signals.op_create_open.set(false);
+                signals.op_form_error.set(None);
                 signals.op_confirm.set(None);
                 signals
                     .op_listener_draft
                     .set(OperatorListenerDraft::default());
+                signals.op_listener_error.set(None);
                 signals.im_create_open.set(false);
+                signals.im_create_error.set(None);
                 signals.nightly_confirm_open.set(false);
             }
 
             if snap.focus_search_seq != last_focus_search_seq.get_untracked() {
                 last_focus_search_seq.set(snap.focus_search_seq);
                 signals.search_input_ref.focus();
-                signals.search_focused.set(true);
             }
 
             if let Some((seq, target)) = &snap.scroll_to_target
@@ -301,6 +319,49 @@ pub fn SettingsRoot() -> impl IntoElement {
                     Some(ActiveSettingsModal::ConnectionsPairLink)
                 ) {
                     signals.active_modal.set(None);
+                }
+            }
+
+            let op_sync_changed =
+                snap.operator_access.config_sync_seq != last_op_config_sync_seq.get_untracked();
+            if op_sync_changed
+                || (!signals.op_listener_draft.get_untracked().initialized
+                    && snap.operator_access.has_backend)
+            {
+                last_op_config_sync_seq.set(snap.operator_access.config_sync_seq);
+                let prev_expanded = signals.op_listener_draft.get_untracked().advanced_expanded;
+                let op = &snap.operator_access;
+                signals.op_listener_draft.set(OperatorListenerDraft {
+                    initialized: true,
+                    enabled: op.enabled,
+                    bind_address: op.bind_address.clone(),
+                    port_str: op.port.to_string(),
+                    public_mode: op.public_mode,
+                    allowed_hosts_csv: op.allowed_hosts_csv.clone(),
+                    allowed_origins_csv: op.allowed_origins_csv.clone(),
+                    default_rate_limit_str: op.default_rate_limit_per_minute.to_string(),
+                    advanced_expanded: prev_expanded,
+                });
+                signals.op_listener_error.set(None);
+            }
+
+            if snap.operator_access.token_form_close_seq != last_op_token_close_seq.get_untracked()
+            {
+                last_op_token_close_seq.set(snap.operator_access.token_form_close_seq);
+                signals.op_create_open.set(false);
+                signals.op_form_error.set(None);
+            }
+
+            if snap.im_channels.create_close_seq != last_im_create_close_seq.get_untracked() {
+                last_im_create_close_seq.set(snap.im_channels.create_close_seq);
+                signals.im_create_open.set(false);
+                signals.im_create_error.set(None);
+                signals.im_name_draft.set(String::new());
+                signals.im_token_draft.set(String::new());
+                signals.im_chat_id_draft.set(String::new());
+                signals.im_topic_mode_draft.set(false);
+                if let Some(cid) = &snap.im_channels.last_created_channel_id {
+                    signals.im_selected_channel_id.set(Some(cid.clone()));
                 }
             }
 
@@ -357,9 +418,27 @@ pub fn SettingsRoot() -> impl IntoElement {
             }
 
             let next_section = effective_section_for(&snap);
-            if next_section != active_section_sig.get_untracked() {
-                active_section_sig.set(next_section);
+            if reopened || next_section != last_snap_section.get_untracked() {
+                last_snap_section.set(next_section);
+                if reopened {
+                    suppress_page_motion_for_reopen.set(true);
+                    if next_section == active_section_sig.get_untracked() {
+                        let reveal_pending = signals.highlight_reveal_seq.get_untracked()
+                            != last_consumed_reveal_seq.get_untracked();
+                        if !reveal_pending {
+                            page_scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
+                        }
+                        suppress_page_motion_for_reopen.set(false);
+                    }
+                }
+                if next_section != active_section_sig.get_untracked() {
+                    active_section_sig.set(next_section);
+                }
             }
+        });
+
+        effect(move || {
+            let next_section = active_section_sig.get();
             if next_section != last_animated_section.get_untracked() {
                 last_animated_section.set(next_section);
                 let reveal_pending = signals.highlight_reveal_seq.get_untracked()
@@ -367,10 +446,52 @@ pub fn SettingsRoot() -> impl IntoElement {
                 if !reveal_pending {
                     page_scroll_ref.scroll_to(Point::new(px(0.0), px(0.0)), false);
                 }
-                page_motion.play(page_enter_motion_spec());
+                if suppress_page_motion_for_reopen.get_untracked() {
+                    suppress_page_motion_for_reopen.set(false);
+                } else {
+                    page_motion.play(page_enter_motion_spec());
+                }
             }
         });
     }
+
+    let snapshot_modal_key_sig =
+        signal(modals::active_snapshot_modal_key(&snap_sig.get_untracked()));
+    let has_snapshot_modal_sig = signal(snapshot_modal_key_sig.get_untracked().is_some());
+    let archived_preview_sig = signal(snap_sig.get_untracked().archived.preview.clone());
+    effect(move || {
+        let snap = snap_sig.get();
+        if snap.archived.preview != archived_preview_sig.get_untracked() {
+            archived_preview_sig.set(snap.archived.preview.clone());
+        }
+        let next_key = modals::active_snapshot_modal_key(&snap);
+        let next_has = next_key.is_some();
+        if next_key != snapshot_modal_key_sig.get_untracked() {
+            match &next_key {
+                Some(modals::SnapshotModalKey::SshProgress(_)) => {
+                    if matches!(
+                        signals.active_modal.get_untracked(),
+                        Some(ActiveSettingsModal::ConnectionsAddSsh)
+                    ) {
+                        signals.active_modal.set(None);
+                    }
+                }
+                Some(modals::SnapshotModalKey::WslProgress(_)) => {
+                    if matches!(
+                        signals.active_modal.get_untracked(),
+                        Some(ActiveSettingsModal::ConnectionsAddWsl)
+                    ) {
+                        signals.active_modal.set(None);
+                    }
+                }
+                _ => {}
+            }
+            snapshot_modal_key_sig.set(next_key);
+        }
+        if next_has != has_snapshot_modal_sig.get_untracked() {
+            has_snapshot_modal_sig.set(next_has);
+        }
+    });
 
     let b_shell = bridge.clone();
     let page_motion_shell = page_motion;
@@ -382,7 +503,15 @@ pub fn SettingsRoot() -> impl IntoElement {
         let im_visible = im_visible_sig.get();
         let ui_font = ui_font_sig.get();
 
-        let search_box = render_search_bar(loc, im_visible, signals, &b_shell, theme);
+        let search_box = render_search_bar(
+            active_section_sig,
+            has_snapshot_modal_sig,
+            loc,
+            im_visible,
+            signals,
+            &b_shell,
+            theme,
+        );
 
         // Top content header bar (46px, breadcrumb: Settings > <Section>, borderless tonal)
         let b_header = b_shell.clone();
@@ -418,7 +547,7 @@ pub fn SettingsRoot() -> impl IntoElement {
             row.into_element()
         });
 
-        let mut content_header = view()
+        let content_header = view()
             .w_full()
             .h(px(SETTINGS_HEADER_HEIGHT))
             .px(px(24.0))
@@ -427,7 +556,6 @@ pub fn SettingsRoot() -> impl IntoElement {
             .items_center()
             .justify_between()
             .gap(px(12.0))
-            .bg(theme.canvas_bg)
             .child(
                 view()
                     .flex_row()
@@ -456,160 +584,211 @@ pub fn SettingsRoot() -> impl IntoElement {
             )
             .child(header_right);
 
-        if wide_layout {
-            content_header = content_header.rounded_tr(px(SETTINGS_DIALOG_RADIUS));
-        } else {
-            content_header = content_header
-                .rounded_tl(px(SETTINGS_DIALOG_RADIUS))
-                .rounded_tr(px(SETTINGS_DIALOG_RADIUS));
-        }
-
         // Main page body with smooth section-switch entrance transition
+        let wide_channels_sig = computed(move || {
+            let width = root_width.get();
+            let page_width = (width
+                - if wide_layout {
+                    SETTINGS_NAVIGATION_WIDTH
+                } else {
+                    0.0
+                })
+            .max(320.0);
+            page_width >= 560.0
+        });
+        let stacked_sig = computed(move || root_width.get() < 640.0);
         let b_page = b_shell.clone();
         let make_page_content = move || {
             let b_page = b_page.clone();
             dynamic(move || {
-                let snap = snap_sig.get();
-                let width = root_width.get();
-                let stacked_rows = width < 640.0;
-                let page_width = (width
-                    - if wide_layout {
-                        SETTINGS_NAVIGATION_WIDTH
-                    } else {
-                        0.0
-                    })
-                .max(320.0);
-                let active_section = effective_section_for(&snap);
-
-                let reveal_seq = signals.highlight_reveal_seq.get();
-                let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
-                if should_reveal {
-                    last_consumed_reveal_seq.set(reveal_seq);
-                }
-                begin_page_render(section_index(active_section) as u32, should_reveal);
-
+                let active_section = active_section_sig.get();
                 match active_section {
-                    SettingsSection::General => sections_general::render_general_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Appearance => sections_general::render_appearance_page(
-                        &snap,
-                        page_width,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Shortcuts => sections_general::render_shortcuts_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Workbench => sections_general::render_workbench_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Session => sections_workspace::render_session_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Archived => sections_workspace::render_archived_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::HelperAi => sections_workspace::render_helper_ai_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Terminal => sections_tools::render_terminal_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Browser => sections_tools::render_browser_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Computer => sections_tools::render_computer_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Phone => sections_tools::render_phone_page(
-                        &snap,
-                        stacked_rows,
-                        signals,
-                        theme,
-                        b_page.clone(),
-                    ),
-                    SettingsSection::Connections => {
-                        sections_connections::render_connections_section(
-                            &snap, signals, &b_page, theme,
+                    SettingsSection::General => {
+                        let reveal_seq = signals.highlight_reveal_seq.get_untracked();
+                        let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
+                        if should_reveal {
+                            last_consumed_reveal_seq.set(reveal_seq);
+                        }
+                        begin_page_render(section_index(active_section) as u32, should_reveal);
+                        sections_general::render_general_page(
+                            snap_sig,
+                            stacked_sig,
+                            loc,
+                            signals,
+                            theme,
+                            b_page.clone(),
+                        )
+                    }
+                    SettingsSection::Archived => {
+                        let reveal_seq = signals.highlight_reveal_seq.get_untracked();
+                        let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
+                        if should_reveal {
+                            last_consumed_reveal_seq.set(reveal_seq);
+                        }
+                        begin_page_render(section_index(active_section) as u32, should_reveal);
+                        sections_workspace::render_archived_page(
+                            snap_sig,
+                            stacked_sig,
+                            loc,
+                            signals,
+                            theme,
+                            b_page.clone(),
+                        )
+                    }
+                    SettingsSection::Browser => {
+                        let reveal_seq = signals.highlight_reveal_seq.get_untracked();
+                        let should_reveal = reveal_seq != last_consumed_reveal_seq.get_untracked();
+                        if should_reveal {
+                            last_consumed_reveal_seq.set(reveal_seq);
+                        }
+                        begin_page_render(section_index(active_section) as u32, should_reveal);
+                        sections_tools::render_browser_page(
+                            snap_sig,
+                            stacked_sig,
+                            loc,
+                            signals,
+                            theme,
+                            b_page.clone(),
                         )
                     }
                     SettingsSection::OperatorAccess => {
                         sections_connections::render_operator_access_section(
-                            &snap, signals, &b_page, theme,
+                            snap_sig,
+                            loc,
+                            signals,
+                            &b_page,
+                            theme,
+                            last_consumed_reveal_seq,
                         )
                     }
                     SettingsSection::Channels => sections_connections::render_channels_section(
-                        &snap,
+                        snap_sig,
+                        loc,
                         signals,
                         &b_page,
                         theme,
-                        page_width >= 560.0,
+                        wide_channels_sig,
                     ),
-                    SettingsSection::Data => {
-                        sections_system::render_data_section(&snap, signals, &b_page, theme)
-                    }
-                    SettingsSection::Developer => {
-                        sections_system::render_developer_section(&snap, signals, &b_page, theme)
-                    }
-                    SettingsSection::About => {
-                        sections_system::render_about_section(&snap, signals, &b_page, theme)
+                    other => {
+                        let b_inner = b_page.clone();
+                        dynamic(move || {
+                            let snap = snap_sig.get();
+                            let width = root_width.get();
+                            let stacked_rows = width < 640.0;
+                            let page_width = (width
+                                - if wide_layout {
+                                    SETTINGS_NAVIGATION_WIDTH
+                                } else {
+                                    0.0
+                                })
+                            .max(320.0);
+
+                            let reveal_seq = signals.highlight_reveal_seq.get();
+                            let should_reveal =
+                                reveal_seq != last_consumed_reveal_seq.get_untracked();
+                            if should_reveal {
+                                last_consumed_reveal_seq.set(reveal_seq);
+                            }
+                            begin_page_render(section_index(other) as u32, should_reveal);
+
+                            match other {
+                                SettingsSection::Appearance => {
+                                    sections_general::render_appearance_page(
+                                        &snap,
+                                        page_width,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Shortcuts => {
+                                    sections_general::render_shortcuts_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Workbench => {
+                                    sections_general::render_workbench_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Session => {
+                                    sections_workspace::render_session_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::HelperAi => {
+                                    sections_workspace::render_helper_ai_page(
+                                        &snap,
+                                        stacked_rows,
+                                        signals,
+                                        theme,
+                                        b_inner.clone(),
+                                    )
+                                }
+                                SettingsSection::Terminal => sections_tools::render_terminal_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::Computer => sections_tools::render_computer_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::Phone => sections_tools::render_phone_page(
+                                    &snap,
+                                    stacked_rows,
+                                    signals,
+                                    theme,
+                                    b_inner.clone(),
+                                ),
+                                SettingsSection::Connections => {
+                                    sections_connections::render_connections_section(
+                                        &snap, signals, &b_inner, theme,
+                                    )
+                                }
+                                SettingsSection::Data => sections_system::render_data_section(
+                                    &snap, signals, &b_inner, theme,
+                                ),
+                                SettingsSection::Developer => {
+                                    sections_system::render_developer_section(
+                                        &snap, signals, &b_inner, theme,
+                                    )
+                                }
+                                SettingsSection::About => sections_system::render_about_section(
+                                    &snap, signals, &b_inner, theme,
+                                ),
+                                SettingsSection::General
+                                | SettingsSection::Archived
+                                | SettingsSection::Browser
+                                | SettingsSection::OperatorAccess
+                                | SettingsSection::Channels => view().into_element(),
+                            }
+                        })
+                        .into_element()
                     }
                 }
             })
         };
 
-        let mut viewport = view()
-            .w_full()
-            .flex_1()
-            .min_h(px(0.0))
-            .bg(theme.canvas_bg)
-            .overflow_hidden();
-        if wide_layout {
-            viewport = viewport.rounded_br(px(SETTINGS_DIALOG_RADIUS));
-        } else {
-            viewport = viewport
-                .rounded_bl(px(SETTINGS_DIALOG_RADIUS))
-                .rounded_br(px(SETTINGS_DIALOG_RADIUS));
-        }
+        let viewport = view().w_full().flex_1().min_h(px(0.0)).overflow_hidden();
 
         let is_channels_sig =
             signal(active_section_sig.get_untracked() == SettingsSection::Channels);
@@ -656,18 +835,14 @@ pub fn SettingsRoot() -> impl IntoElement {
             );
             view()
                 .size_full()
-                .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .overflow_hidden()
                 .flex_row()
-                .bg(theme.canvas_bg)
                 .child(sidebar)
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
                         .h_full()
-                        .rounded_tr(px(SETTINGS_DIALOG_RADIUS))
-                        .rounded_br(px(SETTINGS_DIALOG_RADIUS))
                         .overflow_hidden()
                         .flex_col()
                         .bg(theme.canvas_bg)
@@ -686,7 +861,6 @@ pub fn SettingsRoot() -> impl IntoElement {
             );
             view()
                 .size_full()
-                .rounded(px(SETTINGS_DIALOG_RADIUS))
                 .overflow_hidden()
                 .flex_col()
                 .bg(theme.canvas_bg)
@@ -704,38 +878,58 @@ pub fn SettingsRoot() -> impl IntoElement {
 
     let b_modal = bridge.clone();
     let modal_layer = dynamic(move || {
-        if signals.active_modal.get().is_none() {
+        let snapshot_key = snapshot_modal_key_sig.get();
+        let local_modal = signals.active_modal.get();
+        if local_modal.is_none() && snapshot_key.is_none() {
             return view().size(px(0.0)).into_element();
         }
-        let snap = snap_sig.get();
         let theme = theme_sig.get();
-        modals::render_active_modal(&snap, signals, &b_modal, theme)
-            .unwrap_or_else(|| view().size(px(0.0)).into_element())
+        let loc = locale_sig.get();
+        modals::render_active_modal_live(
+            snapshot_key,
+            local_modal,
+            snap_sig,
+            archived_preview_sig,
+            loc,
+            signals,
+            &b_modal,
+            theme,
+        )
+        .unwrap_or_else(|| view().size(px(0.0)).into_element())
     });
 
+    // Non-pressable focusable root wrapper: any pointer-down outside a text
+    // input moves keyboard focus here and natively blurs focused fields
+    // without intercepting Space/Return (since this wrapper has no on_press).
     view()
-        .relative()
         .size_full()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .rounded(px(SETTINGS_DIALOG_RADIUS))
-        .overflow_hidden()
-        .bg(rgba(0x00000000))
-        .on_layout(move |b: &Bounds<Points>| {
-            let w = b.size.width.0;
-            if w > 0.0 && (root_width.get_untracked() - w).abs() > 2.0 {
-                root_width.set(w);
-                let next_wide = w >= 768.0;
-                if next_wide != wide_layout_sig.get_untracked() {
-                    wide_layout_sig.set(next_wide);
-                }
-            }
-        })
-        .on_press(move |_: &PressEvent| {
-            signals.close_popovers();
-        })
-        .child(shell_view)
-        .child(modal_layer)
+        .focusable(true)
+        .child(
+            view()
+                .relative()
+                .size_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .bg(rgba(0x00000000))
+                .on_layout(move |b: &Bounds<Points>| {
+                    let w = b.size.width.0;
+                    if w > 0.0 && (root_width.get_untracked() - w).abs() > 2.0 {
+                        root_width.set(w);
+                        let next_wide = w >= 768.0;
+                        if next_wide != wide_layout_sig.get_untracked() {
+                            wide_layout_sig.set(next_wide);
+                        }
+                    }
+                })
+                .on_press(move |_: &PressEvent| {
+                    signals.close_popovers();
+                })
+                .child(shell_view)
+                .child(modal_layer),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -770,60 +964,22 @@ fn render_wide_sidebar(
                         .px(px(12.0))
                         .pb(px(12.0))
                         .child(dynamic(move || {
-                            render_inline_search_results(loc, im_visible, signals, &b_res, theme)
+                            render_inline_search_results(
+                                active_section_sig,
+                                loc,
+                                im_visible,
+                                signals,
+                                &b_res,
+                                theme,
+                            )
                         })),
                 )
                 .into_element();
         }
 
-        let nav_refs: Arc<[ElementRef; 17]> = Arc::new(std::array::from_fn(|_| element_ref()));
         let hovered_section: Signal<Option<SettingsSection>> = signal(None);
 
-        let hover_refs = nav_refs.clone();
-        let active_refs = nav_refs.clone();
-
-        // Smooth hover glide fill that tracks hovered nav rows and steps aside
-        // cleanly over the active row or when leaving the sidebar.
-        let hover_pill = view()
-            .absolute()
-            .left(px(12.0))
-            .right(px(12.0))
-            .rounded(px(7.0))
-            .pointer_events(PointerEvents::None)
-            .bg(theme.surface_hover)
-            .follow(move || hovered_section.get().map(|s| hover_refs[section_index(s)]))
-            .follow_transition(move || {
-                (!reduce_motion()).then_some(LayoutTransition::new(LayoutCurve::EaseOut, 150.0))
-            })
-            .style_when(
-                move || {
-                    hovered_section
-                        .get()
-                        .is_none_or(|h| h == active_section_sig.get())
-                },
-                |s| s.opacity(0.0),
-            )
-            .transition_opacity()
-            .duration(110.0)
-            .ease_out();
-
-        // Spring-animated active section pill gliding smoothly across groups.
-        let active_pill = view()
-            .absolute()
-            .left(px(12.0))
-            .right(px(12.0))
-            .rounded(px(7.0))
-            .pointer_events(PointerEvents::None)
-            .bg(theme.surface_active)
-            .follow(move || Some(active_refs[section_index(active_section_sig.get())]))
-            .follow_transition(move || {
-                (!reduce_motion()).then_some(LayoutTransition::spring(
-                    Spring::new(250.0).damping_ratio(0.88),
-                ))
-            });
-
         let mut nav_groups = view()
-            .relative()
             .w_full()
             .flex_col()
             .gap(px(SETTINGS_NAVIGATION_GROUP_GAP))
@@ -831,9 +987,7 @@ fn render_wide_sidebar(
             .pb(px(14.0))
             .on_mouse_leave(move |_: &MouseEvent| {
                 hovered_section.set(None);
-            })
-            .child(hover_pill)
-            .child(active_pill);
+            });
 
         for group in NAV_GROUPS {
             let visible_sections: Vec<SettingsSection> = group
@@ -863,29 +1017,39 @@ fn render_wide_sidebar(
 
             for section in visible_sections {
                 let b = b_body.clone();
-                let row_ref = &nav_refs[section_index(section)];
                 let icon_muted = with_alpha(theme.fg_muted, 0.85);
 
                 group_col = group_col.child(
                     button()
-                        .element_ref(row_ref)
                         .on_press(move || {
                             signals.close_popovers();
                             signals.highlighted_title.set(None);
+                            if active_section_sig.get_untracked() != section {
+                                active_section_sig.set(section);
+                            }
                             b.send(SettingsCommand::SelectSection(section));
                         })
                         .on_mouse_enter(move |_: &MouseEvent| {
                             hovered_section.set(Some(section));
                         })
+                        .on_mouse_leave(move |_: &MouseEvent| {
+                            if hovered_section.get_untracked() == Some(section) {
+                                hovered_section.set(None);
+                            }
+                        })
                         .w_full()
                         .h(px(SETTINGS_NAVIGATION_ROW_HEIGHT))
                         .px(px(10.0))
                         .rounded(px(7.0))
-                        .bg(rgba(0x00000000))
-                        .transition_all()
-                        .duration(120.0)
-                        .ease_bezier(0.22, 1.0, 0.36, 1.0)
-                        .active(|s| s.scale(0.985))
+                        .bg(move || {
+                            if active_section_sig.get() == section {
+                                theme.surface_active
+                            } else if hovered_section.get() == Some(section) {
+                                theme.surface_hover
+                            } else {
+                                rgba(0x00000000).into()
+                            }
+                        })
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
@@ -933,8 +1097,6 @@ fn render_wide_sidebar(
         .h_full()
         .flex_shrink_0()
         .overflow_hidden()
-        .rounded_tl(px(SETTINGS_DIALOG_RADIUS))
-        .rounded_bl(px(SETTINGS_DIALOG_RADIUS))
         .flex_col()
         .bg(theme.sidebar_bg)
         .child(
@@ -967,7 +1129,12 @@ fn render_compact_nav(
                 .w_full()
                 .max_h(px(220.0))
                 .child(render_inline_search_results(
-                    loc, im_visible, signals, &b_body, theme,
+                    active_section_sig,
+                    loc,
+                    im_visible,
+                    signals,
+                    &b_body,
+                    theme,
                 ))
                 .into_element();
         }
@@ -996,6 +1163,9 @@ fn render_compact_nav(
                 move || {
                     signals.close_popovers();
                     signals.highlighted_title.set(None);
+                    if active_section_sig.get_untracked() != section {
+                        active_section_sig.set(section);
+                    }
                     b.send(SettingsCommand::SelectSection(section));
                 },
             ));
@@ -1017,7 +1187,10 @@ fn render_compact_nav(
         .into_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_search_bar(
+    active_section_sig: Signal<SettingsSection>,
+    has_snapshot_modal_sig: Signal<bool>,
     loc: SettingsLocale,
     im_visible: bool,
     signals: SettingsUiSignals,
@@ -1036,9 +1209,153 @@ fn render_search_bar(
     );
     let icon_focused = with_alpha(theme.fg, 0.85);
     let icon_idle = with_alpha(theme.fg_muted, 0.78);
+    let search_hovered = signal(false);
+
+    // Scoped keymap bindings active only while the search input is focused and
+    // no modal is covering the dialog. NSH suppresses raw `on_key_down` while
+    // editing text fields, so `on_key_with(..., OverFocused::Always)` is the
+    // authoritative path for ArrowUp/ArrowDown/Enter/Escape search control.
+    let key_scope_state = signal((
+        signals.search_focused.get_untracked()
+            && signals.active_modal.get_untracked().is_none()
+            && !has_snapshot_modal_sig.get_untracked(),
+        !signals.search_query.get_untracked().trim().is_empty(),
+    ));
+    effect(move || {
+        let next = (
+            signals.search_focused.get()
+                && signals.active_modal.get().is_none()
+                && !has_snapshot_modal_sig.get(),
+            !signals.search_query.get().trim().is_empty(),
+        );
+        if next != key_scope_state.get_untracked() {
+            key_scope_state.set(next);
+        }
+    });
+    let b_keys = bridge.clone();
+    let search_keybindings = dynamic(move || {
+        let (focused, has_query) = key_scope_state.get();
+        if focused && has_query {
+            let b_down = b_keys.clone();
+            on_key_with(
+                "down",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: true,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let cur_query = signals.search_query.get_untracked();
+                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    if !results.is_empty() {
+                        let cur = signals.search_selected_index.get_untracked();
+                        let next = wrap_search_selection(cur, 1, results.len());
+                        preview_search_selection(
+                            &cur_query,
+                            next,
+                            loc,
+                            im_visible,
+                            active_section_sig,
+                            signals,
+                            &b_down,
+                        );
+                    }
+                },
+            );
+
+            let b_up = b_keys.clone();
+            on_key_with(
+                "up",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: true,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let cur_query = signals.search_query.get_untracked();
+                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    if !results.is_empty() {
+                        let cur = signals.search_selected_index.get_untracked();
+                        let next = wrap_search_selection(cur, -1, results.len());
+                        preview_search_selection(
+                            &cur_query,
+                            next,
+                            loc,
+                            im_visible,
+                            active_section_sig,
+                            signals,
+                            &b_up,
+                        );
+                    }
+                },
+            );
+
+            let b_enter = b_keys.clone();
+            on_key_with(
+                "enter",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: false,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    let cur_query = signals.search_query.get_untracked();
+                    let results = search_candidates_for_query(&cur_query, loc, im_visible);
+                    if !results.is_empty() {
+                        let idx = signals
+                            .search_selected_index
+                            .get_untracked()
+                            .min(results.len() - 1);
+                        preview_search_selection(
+                            &cur_query,
+                            idx,
+                            loc,
+                            im_visible,
+                            active_section_sig,
+                            signals,
+                            &b_enter,
+                        );
+                    }
+                },
+            );
+        }
+
+        if focused {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: OverFocused::Always,
+                    repeat: false,
+                    pass_through: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    if !signals.search_query.get_untracked().is_empty() {
+                        signals.search_query.set(String::new());
+                        signals.search_selected_index.set(0);
+                        signals.highlighted_title.set(None);
+                    } else {
+                        signals.search_input_ref.blur();
+                    }
+                },
+            );
+        }
+
+        view()
+            .absolute()
+            .size(px(0.0))
+            .pointer_events(PointerEvents::None)
+            .into_element()
+    });
 
     let b_change = bridge.clone();
-    let b_key = bridge.clone();
     let inp = input()
         .element_ref(&signals.search_input_ref)
         .value(move || signals.search_query.get())
@@ -1056,57 +1373,24 @@ fn render_search_bar(
         })
         .on_change(move |v: &str| {
             signals.search_query.set(v.to_string());
-            preview_search_selection(v, 0, loc, im_visible, signals, &b_change);
-        })
-        .on_key_down(move |ev: &KeyEvent| {
-            let cur_query = signals.search_query.get_untracked();
-            let results = search_candidates_for_query(&cur_query, loc, im_visible);
-            match ev.key.as_str() {
-                "ArrowDown" => {
-                    if !results.is_empty() {
-                        let cur = signals.search_selected_index.get_untracked();
-                        let next = wrap_search_selection(cur, 1, results.len());
-                        preview_search_selection(
-                            &cur_query, next, loc, im_visible, signals, &b_key,
-                        );
-                        signals.search_input_ref.focus();
-                    }
-                }
-                "ArrowUp" => {
-                    if !results.is_empty() {
-                        let cur = signals.search_selected_index.get_untracked();
-                        let next = wrap_search_selection(cur, -1, results.len());
-                        preview_search_selection(
-                            &cur_query, next, loc, im_visible, signals, &b_key,
-                        );
-                        signals.search_input_ref.focus();
-                    }
-                }
-                "Enter" => {
-                    if !results.is_empty() {
-                        let idx = signals
-                            .search_selected_index
-                            .get_untracked()
-                            .min(results.len() - 1);
-                        preview_search_selection(&cur_query, idx, loc, im_visible, signals, &b_key);
-                    }
-                }
-                "Escape" => {
-                    if !cur_query.is_empty() {
-                        signals.search_query.set(String::new());
-                        signals.search_selected_index.set(0);
-                        signals.highlighted_title.set(None);
-                    } else {
-                        signals.search_input_ref.blur();
-                    }
-                }
-                _ => {}
-            }
+            preview_search_selection(
+                v,
+                0,
+                loc,
+                im_visible,
+                active_section_sig,
+                signals,
+                &b_change,
+            );
         });
 
     let clear_slot = dynamic(move || {
         if signals.search_query.get().is_empty() {
-            return view().size(px(0.0)).into_element();
+            return view()
+                .absolute()
+                .size(px(0.0))
+                .pointer_events(PointerEvents::None)
+                .into_element();
         }
         icon_btn(
             icons::x_mark(),
@@ -1125,27 +1409,34 @@ fn render_search_bar(
     });
 
     view()
+        .relative()
         .w_full()
         .h(px(SETTINGS_NAVIGATION_SEARCH_HEIGHT))
         .px(px(10.0))
         .rounded(px(7.0))
-        .bg(theme.sidebar_bg)
         .cursor(Cursor::Text)
-        .transition_colors()
-        .duration(130.0)
-        .ease_out()
-        .hover(move |s| s.bg(search_hover))
-        .style_when(
-            move || signals.search_focused.get(),
-            move |s| s.bg(search_active),
-        )
+        .bg(move || {
+            if signals.search_focused.get() {
+                search_active
+            } else if search_hovered.get() {
+                search_hover
+            } else {
+                theme.sidebar_bg
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| {
+            search_hovered.set(true);
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            search_hovered.set(false);
+        })
         .flex_row()
         .items_center()
         .gap(px(8.0))
         .on_press(move |_: &PressEvent| {
             signals.search_input_ref.focus();
-            signals.search_focused.set(true);
         })
+        .child(search_keybindings)
         .child(
             svg(icons::search())
                 .size(px(14.0))
@@ -1164,6 +1455,7 @@ fn render_search_bar(
 }
 
 fn render_inline_search_results(
+    active_section_sig: Signal<SettingsSection>,
     loc: SettingsLocale,
     im_visible: bool,
     signals: SettingsUiSignals,
@@ -1273,6 +1565,9 @@ fn render_inline_search_results(
                 signals.search_selected_index.set(idx);
                 signals.highlighted_title.set(Some(target_title.clone()));
                 signals.bump_highlight_reveal();
+                if active_section_sig.get_untracked() != target_section {
+                    active_section_sig.set(target_section);
+                }
                 b.send(SettingsCommand::SelectSection(target_section));
                 signals.search_input_ref.focus();
             })
@@ -1281,11 +1576,7 @@ fn render_inline_search_results(
             .py(px(6.0))
             .rounded(px(7.0))
             .bg(bg)
-            .transition_colors()
-            .duration(110.0)
-            .ease_out()
             .hover(move |s| s.bg(hover))
-            .active(|s| s.scale(0.985))
             .flex_row()
             .items_center()
             .gap(px(8.0))
@@ -1496,6 +1787,238 @@ mod tests {
         assert!(
             !connections.contains(".z_index(45)"),
             "Row overflow menus must use anchored_menu_overlay instead of inline absolute positioning"
+        );
+    }
+
+    #[test]
+    fn search_focus_keyboard_and_sidebar_interaction_contracts() {
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+
+        // Root has a non-pressable `.focusable(true)` wrapper so outside clicks
+        // natively blur the search input without leaving a stale caret/highlight.
+        assert!(prod_src.contains(".focusable(true)"));
+
+        // Search keyboard navigation uses scoped `on_key_with` with
+        // `OverFocused::Always` because NSH suppresses raw `on_key_down` while
+        // an input is editing.
+        assert!(prod_src.contains("on_key_with("));
+        assert!(prod_src.contains("OverFocused::Always"));
+        assert!(!prod_src.contains(".on_key_down("));
+
+        // Sidebar rows render direct instant hover/active fills without
+        // delayed `follow()` pills or press-scale ghosting.
+        assert!(!prod_src.contains("hover_pill"));
+        assert!(!prod_src.contains("active_pill"));
+        assert!(!prod_src.contains(".active(|s| s.scale("));
+
+        // Controls inside dynamic-rebuilt pages must not use `shared_element`
+        // (which lifts z-index and computes window-space frames across component
+        // hosts, causing thumbs to jump to the top-left corner and spring back).
+        let controls_src = include_str!("controls.rs");
+        assert!(!controls_src.contains(".shared_element("));
+        assert!(!controls_src.contains(".shared_transition("));
+    }
+
+    #[test]
+    fn archived_checkbox_contrast_row_expand_and_preview_modal_contracts() {
+        // 1. Snapshot-driven modals (including archived session read-only preview)
+        // must be detected by `modals::active_snapshot_modal_key`, stay keyed by
+        // session id across loading->loaded updates so the modal shell never
+        // remounts/flashes, and use a fixed-height preview viewport.
+        let mut snap = SettingsSnapshot::default();
+        assert_eq!(modals::active_snapshot_modal_key(&snap), None);
+
+        let mut archived = (*snap.archived).clone();
+        archived.preview = Some(ArchivedSessionPreviewSnapshot {
+            session_id: "sess-1".into(),
+            title: "Preview test".into(),
+            badge: "codex".into(),
+            meta_line: "vibex".into(),
+            loading: true,
+            loading_older: false,
+            has_older: false,
+            error: None,
+            turns: Vec::new(),
+        });
+        snap.archived = Arc::new(archived);
+        let loading_key = modals::active_snapshot_modal_key(&snap);
+        assert_eq!(
+            loading_key,
+            Some(modals::SnapshotModalKey::ArchivedPreview("sess-1".into()))
+        );
+
+        let mut archived_loaded = (*snap.archived).clone();
+        if let Some(preview) = archived_loaded.preview.as_mut() {
+            preview.loading = false;
+        }
+        snap.archived = Arc::new(archived_loaded);
+        assert_eq!(
+            modals::active_snapshot_modal_key(&snap),
+            loading_key,
+            "transitioning archived preview from loading to loaded must keep the same modal key"
+        );
+
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+        let modal_layer_src = prod_src
+            .split_once("let modal_layer = dynamic(move || {")
+            .and_then(|(_, tail)| tail.split_once("    });"))
+            .map(|(body, _)| body)
+            .expect("modal_layer should remain inspectable");
+        assert!(
+            modal_layer_src.contains("modals::render_active_modal_live("),
+            "modal_layer must mount all modals via render_active_modal_live"
+        );
+        assert!(
+            !modal_layer_src.contains("snap_sig.get()"),
+            "modal_layer must never subscribe to snap_sig so background snapshot ticks never remount open modals"
+        );
+
+        let controls_src = include_str!("controls.rs");
+        assert!(
+            controls_src.contains("inp = inp.masked(true);")
+                && !controls_src.contains("let _ = password;"),
+            "text_field must wire password masking via .masked(true)"
+        );
+
+        let modals_src = include_str!("modals.rs");
+        let preview_shell_src = modals_src
+            .split_once("fn render_archived_preview_shell(")
+            .map(|(_, tail)| tail)
+            .expect("render_archived_preview_shell should remain inspectable");
+        assert!(
+            preview_shell_src.contains(".h(px(420.0))"),
+            "archived preview shell must reserve fixed viewport height so loading does not jump from a small box"
+        );
+
+        // 2. Archived session/group/folder checkboxes must derive unchecked contrast
+        // from the hosting row background via `render_archived_checkbox`, not
+        // `segmented_track(true)` which blended into `surface_subtle` rows.
+        let ws_src = include_str!("sections_workspace.rs");
+        assert!(ws_src.contains("fn render_archived_checkbox("));
+        assert_eq!(
+            ws_src.matches("render_archived_checkbox(").count(),
+            4,
+            "render_archived_checkbox should be defined once and used by session, group, and folder rows"
+        );
+
+        // 3. Clicking anywhere on a group or folder row body must toggle expand,
+        // rather than only the small chevron `icon_btn`.
+        let group_fn = ws_src
+            .split_once("fn render_archived_group_tree(")
+            .and_then(|(_, tail)| {
+                tail.split_once(
+                    "\n#[allow(clippy::too_many_arguments)]\nfn render_archived_folder_tree(",
+                )
+            })
+            .map(|(body, _)| body)
+            .expect("render_archived_group_tree should remain inspectable");
+        assert!(group_fn.contains("signals.archived_expanded.set(set);"));
+        assert!(
+            !group_fn.contains("icon_btn(\n                            if expanded"),
+            "group expand must wrap the full row body, not only a chevron icon_btn"
+        );
+
+        let folder_fn = ws_src
+            .split_once("fn render_archived_folder_tree(")
+            .and_then(|(_, tail)| tail.split_once("\npub fn render_archived_page("))
+            .map(|(body, _)| body)
+            .expect("render_archived_folder_tree should remain inspectable");
+        assert!(folder_fn.contains("signals.archived_expanded.set(set);"));
+        assert!(
+            !folder_fn.contains("icon_btn(\n                            if expanded"),
+            "folder expand must wrap the full row body, not only a chevron icon_btn"
+        );
+    }
+
+    #[test]
+    fn search_candidate_titles_align_with_section_highlights() {
+        let all_sections_src = [
+            include_str!("sections_general.rs"),
+            include_str!("sections_workspace.rs"),
+            include_str!("sections_tools.rs"),
+            include_str!("sections_connections.rs"),
+            include_str!("sections_system.rs"),
+        ]
+        .join("\n");
+
+        // Dynamic shortcut row titles are supplied by the desktop shortcut registry.
+        let dynamic_shortcut_titles = [
+            "Toggle sidebar",
+            "切换侧栏",
+            "切換側邊欄",
+            "Toggle conversation / terminal",
+            "切换对话/终端模式",
+            "切換對話/終端機模式",
+        ];
+
+        for locale in [
+            SettingsLocale::En,
+            SettingsLocale::ZhCn,
+            SettingsLocale::ZhTw,
+        ] {
+            for candidate in search::settings_search_candidates(locale, true) {
+                if dynamic_shortcut_titles.contains(&candidate.title) {
+                    continue;
+                }
+                let quoted = format!("\"{}\"", candidate.title);
+                assert!(
+                    all_sections_src.contains(&quoted),
+                    "search candidate {:?} ({:?}, {:?}) must match a rendered section highlight title",
+                    candidate.title,
+                    candidate.section,
+                    locale,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provisioning_banner_hides_ready_and_cancelled_runs() {
+        assert!(ProvisioningPhase::Pending.shows_page_banner());
+        assert!(ProvisioningPhase::Running.shows_page_banner());
+        assert!(ProvisioningPhase::Cancelling.shows_page_banner());
+        assert!(ProvisioningPhase::Failed.shows_page_banner());
+        assert!(!ProvisioningPhase::Ready.shows_page_banner());
+        assert!(!ProvisioningPhase::Cancelled.shows_page_banner());
+
+        let connections_src = include_str!("sections_connections.rs");
+        assert!(
+            connections_src.matches(".shows_page_banner()").count() >= 2,
+            "both SSH and WSL provisioning banners must filter via shows_page_banner()"
+        );
+
+        let modals_src = include_str!("modals.rs");
+        assert!(
+            modals_src
+                .matches("if prov.status == ProvisioningPhase::Ready {\n            total_steps")
+                .count()
+                >= 2,
+            "both SSH and WSL progress modals must clamp Ready display_step to total_steps"
+        );
+    }
+
+    #[test]
+    fn shell_uses_single_background_layer_and_suppresses_reopen_page_flash() {
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+        assert!(
+            !prod_src.contains("SETTINGS_DIALOG_RADIUS"),
+            "SettingsRoot must leave outer dialog corner clipping to the desktop host so sidebar and canvas paint as clean solid blocks"
+        );
+        assert!(
+            prod_src.contains("suppress_page_motion_for_reopen"),
+            "reopening Settings must not trigger a delayed nested page fade-in during the dialog entrance"
         );
     }
 }

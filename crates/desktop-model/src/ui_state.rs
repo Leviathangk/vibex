@@ -1005,6 +1005,36 @@ impl SidebarRuntimeScope {
     }
 }
 
+/// How multi-instance (`All` / `Online`) projects and sessions are arranged in
+/// the left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarMultiInstanceLayout {
+    /// Stack every visible instance vertically as collapsible sections.
+    #[default]
+    Grouped,
+    /// Show a horizontal scrollable instance switcher strip above one
+    /// instance's full project/session tree at a time.
+    Tabs,
+}
+
+impl SidebarMultiInstanceLayout {
+    pub const fn is_grouped(&self) -> bool {
+        matches!(self, Self::Grouped)
+    }
+
+    pub const fn is_tabs(&self) -> bool {
+        matches!(self, Self::Tabs)
+    }
+
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Grouped => Self::Tabs,
+            Self::Tabs => Self::Grouped,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarUiState {
@@ -1061,6 +1091,13 @@ pub struct SidebarUiState {
     /// this field opens in `Single { runtime_id: "local" }`.
     #[serde(default, skip_serializing_if = "SidebarRuntimeScope::is_default_local")]
     pub runtime_scope: SidebarRuntimeScope,
+    /// Multi-instance sidebar presentation: stacked collapsible sections or a
+    /// horizontal instance switcher strip above a single tree.
+    #[serde(
+        default,
+        skip_serializing_if = "SidebarMultiInstanceLayout::is_grouped"
+    )]
+    pub multi_instance_layout: SidebarMultiInstanceLayout,
     /// User-customized display order of instances in aggregated sidebar mode.
     /// Unlisted runtimes append in registration order (with `"local"` first if
     /// not yet explicitly placed).
@@ -1187,6 +1224,36 @@ impl SidebarUiState {
         let moved = ordered.remove(from_idx);
         ordered.insert(to_idx, moved);
         if self.runtime_order == ordered {
+            return false;
+        }
+        self.runtime_order = ordered;
+        true
+    }
+
+    /// Reorders `dragged_id` immediately before (`after == false`) or after
+    /// (`after == true`) `target_id` in `runtime_order`.
+    pub fn reorder_runtime_relative(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        after: bool,
+        available_ids: &[String],
+    ) -> bool {
+        if dragged_id == target_id {
+            return false;
+        }
+        let before = self.ordered_runtime_ids(available_ids);
+        let mut ordered = before.clone();
+        let Some(from_idx) = ordered.iter().position(|id| id == dragged_id) else {
+            return false;
+        };
+        let moved = ordered.remove(from_idx);
+        let Some(target_idx) = ordered.iter().position(|id| id == target_id) else {
+            return false;
+        };
+        let insert_idx = target_idx + usize::from(after);
+        ordered.insert(insert_idx, moved);
+        if ordered == before {
             return false;
         }
         self.runtime_order = ordered;
@@ -2223,6 +2290,12 @@ pub struct DeveloperUiState {
     /// Temporary: it goes away once Vibex Bot graduates from beta.
     #[serde(default)]
     pub vibex_bot_beta: bool,
+    /// Whether the Repo Hub beta surface is exposed on desktop and mobile.
+    ///
+    /// Repo Hub is still in beta, so its desktop and mobile entry points stay
+    /// hidden until this is turned on.
+    #[serde(default)]
+    pub repo_hub_beta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -4229,15 +4302,18 @@ mod tests {
         assert!(!legacy.developer.show_fps_monitor);
 
         // A state file written before the beta switches existed has no
-        // `imChannelsBeta` or `vibexBotBeta`, so the entries they gate stay
-        // hidden rather than appearing for everyone on the upgrade.
+        // `imChannelsBeta`, `vibexBotBeta`, or `repoHubBeta`, so the entries
+        // they gate stay hidden rather than appearing for everyone on the
+        // upgrade.
         let mut before_beta = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         let dev_obj = before_beta["developer"].as_object_mut().unwrap();
         dev_obj.remove("imChannelsBeta");
         dev_obj.remove("vibexBotBeta");
+        dev_obj.remove("repoHubBeta");
         let before_beta: DesktopUiStateV1 = serde_json::from_value(before_beta).unwrap();
         assert!(!before_beta.developer.im_channels_beta);
         assert!(!before_beta.developer.vibex_bot_beta);
+        assert!(!before_beta.developer.repo_hub_beta);
 
         // The HUD's placement used to be persisted as `fpsMonitorPlacement`,
         // and the SSH remote runtime used to be gated by a stored
@@ -4257,11 +4333,13 @@ mod tests {
         state.developer.show_fps_monitor = true;
         state.developer.im_channels_beta = true;
         state.developer.vibex_bot_beta = true;
+        state.developer.repo_hub_beta = true;
         state.normalize().unwrap();
         let serialized = serde_json::to_value(&state.developer).unwrap();
         assert_eq!(serialized["showFpsMonitor"], serde_json::json!(true));
         assert_eq!(serialized["imChannelsBeta"], serde_json::json!(true));
         assert_eq!(serialized["vibexBotBeta"], serde_json::json!(true));
+        assert_eq!(serialized["repoHubBeta"], serde_json::json!(true));
         assert!(
             serialized.get("fpsMonitorPlacement").is_none(),
             "the HUD opens in the middle of the window, so no placement is stored"
@@ -4275,6 +4353,7 @@ mod tests {
         assert!(round_trip.developer.show_fps_monitor);
         assert!(round_trip.developer.im_channels_beta);
         assert!(round_trip.developer.vibex_bot_beta);
+        assert!(round_trip.developer.repo_hub_beta);
     }
 
     #[test]
@@ -4512,6 +4591,28 @@ mod tests {
             state.ordered_runtime_ids(&available),
             vec!["wsl-ubuntu", "ssh-gpu", "local"]
         );
+        // Relative before/after reordering supports exact insertion slots and ignores no-ops.
+        assert!(!state.reorder_runtime_relative("wsl-ubuntu", "ssh-gpu", false, &available));
+        assert!(state.reorder_runtime_relative("wsl-ubuntu", "ssh-gpu", true, &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["ssh-gpu", "wsl-ubuntu", "local"]
+        );
+        assert!(state.reorder_runtime_relative("local", "ssh-gpu", false, &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["local", "ssh-gpu", "wsl-ubuntu"]
+        );
+        assert!(state.reorder_runtime_relative("local", "wsl-ubuntu", true, &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["ssh-gpu", "wsl-ubuntu", "local"]
+        );
+        assert!(state.move_runtime_to_front("wsl-ubuntu", &available));
+        assert_eq!(
+            state.ordered_runtime_ids(&available),
+            vec!["wsl-ubuntu", "ssh-gpu", "local"]
+        );
         // Collapsing toggles idempotently.
         assert!(state.toggle_runtime_collapsed("ssh-gpu"));
         assert!(state.is_runtime_collapsed("ssh-gpu"));
@@ -4528,11 +4629,20 @@ mod tests {
 
         let all_state = SidebarUiState {
             runtime_scope: SidebarRuntimeScope::All,
+            multi_instance_layout: SidebarMultiInstanceLayout::Tabs,
             ..Default::default()
         };
         let all_restored: SidebarUiState =
             serde_json::from_value(serde_json::to_value(&all_state).unwrap()).unwrap();
         assert_eq!(all_restored.runtime_scope, SidebarRuntimeScope::All);
+        assert_eq!(
+            all_restored.multi_instance_layout,
+            SidebarMultiInstanceLayout::Tabs
+        );
+        assert_eq!(
+            all_restored.multi_instance_layout.toggled(),
+            SidebarMultiInstanceLayout::Grouped
+        );
 
         // Authority arrangement capacity accommodates up to 64 authorities.
         assert_eq!(SidebarUiState::AUTHORITY_ARRANGEMENT_LIMIT, 64);

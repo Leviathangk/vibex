@@ -520,6 +520,26 @@ pub struct RemoteAuditRecord {
     pub request_id: Option<RequestId>,
     pub correlation_id: Option<CorrelationId>,
     pub created_at_ms: i64,
+    /// How many events this record stands for.
+    ///
+    /// Every record is one event except an aggregated read audit, which counts
+    /// the read-only requests one device made in one action class during one
+    /// minute; its `created_at_ms` is the latest of them. The field is left out
+    /// of the wire form when it is 1, and a record without it reads as 1, so
+    /// older peers keep exchanging the records they always did.
+    #[serde(
+        default = "remote_audit_single_event",
+        skip_serializing_if = "remote_audit_is_single_event"
+    )]
+    pub event_count: u32,
+}
+
+fn remote_audit_single_event() -> u32 {
+    1
+}
+
+fn remote_audit_is_single_event(count: &u32) -> bool {
+    *count == 1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -551,6 +571,7 @@ pub enum RemoteAgentOperationKind {
     ForgeRpc,
 
     ListSessions,
+    ListSessionsSince,
     ListArchivedSessions,
     GetSession,
     CreateSession,
@@ -634,6 +655,49 @@ pub struct RemoteAgentSessionListRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAgentSessionListResponse {
     pub sessions: Vec<AgentSessionSummary>,
+}
+
+/// Reads what changed in the root-session catalogue since a revision the
+/// client already holds (capability `catalog_delta_v1`).
+///
+/// The catalogue is what `ListSessions { include_archived: false }` returns.
+/// A client without a revision, or one from another `catalog_epoch`, sends
+/// `None`/its old values and receives the whole catalogue with `full: true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSessionsSinceRequest {
+    pub auth: RemoteAuthProof,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_revision: Option<u64>,
+}
+
+/// The catalogue change between the request's revision and `revision`.
+///
+/// `full: true` replaces the client's catalogue with `upserted` (the whole
+/// list, in `ListSessions` order); it is the answer whenever the revision fell
+/// out of the server's change log, the epoch differs, or the client sent none.
+/// Otherwise `upserted` holds the current row of every root session that
+/// changed and `removed` every id that left the catalogue (deleted, archived,
+/// or delegated); an id a client does not hold is ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteAgentSessionsSinceResponse {
+    pub catalog_epoch: u64,
+    pub revision: u64,
+    #[serde(default)]
+    pub full: bool,
+    #[serde(default)]
+    pub upserted: Vec<AgentSession>,
+    #[serde(default)]
+    pub removed: Vec<VibexSessionId>,
+    /// The sidebar organisation projection changed; re-read it.
+    #[serde(default)]
+    pub sidebar_changed: bool,
+    /// Projects or workspaces changed; re-read them.
+    #[serde(default)]
+    pub workspaces_changed: bool,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -1690,6 +1754,9 @@ pub enum RemoteAgentRequest {
     ForgeRpc(crate::RemoteForgeRpcRequest),
 
     ListSessions(RemoteAgentSessionListRequest),
+    /// Sent only to a runtime that advertises `catalog_delta_v1`: an older one
+    /// rejects the unknown variant.
+    ListSessionsSince(RemoteAgentSessionsSinceRequest),
     ListArchivedSessions(RemoteAgentArchivedSessionListRequest),
     GetSession(RemoteAgentSessionDetailRequest),
     CreateSession(RemoteAgentCreateSessionRequest),
@@ -1771,6 +1838,7 @@ impl RemoteAgentRequest {
             Self::GetTeamSnapshot(_)
             | Self::GetSessionTree(_)
             | Self::ListSessions(_)
+            | Self::ListSessionsSince(_)
             | Self::ListArchivedSessions(_)
             | Self::GetSession(_)
             | Self::FetchTimeline(_)
@@ -1865,6 +1933,7 @@ impl RemoteAgentRequest {
             Self::ForgeRpc(_) => RemoteAgentOperationKind::ForgeRpc,
 
             Self::ListSessions(_) => RemoteAgentOperationKind::ListSessions,
+            Self::ListSessionsSince(_) => RemoteAgentOperationKind::ListSessionsSince,
             Self::ListArchivedSessions(_) => RemoteAgentOperationKind::ListArchivedSessions,
             Self::GetSession(_) => RemoteAgentOperationKind::GetSession,
             Self::CreateSession(_) => RemoteAgentOperationKind::CreateSession,
@@ -6037,6 +6106,11 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Bot surfaces when false.
     #[serde(default)]
     pub vibex_bot_enabled: bool,
+    /// Whether the Desktop host currently has the Repo Hub feature enabled
+    /// (`developer.repo_hub_beta`). Compact clients mirror this gate and hide
+    /// Repo Hub entry points when false.
+    #[serde(default)]
+    pub repo_hub_enabled: bool,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.
@@ -6564,6 +6638,7 @@ mod tests {
             request_id: None,
             correlation_id: None,
             created_at_ms: 3,
+            event_count: 1,
         };
 
         let device_json = serde_json::to_value(&device).unwrap();
@@ -6573,6 +6648,21 @@ mod tests {
         assert_eq!(device_json["status"], "active");
         assert_eq!(audit_json["action"], "permission_denied");
         assert_eq!(audit_json["targetKind"], "git");
+        // A single event keeps the record's original wire shape, and a record
+        // from a peer that predates the count reads as one event.
+        assert!(audit_json.get("eventCount").is_none());
+        let decoded: RemoteAuditRecord = serde_json::from_value(audit_json).unwrap();
+        assert_eq!(decoded.event_count, 1);
+        let aggregated = RemoteAuditRecord {
+            event_count: 42,
+            ..audit
+        };
+        let aggregated_json = serde_json::to_value(&aggregated).unwrap();
+        assert_eq!(aggregated_json["eventCount"], 42);
+        assert_eq!(
+            serde_json::from_value::<RemoteAuditRecord>(aggregated_json).unwrap(),
+            aggregated
+        );
     }
 
     #[test]

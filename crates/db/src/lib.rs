@@ -111,7 +111,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 99;
+pub const CURRENT_SCHEMA_VERSION: i64 = 100;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -2504,7 +2504,15 @@ impl WorkspaceRepository {
         ))
     }
 
-    pub fn delete_workspace(conn: &mut Connection, workspace_id: &WorkspaceId) -> VibexResult<()> {
+    /// Soft-deletes the workspace and every live session in it.
+    ///
+    /// Returns the ids of the sessions this deletion removed: it bypasses the
+    /// Agent manager, so the caller has to announce them to whoever draws a
+    /// session list (`AgentManager::announce_sessions_removed`).
+    pub fn delete_workspace(
+        conn: &mut Connection,
+        workspace_id: &WorkspaceId,
+    ) -> VibexResult<Vec<VibexSessionId>> {
         let now = unix_timestamp_ms();
         let tx = conn.transaction().map_err(storage_err(
             "workspace_delete_transaction_failed",
@@ -2529,6 +2537,7 @@ impl WorkspaceRepository {
                 "workspace was not found",
             ));
         }
+        let removed = live_session_ids(&tx, "workspace_id", workspace_id.as_str())?;
         tx.execute(
             "
             UPDATE agent_sessions
@@ -2545,7 +2554,7 @@ impl WorkspaceRepository {
             "workspace_delete_commit_failed",
             "failed to commit workspace delete",
         ))?;
-        Ok(())
+        Ok(removed)
     }
 
     fn find_project_by_root(
@@ -2703,7 +2712,12 @@ impl WorkspaceRepository {
         Ok(project)
     }
 
-    pub fn delete_project(conn: &mut Connection, project_id: &ProjectId) -> VibexResult<()> {
+    /// Soft-deletes the project, its workspaces and every live session in
+    /// them, returning the removed session ids (see [`Self::delete_workspace`]).
+    pub fn delete_project(
+        conn: &mut Connection,
+        project_id: &ProjectId,
+    ) -> VibexResult<Vec<VibexSessionId>> {
         let now = unix_timestamp_ms();
         let tx = conn.transaction().map_err(storage_err(
             "project_delete_transaction_failed",
@@ -2752,6 +2766,7 @@ impl WorkspaceRepository {
             "workspace_delete_failed",
             "failed to delete project workspaces",
         ))?;
+        let removed = live_session_ids(&tx, "project_id", project_id.as_str())?;
         tx.execute(
             "
             UPDATE agent_sessions
@@ -2768,8 +2783,41 @@ impl WorkspaceRepository {
             "project_delete_commit_failed",
             "failed to commit project delete",
         ))?;
-        Ok(())
+        Ok(removed)
     }
+}
+
+/// Live (not yet deleted) session ids whose `column` is `value`. `column` is
+/// one of the two fixed owner columns, never caller input.
+fn live_session_ids(
+    conn: &Connection,
+    column: &'static str,
+    value: &str,
+) -> VibexResult<Vec<VibexSessionId>> {
+    debug_assert!(matches!(column, "workspace_id" | "project_id"));
+    let mut statement = conn
+        .prepare(&format!(
+            "SELECT session_id FROM agent_sessions WHERE {column} = ?1 AND deleted_at_ms IS NULL"
+        ))
+        .map_err(storage_err(
+            "owned_session_list_failed",
+            "failed to list the sessions a deletion removes",
+        ))?;
+    let ids = statement
+        .query_map(params![value], |row| row.get::<_, String>(0))
+        .map_err(storage_err(
+            "owned_session_list_failed",
+            "failed to list the sessions a deletion removes",
+        ))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(storage_err(
+            "owned_session_list_failed",
+            "failed to list the sessions a deletion removes",
+        ))?;
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| VibexSessionId::parse(id).ok())
+        .collect())
 }
 
 impl SessionRepository {
@@ -12577,9 +12625,9 @@ impl RemoteAuditRepository {
             "
             INSERT INTO remote_audit_logs (
                 audit_id, device_id, action, target_kind, target_id, outcome,
-                redacted_summary, request_id, correlation_id, created_at_ms
+                redacted_summary, request_id, correlation_id, created_at_ms, event_count
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ",
             params![
                 record.audit_id.as_str(),
@@ -12591,12 +12639,65 @@ impl RemoteAuditRepository {
                 record.redacted_summary,
                 record.request_id.as_ref().map(RequestId::as_str),
                 record.correlation_id.as_ref().map(CorrelationId::as_str),
-                record.created_at_ms
+                record.created_at_ms,
+                record.event_count.max(1)
             ],
         )
         .map_err(storage_err(
             "remote_audit_insert_failed",
             "failed to insert remote audit record",
+        ))?;
+        Ok(())
+    }
+
+    /// Adds `record.event_count` events to an aggregated audit row.
+    ///
+    /// The row is keyed by `record.audit_id`, which the caller derives from
+    /// what the row aggregates, so every flush for the same window — from
+    /// any connection, in any order — lands on one row. The first flush
+    /// inserts it as given. A later one adds its count, keeps the latest
+    /// `created_at_ms`, and rewrites the summary as
+    /// `summary_prefix + total + summary_suffix` so the sentence a reader sees
+    /// always states the stored total.
+    pub fn accumulate(
+        conn: &Connection,
+        record: &RemoteAuditRecord,
+        summary_prefix: &str,
+        summary_suffix: &str,
+    ) -> VibexResult<()> {
+        conn.execute(
+            "
+            INSERT INTO remote_audit_logs (
+                audit_id, device_id, action, target_kind, target_id, outcome,
+                redacted_summary, request_id, correlation_id, created_at_ms, event_count
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(audit_id) DO UPDATE SET
+                event_count = remote_audit_logs.event_count + excluded.event_count,
+                redacted_summary = ?12
+                    || (remote_audit_logs.event_count + excluded.event_count)
+                    || ?13,
+                created_at_ms = MAX(remote_audit_logs.created_at_ms, excluded.created_at_ms)
+            ",
+            params![
+                record.audit_id.as_str(),
+                record.device_id.as_ref().map(DeviceId::as_str),
+                enum_to_db(&record.action)?,
+                enum_to_db(&record.target_kind)?,
+                record.target_id,
+                enum_to_db(&record.outcome)?,
+                record.redacted_summary,
+                record.request_id.as_ref().map(RequestId::as_str),
+                record.correlation_id.as_ref().map(CorrelationId::as_str),
+                record.created_at_ms,
+                record.event_count.max(1),
+                summary_prefix,
+                summary_suffix
+            ],
+        )
+        .map_err(storage_err(
+            "remote_audit_accumulate_failed",
+            "failed to record aggregated remote audit events",
         ))?;
         Ok(())
     }
@@ -12611,7 +12712,7 @@ impl RemoteAuditRepository {
                 .prepare(
                     "
                     SELECT audit_id, device_id, action, target_kind, target_id, outcome,
-                        redacted_summary, request_id, correlation_id, created_at_ms
+                        redacted_summary, request_id, correlation_id, created_at_ms, event_count
                     FROM remote_audit_logs
                     WHERE device_id = ?1
                     ORDER BY created_at_ms DESC
@@ -12639,7 +12740,7 @@ impl RemoteAuditRepository {
             .prepare(
                 "
                 SELECT audit_id, device_id, action, target_kind, target_id, outcome,
-                    redacted_summary, request_id, correlation_id, created_at_ms
+                    redacted_summary, request_id, correlation_id, created_at_ms, event_count
                 FROM remote_audit_logs
                 ORDER BY created_at_ms DESC
                 LIMIT ?1
@@ -13303,7 +13404,62 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     // Recorded last; it only adds a defaulted column to the two remote trust
     // tables, which nothing earlier in this list reads.
     apply_remote_device_roles(conn, &mut applied)?;
+    // Recorded last; it only adds a defaulted column to the remote audit log,
+    // which nothing earlier in this list reads.
+    apply_remote_audit_event_count(conn, &mut applied)?;
     Ok(applied)
+}
+
+/// Lets one remote audit row stand for several events.
+///
+/// Read-only Remote requests are audited as one row per device, action class
+/// and minute rather than one row per request; the row carries how many reads
+/// it stands for. Every row written before this migration is one event, which
+/// is what the column default says, so older history reads unchanged.
+fn apply_remote_audit_event_count(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 100;
+    const NAME: &str = "remote_audit_event_count";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start remote audit event count migration transaction",
+    ))?;
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('remote_audit_logs') WHERE name = 'event_count'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    if exists == 0 {
+        tx.execute_batch(
+            "ALTER TABLE remote_audit_logs ADD COLUMN event_count INTEGER NOT NULL DEFAULT 1;",
+        )
+        .map_err(storage_err(
+            "migration_apply_failed",
+            "failed to add the event count to the remote audit log",
+        ))?;
+    }
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record remote audit event count migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit remote audit event count migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
 }
 
 /// Adds the compute-worker role to paired devices and to the pairing codes and
@@ -18161,6 +18317,7 @@ fn map_remote_audit_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteAu
         request_id: parse_optional_id_sql(row.get(7)?, RequestId::parse)?,
         correlation_id: parse_optional_id_sql(row.get(8)?, CorrelationId::parse)?,
         created_at_ms: row.get(9)?,
+        event_count: u32::try_from(row.get::<_, i64>(10)?.max(1)).unwrap_or(u32::MAX),
     })
 }
 
@@ -20445,6 +20602,7 @@ mod tests {
                 "97:runtime_option_snapshot_adapter_identity",
                 "98:forge_foundation",
                 "99:remote_device_roles",
+                "100:remote_audit_event_count",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -20628,6 +20786,7 @@ mod tests {
                 "97:runtime_option_snapshot_adapter_identity",
                 "98:forge_foundation",
                 "99:remote_device_roles",
+                "100:remote_audit_event_count",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -20796,6 +20955,7 @@ mod tests {
                 "97:runtime_option_snapshot_adapter_identity",
                 "98:forge_foundation",
                 "99:remote_device_roles",
+                "100:remote_audit_event_count",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -20998,6 +21158,7 @@ mod tests {
                 "97:runtime_option_snapshot_adapter_identity",
                 "98:forge_foundation",
                 "99:remote_device_roles",
+                "100:remote_audit_event_count",
             ]
         );
         assert_eq!(
@@ -21717,7 +21878,17 @@ mod tests {
         };
         SessionRepository::insert(&conn, &session).unwrap();
 
-        WorkspaceRepository::delete_project(&mut conn, &project.id).unwrap();
+        // The deletion bypasses the Agent manager, so it names the sessions it
+        // removed for the caller to announce; a second call removes none.
+        assert_eq!(
+            WorkspaceRepository::delete_project(&mut conn, &project.id).unwrap(),
+            vec![session.id.clone()]
+        );
+        assert!(
+            WorkspaceRepository::delete_project(&mut conn, &project.id)
+                .unwrap()
+                .is_empty()
+        );
 
         assert!(sentinel_path.exists());
         assert!(WorkspaceRepository::list(&conn).unwrap().is_empty());
@@ -21776,7 +21947,10 @@ mod tests {
         };
         SessionRepository::insert(&conn, &session).unwrap();
 
-        WorkspaceRepository::delete_workspace(&mut conn, &workspace.id).unwrap();
+        assert_eq!(
+            WorkspaceRepository::delete_workspace(&mut conn, &workspace.id).unwrap(),
+            vec![session.id.clone()]
+        );
 
         assert!(sentinel_path.exists());
         assert!(WorkspaceRepository::list(&conn).unwrap().is_empty());
@@ -22515,6 +22689,7 @@ mod tests {
                 "97:runtime_option_snapshot_adapter_identity",
                 "98:forge_foundation",
                 "99:remote_device_roles",
+                "100:remote_audit_event_count",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -27917,6 +28092,7 @@ mod tests {
                 request_id: Some(RequestId::new()),
                 correlation_id: None,
                 created_at_ms: now + 4,
+                event_count: 1,
             },
         )
         .unwrap();
@@ -28142,6 +28318,78 @@ mod tests {
     }
 
     #[test]
+    fn remote_audit_event_count_reads_old_rows_as_one_and_accumulates_into_one_row() {
+        let temp = temp_db_path("remote-audit-event-count");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let now = unix_timestamp_ms();
+        let record =
+            |audit_id: RequestId, created_at_ms: i64, event_count: u32| RemoteAuditRecord {
+                audit_id,
+                device_id: None,
+                action: RemoteAuditAction::PermissionAllowed,
+                target_kind: RemoteAuditTargetKind::AgentSession,
+                target_id: Some("ReadAgentSession".to_string()),
+                outcome: RemoteAuditOutcome::Allowed,
+                redacted_summary: format!("read {event_count} times"),
+                request_id: None,
+                correlation_id: None,
+                created_at_ms,
+                event_count,
+            };
+
+        // A row written before the column existed reads as one event.
+        let legacy = RequestId::new();
+        RemoteAuditRepository::insert(&conn, &record(legacy.clone(), now, 1)).unwrap();
+        conn.execute_batch(
+            "
+            ALTER TABLE remote_audit_logs DROP COLUMN event_count;
+            DELETE FROM schema_migrations WHERE version = 100;
+            ",
+        )
+        .unwrap();
+        let applied = apply_migrations(&mut conn).unwrap();
+        assert_eq!(applied, vec!["100:remote_audit_event_count".to_string()]);
+        assert!(apply_migrations(&mut conn).unwrap().is_empty());
+
+        // Two flushes for the same window land on one row: the counts add up,
+        // the latest time wins, and the summary states the stored total.
+        let window = RequestId::new();
+        RemoteAuditRepository::accumulate(
+            &conn,
+            &record(window.clone(), now + 5, 3),
+            "read ",
+            " times",
+        )
+        .unwrap();
+        RemoteAuditRepository::accumulate(
+            &conn,
+            &record(window.clone(), now + 2, 4),
+            "read ",
+            " times",
+        )
+        .unwrap();
+        let audits = RemoteAuditRepository::list(
+            &conn,
+            &RemoteAuditListRequest {
+                device_id: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(audits.len(), 2);
+        let aggregated = audits.iter().find(|row| row.audit_id == window).unwrap();
+        assert_eq!(aggregated.event_count, 7);
+        assert_eq!(aggregated.created_at_ms, now + 5);
+        assert_eq!(aggregated.redacted_summary, "read 7 times");
+        let old = audits.iter().find(|row| row.audit_id == legacy).unwrap();
+        assert_eq!(old.event_count, 1);
+        assert_eq!(old.redacted_summary, "read 1 times");
+
+        cleanup_db(temp);
+    }
+
+    #[test]
     fn remote_device_identity_lookup_and_delete_keep_audit_history() {
         let temp = temp_db_path("remote-delete");
         let mut conn = open_database(&temp).unwrap();
@@ -28195,6 +28443,7 @@ mod tests {
                 request_id: None,
                 correlation_id: None,
                 created_at_ms: now,
+                event_count: 1,
             },
         )
         .unwrap();
