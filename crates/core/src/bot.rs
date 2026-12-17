@@ -61,6 +61,7 @@ pub const BOT_FIRST_LOOK_GREETING_POLICY_ID: &str = "bot:first_look_greeting";
 #[serde(rename_all = "snake_case")]
 pub enum BotTemplateId {
     EngineeringPartner,
+    RepoSteward,
     PrReviewer,
     BugDetective,
     RepoHealthWatcher,
@@ -69,8 +70,9 @@ pub enum BotTemplateId {
 }
 
 impl BotTemplateId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::EngineeringPartner,
+        Self::RepoSteward,
         Self::PrReviewer,
         Self::BugDetective,
         Self::RepoHealthWatcher,
@@ -843,6 +845,35 @@ pub struct BotSessionLink {
     pub created_at_ms: i64,
 }
 
+/// Enriched summary of a Bot's active or historical `home` chat session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotHomeSessionSummary {
+    pub bot_id: BotId,
+    pub session_id: VibexSessionId,
+    pub is_home: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_bot_home_session_state")]
+    pub state: AgentSessionState,
+    #[serde(default)]
+    pub unread_count: u32,
+    #[serde(default)]
+    pub pending_attention_count: u32,
+    #[serde(default)]
+    pub message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at_ms: Option<i64>,
+}
+
+fn default_bot_home_session_state() -> AgentSessionState {
+    AgentSessionState::Idle
+}
+
 /// Human-facing work item status owned by a Bot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1586,6 +1617,8 @@ pub struct BotPrWatchTrigger {
     pub delegation_id: Option<AgentDelegationId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_bot_logins: Vec<String>,
 }
 
 /// Event signal delivered to a `watch_pr` wait (`P2-T04`).
@@ -2040,7 +2073,35 @@ pub enum RemoteBotAction {
     StartFreshHomeChat {
         bot_id: BotId,
     },
+    SwitchHomeSession {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    CreateDirectTopic {
+        bot_id: BotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    RenameDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        title: String,
+    },
+    ArchiveDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    },
+    ForkBtwToTopic {
+        bot_id: BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    },
     ListBotSessions {
+        bot_id: BotId,
+    },
+    ListHomeSessions {
         bot_id: BotId,
     },
     SendBotMessage(Box<SendBotMessageRequest>),
@@ -2189,6 +2250,7 @@ impl RemoteBotAction {
             Self::ListBots { .. }
                 | Self::GetBot { .. }
                 | Self::ListBotSessions { .. }
+                | Self::ListHomeSessions { .. }
                 | Self::ListManagedSessions { .. }
                 | Self::GetBotStatus { .. }
                 | Self::ListBotStatuses
@@ -2442,11 +2504,86 @@ mod tests {
         );
         assert!(
             RemoteBotAction::RunDreamDistillation {
-                bot_id: b1,
+                bot_id: b1.clone(),
                 apply_immediately: true,
             }
             .is_mutation()
         );
+        let sid = VibexSessionId::new();
+        assert!(!RemoteBotAction::ListHomeSessions { bot_id: b1.clone() }.is_mutation());
+        assert!(
+            RemoteBotAction::SwitchHomeSession {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::CreateDirectTopic {
+                bot_id: b1.clone(),
+                title: Some("CI Debug".to_string()),
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::RenameDirectTopic {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+                title: "Release Triage".to_string(),
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::ArchiveDirectTopic {
+                bot_id: b1.clone(),
+                session_id: sid.clone(),
+                archived: true,
+            }
+            .is_mutation()
+        );
+        assert!(
+            RemoteBotAction::ForkBtwToTopic {
+                bot_id: b1.clone(),
+                source_session_id: sid.clone(),
+                question: "Why did it fail?".to_string(),
+                answer: "Lock contention.".to_string(),
+            }
+            .is_mutation()
+        );
+
+        let summary = BotHomeSessionSummary {
+            bot_id: b1.clone(),
+            session_id: sid.clone(),
+            is_home: true,
+            title: "Alpha Home".to_string(),
+            state: AgentSessionState::Running,
+            unread_count: 2,
+            pending_attention_count: 1,
+            message_count: 42,
+            preview: Some("Last discussion summary".to_string()),
+            created_at_ms: 1_000,
+            updated_at_ms: 2_000,
+            archived_at_ms: None,
+        };
+        let decoded_summary: BotHomeSessionSummary =
+            serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        assert_eq!(decoded_summary, summary);
+
+        // Backwards compatibility: legacy payloads omitting new topic metadata deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "botId": b1.as_str(),
+            "sessionId": sid.as_str(),
+            "isHome": false,
+            "title": "Legacy Topic",
+            "messageCount": 3,
+            "createdAtMs": 1000,
+            "updatedAtMs": 2000
+        });
+        let legacy_decoded: BotHomeSessionSummary = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_decoded.state, AgentSessionState::Idle);
+        assert_eq!(legacy_decoded.unread_count, 0);
+        assert_eq!(legacy_decoded.pending_attention_count, 0);
+        assert_eq!(legacy_decoded.archived_at_ms, None);
     }
 
     #[test]

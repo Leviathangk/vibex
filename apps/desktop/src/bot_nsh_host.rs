@@ -16,7 +16,7 @@ use gpui::{
     EntityInputHandler as _, ExternalPaths, Image, InteractiveElement as _, IntoElement as _,
     KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
 };
-use gpui_component::ActiveTheme as _;
+use gpui_component::{ActiveTheme as _, WindowExt as _};
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
@@ -74,6 +74,7 @@ pub(super) struct BotNshHostState {
     pub _command_task: Task<()>,
     pub last_dark: bool,
     pub last_theme_overrides: Option<String>,
+    pub last_ui_scale: f32,
     pub last_font_scale: f32,
     pub last_nsh_locale: Option<nsh_core::platform::Locale>,
     pub text_system_font_count: usize,
@@ -89,13 +90,8 @@ impl VibexWorkbench {
         self.maybe_drain_bot_composer_queue(cx);
         // Keep the active Direct Bot preview aligned with the loaded session timeline.
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
-            let home_sid = self
-                .bot_shell
-                .bots
-                .iter()
-                .find(|b| b.id == bot_id)
-                .and_then(|b| b.home_session_id.as_ref());
-            if home_sid.is_some() && self.view_session_id.as_ref() == home_sid {
+            let active_sid = self.bot_shell.active_session_id_for_bot(&bot_id);
+            if active_sid.is_some() && self.view_session_id == active_sid {
                 let latest =
                     self.timeline
                         .items
@@ -168,7 +164,8 @@ impl VibexWorkbench {
         let animations_paused =
             reduced_motion || crate::motion::pauses_while_inactive(!window.is_window_active());
         let snapshot = self.build_bot_space_snapshot(cx);
-        let font_scale = snapshot.appearance.ui_font_scale();
+        let ui_scale = snapshot.appearance.ui_scale();
+        let font_scale = snapshot.appearance.font_scale();
         let nsh_locale = bot_locale_to_nsh_locale(snapshot.locale);
         let theme_overrides_json = build_bot_nsh_theme_overrides_json(&snapshot.appearance, cx);
 
@@ -202,6 +199,7 @@ impl VibexWorkbench {
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
                 let _ = view.set_theme_overrides(Some(&sidebar_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(nsh_locale, cx);
                 view
@@ -224,6 +222,7 @@ impl VibexWorkbench {
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
                 let _ = view.set_theme_overrides(Some(&main_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(nsh_locale, cx);
                 view
@@ -247,6 +246,7 @@ impl VibexWorkbench {
                 _command_task: command_task,
                 last_dark: is_dark,
                 last_theme_overrides: Some(theme_overrides_json),
+                last_ui_scale: ui_scale,
                 last_font_scale: font_scale,
                 last_nsh_locale: nsh_locale,
                 text_system_font_count,
@@ -278,6 +278,16 @@ impl VibexWorkbench {
                 });
                 host.main_view.update(cx, |v, cx| {
                     let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+                });
+            }
+
+            if (host.last_ui_scale - ui_scale).abs() > 1e-4 {
+                host.last_ui_scale = ui_scale;
+                host.sidebar_view.update(cx, |v, cx| {
+                    v.set_ui_scale(ui_scale, cx);
+                });
+                host.main_view.update(cx, |v, cx| {
+                    v.set_ui_scale(ui_scale, cx);
                 });
             }
 
@@ -316,6 +326,10 @@ impl VibexWorkbench {
     /// in the background.
     pub(super) fn stop_bot_nsh_host(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.bot_shell.nsh_host.take() {
+            // Preserve any synchronous draft edits cached in the bridge before
+            // tearing down the NSH host so switching away from Bots never drops
+            // un-drained keystrokes.
+            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts;
             host.bridge.set_animations_paused(true);
             host.sidebar_view.read(cx).stop();
             host.main_view.read(cx).stop();
@@ -371,20 +385,8 @@ impl VibexWorkbench {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
-                let is_copy_shortcut = event.keystroke.key.eq_ignore_ascii_case("c")
-                    && !mods.alt
-                    && !mods.shift
-                    && if cfg!(target_os = "macos") {
-                        mods.platform && !mods.control
-                    } else {
-                        mods.control && !mods.platform
-                    };
-                if is_copy_shortcut && this.copy_active_bot_bubble_selection(window, cx) {
-                    cx.stop_propagation();
-                    return;
-                }
                 let primary_mod = mods.platform || mods.control;
                 if primary_mod
                     && !mods.alt
@@ -421,12 +423,15 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.bot_shell.bot_mode
+            || self.command_palette_open
             || self.settings_open
             || self.runtime_manager_open
             || self.conversation_find_open
             || self.onboarding.open
             || self.attachment_image_preview.is_some()
             || self.bot_shell.nsh_idle_review_open
+            || window.has_active_dialog(cx)
+            || window.has_active_sheet(cx)
         {
             return false;
         }
@@ -471,12 +476,12 @@ impl VibexWorkbench {
         &self,
         bot: &BotRecord,
     ) -> Option<AgentSessionRuntimeSelectionState> {
-        let home_sid = bot.home_session_id.as_ref()?;
-        if self.view_session_id.as_ref() == Some(home_sid) {
+        let active_sid = self.bot_shell.active_session_id_for_bot(&bot.id)?;
+        if self.view_session_id.as_ref() == Some(&active_sid) {
             self.runtime_selection.clone()
         } else {
             self.session_views
-                .get(home_sid.as_str())
+                .get(active_sid.as_str())
                 .and_then(|view| view.runtime_selection.clone())
         }
     }
@@ -486,8 +491,8 @@ impl VibexWorkbench {
             return Some(optimistic.clone());
         }
         let bot = self.bot_shell.bots.iter().find(|b| &b.id == bot_id);
-        if let Some(home_sid) = bot.and_then(|b| b.home_session_id.as_ref())
-            && let Some(selection) = self.runtime_selection_for_session(home_sid)
+        if let Some(active_sid) = self.bot_shell.active_session_id_for_bot(bot_id)
+            && let Some(selection) = self.runtime_selection_for_session(&active_sid)
         {
             return Some(selection);
         }
@@ -586,15 +591,14 @@ impl VibexWorkbench {
             .as_ref()
             .and_then(|id| self.bot_shell.bots.iter().find(|b| &b.id == id));
 
-        let direct_timeline = if let Some(bot) = active_bot {
-            if let Some(home_sid) = bot.home_session_id.as_ref() {
-                if self.view_session_id.as_ref() == Some(home_sid) {
-                    self.timeline.items.clone()
-                } else if let Some(view) = self.session_views.get(home_sid.as_str()) {
-                    view.timeline.items.clone()
-                } else {
-                    Vec::new()
-                }
+        let active_session_id =
+            active_bot.and_then(|bot| self.bot_shell.active_session_id_for_bot(&bot.id));
+
+        let direct_timeline = if let Some(active_sid) = active_session_id.as_ref() {
+            if self.view_session_id.as_ref() == Some(active_sid) {
+                self.timeline.items.clone()
+            } else if let Some(view) = self.session_views.get(active_sid.as_str()) {
+                view.timeline.items.clone()
             } else {
                 Vec::new()
             }
@@ -641,10 +645,9 @@ impl VibexWorkbench {
             .filter(|d| d.bot_id.as_ref() == active_bot_id.as_ref())
             .cloned();
 
-        let direct_btw = self
-            .bot_shell
-            .selected_btw
+        let direct_btw = active_session_id
             .as_ref()
+            .and_then(|sid| self.bot_shell.selected_btw_by_session.get(sid))
             .filter(|b| active_bot_id.as_ref() == Some(&b.bot_id))
             .cloned();
 
@@ -741,9 +744,8 @@ impl VibexWorkbench {
                 .then_with(|| a.bot_id.as_str().cmp(b.bot_id.as_str()))
         });
 
-        let direct_session_running = active_bot.and_then(|bot| {
-            let home_sid = bot.home_session_id.as_ref()?;
-            self.registered_session(home_sid.as_str()).map(|session| {
+        let direct_session_running = active_session_id.as_ref().and_then(|active_sid| {
+            self.registered_session(active_sid.as_str()).map(|session| {
                 matches!(
                     session.state,
                     vibex_core::AgentSessionState::Running
@@ -756,9 +758,37 @@ impl VibexWorkbench {
             self.bot_shell.sending_bot_ids.iter().cloned().collect();
         sending_bot_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 
+        let mut sending_session_ids: Vec<VibexSessionId> =
+            self.bot_shell.sending_session_ids.iter().cloned().collect();
+        sending_session_ids.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+
         let mut sending_room_ids: Vec<String> =
             self.bot_shell.sending_room_ids.iter().cloned().collect();
         sending_room_ids.sort();
+
+        let mut bot_topics: HashMap<BotId, Vec<vibex_core::BotHomeSessionSummary>> =
+            HashMap::with_capacity(self.bot_shell.bots.len());
+        for bot in &self.bot_shell.bots {
+            let mut topics = self
+                .bot_shell
+                .projected_home_sessions_for(&bot.id, bot.home_session_id.as_ref());
+            for topic in &mut topics {
+                if let Some(session) = self.registered_session(topic.session_id.as_str()) {
+                    topic.state = session.state;
+                    topic.updated_at_ms = topic
+                        .updated_at_ms
+                        .max(session.last_message_at_ms.max(session.updated_at_ms));
+                }
+                topic.unread_count = self
+                    .bot_shell
+                    .unread_session_counts
+                    .get(&topic.session_id)
+                    .copied()
+                    .map(|count| u32::try_from(count).unwrap_or(u32::MAX))
+                    .unwrap_or(0);
+            }
+            bot_topics.insert(bot.id.clone(), topics);
+        }
 
         let mut bot_last_activity_ms: HashMap<BotId, i64> =
             HashMap::with_capacity(self.bot_shell.statuses.len());
@@ -775,7 +805,17 @@ impl VibexWorkbench {
                 .as_ref()
                 .and_then(|sid| self.registered_session(sid.as_str()));
             let session_msg_ts = session_ref.map(|s| s.last_message_at_ms).unwrap_or(0);
-            let best_msg_ts = cached_ts.max(session_msg_ts);
+            let topic_ts = bot_topics
+                .get(&status.bot.id)
+                .and_then(|topics| {
+                    topics
+                        .iter()
+                        .filter(|t| t.archived_at_ms.is_none())
+                        .map(|t| t.updated_at_ms)
+                        .max()
+                })
+                .unwrap_or(0);
+            let best_msg_ts = cached_ts.max(session_msg_ts).max(topic_ts);
             let resolved_ts = if best_msg_ts > 0 {
                 best_msg_ts
             } else {
@@ -822,7 +862,10 @@ impl VibexWorkbench {
         mention_sessions.truncate(40);
 
         let direct_busy = active_bot.is_some_and(|bot| {
-            self.bot_shell.sending_bot_ids.contains(&bot.id)
+            active_session_id
+                .as_ref()
+                .is_some_and(|sid| self.bot_shell.sending_session_ids.contains(sid))
+                || self.bot_shell.sending_bot_ids.contains(&bot.id)
                 || direct_session_running.unwrap_or(false)
         });
         let direct_predicted_input = if self.ui_state.session.predict_session_input
@@ -838,6 +881,17 @@ impl VibexWorkbench {
         } else {
             None
         };
+
+        let direct_home_sessions = active_bot
+            .and_then(|bot| bot_topics.get(&bot.id).cloned())
+            .unwrap_or_default();
+        let direct_undo_previous_home_session_id = active_bot.and_then(|bot| {
+            if active_session_id.as_ref() != bot.home_session_id.as_ref() {
+                return None;
+            }
+            self.bot_shell
+                .active_fresh_chat_undo_target(&bot.id, bot.home_session_id.as_ref())
+        });
 
         let mut composer_queue_paused: Vec<String> = self
             .bot_shell
@@ -859,6 +913,7 @@ impl VibexWorkbench {
             all_paused,
             is_sending: self.bot_shell.any_sending(),
             sending_bot_ids,
+            sending_session_ids,
             sending_room_ids,
             direct_session_running,
             creating_bot: self.bot_shell.creating_bot.clone(),
@@ -873,10 +928,14 @@ impl VibexWorkbench {
             bot_tags,
             bot_previews: self.bot_shell.bot_previews.clone(),
             bot_last_activity_ms,
+            selected_session_by_bot: self.bot_shell.selected_session_by_bot.clone(),
+            bot_topics,
             room_previews: self.bot_shell.room_previews.clone(),
             room_unread_counts: self.bot_shell.unread_room_counts.clone(),
             target,
             direct_timeline,
+            direct_home_sessions,
+            direct_undo_previous_home_session_id,
             direct_offers,
             direct_memory,
             direct_routines,
@@ -908,6 +967,9 @@ impl VibexWorkbench {
             composer_drafts: self.bot_shell.composer_drafts.clone(),
             composer_queue: self.bot_shell.composer_queue.clone(),
             composer_queue_paused,
+            suppressed_permission_request_ids: self
+                .bot_shell
+                .active_suppressed_permission_request_ids(),
         }
     }
 
@@ -1044,6 +1106,34 @@ impl VibexWorkbench {
                 self.bot_shell.nsh_file_preview = None;
                 self.select_bot_space_bot(bot_id, cx);
             }
+            BotSpaceCommand::SelectBotTopic { bot_id, session_id } => {
+                self.select_bot_space_topic(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::CreateDirectTopic { bot_id, title } => {
+                self.create_direct_topic_from_ui(bot_id, title, cx);
+            }
+            BotSpaceCommand::RenameDirectTopic {
+                bot_id,
+                session_id,
+                title,
+            } => {
+                self.rename_direct_topic_from_ui(bot_id, session_id, title, cx);
+            }
+            BotSpaceCommand::ArchiveDirectTopic {
+                bot_id,
+                session_id,
+                archived,
+            } => {
+                self.archive_direct_topic_from_ui(bot_id, session_id, archived, cx);
+            }
+            BotSpaceCommand::ForkBtwToTopic {
+                bot_id,
+                source_session_id,
+                question,
+                answer,
+            } => {
+                self.fork_btw_to_topic_from_ui(bot_id, source_session_id, question, answer, cx);
+            }
             BotSpaceCommand::SelectRoom(room_id) => {
                 self.bot_shell.nsh_subview = None;
                 self.bot_shell.nsh_file_preview = None;
@@ -1133,17 +1223,36 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::SendDirectMessage {
                 bot_id,
+                session_id,
                 text,
                 attachments,
                 desired_runtime,
             } => {
-                self.send_direct_bot_nsh_message(bot_id, text, attachments, desired_runtime, cx);
+                self.send_direct_bot_nsh_message(
+                    bot_id,
+                    session_id,
+                    text,
+                    attachments,
+                    desired_runtime,
+                    cx,
+                );
             }
-            BotSpaceCommand::StopDirectBot(bot_id) => {
-                self.stop_direct_bot_nsh_generation(bot_id, true, cx);
+            BotSpaceCommand::StopDirectBot { bot_id, session_id } => {
+                self.stop_direct_bot_nsh_generation(bot_id, session_id, true, cx);
             }
             BotSpaceCommand::StartFreshChat(bot_id) => {
                 self.start_fresh_bot_chat_from_ui(bot_id, cx);
+            }
+            BotSpaceCommand::SwitchHomeSession { bot_id, session_id } => {
+                self.switch_bot_home_session_from_ui(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::RefreshHomeSessions(bot_id) => {
+                self.refresh_bot_home_sessions(bot_id, cx);
+            }
+            BotSpaceCommand::DismissFreshChatUndo(bot_id) => {
+                if self.bot_shell.clear_fresh_chat_undo_target(&bot_id) {
+                    cx.notify();
+                }
             }
             BotSpaceCommand::SendRoomMessage {
                 room_id,
@@ -1199,7 +1308,14 @@ impl VibexWorkbench {
                         .composer_drafts
                         .insert(scope_key.clone(), text.clone());
                 }
-                if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+                if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+                    if let Some(last) = host.last_snapshot.as_mut() {
+                        if text.is_empty() {
+                            last.composer_drafts.remove(&scope_key);
+                        } else {
+                            last.composer_drafts.insert(scope_key.clone(), text.clone());
+                        }
+                    }
                     host.bridge.update_latest_composer_draft(&scope_key, &text);
                 }
             }
@@ -1236,7 +1352,7 @@ impl VibexWorkbench {
                         vibex_ui::markdown::markdown_link_kind(trimmed),
                         vibex_ui::markdown::MarkdownLinkKind::Local
                     ) {
-                        self.open_bot_path_external(trimmed, cx);
+                        self.open_bot_local_link(trimmed, cx);
                     } else {
                         cx.open_url(trimmed);
                     }
@@ -1301,8 +1417,24 @@ impl VibexWorkbench {
                 self.pause_all_bots_from_ui(cx);
             }
             BotSpaceCommand::DeleteBot(bot_id) => {
-                let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
-                self.clear_bot_composer_draft(&scope_key);
+                let bot_prefix = BotSpaceSnapshot::bot_scope_key(&bot_id);
+                let session_prefix = format!("{bot_prefix}:session:");
+                let matching_scopes: Vec<String> = self
+                    .bot_shell
+                    .composer_drafts
+                    .keys()
+                    .chain(self.bot_shell.composer_attachments.keys())
+                    .chain(self.bot_shell.composer_queue.keys())
+                    .filter(|k| *k == &bot_prefix || k.starts_with(&session_prefix))
+                    .cloned()
+                    .collect();
+                for scope in matching_scopes {
+                    self.clear_bot_composer_draft(&scope);
+                    self.bot_shell.composer_attachments.remove(&scope);
+                    self.bot_shell.composer_queue.remove(&scope);
+                    self.bot_shell.composer_queue_paused.remove(&scope);
+                }
+                self.bot_shell.purge_deleted_bot(&bot_id);
                 self.bot_shell.nsh_subview = None;
                 self.bot_shell.nsh_file_preview = None;
                 self.delete_single_bot_from_ui(bot_id, cx);
@@ -1515,11 +1647,27 @@ impl VibexWorkbench {
             BotSpaceCommand::RunTidyUp(bot_id) => {
                 self.run_bot_tidy_up_from_ui(bot_id, cx);
             }
-            BotSpaceCommand::AskBtw { bot_id, question } => {
-                self.ask_bot_btw_from_ui(bot_id, question, cx);
+            BotSpaceCommand::AskBtw {
+                bot_id,
+                session_id,
+                question,
+            } => {
+                self.ask_bot_btw_from_ui(bot_id, session_id, question, cx);
             }
-            BotSpaceCommand::ClearBtw => {
-                self.bot_shell.selected_btw = None;
+            BotSpaceCommand::ClearBtw { bot_id, session_id } => {
+                if let Some(sid) = session_id {
+                    self.bot_shell.selected_btw_by_session.remove(&sid);
+                } else if let Some(bid) = bot_id {
+                    if let Some(active_sid) = self.bot_shell.active_session_id_for_bot(&bid) {
+                        self.bot_shell.selected_btw_by_session.remove(&active_sid);
+                    } else {
+                        self.bot_shell
+                            .selected_btw_by_session
+                            .retain(|_, resp| resp.bot_id != bid);
+                    }
+                } else {
+                    self.bot_shell.selected_btw_by_session.clear();
+                }
                 cx.notify();
             }
             BotSpaceCommand::CollaborateWithBot {
@@ -1541,7 +1689,10 @@ impl VibexWorkbench {
 
     fn clear_bot_composer_draft(&mut self, scope_key: &str) {
         self.bot_shell.composer_drafts.remove(scope_key);
-        if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+        if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+            if let Some(last) = host.last_snapshot.as_mut() {
+                last.composer_drafts.remove(scope_key);
+            }
             host.bridge.update_latest_composer_draft(scope_key, "");
         }
     }
@@ -1549,6 +1700,7 @@ impl VibexWorkbench {
     fn send_direct_bot_nsh_message(
         &mut self,
         bot_id: BotId,
+        session_id: Option<VibexSessionId>,
         text_msg: String,
         attachments: Vec<MessageAttachment>,
         desired_runtime: Option<SessionRuntimeSelection>,
@@ -1558,17 +1710,33 @@ impl VibexWorkbench {
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
-        let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+        let target_session_id =
+            session_id.or_else(|| self.bot_shell.active_session_id_for_bot(&bot_id));
+        let scope_key = self
+            .bot_shell
+            .direct_scope_key_for_bot(&bot_id, target_session_id.as_ref());
         self.bot_shell.composer_attachments.remove(&scope_key);
         self.bot_shell.composer_queue_paused.remove(&scope_key);
         self.clear_bot_composer_draft(&scope_key);
+        // Also clear legacy bot-only scope key if a topic session now exists.
+        let legacy_scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+        if legacy_scope_key != scope_key {
+            self.bot_shell
+                .composer_attachments
+                .remove(&legacy_scope_key);
+            self.bot_shell
+                .composer_queue_paused
+                .remove(&legacy_scope_key);
+            self.clear_bot_composer_draft(&legacy_scope_key);
+        }
 
         if attachments.is_empty()
             && let Some(btw_question) = strip_btw_command(&trimmed)
         {
-            self.ask_bot_btw_from_ui(bot_id, btw_question.to_string(), cx);
+            self.ask_bot_btw_from_ui(bot_id, target_session_id, btw_question.to_string(), cx);
             return;
         }
+        self.bot_shell.clear_fresh_chat_undo_target(&bot_id);
         let preview_line = if !trimmed.is_empty() {
             trimmed.clone()
         } else {
@@ -1589,16 +1757,14 @@ impl VibexWorkbench {
         let effective_runtime =
             desired_runtime.or_else(|| self.resolve_active_bot_runtime(&bot_id));
 
-        let home_session_id = self
-            .bot_shell
-            .bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .and_then(|b| b.home_session_id.clone());
-
-        if let Some(sid) = home_session_id.as_ref() {
-            if self.selected_session_id.as_ref() != Some(sid)
-                || self.view_session_id.as_ref() != Some(sid)
+        if let Some(sid) = target_session_id.as_ref() {
+            let viewing_this_topic = self.bot_shell.bot_mode
+                && self.bot_shell.space_target.as_ref()
+                    == Some(&BotSpaceTarget::Bot(bot_id.clone()))
+                && self.bot_shell.active_session_id_for_bot(&bot_id).as_ref() == Some(sid);
+            if viewing_this_topic
+                && (self.selected_session_id.as_ref() != Some(sid)
+                    || self.view_session_id.as_ref() != Some(sid))
             {
                 self.select_session(sid.clone(), cx);
             }
@@ -1617,13 +1783,17 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        self.bot_shell.sending_bot_ids.insert(bot_id.clone());
+        if let Some(sid) = target_session_id.as_ref() {
+            self.bot_shell.sending_session_ids.insert(sid.clone());
+        } else {
+            self.bot_shell.sending_bot_ids.insert(bot_id.clone());
+        }
         self.bot_shell.action_error = None;
         cx.notify();
 
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
-            session_id: home_session_id,
+            session_id: target_session_id.clone(),
             text: trimmed,
             attachments,
             sender_label: Some("Owner (Desktop)".to_string()),
@@ -1635,16 +1805,32 @@ impl VibexWorkbench {
                 async move { backend.bot().send_bot_message(request).await },
             );
         let task_bot_id = bot_id.clone();
+        let task_sid = target_session_id.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                this.bot_shell.sending_bot_ids.remove(&task_bot_id);
-                this.bot_shell.bot_send_tasks.remove(&task_bot_id);
+                if let Some(sid) = task_sid.as_ref() {
+                    this.bot_shell.sending_session_ids.remove(sid);
+                    this.bot_shell.session_send_tasks.remove(sid);
+                } else {
+                    this.bot_shell.sending_bot_ids.remove(&task_bot_id);
+                    this.bot_shell.bot_send_tasks.remove(&task_bot_id);
+                }
                 match result {
                     Ok(Ok(items)) => {
                         if let Some(sid) = items.first().map(|item| item.session_id.clone()) {
-                            this.register_bot_home_session(&task_bot_id, &sid);
-                            if this.view_session_id.as_ref() != Some(&sid) {
+                            if task_sid.is_none() {
+                                this.register_bot_home_session(&task_bot_id, &sid);
+                            }
+                            let viewing_this_topic = this.bot_shell.bot_mode
+                                && this.bot_shell.space_target.as_ref()
+                                    == Some(&BotSpaceTarget::Bot(task_bot_id.clone()))
+                                && this
+                                    .bot_shell
+                                    .active_session_id_for_bot(&task_bot_id)
+                                    .as_ref()
+                                    == Some(&sid);
+                            if viewing_this_topic && this.view_session_id.as_ref() != Some(&sid) {
                                 this.select_session(sid, cx);
                             }
                         }
@@ -1662,7 +1848,11 @@ impl VibexWorkbench {
                 cx.notify();
             });
         });
-        self.bot_shell.bot_send_tasks.insert(bot_id, task);
+        if let Some(sid) = target_session_id {
+            self.bot_shell.session_send_tasks.insert(sid, task);
+        } else {
+            self.bot_shell.bot_send_tasks.insert(bot_id, task);
+        }
     }
 
     fn send_room_bot_nsh_message(
@@ -1746,7 +1936,9 @@ impl VibexWorkbench {
             return None;
         }
         match self.bot_shell.space_target.as_ref() {
-            Some(BotSpaceTarget::Bot(bot_id)) => Some(BotSpaceSnapshot::bot_scope_key(bot_id)),
+            Some(BotSpaceTarget::Bot(bot_id)) => {
+                Some(self.bot_shell.direct_scope_key_for_bot(bot_id, None))
+            }
             Some(BotSpaceTarget::Room(room_id)) => Some(BotSpaceSnapshot::room_scope_key(room_id)),
             _ => None,
         }
@@ -1887,12 +2079,20 @@ impl VibexWorkbench {
     fn stop_direct_bot_nsh_generation(
         &mut self,
         bot_id: BotId,
+        session_id: Option<VibexSessionId>,
         pause_queue: bool,
         cx: &mut Context<Self>,
     ) {
+        let target_sid = session_id.or_else(|| self.bot_shell.active_session_id_for_bot(&bot_id));
+        if let Some(sid) = target_sid.as_ref() {
+            self.bot_shell.session_send_tasks.remove(sid);
+            self.bot_shell.sending_session_ids.remove(sid);
+        }
         self.bot_shell.bot_send_tasks.remove(&bot_id);
         self.bot_shell.sending_bot_ids.remove(&bot_id);
-        let scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+        let scope_key = self
+            .bot_shell
+            .direct_scope_key_for_bot(&bot_id, target_sid.as_ref());
         if pause_queue
             && self
                 .bot_shell
@@ -1903,14 +2103,7 @@ impl VibexWorkbench {
             self.bot_shell.composer_queue_paused.insert(scope_key);
         }
 
-        let home_sid = self
-            .bot_shell
-            .bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .and_then(|b| b.home_session_id.clone());
-
-        if let (Some(backend), Some(sid)) = (self.backend.clone(), home_sid) {
+        if let (Some(backend), Some(sid)) = (self.backend.clone(), target_sid) {
             if self.view_session_id.as_ref() == Some(&sid) {
                 self.agent_turn_pending = false;
             }
@@ -2064,13 +2257,18 @@ impl VibexWorkbench {
             return;
         };
 
-        if let Some(bot_id_raw) = scope_key.strip_prefix("bot:")
-            && let Ok(bot_id) = BotId::parse(bot_id_raw)
-        {
-            if self.is_direct_bot_busy_for_queue(&bot_id) {
-                self.stop_direct_bot_nsh_generation(bot_id.clone(), false, cx);
+        if let Some((bot_id, session_id)) = BotSpaceSnapshot::parse_bot_scope_key(&scope_key) {
+            if self.is_direct_session_busy_for_queue(&bot_id, session_id.as_ref()) {
+                self.stop_direct_bot_nsh_generation(bot_id.clone(), session_id.clone(), false, cx);
             }
-            self.send_direct_bot_nsh_message(bot_id, item.text, item.attachments, None, cx);
+            self.send_direct_bot_nsh_message(
+                bot_id,
+                session_id,
+                item.text,
+                item.attachments,
+                None,
+                cx,
+            );
         } else if let Some(room_id) = scope_key.strip_prefix("room:") {
             if self.is_room_busy_for_queue(room_id) {
                 self.stop_room_bot_nsh_generation(room_id.to_string(), false, cx);
@@ -2079,22 +2277,39 @@ impl VibexWorkbench {
         }
     }
 
-    fn is_direct_bot_busy_for_queue(&self, bot_id: &BotId) -> bool {
+    fn is_direct_session_busy_for_queue(
+        &self,
+        bot_id: &BotId,
+        session_id: Option<&VibexSessionId>,
+    ) -> bool {
+        let target_sid = session_id
+            .cloned()
+            .or_else(|| self.bot_shell.active_session_id_for_bot(bot_id));
+        if let Some(sid) = target_sid.as_ref() {
+            if self.bot_shell.sending_session_ids.contains(sid) {
+                return true;
+            }
+            if let Some(session) = self.registered_session(sid.as_str()) {
+                return matches!(
+                    session.state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                );
+            }
+            if let Some(topic) = self
+                .bot_shell
+                .home_sessions_by_bot
+                .get(bot_id)
+                .and_then(|topics| topics.iter().find(|t| &t.session_id == sid))
+            {
+                return matches!(
+                    topic.state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                );
+            }
+            return false;
+        }
         if self.bot_shell.sending_bot_ids.contains(bot_id) {
             return true;
-        }
-        if let Some(home_sid) = self
-            .bot_shell
-            .bots
-            .iter()
-            .find(|b| &b.id == bot_id)
-            .and_then(|b| b.home_session_id.as_ref())
-            && let Some(session) = self.registered_session(home_sid.as_str())
-        {
-            return matches!(
-                session.state,
-                AgentSessionState::Running | AgentSessionState::Initializing
-            );
         }
         self.bot_shell
             .statuses
@@ -2129,10 +2344,8 @@ impl VibexWorkbench {
             .collect();
 
         for scope_key in candidate_keys {
-            if let Some(bot_id_raw) = scope_key.strip_prefix("bot:") {
-                if let Ok(bot_id) = BotId::parse(bot_id_raw)
-                    && !self.is_direct_bot_busy_for_queue(&bot_id)
-                {
+            if let Some((bot_id, session_id)) = BotSpaceSnapshot::parse_bot_scope_key(&scope_key) {
+                if !self.is_direct_session_busy_for_queue(&bot_id, session_id.as_ref()) {
                     let next_item =
                         self.bot_shell
                             .composer_queue
@@ -2155,6 +2368,7 @@ impl VibexWorkbench {
                     if let Some(item) = next_item {
                         self.send_direct_bot_nsh_message(
                             bot_id,
+                            session_id,
                             item.text,
                             item.attachments,
                             None,
@@ -2263,10 +2477,7 @@ impl VibexWorkbench {
             } else {
                 target_trimmed
             };
-            let active_bot_id = match &self.bot_shell.space_target {
-                Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
-                _ => self.bot_shell.selected_bot_id.clone(),
-            };
+            let active_bot_id = self.active_direct_bot_id();
             let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
             let Some(resolved) = resolve_bot_local_path(raw_input, &search_roots) else {
                 return;
@@ -2289,6 +2500,13 @@ impl VibexWorkbench {
         }
     }
 
+    fn active_direct_bot_id(&self) -> Option<BotId> {
+        resolve_active_direct_bot_id(
+            self.bot_shell.space_target.as_ref(),
+            self.bot_shell.selected_bot_id.as_ref(),
+        )
+    }
+
     fn bot_file_search_roots(&self, bot_id: Option<&BotId>) -> Vec<PathBuf> {
         let mut roots = Vec::new();
         let mut push_unique = |path: PathBuf| {
@@ -2297,23 +2515,42 @@ impl VibexWorkbench {
             }
         };
 
-        if let Some(memory) = self.bot_shell.selected_memory.as_ref()
-            && bot_id.is_none_or(|id| &memory.bot_id == id)
-        {
-            push_unique(PathBuf::from(&memory.home_dir));
-        }
-        if !self.bot_shell.nsh_workspace_dir.trim().is_empty() {
-            push_unique(PathBuf::from(self.bot_shell.nsh_workspace_dir.trim()));
-        }
-
         let mut relevant_bots: Vec<&BotRecord> = Vec::new();
         if let Some(target_bot_id) = bot_id {
+            if let Some(memory) = self.bot_shell.selected_memory.as_ref()
+                && &memory.bot_id == target_bot_id
+            {
+                push_unique(PathBuf::from(&memory.home_dir));
+            }
+            if !self.bot_shell.nsh_workspace_dir.trim().is_empty()
+                && self
+                    .bot_shell
+                    .nsh_workspace_bot_id
+                    .as_ref()
+                    .is_none_or(|id| id == target_bot_id)
+            {
+                push_unique(PathBuf::from(self.bot_shell.nsh_workspace_dir.trim()));
+            }
             if let Some(bot) = self.bot_shell.bots.iter().find(|b| &b.id == target_bot_id) {
                 relevant_bots.push(bot);
             }
         } else if let Some(BotSpaceTarget::Room(room_id)) = self.bot_shell.space_target.as_ref()
             && let Some(room) = self.bot_shell.bot_rooms.iter().find(|r| &r.id == room_id)
         {
+            if let Some(memory) = self.bot_shell.selected_memory.as_ref()
+                && room.member_bot_ids.contains(&memory.bot_id)
+            {
+                push_unique(PathBuf::from(&memory.home_dir));
+            }
+            if !self.bot_shell.nsh_workspace_dir.trim().is_empty()
+                && self
+                    .bot_shell
+                    .nsh_workspace_bot_id
+                    .as_ref()
+                    .is_some_and(|id| room.member_bot_ids.contains(id))
+            {
+                push_unique(PathBuf::from(self.bot_shell.nsh_workspace_dir.trim()));
+            }
             for member_id in &room.member_bot_ids {
                 if let Some(bot) = self.bot_shell.bots.iter().find(|b| &b.id == member_id) {
                     relevant_bots.push(bot);
@@ -2355,11 +2592,11 @@ impl VibexWorkbench {
         }
     }
 
-    fn open_bot_path_external(&mut self, raw_path: &str, cx: &mut Context<Self>) {
-        let active_bot_id = match &self.bot_shell.space_target {
-            Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
-            _ => self.bot_shell.selected_bot_id.clone(),
-        };
+    /// Opens a local link clicked inside Bot chat/doc Markdown: files confined
+    /// to the active direct Bot's home directory open in the in-app workspace
+    /// file preview, while other resolved paths open in the OS default app.
+    fn open_bot_local_link(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let active_bot_id = self.active_direct_bot_id();
         let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
         let Some(resolved) = resolve_bot_local_path(raw_path, &search_roots) else {
             return;
@@ -2377,6 +2614,18 @@ impl VibexWorkbench {
             self.preview_nsh_workspace_file(bot_id, confined.to_string_lossy().to_string(), cx);
             return;
         }
+        self.open_bot_resolved_path(&resolved, cx);
+    }
+
+    /// Always opens a resolved local path in the OS default application
+    /// (used by explicit "Open Externally" actions in the doc editor and file
+    /// preview).
+    fn open_bot_path_external(&mut self, raw_path: &str, cx: &mut Context<Self>) {
+        let active_bot_id = self.active_direct_bot_id();
+        let search_roots = self.bot_file_search_roots(active_bot_id.as_ref());
+        let Some(resolved) = resolve_bot_local_path(raw_path, &search_roots) else {
+            return;
+        };
         self.open_bot_resolved_path(&resolved, cx);
     }
 
@@ -2532,17 +2781,12 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let home_session_id = self
-            .bot_shell
-            .bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .and_then(|b| b.home_session_id.clone());
+        let active_session_id = self.bot_shell.active_session_id_for_bot(&bot_id);
 
         self.bot_shell
             .optimistic_bot_runtimes
             .insert(bot_id.clone(), selection.clone());
-        if let Some(sid) = home_session_id.as_ref() {
+        if let Some(sid) = active_session_id.as_ref() {
             self.optimistic_runtime_selections
                 .insert(sid.as_str().to_string(), selection.clone());
         }
@@ -2590,11 +2834,10 @@ impl VibexWorkbench {
                             status.bot.default_runtime = updated_bot.default_runtime.clone();
                         }
                         this.bot_shell.optimistic_bot_runtimes.remove(&bid);
-                        if let Some(sid) = updated_bot
-                            .home_session_id
-                            .as_ref()
-                            .or(home_session_id.as_ref())
-                        {
+                        if let Some(sid) = active_session_id.as_ref() {
+                            this.optimistic_runtime_selections.remove(sid.as_str());
+                        }
+                        if let Some(sid) = updated_bot.home_session_id.as_ref() {
                             this.optimistic_runtime_selections.remove(sid.as_str());
                         }
                         this.refresh_bots_snapshot(cx);
@@ -2602,14 +2845,14 @@ impl VibexWorkbench {
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.optimistic_bot_runtimes.remove(&bid);
-                        if let Some(sid) = home_session_id.as_ref() {
+                        if let Some(sid) = active_session_id.as_ref() {
                             this.optimistic_runtime_selections.remove(sid.as_str());
                         }
                         this.bot_shell.action_error = Some(err.message);
                     }
                     Err(err) => {
                         this.bot_shell.optimistic_bot_runtimes.remove(&bid);
-                        if let Some(sid) = home_session_id.as_ref() {
+                        if let Some(sid) = active_session_id.as_ref() {
                             this.optimistic_runtime_selections.remove(sid.as_str());
                         }
                         this.bot_shell.action_error = Some(err.to_string());
@@ -4019,6 +4262,20 @@ fn format_room_message_with_attachments(
     parts.join("\n")
 }
 
+/// Returns the active direct Bot target, or `None` when the workspace is
+/// currently showing a multi-Bot room or the new-group flow (where a stale
+/// `selected_bot_id` must not hijack room-level path resolution).
+fn resolve_active_direct_bot_id(
+    space_target: Option<&BotSpaceTarget>,
+    selected_bot_id: Option<&BotId>,
+) -> Option<BotId> {
+    match space_target {
+        Some(BotSpaceTarget::Bot(id)) => Some(id.clone()),
+        Some(BotSpaceTarget::Room(_) | BotSpaceTarget::NewGroup) => None,
+        None => selected_bot_id.cloned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4243,5 +4500,230 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_active_direct_bot_id_excludes_room_and_new_group_targets() {
+        let stale = BotId::new();
+        let direct = BotId::new();
+
+        assert_eq!(
+            resolve_active_direct_bot_id(Some(&BotSpaceTarget::Bot(direct.clone())), Some(&stale)),
+            Some(direct)
+        );
+        assert_eq!(
+            resolve_active_direct_bot_id(
+                Some(&BotSpaceTarget::Room("room-1".to_string())),
+                Some(&stale)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_active_direct_bot_id(Some(&BotSpaceTarget::NewGroup), Some(&stale)),
+            None
+        );
+        assert_eq!(
+            resolve_active_direct_bot_id(None, Some(&stale)),
+            Some(stale)
+        );
+        assert_eq!(resolve_active_direct_bot_id(None, None), None);
+    }
+
+    #[test]
+    fn bot_shell_fresh_chat_undo_lifecycle_and_home_session_projection() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+        let s1 = VibexSessionId::new();
+        let s2 = VibexSessionId::new();
+        let s3 = VibexSessionId::new();
+        let sb = VibexSessionId::new();
+
+        // Recording fresh chat from s1 -> s2 exposes s1 as undo target while on s2.
+        state.record_fresh_chat_undo_target(&bot_a, Some(s1.clone()), &s2);
+        assert_eq!(
+            state.active_fresh_chat_undo_target(&bot_a, Some(&s2)),
+            Some(s1.clone())
+        );
+        // If active session already matches the undo target, it is suppressed.
+        assert_eq!(state.active_fresh_chat_undo_target(&bot_a, Some(&s1)), None);
+
+        // Starting another fresh chat s2 -> s3 updates the undo target to s2.
+        state.record_fresh_chat_undo_target(&bot_a, Some(s2.clone()), &s3);
+        assert_eq!(
+            state.active_fresh_chat_undo_target(&bot_a, Some(&s3)),
+            Some(s2.clone())
+        );
+
+        // Clearing (on switch/send/dismiss) removes the undo target.
+        assert!(state.clear_fresh_chat_undo_target(&bot_a));
+        assert!(!state.clear_fresh_chat_undo_target(&bot_a));
+        assert_eq!(state.active_fresh_chat_undo_target(&bot_a, Some(&s3)), None);
+
+        // Projected home sessions filter by bot_id and sync `is_home` to the live home_session_id.
+        state.selected_home_sessions = vec![
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_a.clone(),
+                session_id: s2.clone(),
+                is_home: true,
+                title: "Alpha Home".to_string(),
+                message_count: 3,
+                preview: Some("Second chat".to_string()),
+                created_at_ms: 200,
+                updated_at_ms: 250,
+                state: AgentSessionState::Idle,
+                unread_count: 0,
+                pending_attention_count: 0,
+                archived_at_ms: None,
+            },
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_a.clone(),
+                session_id: s1.clone(),
+                is_home: false,
+                title: "Alpha Home".to_string(),
+                message_count: 10,
+                preview: Some("First chat".to_string()),
+                created_at_ms: 100,
+                updated_at_ms: 150,
+                state: AgentSessionState::Idle,
+                unread_count: 0,
+                pending_attention_count: 0,
+                archived_at_ms: None,
+            },
+            vibex_core::BotHomeSessionSummary {
+                bot_id: bot_b.clone(),
+                session_id: sb.clone(),
+                is_home: true,
+                title: "Beta Home".to_string(),
+                message_count: 1,
+                preview: None,
+                created_at_ms: 300,
+                updated_at_ms: 300,
+                state: AgentSessionState::Idle,
+                unread_count: 0,
+                pending_attention_count: 0,
+                archived_at_ms: None,
+            },
+        ];
+
+        let projected = state.projected_home_sessions_for(&bot_a, Some(&s1));
+        assert_eq!(projected.len(), 2);
+        // Active home session must be pinned first even when another session has a newer updated_at_ms.
+        assert_eq!(projected[0].session_id, s1);
+        assert!(projected[0].is_home);
+        assert_eq!(projected[1].session_id, s2);
+        assert!(!projected[1].is_home);
+    }
+
+    #[test]
+    fn bot_shell_isolates_selected_topic_scope_keys_unread_and_btw_per_session() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let bot_id = BotId::new();
+        let main_sid = VibexSessionId::new();
+        let topic_a = VibexSessionId::new();
+        let topic_b = VibexSessionId::new();
+
+        state.home_sessions_by_bot.insert(
+            bot_id.clone(),
+            vec![
+                vibex_core::BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: main_sid.clone(),
+                    is_home: true,
+                    title: "Main".to_string(),
+                    message_count: 2,
+                    preview: None,
+                    created_at_ms: 100,
+                    updated_at_ms: 150,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                },
+                vibex_core::BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: topic_a.clone(),
+                    is_home: false,
+                    title: "Topic A".to_string(),
+                    message_count: 1,
+                    preview: None,
+                    created_at_ms: 200,
+                    updated_at_ms: 300,
+                    state: AgentSessionState::Running,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: None,
+                },
+                vibex_core::BotHomeSessionSummary {
+                    bot_id: bot_id.clone(),
+                    session_id: topic_b.clone(),
+                    is_home: false,
+                    title: "Archived Topic".to_string(),
+                    message_count: 1,
+                    preview: None,
+                    created_at_ms: 250,
+                    updated_at_ms: 400,
+                    state: AgentSessionState::Idle,
+                    unread_count: 0,
+                    pending_attention_count: 0,
+                    archived_at_ms: Some(500),
+                },
+            ],
+        );
+
+        // Selecting a sub-topic changes the active session and scope key without
+        // mutating `is_home` on the fixed main topic.
+        state
+            .selected_session_by_bot
+            .insert(bot_id.clone(), topic_a.clone());
+        assert_eq!(
+            state.active_session_id_for_bot(&bot_id),
+            Some(topic_a.clone())
+        );
+        assert_eq!(
+            state.direct_scope_key_for_bot(&bot_id, None),
+            BotSpaceSnapshot::bot_session_scope_key(&bot_id, &topic_a)
+        );
+        assert_ne!(
+            state.direct_scope_key_for_bot(&bot_id, Some(&main_sid)),
+            state.direct_scope_key_for_bot(&bot_id, Some(&topic_a))
+        );
+
+        // Projected ordering: main first, then active sub-topics, then archived topics.
+        let projected = state.projected_home_sessions_for(&bot_id, Some(&main_sid));
+        assert_eq!(projected[0].session_id, main_sid);
+        assert!(projected[0].is_home);
+        assert_eq!(projected[1].session_id, topic_a);
+        assert!(projected[1].archived_at_ms.is_none());
+        assert_eq!(projected[2].session_id, topic_b);
+        assert!(projected[2].archived_at_ms.is_some());
+
+        // Per-topic unread counts aggregate onto the Bot and clear individually.
+        state.record_topic_unread(&bot_id, &main_sid);
+        state.record_topic_unread(&bot_id, &topic_a);
+        state.record_topic_unread(&bot_id, &topic_a);
+        assert_eq!(state.unread_session_counts.get(&main_sid), Some(&1));
+        assert_eq!(state.unread_session_counts.get(&topic_a), Some(&2));
+        assert_eq!(state.unread_bot_counts.get(&bot_id), Some(&3));
+
+        state.mark_topic_session_read(&bot_id, &topic_a);
+        assert_eq!(state.unread_session_counts.get(&topic_a), None);
+        assert_eq!(state.unread_session_counts.get(&main_sid), Some(&1));
+        assert_eq!(state.unread_bot_counts.get(&bot_id), Some(&1));
+
+        // `/btw` responses are isolated per topic session_id.
+        state.selected_btw_by_session.insert(
+            topic_a.clone(),
+            vibex_core::BotBtwResponse {
+                bot_id: bot_id.clone(),
+                session_id: topic_a.clone(),
+                question: "What broke?".to_string(),
+                answer: "Line 42".to_string(),
+                context_message_count: 1,
+                created_at_ms: 999,
+            },
+        );
+        assert!(state.selected_btw_by_session.contains_key(&topic_a));
+        assert!(!state.selected_btw_by_session.contains_key(&main_sid));
     }
 }

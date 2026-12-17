@@ -7,29 +7,35 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use vibex_core::{
-    AddProjectDraftIssueInput, BotId, BotIssueRef, BotItem, BotItemStatus, BotPrWatchSignal,
-    BotTodayForgeHighlights, BotTodayForgeItem, BranchForgeLifecycle, BranchForgeStatus,
-    ChangeRequestDetail, ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState,
-    ChangeRequestSummary, CheckRollupState, CiRunListQuery, CiRunPage, CloseChangeRequestInput,
-    CreateChangeRequestInput, CreateIssueInput, DispatchIssueToBotInput, DispatchedBotItemSummary,
-    ForgeActionReceipt, ForgeActionState, ForgeCapabilities, ForgeDiffFile, ForgeEntityKind,
+    AddForgeReactionInput, AddProjectDraftIssueInput, AiPrReviewOutcome, AutomationRuleMode,
+    BindRepoStewardInput, BindRepoStewardOutcome, BotForgeRepoGrant, BotId, BotIssueRef, BotItem,
+    BotItemStatus, BotPrWatchSignal, BotTodayForgeHighlights, BotTodayForgeItem,
+    BranchForgeLifecycle, BranchForgeStatus, CancelCiRunInput, ChangeRequestDetail,
+    ChangeRequestListQuery, ChangeRequestPage, ChangeRequestState, ChangeRequestSummary,
+    CheckRollupState, CiRunListQuery, CiRunPage, CiTriageOutcome, CloseChangeRequestInput,
+    CreateChangeRequestInput, CreateIssueInput, CreateReleaseDraftInput, DispatchIssueToBotInput,
+    DispatchWorkflowInput, DispatchedBotItemSummary, DraftChangeRequestInput,
+    DraftChangeRequestOutcome, EffectiveBotRepoAccess, ForgeActionReceipt, ForgeActionState,
+    ForgeAutomationRun, ForgeCapabilities, ForgeCheckAnnotation, ForgeDiffFile, ForgeEntityKind,
     ForgeIssueDetail, ForgeKind, ForgeLedgerReconcileSummary, ForgeLinkSource, ForgeLinkStrength,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
-    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkspaceBinding,
+    ForgeProjectBoard, ForgeReactionTargetKind, ForgeReadiness, ForgeReleaseDetail,
+    ForgeReleaseSummary, ForgeRepoAccessLevel, ForgeRepoConventions, ForgeRepoLabel, ForgeRepoRef,
+    ForgeReviewDraft, ForgeStewardWorkflow, ForgeWorkflowDefinition, ForgeWorkspaceBinding,
     GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery, IssuePage,
     LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer,
-    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail,
-    ReplyReviewThreadInput, RequestId, RerunCiInput, SessionForgeLink, SetIssueStateInput,
-    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
-    UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
-    WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
+    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, ProjectId,
+    RedactedLogTail, ReplyReviewThreadInput, RepoStewardBinding, RequestId, RerunCiInput,
+    ReviewStrictness, RunAiPrReviewInput, SessionForgeLink, SetBotRepoGrantInput,
+    SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
+    TriageCiRunInput, UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError,
+    VibexResult, VibexSessionId, WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
     BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
-    WorkspaceRepository, open_database,
+    ForgeStewardRepository, WorkspaceRepository, open_database,
 };
 use vibex_forge::{
     CliRequest, CliRunner, ForgeCallContext, ForgeError, ForgeRegistry, RateLimitBreaker,
@@ -38,6 +44,7 @@ use vibex_forge::{
     parse_git_remote_v, read_default_ssh_config, select_preferred_remote,
 };
 
+use crate::forge_review::ForgeAiCompleter;
 use crate::worktree::{WorktreeCoordinator, WorktreeCreateContext};
 
 const LIST_CACHE_TTL_MS: i64 = 30_000;
@@ -72,6 +79,7 @@ struct ForgeService {
     breaker: Arc<RateLimitBreaker>,
     registry: ForgeRegistry,
     readiness_cache: Mutex<HashMap<ReadinessCacheKey, CachedReadiness>>,
+    ai_completer: OnceLock<Arc<dyn ForgeAiCompleter>>,
 }
 
 impl ForgeHandle {
@@ -94,8 +102,23 @@ impl ForgeHandle {
                 breaker,
                 registry,
                 readiness_cache: Mutex::new(HashMap::new()),
+                ai_completer: OnceLock::new(),
             }),
         }
+    }
+
+    /// Attaches the one-shot Helper AI completer used by M4 PR reviews and PR
+    /// description drafting. Called once during `DesktopRuntime` assembly.
+    pub fn attach_ai_completer(&self, completer: Arc<dyn ForgeAiCompleter>) {
+        let _ = self.inner.ai_completer.set(completer);
+    }
+
+    pub(crate) fn ai_completer(&self) -> Option<Arc<dyn ForgeAiCompleter>> {
+        self.inner.ai_completer.get().cloned()
+    }
+
+    pub(crate) fn cli_runner(&self) -> &Arc<dyn CliRunner> {
+        &self.inner.runner
     }
 
     // -----------------------------------------------------------------------
@@ -1114,7 +1137,13 @@ impl ForgeHandle {
     ) -> VibexResult<ForgeActionReceipt> {
         let repo = input.repo.clone();
         let pr_number = input.pr_number;
-        let sha = input.expected_head_sha.clone();
+        let sha = input.expected_head_sha.trim().to_string();
+        if sha.is_empty() {
+            return Err(VibexError::validation(
+                "forge_merge_head_sha_required",
+                "merge requires an explicit expected_head_sha lock to prevent merging unreviewed commits",
+            ));
+        }
         let provider = self
             .inner
             .registry
@@ -1361,6 +1390,180 @@ impl ForgeHandle {
         .await
     }
 
+    pub(crate) async fn resolve_repo(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    ) -> VibexResult<ForgeRepoRef> {
+        let (resolved, _) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        Ok(resolved)
+    }
+
+    pub async fn list_workflows(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+    ) -> VibexResult<Vec<ForgeWorkflowDefinition>> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider
+            .ci_runs()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "CI not supported"))?;
+        ci.list_workflows(&repo, &ctx)
+            .await
+            .map_err(ForgeError::into_vibex_error)
+    }
+
+    pub async fn list_check_annotations(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        repo: Option<ForgeRepoRef>,
+        run_id: u64,
+    ) -> VibexResult<Vec<ForgeCheckAnnotation>> {
+        let (repo, ctx) = self.resolve_repo_and_ctx(workspace_id, repo).await?;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider
+            .ci_runs()
+            .ok_or_else(|| VibexError::capability("forge_unsupported", "CI not supported"))?;
+        ci.list_check_annotations(&repo, run_id, &ctx)
+            .await
+            .map_err(ForgeError::into_vibex_error)
+    }
+
+    pub async fn dispatch_workflow(
+        &self,
+        idempotency_key: &str,
+        input: DispatchWorkflowInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        if !input.human_confirmed {
+            let mode = self
+                .get_repo_steward(&repo.repo_key())
+                .ok()
+                .flatten()
+                .map(|b| b.policy.workflow_dispatch)
+                .unwrap_or(AutomationRuleMode::DraftOrAsk);
+            match mode {
+                AutomationRuleMode::Off => {
+                    return Err(VibexError::permission(
+                        "forge_workflow_dispatch_disabled",
+                        "workflow_dispatch is disabled by repository automation policy",
+                    ));
+                }
+                AutomationRuleMode::DraftOrAsk => {
+                    return Err(VibexError::permission(
+                        "forge_workflow_dispatch_requires_approval",
+                        "workflow_dispatch requires explicit owner confirmation under DraftOrAsk policy",
+                    ));
+                }
+                AutomationRuleMode::Auto => {}
+            }
+        }
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider.ci_runs().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "workflow dispatch not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "dispatch_workflow",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { ci.dispatch_workflow(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn cancel_ci_run(
+        &self,
+        idempotency_key: &str,
+        input: CancelCiRunInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let run_id = input.run_id;
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let ci = provider.ci_runs().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "CI cancel not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "cancel_ci_run",
+            &repo,
+            Some(run_id),
+            None,
+            ForgeEntityKind::Pr,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { ci.cancel_ci_run(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    pub async fn triage_ci_run(&self, input: TriageCiRunInput) -> VibexResult<CiTriageOutcome> {
+        crate::forge_ci::triage_failed_ci_run(self, input).await
+    }
+
+    pub async fn create_release_draft(
+        &self,
+        idempotency_key: &str,
+        mut input: CreateReleaseDraftInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        // Automated release creation always remains a draft until a human publishes it.
+        input.draft = true;
+        let repo = input.repo.clone();
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let rel = provider.releases().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "release drafts not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "create_release_draft",
+            &repo,
+            None,
+            None,
+            ForgeEntityKind::Issue,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { rel.create_release_draft(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
     pub async fn update_forge_entity(
         &self,
         idempotency_key: &str,
@@ -1521,6 +1724,412 @@ impl ForgeHandle {
             },
         )
         .await
+    }
+
+    pub async fn list_repo_labels(
+        &self,
+        workspace_id: Option<&WorkspaceId>,
+        explicit_repo: Option<ForgeRepoRef>,
+    ) -> VibexResult<Vec<ForgeRepoLabel>> {
+        let (repo, ctx) = self
+            .resolve_repo_and_ctx(workspace_id, explicit_repo)
+            .await?;
+        let repo_key = repo.repo_key();
+        if let Some(cached) =
+            self.load_fresh_cached::<Vec<ForgeRepoLabel>>(&repo_key, "repo_labels", "all")
+        {
+            return Ok(cached);
+        }
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let issues = provider.issues().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Repository labels not supported")
+        })?;
+        match issues.list_repo_labels(&repo, &ctx).await {
+            Ok(labels) => {
+                self.save_snapshot(&repo_key, "repo_labels", "all", &labels, 120_000);
+                Ok(labels)
+            }
+            Err(err) => {
+                if let Some(stale) =
+                    self.load_cached::<Vec<ForgeRepoLabel>>(&repo_key, "repo_labels", "all")
+                {
+                    return Ok(stale);
+                }
+                Err(err.into_vibex_error())
+            }
+        }
+    }
+
+    pub async fn add_reaction(
+        &self,
+        idempotency_key: &str,
+        input: AddForgeReactionInput,
+    ) -> VibexResult<ForgeActionReceipt> {
+        let repo = input.repo.clone();
+        let target_id = input.target_id;
+        let entity_kind = match input.target_kind {
+            ForgeReactionTargetKind::PullRequestReviewComment => ForgeEntityKind::Pr,
+            ForgeReactionTargetKind::Issue | ForgeReactionTargetKind::IssueComment => {
+                ForgeEntityKind::Issue
+            }
+        };
+        let provider = self
+            .inner
+            .registry
+            .get(repo.kind)
+            .map_err(ForgeError::into_vibex_error)?;
+        let issues = provider.issues().ok_or_else(|| {
+            VibexError::capability("forge_unsupported", "Reactions not supported")
+        })?;
+        let call_ctx = self.call_context_for_repo(&repo);
+
+        self.execute_ledger_write(
+            idempotency_key,
+            "add_reaction",
+            &repo,
+            Some(target_id),
+            None,
+            entity_kind,
+            &call_ctx,
+            |ctx| {
+                let input_ref = &input;
+                Box::pin(async move { issues.add_reaction(input_ref, &ctx).await })
+            },
+        )
+        .await
+    }
+
+    // -----------------------------------------------------------------------
+    // 3-Tier Bot Repository Authorization (L1/L2/L3) & Steward Management
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn db_path(&self) -> &std::path::Path {
+        &self.inner.db_path
+    }
+
+    pub(crate) fn is_rate_limited(&self, host: &str, account_login: Option<&str>) -> bool {
+        self.inner
+            .breaker
+            .active_reset_at_ms(host, account_login)
+            .is_some()
+    }
+
+    pub fn list_repo_stewards(&self) -> VibexResult<Vec<RepoStewardBinding>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_steward_bindings(&conn, false)
+    }
+
+    pub fn get_repo_steward(&self, repo_key: &str) -> VibexResult<Option<RepoStewardBinding>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::get_steward_binding(&conn, repo_key)
+    }
+
+    /// Binds (or transfers) a repository's unique L3 primary steward Bot,
+    /// performing forward linkage to L1 (`allowed_project_ids`) and L2
+    /// (`forge_bot_repo_grants`) or downgrading local coding rules to
+    /// remote-only mode when no local project is attached.
+    pub fn bind_repo_steward(
+        &self,
+        input: BindRepoStewardInput,
+    ) -> VibexResult<BindRepoStewardOutcome> {
+        let mut repo = input.repo;
+        let normalized_host = normalize_forge_host(&repo.host);
+        if normalized_host != repo.host {
+            repo.host = normalized_host;
+            repo.kind = infer_forge_kind(&repo.host);
+        }
+        let repo_key = repo.repo_key();
+        let conn = open_database(&self.inner.db_path)?;
+        let mut bot = BotRepository::get(&conn, &input.bot_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "bot_not_found",
+                format!("bot '{}' was not found", input.bot_id.as_str()),
+            )
+        })?;
+
+        let mut primary_project_id = input.primary_project_id;
+        let mut primary_workspace_id = input.primary_workspace_id;
+
+        if let Some(ws_id) = primary_workspace_id.as_ref()
+            && primary_project_id.is_none()
+            && let Some((proj, _)) = WorkspaceRepository::get(&conn, ws_id)?
+        {
+            primary_project_id = Some(proj.id);
+        }
+
+        if let Some(proj_id) = primary_project_id.as_ref()
+            && primary_workspace_id.is_none()
+        {
+            let candidates = WorkspaceRepository::list(&conn)?;
+            let mut fallback_ws: Option<WorkspaceId> = None;
+            for (proj, ws) in candidates {
+                if &proj.id != proj_id || ws.id == bot.home_workspace_id {
+                    continue;
+                }
+                if fallback_ws.is_none() {
+                    fallback_ws = Some(ws.id.clone());
+                }
+                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)?
+                    && wb.repo.repo_key().eq_ignore_ascii_case(&repo_key)
+                {
+                    primary_workspace_id = Some(ws.id);
+                    break;
+                }
+            }
+            if primary_workspace_id.is_none() {
+                primary_workspace_id = fallback_ws;
+            }
+        }
+
+        let now = unix_timestamp_ms();
+        let mut granted_local_project = false;
+        if input.also_grant_project
+            && let Some(proj_id) = primary_project_id.as_ref()
+            && !bot.allowed_project_ids.contains(proj_id)
+        {
+            bot.allowed_project_ids.push(proj_id.clone());
+            bot.updated_at_ms = now;
+            BotRepository::update(&conn, &bot)?;
+            granted_local_project = true;
+        }
+
+        let has_local_access = primary_project_id
+            .as_ref()
+            .is_some_and(|pid| bot.allowed_project_ids.contains(pid));
+        let remote_only_mode = !has_local_access;
+
+        let mut policy = input.policy.unwrap_or_default();
+        if remote_only_mode {
+            policy.downgrade_to_remote_only();
+        }
+
+        let account_login = input
+            .account_login
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ForgeRepository::find_account_login_for_repo(
+                    &conn,
+                    &repo.host,
+                    &repo.owner,
+                    &repo.name,
+                )
+                .ok()
+                .flatten()
+            });
+
+        let binding = RepoStewardBinding {
+            repo_key: repo_key.clone(),
+            repo,
+            primary_project_id,
+            primary_workspace_id,
+            account_login,
+            bot_id: input.bot_id.clone(),
+            enabled: true,
+            policy,
+            poll_interval_secs: input.poll_interval_secs.unwrap_or(120).max(15),
+            daily_budget_micro_usd: input.daily_budget_micro_usd,
+            max_concurrent_workers: input.max_concurrent_workers.unwrap_or(2).max(1),
+            webhook_secret_ref: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+
+        let (saved, previous_steward_bot_id) =
+            ForgeStewardRepository::upsert_steward_binding(&conn, &binding)?;
+        ForgeStewardRepository::upsert_bot_repo_grant(
+            &conn,
+            &input.bot_id,
+            &saved.repo_key,
+            ForgeRepoAccessLevel::PolicyAutoWrite,
+        )?;
+
+        Ok(BindRepoStewardOutcome {
+            binding: saved,
+            previous_steward_bot_id,
+            granted_local_project,
+            remote_only_mode,
+        })
+    }
+
+    pub fn unbind_repo_steward(&self, repo_key: &str) -> VibexResult<bool> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::unbind_steward(&conn, repo_key)
+    }
+
+    pub fn set_repo_steward_enabled(
+        &self,
+        repo_key: &str,
+        enabled: bool,
+    ) -> VibexResult<Option<RepoStewardBinding>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::set_steward_enabled(&conn, repo_key, enabled)
+    }
+
+    pub fn set_bot_repo_grant(
+        &self,
+        input: SetBotRepoGrantInput,
+    ) -> VibexResult<BotForgeRepoGrant> {
+        let conn = open_database(&self.inner.db_path)?;
+        if BotRepository::get(&conn, &input.bot_id)?.is_none() {
+            return Err(VibexError::validation(
+                "bot_not_found",
+                format!("bot '{}' was not found", input.bot_id.as_str()),
+            ));
+        }
+        ForgeStewardRepository::upsert_bot_repo_grant(
+            &conn,
+            &input.bot_id,
+            &input.repo_key,
+            input.access_level,
+        )
+    }
+
+    pub fn list_bot_repo_grants(
+        &self,
+        bot_id: Option<&BotId>,
+    ) -> VibexResult<Vec<BotForgeRepoGrant>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_bot_repo_grants(&conn, bot_id)
+    }
+
+    pub fn list_automation_runs(
+        &self,
+        repo_key: Option<&str>,
+        limit: u32,
+    ) -> VibexResult<Vec<ForgeAutomationRun>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_automation_runs(&conn, repo_key, limit)
+    }
+
+    /// Resolves effective Bot repository access by combining:
+    /// - L1: `bot.allowed_project_ids` mapped via `forge_workspace_bindings` -> default `ReadOnly`
+    /// - L2: explicit `forge_bot_repo_grants` override (including explicit `None` deny)
+    /// - L3: `forge_repo_steward_bindings` primary steward assignment
+    pub fn resolve_bot_repo_access(
+        &self,
+        bot_id: &BotId,
+        repo_key: &str,
+    ) -> VibexResult<EffectiveBotRepoAccess> {
+        let normalized_key = repo_key.trim().to_ascii_lowercase();
+        let conn = open_database(&self.inner.db_path)?;
+        let Some(bot) = BotRepository::get(&conn, bot_id)? else {
+            return Ok(EffectiveBotRepoAccess {
+                bot_id: bot_id.clone(),
+                repo_key: normalized_key,
+                access_level: ForgeRepoAccessLevel::None,
+                is_primary_steward: false,
+                steward_enabled: false,
+                has_local_project_access: false,
+                primary_project_id: None,
+                primary_workspace_id: None,
+            });
+        };
+
+        let mut matched_project_id: Option<ProjectId> = None;
+        let mut matched_workspace_id: Option<WorkspaceId> = None;
+        if !bot.allowed_project_ids.is_empty() {
+            let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
+            for (project, ws) in WorkspaceRepository::list(&conn)? {
+                if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
+                    continue;
+                }
+                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)?
+                    && wb.repo.repo_key().eq_ignore_ascii_case(&normalized_key)
+                {
+                    matched_project_id = Some(project.id);
+                    matched_workspace_id = Some(ws.id);
+                    break;
+                }
+            }
+        }
+
+        let steward = ForgeStewardRepository::get_steward_binding(&conn, &normalized_key)?;
+        let is_primary_steward = steward.as_ref().is_some_and(|s| &s.bot_id == bot_id);
+        let steward_enabled = is_primary_steward && steward.as_ref().is_some_and(|s| s.enabled);
+
+        if is_primary_steward
+            && let Some(ref s) = steward
+            && matched_project_id.is_none()
+            && let Some(ref pid) = s.primary_project_id
+            && bot.allowed_project_ids.contains(pid)
+        {
+            matched_project_id = Some(pid.clone());
+            matched_workspace_id = s.primary_workspace_id.clone();
+        }
+
+        let has_local_project_access = matched_project_id.is_some();
+        let explicit_grant =
+            ForgeStewardRepository::get_bot_repo_grant(&conn, bot_id, &normalized_key)?;
+
+        let access_level = if let Some(grant) = explicit_grant {
+            grant.access_level
+        } else if steward_enabled {
+            ForgeRepoAccessLevel::PolicyAutoWrite
+        } else if has_local_project_access || is_primary_steward {
+            ForgeRepoAccessLevel::ReadOnly
+        } else {
+            ForgeRepoAccessLevel::None
+        };
+
+        Ok(EffectiveBotRepoAccess {
+            bot_id: bot_id.clone(),
+            repo_key: normalized_key,
+            access_level,
+            is_primary_steward,
+            steward_enabled,
+            has_local_project_access,
+            primary_project_id: matched_project_id,
+            primary_workspace_id: matched_workspace_id,
+        })
+    }
+
+    /// Lists all repositories a Bot has at least `ReadOnly` effective access to
+    /// across L1 (`allowed_project_ids`), L2 (`forge_bot_repo_grants`), and L3
+    /// (`forge_repo_steward_bindings`).
+    pub fn list_bot_accessible_repos(
+        &self,
+        bot_id: &BotId,
+    ) -> VibexResult<Vec<EffectiveBotRepoAccess>> {
+        let conn = open_database(&self.inner.db_path)?;
+        let Some(bot) = BotRepository::get(&conn, bot_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut candidate_keys: HashSet<String> = HashSet::new();
+
+        if !bot.allowed_project_ids.is_empty() {
+            let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
+            for (project, ws) in WorkspaceRepository::list(&conn)? {
+                if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
+                    continue;
+                }
+                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)? {
+                    candidate_keys.insert(wb.repo.repo_key());
+                }
+            }
+        }
+        for grant in ForgeStewardRepository::list_bot_repo_grants(&conn, Some(bot_id))? {
+            candidate_keys.insert(grant.repo_key);
+        }
+        for steward in ForgeStewardRepository::list_stewards_for_bot(&conn, bot_id)? {
+            candidate_keys.insert(steward.repo_key);
+        }
+        drop(conn);
+
+        let mut sorted: Vec<String> = candidate_keys.into_iter().collect();
+        sorted.sort();
+        let mut out = Vec::new();
+        for key in sorted {
+            let effective = self.resolve_bot_repo_access(bot_id, &key)?;
+            if effective.access_level.can_read() {
+                out.push(effective);
+            }
+        }
+        Ok(out)
     }
 
     // -----------------------------------------------------------------------
@@ -2405,51 +3014,82 @@ impl ForgeHandle {
                 continue;
             }
 
-            let diff_files = match self
-                .get_change_request_diff(
-                    Some(workspace_id),
-                    Some(repo.clone()),
-                    pr.number,
-                    Some(pr.head_sha.clone()),
-                )
+            let review_outcome = match self
+                .run_ai_pr_review(RunAiPrReviewInput {
+                    workspace_id: Some(workspace_id.clone()),
+                    repo: Some(repo.clone()),
+                    pr_number: pr.number,
+                    strictness: Some(ReviewStrictness::Standard),
+                    publish_mode: Some(AutomationRuleMode::DraftOrAsk),
+                    force_re_review: false,
+                    changed_files_filter: Vec::new(),
+                })
                 .await
             {
-                Ok(files) => files,
+                Ok(outcome) => outcome,
                 Err(err) if is_rate_limit_error(&err) => {
                     report.rate_limited = true;
                     report.skipped_reason = Some(err.message);
                     break;
                 }
-                Err(_) => Vec::new(),
+                Err(_) => continue,
             };
 
-            let target_file = diff_files
+            if review_outcome.skipped_reason.as_deref() == Some("already_reviewed_head_sha") {
+                report.skipped_already_triaged += 1;
+                continue;
+            }
+
+            let draft_id = review_outcome
+                .staged_draft_ids
                 .first()
-                .map(|f| f.path.clone())
-                .unwrap_or_else(|| "PR_SUMMARY".to_string());
-            let note = build_pre_review_triage_note(&pr, &diff_files);
-            let draft = self.add_review_draft(
-                &repo_key,
-                pr.number,
-                &pr.head_sha,
-                &target_file,
-                None,
-                None,
-                &note,
-            )?;
+                .cloned()
+                .unwrap_or_default();
 
             report.triaged.push(PreReviewTriageItem {
                 pr_number: pr.number,
                 title: pr.title,
                 head_sha: pr.head_sha,
                 html_url: pr.html_url,
-                draft_id: draft.id,
-                changed_files: diff_files.len(),
-                summary_line: note.lines().next().unwrap_or_default().to_string(),
+                draft_id,
+                changed_files: pr.changed_files as usize,
+                summary_line: review_outcome.summary,
             });
         }
 
         Ok(report)
+    }
+
+    // -----------------------------------------------------------------------
+    // M4: Real AI Deep PR Review & PR Description / Change Readiness Drafting
+    // -----------------------------------------------------------------------
+
+    pub async fn run_ai_pr_review(
+        &self,
+        input: RunAiPrReviewInput,
+    ) -> VibexResult<AiPrReviewOutcome> {
+        crate::forge_review::run_ai_pr_review(self, input).await
+    }
+
+    pub async fn draft_change_request_description(
+        &self,
+        input: DraftChangeRequestInput,
+    ) -> VibexResult<DraftChangeRequestOutcome> {
+        crate::forge_review::draft_change_request_description(self, input).await
+    }
+
+    // -----------------------------------------------------------------------
+    // M5: Steward Workflow Queries
+    // -----------------------------------------------------------------------
+
+    pub fn list_steward_workflows(
+        &self,
+        repo_key: Option<&str>,
+        active_only: bool,
+        limit: u32,
+    ) -> VibexResult<Vec<ForgeStewardWorkflow>> {
+        let conn = open_database(&self.inner.db_path)?;
+        ForgeStewardRepository::list_workflows(&conn, repo_key, active_only, limit)
     }
 
     // -----------------------------------------------------------------------
@@ -3069,6 +3709,17 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 self.get_failed_log_tail(workspace_id.as_ref(), repo, run_id, max_bytes)
                     .await?,
             )),
+            A::ListWorkflows { workspace_id, repo } => encode(serde_json::to_value(
+                self.list_workflows(workspace_id.as_ref(), repo).await?,
+            )),
+            A::ListCheckAnnotations {
+                workspace_id,
+                repo,
+                run_id,
+            } => encode(serde_json::to_value(
+                self.list_check_annotations(workspace_id.as_ref(), repo, run_id)
+                    .await?,
+            )),
             A::ListReleases {
                 workspace_id,
                 repo,
@@ -3092,6 +3743,9 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             } => encode(serde_json::to_value(
                 self.list_project_boards(workspace_id.as_ref(), repo, limit)
                     .await?,
+            )),
+            A::ListRepoLabels { workspace_id, repo } => encode(serde_json::to_value(
+                self.list_repo_labels(workspace_id.as_ref(), repo).await?,
             )),
             A::CreateChangeRequest {
                 idempotency_key,
@@ -3136,6 +3790,12 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             } => encode(serde_json::to_value(
                 self.post_comment(&idempotency_key, input).await?,
             )),
+            A::AddReaction {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.add_reaction(&idempotency_key, input).await?,
+            )),
             A::CreateIssue {
                 idempotency_key,
                 input,
@@ -3147,6 +3807,27 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
                 input,
             } => encode(serde_json::to_value(
                 self.rerun_ci(&idempotency_key, input).await?,
+            )),
+            A::DispatchWorkflow {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.dispatch_workflow(&idempotency_key, input).await?,
+            )),
+            A::CancelCiRun {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.cancel_ci_run(&idempotency_key, input).await?,
+            )),
+            A::TriageCiRun { input } => {
+                encode(serde_json::to_value(self.triage_ci_run(input).await?))
+            }
+            A::CreateReleaseDraft {
+                idempotency_key,
+                input,
+            } => encode(serde_json::to_value(
+                self.create_release_draft(&idempotency_key, input).await?,
             )),
             A::UpdateForgeEntity {
                 idempotency_key,
@@ -3234,6 +3915,40 @@ impl vibex_remote::RemoteForgeService for ForgeHandle {
             A::ReconcileUnknownLedger => encode(serde_json::to_value(
                 self.reconcile_unknown_ledger_entries().await?,
             )),
+            A::ListRepoStewards => encode(serde_json::to_value(self.list_repo_stewards()?)),
+            A::BindRepoSteward { input } => {
+                encode(serde_json::to_value(self.bind_repo_steward(input)?))
+            }
+            A::UnbindRepoSteward { repo_key } => {
+                encode(serde_json::to_value(self.unbind_repo_steward(&repo_key)?))
+            }
+            A::SetRepoStewardEnabled { repo_key, enabled } => encode(serde_json::to_value(
+                self.set_repo_steward_enabled(&repo_key, enabled)?,
+            )),
+            A::SetBotRepoGrant { input } => {
+                encode(serde_json::to_value(self.set_bot_repo_grant(input)?))
+            }
+            A::ListBotRepoGrants { bot_id } => encode(serde_json::to_value(
+                self.list_bot_repo_grants(bot_id.as_ref())?,
+            )),
+            A::ListAutomationRuns { repo_key, limit } => encode(serde_json::to_value(
+                self.list_automation_runs(repo_key.as_deref(), limit)?,
+            )),
+            A::RunAiPrReview { input } => {
+                encode(serde_json::to_value(self.run_ai_pr_review(input).await?))
+            }
+            A::DraftChangeRequestDescription { input } => encode(serde_json::to_value(
+                self.draft_change_request_description(input).await?,
+            )),
+            A::ListStewardWorkflows {
+                repo_key,
+                active_only,
+                limit,
+            } => encode(serde_json::to_value(self.list_steward_workflows(
+                repo_key.as_deref(),
+                active_only,
+                limit,
+            )?)),
         }
     }
 }
@@ -3285,7 +4000,11 @@ fn should_skip_pr_for_pre_review_triage(pr: &ChangeRequestSummary) -> Option<Pre
 
 fn has_existing_pre_review_triage_draft(drafts: &[ForgeReviewDraft], head_sha: &str) -> bool {
     drafts.iter().any(|draft| {
-        draft.head_sha == head_sha && draft.body.starts_with(PRE_REVIEW_TRIAGE_DRAFT_PREFIX)
+        draft.head_sha == head_sha
+            && (draft.body.starts_with(PRE_REVIEW_TRIAGE_DRAFT_PREFIX)
+                || draft
+                    .body
+                    .starts_with(crate::forge_review::AI_REVIEW_DRAFT_PREFIX))
     })
 }
 
@@ -3295,6 +4014,7 @@ fn is_rate_limit_error(err: &VibexError) -> bool {
         || err.message.to_ascii_lowercase().contains("secondary rate")
 }
 
+#[cfg(test)]
 fn build_pre_review_triage_note(pr: &ChangeRequestSummary, diff_files: &[ForgeDiffFile]) -> String {
     let total_add: u32 = diff_files.iter().map(|f| f.additions).sum();
     let total_del: u32 = diff_files.iter().map(|f| f.deletions).sum();

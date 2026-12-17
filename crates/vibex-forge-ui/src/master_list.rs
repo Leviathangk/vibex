@@ -649,7 +649,7 @@ pub fn render_master_list(
                                             .text_color(theme.danger),
                                     )
                                     .child(
-                                        text(locale.tr("CI", "CI 失败", "CI 失敗"))
+                                        text(locale.tr("CI Failed", "CI 失败", "CI 失敗"))
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.danger),
@@ -1322,6 +1322,7 @@ pub fn render_master_list(
                     }
                 }
             }
+            RepoHubTab::Automation => {}
         }
     }
 
@@ -1335,6 +1336,7 @@ fn is_active_list_empty(snap: &ForgeHubSnapshot) -> bool {
         RepoHubTab::CiRuns => snap.ci_runs.is_empty(),
         RepoHubTab::Releases => snap.releases.is_empty(),
         RepoHubTab::Projects => snap.project_boards.is_empty(),
+        RepoHubTab::Automation => snap.steward_runs.is_empty(),
     }
 }
 

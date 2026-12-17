@@ -27,17 +27,18 @@ use gpui_component::{
 };
 use vibex_bot_ui::BotSpaceLocale;
 use vibex_core::{
-    AgentSession, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar, BotBtwRequest,
-    BotBtwResponse, BotDreamReport, BotEvent, BotId, BotInboxMarkState, BotItemId, BotItemStatus,
+    AgentSession, AgentSessionState, BOT_MEMORY_MAX_BYTES, BOT_NOOP_CORRELATION_PREFIX, BotAvatar,
+    BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExpressionState,
+    BotHomeSessionSummary, BotId, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
     BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
     BotMemorySnapshot, BotNeedsYouEntry, BotOfferCard, BotPeerCollaborationRequest,
     BotPeerMessageKind, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomSenderKind,
     BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId, ForgetBotMemoryRequest,
-    HandOverSessionRequest, HandOverTarget, HandOverWorkspaceRequest, MessageAttachment, ProjectId,
-    ProjectRecord, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, SessionRuntimeSelection,
-    TimelineLiveEvent, TimelinePayload, UpdateBotRequest, VibexSessionId, WorkspaceId,
-    WorkspaceMode, WorkspaceRecord,
+    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWaitId, BotWaitKind,
+    ForgetBotMemoryRequest, HandOverSessionRequest, HandOverTarget, HandOverWorkspaceRequest,
+    MessageAttachment, ProjectId, ProjectRecord, ScheduledTask, ScheduledTaskId,
+    SendBotMessageRequest, SessionRuntimeSelection, TimelineLiveEvent, TimelinePayload,
+    UpdateBotRequest, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::should_hide_bot_worktree;
 use vibex_remote_client::RemoteConnectionState;
@@ -75,6 +76,218 @@ pub(super) enum BotSpaceTarget {
     NewGroup,
 }
 
+/// Identifies a Bot action card (permission approval, Needs-You/Inspector item,
+/// inbox entry, or inline offer) currently suppressed or optimistically patched
+/// while its backend mutation is in flight or waiting for a post-mutation
+/// snapshot to settle.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum BotCardSuppressionKey {
+    PermissionRequest(String),
+    NeedsYouItem(BotItemId),
+    InboxEntry(String),
+    Offer { bot_id: BotId, offer_id: String },
+}
+
+impl BotCardSuppressionKey {
+    fn matches_needs_you(&self, entry: &BotNeedsYouEntry) -> bool {
+        match self {
+            Self::PermissionRequest(request_id) => {
+                entry.approval_request_id.as_deref() == Some(request_id.as_str())
+                    || entry.id.strip_prefix("perm:") == Some(request_id.as_str())
+            }
+            Self::NeedsYouItem(item_id) => {
+                entry.item_id.as_ref() == Some(item_id)
+                    || entry.id.strip_prefix("item:") == Some(item_id.as_str())
+            }
+            Self::InboxEntry(item_key) => entry.id == *item_key,
+            Self::Offer { .. } => false,
+        }
+    }
+
+    fn matches_open_item(&self, item: &BotItem) -> bool {
+        matches!(self, Self::NeedsYouItem(item_id) if item.id == *item_id)
+    }
+
+    fn matches_offer(&self, bot_id: &BotId, offer_id: &str) -> bool {
+        matches!(
+            self,
+            Self::Offer {
+                bot_id: suppressed_bot,
+                offer_id: suppressed_offer,
+            } if suppressed_bot == bot_id && suppressed_offer == offer_id
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OptimisticCardEffect {
+    /// Hide matching Needs-You entries or pending offers immediately.
+    HideCard,
+    /// Hide matching Needs-You entries and mark matching `open_items` as snoozed.
+    SnoozeItem { until_ms: i64 },
+    /// Update matching `open_items` status (removing terminal `Done`/`Canceled`
+    /// items from `open_items`) and hide matching Needs-You entries when the
+    /// new status is no longer `NeedsYou`.
+    UpdateItemStatus { status: BotItemStatus },
+    /// Update the `unread` flag of matching Needs-You entries without removing them.
+    SetInboxUnread { unread: bool },
+}
+
+impl OptimisticCardEffect {
+    fn hides_needs_you(self) -> bool {
+        match self {
+            Self::HideCard | Self::SnoozeItem { .. } => true,
+            Self::UpdateItemStatus { status } => status != BotItemStatus::NeedsYou,
+            Self::SetInboxUnread { .. } => false,
+        }
+    }
+
+    fn removes_open_item(self) -> bool {
+        matches!(
+            self,
+            Self::UpdateItemStatus {
+                status: BotItemStatus::Done | BotItemStatus::Canceled
+            }
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SuppressionState {
+    /// Mutation RPC is currently in flight; suppress across every snapshot.
+    InFlight,
+    /// Mutation succeeded while an earlier snapshot was still in flight; keep
+    /// suppressing until a snapshot started at or after `min_sync_generation`
+    /// completes so stale snapshots never flash the card back.
+    AwaitingSnapshotGen(u64),
+}
+
+impl SuppressionState {
+    fn is_active_for_generation(self, snapshot_generation: u64) -> bool {
+        match self {
+            Self::InFlight => true,
+            Self::AwaitingSnapshotGen(min_gen) => snapshot_generation < min_gen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardSuppression {
+    state: SuppressionState,
+    effect: OptimisticCardEffect,
+}
+
+#[derive(Debug, Default, Clone)]
+struct BotCardOptimisticBackup {
+    global_needs_you: Vec<BotNeedsYouEntry>,
+    status_needs_you: Vec<(BotId, Vec<BotNeedsYouEntry>)>,
+    global_needs_you_unread: Vec<(String, bool)>,
+    status_needs_you_unread: Vec<(BotId, String, bool)>,
+    status_open_items_removed: Vec<(BotId, Vec<BotItem>)>,
+    status_open_item_patches: Vec<(BotId, BotItemId, BotItemStatus, Option<i64>)>,
+    status_offers: Vec<(BotId, Vec<BotOfferCard>)>,
+}
+
+fn is_needs_you_hidden(
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
+    entry: &BotNeedsYouEntry,
+    snapshot_generation: u64,
+) -> bool {
+    suppressed.iter().any(|(key, suppression)| {
+        suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            && suppression.effect.hides_needs_you()
+            && key.matches_needs_you(entry)
+    })
+}
+
+fn active_inbox_unread_override(
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
+    entry: &BotNeedsYouEntry,
+    snapshot_generation: u64,
+) -> Option<bool> {
+    suppressed.iter().find_map(|(key, suppression)| {
+        if !suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            || !key.matches_needs_you(entry)
+        {
+            return None;
+        }
+        match suppression.effect {
+            OptimisticCardEffect::SetInboxUnread { unread } => Some(unread),
+            _ => None,
+        }
+    })
+}
+
+fn active_open_item_effect(
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
+    item: &BotItem,
+    snapshot_generation: u64,
+) -> Option<OptimisticCardEffect> {
+    suppressed.iter().find_map(|(key, suppression)| {
+        if suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            && key.matches_open_item(item)
+        {
+            Some(suppression.effect)
+        } else {
+            None
+        }
+    })
+}
+
+fn is_offer_suppressed(
+    suppressed: &HashMap<BotCardSuppressionKey, CardSuppression>,
+    bot_id: &BotId,
+    offer_id: &str,
+    snapshot_generation: u64,
+) -> bool {
+    suppressed.iter().any(|(key, suppression)| {
+        suppression
+            .state
+            .is_active_for_generation(snapshot_generation)
+            && key.matches_offer(bot_id, offer_id)
+    })
+}
+
+fn reconcile_status_after_needs_you_change(
+    status: &mut BotStatusSnapshot,
+    home_session_running: bool,
+) {
+    status.unread_count = status.needs_you.iter().filter(|entry| entry.unread).count();
+    if status.needs_you.is_empty() {
+        if status.expression == BotExpressionState::NeedsYou {
+            status.expression = if status.bot.paused {
+                BotExpressionState::Paused
+            } else if home_session_running
+                || !status.active_workers.is_empty()
+                || status.managed_sessions.iter().any(|s| {
+                    matches!(
+                        s.session_state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                })
+            {
+                BotExpressionState::Working
+            } else if status
+                .pending_waits
+                .iter()
+                .any(|wait| matches!(wait.kind, BotWaitKind::CheckBack | BotWaitKind::WatchPr))
+            {
+                BotExpressionState::Waiting
+            } else {
+                BotExpressionState::Idle
+            };
+        }
+    } else if !status.bot.paused {
+        status.expression = BotExpressionState::NeedsYou;
+    }
+}
+
 /// All Bot-layer state owned by [`VibexWorkbench`].
 #[derive(Default)]
 pub(super) struct BotShellState {
@@ -97,23 +310,32 @@ pub(super) struct BotShellState {
     pub needs_you: Vec<BotNeedsYouEntry>,
     pub bot_rooms: Vec<BotRoomRecord>,
     pub selected_bot_id: Option<BotId>,
+    /// Currently viewed direct topic session per Bot (client-only view selection;
+    /// switching topics never mutates the Bot's fixed `home_session_id` in DB).
+    pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+    /// All direct topic summaries (main `is_home=1` + parallel sub-topics `is_home=0`,
+    /// including archived ones) keyed by Bot id.
+    pub home_sessions_by_bot: HashMap<BotId, Vec<BotHomeSessionSummary>>,
     pub selected_memory: Option<BotMemorySnapshot>,
     pub selected_dream_report: Option<BotDreamReport>,
     pub selected_routines: Vec<ScheduledTask>,
     pub selected_suggestions: Vec<BotUpNextSuggestion>,
     pub selected_today_digest: Option<BotTodayDigest>,
-    pub selected_btw: Option<BotBtwResponse>,
+    /// Active `/btw` side-question overlay scoped to `(bot_id, session_id)` via
+    /// the direct topic's `VibexSessionId`.
+    pub selected_btw_by_session: HashMap<VibexSessionId, BotBtwResponse>,
     pub selected_room_messages: Vec<BotRoomMessage>,
     pub bot_previews: HashMap<BotId, String>,
     pub bot_last_activity_ms: HashMap<BotId, i64>,
     pub room_previews: HashMap<String, String>,
-    /// Unread reply counts per Bot direct chat (incremented when a Bot replies
-    /// while the user is on the Projects tab or viewing another Bot/Room).
+    /// Unread reply counts per Bot direct topic session.
+    pub unread_session_counts: HashMap<VibexSessionId, usize>,
+    /// Aggregated unread reply counts per Bot (derived from `unread_session_counts`).
     pub unread_bot_counts: HashMap<BotId, usize>,
     /// Unread reply counts per Group Room.
     pub unread_room_counts: HashMap<String, usize>,
-    /// Highest timeline sequence already accounted for per Bot home session so
-    /// replayed events never double-count Bot unread badges.
+    /// Highest timeline sequence already accounted for per Bot topic session so
+    /// replayed events never double-count unread badges.
     pub bot_unread_watermarks: BTreeMap<String, i64>,
     /// Bot sessions whose current turn called `vibex_bot_noop` so final replies
     /// do not increment unread counts or overwrite sidebar previews.
@@ -124,12 +346,18 @@ pub(super) struct BotShellState {
     pub optimistic_bot_runtimes: HashMap<BotId, SessionRuntimeSelection>,
     pub session_to_bot: HashMap<VibexSessionId, BotId>,
     pub linked_sessions: Vec<BotSessionLink>,
+    pub selected_home_sessions: Vec<BotHomeSessionSummary>,
+    /// Per-Bot previous `home_session_id` remembered when starting a fresh chat
+    /// so the user can one-click undo back to the previous conversation.
+    pub fresh_chat_undo_targets: HashMap<BotId, VibexSessionId>,
     pub export_notice: Option<String>,
     pub copy_notice: Option<String>,
     pub action_error: Option<String>,
-    /// Per-Bot in-flight direct send tracking so sending in one Bot or Group
-    /// Room never leaks typing/busy state into other Bots.
+    /// Per-Bot in-flight direct send tracking (fallback when no session exists yet).
     pub sending_bot_ids: HashSet<BotId>,
+    /// Per-topic-session in-flight direct send tracking so parallel topics of
+    /// the same Bot run independently without cross-blocking.
+    pub sending_session_ids: HashSet<VibexSessionId>,
     /// Per-Room in-flight send tracking.
     pub sending_room_ids: HashSet<String>,
     pub creating_bot: Option<vibex_bot_ui::BotCreatingSnapshot>,
@@ -137,7 +365,18 @@ pub(super) struct BotShellState {
     pub dismissed_idle_bot_ids: HashSet<BotId>,
     pub bot_owned_workspace_ids: HashSet<WorkspaceId>,
     pub bot_home_workspace_ids: HashSet<WorkspaceId>,
+    /// Optimistically suppressed or patched cards while their mutation RPC is
+    /// in flight or awaiting a post-mutation snapshot.
+    suppressed_cards: HashMap<BotCardSuppressionKey, CardSuppression>,
+    /// Removed/patched local card entries kept for immediate rollback on failure.
+    optimistic_card_backups: HashMap<BotCardSuppressionKey, BotCardOptimisticBackup>,
+    /// Per-card in-flight mutation tasks keyed by suppression key so rapid clicks
+    /// across multiple cards never drop an earlier card's completion callback.
+    pub card_action_tasks: HashMap<BotCardSuppressionKey, Task<()>>,
     pub sync_task: Option<Task<()>>,
+    pub sync_in_flight: bool,
+    pub sync_pending: bool,
+    pub sync_generation: u64,
     pub events_task: Option<Task<()>>,
     pub event_refresh_debounce_task: Option<Task<()>>,
     pub pending_event_refresh_detail: bool,
@@ -145,12 +384,16 @@ pub(super) struct BotShellState {
     pub room_detail_task: Option<Task<()>>,
     pub routine_task: Option<Task<()>>,
     pub bot_send_tasks: HashMap<BotId, Task<()>>,
+    pub session_send_tasks: HashMap<VibexSessionId, Task<()>>,
     pub room_send_tasks: HashMap<String, Task<()>>,
-    /// Staged outgoing attachments keyed by `bot:{id}` or `room:{id}`.
+    /// Staged outgoing attachments keyed by `bot:{bot_id}:session:{session_id}`,
+    /// `bot:{id}`, or `room:{id}`.
     pub composer_attachments: HashMap<String, Vec<MessageAttachment>>,
-    /// Per-scope composer text drafts keyed by `bot:{id}` or `room:{id}`.
+    /// Per-scope composer text drafts keyed by `bot:{bot_id}:session:{session_id}`,
+    /// `bot:{id}`, or `room:{id}`.
     pub composer_drafts: HashMap<String, String>,
-    /// Pre-send queued messages keyed by `bot:{id}` or `room:{id}`.
+    /// Pre-send queued messages keyed by `bot:{bot_id}:session:{session_id}`,
+    /// `bot:{id}`, or `room:{id}`.
     pub composer_queue: HashMap<String, Vec<vibex_bot_ui::BotComposerQueueItem>>,
     pub composer_queue_serial: u64,
     /// Scope keys whose queue auto-drain is paused (e.g. after explicit Stop).
@@ -158,11 +401,210 @@ pub(super) struct BotShellState {
     pub attachment_picker_task: Option<Task<()>>,
     pub mutation_task: Option<Task<()>>,
     pub action_task: Option<Task<()>>,
+    /// Dedicated task slot for topic rename/archive mutations so they never cancel
+    /// an in-flight `/btw` LLM request or stop action.
+    pub topic_mutation_task: Option<Task<()>>,
+    /// Per-session `/btw` side-question tasks so concurrent `/btw` requests across
+    /// topics or unrelated topic actions never drop an in-flight answer.
+    pub btw_tasks: HashMap<VibexSessionId, Task<()>>,
+    /// Dedicated per-Bot task slot for `start_fresh_home_chat` / `switch_home_session`
+    /// so unrelated Bot actions cannot cancel them and rapid double-clicks are ignored.
+    pub home_session_tasks: HashMap<BotId, Task<()>>,
+    pub home_sessions_refresh_task: Option<Task<()>>,
 }
 
 impl BotShellState {
     pub fn any_sending(&self) -> bool {
-        !self.sending_bot_ids.is_empty() || !self.sending_room_ids.is_empty()
+        !self.sending_bot_ids.is_empty()
+            || !self.sending_session_ids.is_empty()
+            || !self.sending_room_ids.is_empty()
+    }
+
+    pub fn active_session_id_for_bot(&self, bot_id: &BotId) -> Option<VibexSessionId> {
+        if let Some(selected) = self.selected_session_by_bot.get(bot_id) {
+            return Some(selected.clone());
+        }
+        self.bots
+            .iter()
+            .find(|b| &b.id == bot_id)
+            .and_then(|b| b.home_session_id.clone())
+    }
+
+    pub fn direct_scope_key_for_bot(
+        &self,
+        bot_id: &BotId,
+        explicit_session_id: Option<&VibexSessionId>,
+    ) -> String {
+        match explicit_session_id
+            .cloned()
+            .or_else(|| self.active_session_id_for_bot(bot_id))
+        {
+            Some(sid) => vibex_bot_ui::BotSpaceSnapshot::bot_session_scope_key(bot_id, &sid),
+            None => vibex_bot_ui::BotSpaceSnapshot::bot_scope_key(bot_id),
+        }
+    }
+
+    pub fn bot_id_for_direct_topic_session(&self, session_id: &VibexSessionId) -> Option<BotId> {
+        if let Some(bot) = self
+            .bots
+            .iter()
+            .find(|bot| bot.home_session_id.as_ref() == Some(session_id))
+        {
+            return Some(bot.id.clone());
+        }
+        for (bot_id, topics) in &self.home_sessions_by_bot {
+            if topics.iter().any(|t| &t.session_id == session_id) {
+                return Some(bot_id.clone());
+            }
+        }
+        self.selected_home_sessions
+            .iter()
+            .find(|t| &t.session_id == session_id)
+            .map(|t| t.bot_id.clone())
+    }
+
+    pub fn recompute_unread_bot_count(&mut self, bot_id: &BotId) {
+        let mut seen = HashSet::new();
+        let mut total = 0usize;
+        if let Some(home_sid) = self
+            .bots
+            .iter()
+            .find(|b| &b.id == bot_id)
+            .and_then(|b| b.home_session_id.as_ref())
+            && seen.insert(home_sid.clone())
+        {
+            total = total.saturating_add(
+                self.unread_session_counts
+                    .get(home_sid)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+        if let Some(topics) = self.home_sessions_by_bot.get(bot_id) {
+            for topic in topics {
+                // Always mark every known topic session as seen so archived
+                // topics are excluded from loop 3 rather than re-added.
+                if seen.insert(topic.session_id.clone()) && topic.archived_at_ms.is_none() {
+                    total = total.saturating_add(
+                        self.unread_session_counts
+                            .get(&topic.session_id)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                }
+            }
+        }
+        for (sid, count) in &self.unread_session_counts {
+            if self.session_to_bot.get(sid) == Some(bot_id) && seen.insert(sid.clone()) {
+                total = total.saturating_add(*count);
+            }
+        }
+        if total == 0 {
+            self.unread_bot_counts.remove(bot_id);
+        } else {
+            self.unread_bot_counts.insert(bot_id.clone(), total);
+        }
+    }
+
+    pub fn record_topic_unread(&mut self, bot_id: &BotId, session_id: &VibexSessionId) {
+        *self
+            .unread_session_counts
+            .entry(session_id.clone())
+            .or_insert(0) += 1;
+        self.recompute_unread_bot_count(bot_id);
+    }
+
+    pub fn mark_topic_session_read(&mut self, bot_id: &BotId, session_id: &VibexSessionId) {
+        self.unread_session_counts.remove(session_id);
+        self.recompute_unread_bot_count(bot_id);
+    }
+
+    /// Removes all local per-bot and per-topic state for a deleted or archived Bot
+    /// so phantom unread badges, `/btw` cards, and sending indicators never linger.
+    pub fn purge_deleted_bot(&mut self, bot_id: &BotId) {
+        let mut owned_sids: HashSet<VibexSessionId> = HashSet::new();
+        if let Some(topics) = self.home_sessions_by_bot.remove(bot_id) {
+            for topic in topics {
+                owned_sids.insert(topic.session_id);
+            }
+        }
+        if let Some(selected_sid) = self.selected_session_by_bot.remove(bot_id) {
+            owned_sids.insert(selected_sid);
+        }
+        for (sid, bid) in &self.session_to_bot {
+            if bid == bot_id {
+                owned_sids.insert(sid.clone());
+            }
+        }
+        self.session_to_bot.retain(|_, bid| bid != bot_id);
+        for sid in &owned_sids {
+            self.unread_session_counts.remove(sid);
+            self.selected_btw_by_session.remove(sid);
+            self.sending_session_ids.remove(sid);
+            self.session_send_tasks.remove(sid);
+            self.btw_tasks.remove(sid);
+        }
+        self.unread_bot_counts.remove(bot_id);
+        self.sending_bot_ids.remove(bot_id);
+        self.bot_send_tasks.remove(bot_id);
+        self.home_session_tasks.remove(bot_id);
+        self.bot_previews.remove(bot_id);
+        self.bot_last_activity_ms.remove(bot_id);
+        self.optimistic_bot_runtimes.remove(bot_id);
+        self.clear_fresh_chat_undo_target(bot_id);
+    }
+
+    pub fn register_direct_topic_summary(
+        &mut self,
+        bot_id: &BotId,
+        session: &AgentSession,
+        is_home: bool,
+    ) {
+        self.session_to_bot
+            .insert(session.id.clone(), bot_id.clone());
+        let summary = BotHomeSessionSummary {
+            bot_id: bot_id.clone(),
+            session_id: session.id.clone(),
+            is_home,
+            title: session.title.clone(),
+            message_count: 0,
+            preview: None,
+            created_at_ms: session.created_at_ms,
+            updated_at_ms: session.updated_at_ms,
+            state: session.state,
+            unread_count: 0,
+            pending_attention_count: 0,
+            archived_at_ms: session.archived_at_ms,
+        };
+        let list = self.home_sessions_by_bot.entry(bot_id.clone()).or_default();
+        if let Some(existing) = list.iter_mut().find(|s| s.session_id == session.id) {
+            existing.title = session.title.clone();
+            existing.updated_at_ms = session.updated_at_ms;
+            existing.state = session.state;
+            existing.archived_at_ms = session.archived_at_ms;
+            if is_home {
+                existing.is_home = true;
+            }
+        } else {
+            list.push(summary.clone());
+        }
+        if self.selected_bot_id.as_ref() == Some(bot_id) {
+            if let Some(existing) = self
+                .selected_home_sessions
+                .iter_mut()
+                .find(|s| s.session_id == session.id)
+            {
+                existing.title = session.title.clone();
+                existing.updated_at_ms = session.updated_at_ms;
+                existing.state = session.state;
+                existing.archived_at_ms = session.archived_at_ms;
+                if is_home {
+                    existing.is_home = true;
+                }
+            } else {
+                self.selected_home_sessions.push(summary);
+            }
+        }
     }
 
     pub fn total_unread_count(&self) -> usize {
@@ -171,12 +613,621 @@ impl BotShellState {
         let backend_unread: usize = self.statuses.iter().map(|status| status.unread_count).sum();
         direct_unread + room_unread + backend_unread + self.needs_you.len()
     }
+
+    /// Starts a snapshot sync if idle, returning the new sync generation. If a
+    /// sync is already in flight, marks `sync_pending = true` and returns `None`
+    /// so the active task finishes instead of being dropped and restarted.
+    pub(super) fn begin_snapshot_sync(&mut self) -> Option<u64> {
+        if self.sync_in_flight {
+            self.sync_pending = true;
+            return None;
+        }
+        self.sync_in_flight = true;
+        self.sync_pending = false;
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        Some(self.sync_generation)
+    }
+
+    /// Drops any older in-flight snapshot sync after a local topic mutation
+    /// (create, fork, rename, archive, fresh chat) so its stale topic list
+    /// cannot overwrite optimistic selection and snap the viewport back to Main.
+    pub(super) fn invalidate_in_flight_snapshot_sync(&mut self) {
+        if self.sync_in_flight {
+            self.sync_generation = self.sync_generation.wrapping_add(1);
+            self.sync_in_flight = false;
+            self.sync_pending = false;
+            self.sync_task = None;
+        }
+    }
+
+    /// Marks snapshot sync `generation` complete, prunes any settled card
+    /// suppressions satisfied by this generation, and returns `true` when one
+    /// coalesced follow-up refresh should start immediately.
+    pub(super) fn complete_snapshot_sync(&mut self, generation: u64) -> bool {
+        if generation != self.sync_generation {
+            return false;
+        }
+        self.sync_in_flight = false;
+        self.sync_task = None;
+        self.suppressed_cards
+            .retain(|_, suppression| match suppression.state {
+                SuppressionState::InFlight => true,
+                SuppressionState::AwaitingSnapshotGen(min_gen) => generation < min_gen,
+            });
+        std::mem::take(&mut self.sync_pending)
+    }
+
+    /// Resets in-flight sync/event tasks and optimistic card suppressions when
+    /// switching or disconnecting backend authorities.
+    pub(super) fn reset_for_backend_switch(&mut self) {
+        self.sync_task = None;
+        self.sync_in_flight = false;
+        self.sync_pending = false;
+        self.sync_generation = self.sync_generation.wrapping_add(1);
+        self.events_task = None;
+        self.event_refresh_debounce_task = None;
+        self.pending_event_refresh_detail = false;
+        self.card_action_tasks.clear();
+        self.suppressed_cards.clear();
+        self.optimistic_card_backups.clear();
+        self.selected_session_by_bot.clear();
+        self.home_sessions_by_bot.clear();
+        self.selected_home_sessions.clear();
+        self.selected_btw_by_session.clear();
+        self.unread_session_counts.clear();
+        self.unread_bot_counts.clear();
+        self.session_to_bot.clear();
+        self.sending_session_ids.clear();
+        self.sending_bot_ids.clear();
+        self.session_send_tasks.clear();
+        self.bot_send_tasks.clear();
+        self.home_session_tasks.clear();
+        self.home_sessions_refresh_task = None;
+        self.btw_tasks.clear();
+        self.topic_mutation_task = None;
+    }
+
+    pub(super) fn is_card_action_in_flight(&self, key: &BotCardSuppressionKey) -> bool {
+        matches!(
+            self.suppressed_cards.get(key),
+            Some(CardSuppression {
+                state: SuppressionState::InFlight,
+                ..
+            })
+        )
+    }
+
+    /// Sorted permission request IDs currently suppressed locally so Bot chat
+    /// avatar derivation does not stay in `Blocked` while the approval RPC is
+    /// still in flight or awaiting a post-mutation snapshot.
+    pub(super) fn active_suppressed_permission_request_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .suppressed_cards
+            .iter()
+            .filter_map(|(key, suppression)| {
+                if !suppression.effect.hides_needs_you() {
+                    return None;
+                }
+                match key {
+                    BotCardSuppressionKey::PermissionRequest(request_id) => {
+                        Some(request_id.clone())
+                    }
+                    BotCardSuppressionKey::InboxEntry(item_key) => {
+                        item_key.strip_prefix("perm:").map(str::to_string)
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    pub(super) fn has_active_needs_you_suppression(&self) -> bool {
+        self.suppressed_cards.iter().any(|(key, suppression)| {
+            !matches!(key, BotCardSuppressionKey::Offer { .. })
+                && suppression.effect.hides_needs_you()
+        })
+    }
+
+    /// Guards live `BotEvent::BotExpressionChanged` updates so a stale
+    /// pre-mutation `NeedsYou` event never flashes back while Needs-You cards
+    /// are optimistically suppressed and `status.needs_you` is empty.
+    pub(super) fn should_apply_expression_event(
+        &self,
+        status: &BotStatusSnapshot,
+        expression: BotExpressionState,
+    ) -> bool {
+        !(expression == BotExpressionState::NeedsYou
+            && status.needs_you.is_empty()
+            && self.has_active_needs_you_suppression())
+    }
+
+    /// Records `key` as in-flight, optimistically updates or removes matching
+    /// cards in local `needs_you` and `statuses`, and reconciles each affected
+    /// Bot's `unread_count` and `expression`.
+    pub(super) fn begin_optimistic_card_action(
+        &mut self,
+        key: BotCardSuppressionKey,
+        effect: OptimisticCardEffect,
+        running_home_bot_ids: &HashSet<BotId>,
+    ) {
+        self.suppressed_cards.insert(
+            key.clone(),
+            CardSuppression {
+                state: SuppressionState::InFlight,
+                effect,
+            },
+        );
+
+        let mut removed_global = Vec::new();
+        let mut unread_global = Vec::new();
+        if effect.hides_needs_you() {
+            self.needs_you.retain(|entry| {
+                if key.matches_needs_you(entry) {
+                    removed_global.push(entry.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        } else if let OptimisticCardEffect::SetInboxUnread { unread } = effect {
+            for entry in &mut self.needs_you {
+                if key.matches_needs_you(entry) && entry.unread != unread {
+                    unread_global.push((entry.id.clone(), entry.unread));
+                    entry.unread = unread;
+                }
+            }
+        }
+
+        let mut removed_status_needs_you = Vec::new();
+        let mut unread_status_needs_you = Vec::new();
+        let mut removed_status_open_items = Vec::new();
+        let mut patched_status_open_items = Vec::new();
+        let mut removed_status_offers = Vec::new();
+        for status in &mut self.statuses {
+            let bot_id = status.bot.id.clone();
+            let home_running = running_home_bot_ids.contains(&bot_id);
+            let mut needs_you_changed = false;
+
+            if effect.hides_needs_you() {
+                let mut removed_entries = Vec::new();
+                status.needs_you.retain(|entry| {
+                    if key.matches_needs_you(entry) {
+                        removed_entries.push(entry.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed_entries.is_empty() {
+                    needs_you_changed = true;
+                    removed_status_needs_you.push((bot_id.clone(), removed_entries));
+                }
+            } else if let OptimisticCardEffect::SetInboxUnread { unread } = effect {
+                for entry in &mut status.needs_you {
+                    if key.matches_needs_you(entry) && entry.unread != unread {
+                        unread_status_needs_you.push((
+                            bot_id.clone(),
+                            entry.id.clone(),
+                            entry.unread,
+                        ));
+                        entry.unread = unread;
+                        needs_you_changed = true;
+                    }
+                }
+            }
+
+            if needs_you_changed {
+                reconcile_status_after_needs_you_change(status, home_running);
+            }
+
+            if effect.removes_open_item() {
+                let mut removed_items = Vec::new();
+                status.open_items.retain(|item| {
+                    if key.matches_open_item(item) {
+                        removed_items.push(item.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed_items.is_empty() {
+                    removed_status_open_items.push((bot_id.clone(), removed_items));
+                }
+            } else {
+                match effect {
+                    OptimisticCardEffect::SnoozeItem { until_ms } => {
+                        for item in &mut status.open_items {
+                            if key.matches_open_item(item) {
+                                patched_status_open_items.push((
+                                    bot_id.clone(),
+                                    item.id.clone(),
+                                    item.status,
+                                    item.snoozed_until_ms,
+                                ));
+                                item.snoozed_until_ms = Some(until_ms);
+                            }
+                        }
+                    }
+                    OptimisticCardEffect::UpdateItemStatus { status: new_status } => {
+                        for item in &mut status.open_items {
+                            if key.matches_open_item(item) {
+                                patched_status_open_items.push((
+                                    bot_id.clone(),
+                                    item.id.clone(),
+                                    item.status,
+                                    item.snoozed_until_ms,
+                                ));
+                                item.status = new_status;
+                            }
+                        }
+                    }
+                    OptimisticCardEffect::HideCard
+                    | OptimisticCardEffect::SetInboxUnread { .. } => {}
+                }
+            }
+
+            let mut removed_offers = Vec::new();
+            status.pending_offers.retain(|offer| {
+                if key.matches_offer(&bot_id, &offer.offer_id) {
+                    removed_offers.push(offer.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if !removed_offers.is_empty() {
+                removed_status_offers.push((bot_id, removed_offers));
+            }
+        }
+
+        let backup = self.optimistic_card_backups.entry(key).or_default();
+        backup.global_needs_you.extend(removed_global);
+        backup.status_needs_you.extend(removed_status_needs_you);
+        backup.global_needs_you_unread.extend(unread_global);
+        backup
+            .status_needs_you_unread
+            .extend(unread_status_needs_you);
+        backup
+            .status_open_items_removed
+            .extend(removed_status_open_items);
+        backup
+            .status_open_item_patches
+            .extend(patched_status_open_items);
+        backup.status_offers.extend(removed_status_offers);
+    }
+
+    /// Marks an optimistic card action as settled on the backend. If a snapshot
+    /// started before this mutation is still in flight, keeps the suppression
+    /// active until the next post-mutation snapshot completes so stale data
+    /// cannot bounce the card back.
+    pub(super) fn finish_optimistic_card_action_success(&mut self, key: &BotCardSuppressionKey) {
+        self.optimistic_card_backups.remove(key);
+        if self.sync_in_flight {
+            if let Some(suppression) = self.suppressed_cards.get_mut(key) {
+                suppression.state =
+                    SuppressionState::AwaitingSnapshotGen(self.sync_generation.wrapping_add(1));
+            }
+        } else {
+            self.suppressed_cards.remove(key);
+        }
+    }
+
+    /// Removes suppression for `key` and restores the optimistically removed or
+    /// patched local card entries so real backend errors immediately roll back.
+    pub(super) fn rollback_optimistic_card_action(
+        &mut self,
+        key: &BotCardSuppressionKey,
+        running_home_bot_ids: &HashSet<BotId>,
+    ) {
+        self.suppressed_cards.remove(key);
+        let Some(backup) = self.optimistic_card_backups.remove(key) else {
+            return;
+        };
+
+        let sync_gen = self.sync_generation;
+        for entry in backup.global_needs_you {
+            if !is_needs_you_hidden(&self.suppressed_cards, &entry, sync_gen)
+                && !self
+                    .needs_you
+                    .iter()
+                    .any(|existing| existing.id == entry.id)
+            {
+                self.needs_you.push(entry);
+            }
+        }
+        for (entry_id, prev_unread) in backup.global_needs_you_unread {
+            if let Some(entry) = self.needs_you.iter_mut().find(|e| e.id == entry_id)
+                && active_inbox_unread_override(&self.suppressed_cards, entry, sync_gen).is_none()
+            {
+                entry.unread = prev_unread;
+            }
+        }
+        self.needs_you
+            .sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
+
+        for (bot_id, entries) in backup.status_needs_you {
+            let home_running = running_home_bot_ids.contains(&bot_id);
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id) {
+                let mut restored = false;
+                for entry in entries {
+                    if !is_needs_you_hidden(&self.suppressed_cards, &entry, sync_gen)
+                        && !status
+                            .needs_you
+                            .iter()
+                            .any(|existing| existing.id == entry.id)
+                    {
+                        status.needs_you.push(entry);
+                        restored = true;
+                    }
+                }
+                if restored {
+                    status
+                        .needs_you
+                        .sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
+                    reconcile_status_after_needs_you_change(status, home_running);
+                }
+            }
+        }
+
+        for (bot_id, entry_id, prev_unread) in backup.status_needs_you_unread {
+            let home_running = running_home_bot_ids.contains(&bot_id);
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id)
+                && let Some(entry) = status.needs_you.iter_mut().find(|e| e.id == entry_id)
+                && active_inbox_unread_override(&self.suppressed_cards, entry, sync_gen).is_none()
+            {
+                entry.unread = prev_unread;
+                reconcile_status_after_needs_you_change(status, home_running);
+            }
+        }
+
+        for (bot_id, items) in backup.status_open_items_removed {
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id) {
+                let mut restored = false;
+                for item in items {
+                    let suppressed_remove =
+                        active_open_item_effect(&self.suppressed_cards, &item, sync_gen)
+                            .is_some_and(OptimisticCardEffect::removes_open_item);
+                    if !suppressed_remove
+                        && !status
+                            .open_items
+                            .iter()
+                            .any(|existing| existing.id == item.id)
+                    {
+                        status.open_items.push(item);
+                        restored = true;
+                    }
+                }
+                if restored {
+                    status
+                        .open_items
+                        .sort_by_key(|item| std::cmp::Reverse(item.updated_at_ms));
+                }
+            }
+        }
+
+        for (bot_id, item_id, prev_status, prev_snoozed_until_ms) in backup.status_open_item_patches
+        {
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id)
+                && let Some(item) = status.open_items.iter_mut().find(|i| i.id == item_id)
+                && active_open_item_effect(&self.suppressed_cards, item, sync_gen).is_none()
+            {
+                item.status = prev_status;
+                item.snoozed_until_ms = prev_snoozed_until_ms;
+            }
+        }
+
+        for (bot_id, offers) in backup.status_offers {
+            if let Some(status) = self.statuses.iter_mut().find(|s| s.bot.id == bot_id) {
+                for offer in offers {
+                    if !is_offer_suppressed(
+                        &self.suppressed_cards,
+                        &bot_id,
+                        &offer.offer_id,
+                        sync_gen,
+                    ) && !status
+                        .pending_offers
+                        .iter()
+                        .any(|existing| existing.offer_id == offer.offer_id)
+                    {
+                        status.pending_offers.push(offer);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Filters and patches incoming snapshot entries against active optimistic
+    /// suppressions for `snapshot_generation` so older snapshots never flash
+    /// back clicked cards or stale item states.
+    pub(super) fn filter_snapshot_with_suppressions(
+        &self,
+        statuses: &mut [BotStatusSnapshot],
+        needs_you: &mut Vec<BotNeedsYouEntry>,
+        snapshot_generation: u64,
+        running_home_bot_ids: &HashSet<BotId>,
+    ) {
+        let has_active = self.suppressed_cards.values().any(|suppression| {
+            suppression
+                .state
+                .is_active_for_generation(snapshot_generation)
+        });
+        if !has_active {
+            return;
+        }
+        needs_you.retain(|entry| {
+            !is_needs_you_hidden(&self.suppressed_cards, entry, snapshot_generation)
+        });
+        for entry in needs_you.iter_mut() {
+            if let Some(unread) =
+                active_inbox_unread_override(&self.suppressed_cards, entry, snapshot_generation)
+            {
+                entry.unread = unread;
+            }
+        }
+        for status in statuses {
+            let bot_id = status.bot.id.clone();
+            let home_running = running_home_bot_ids.contains(&bot_id);
+            let before_needs_you = status.needs_you.len();
+            status.needs_you.retain(|entry| {
+                !is_needs_you_hidden(&self.suppressed_cards, entry, snapshot_generation)
+            });
+            let mut unread_changed = false;
+            for entry in &mut status.needs_you {
+                if let Some(unread) =
+                    active_inbox_unread_override(&self.suppressed_cards, entry, snapshot_generation)
+                    && entry.unread != unread
+                {
+                    entry.unread = unread;
+                    unread_changed = true;
+                }
+            }
+            if status.needs_you.len() != before_needs_you || unread_changed {
+                reconcile_status_after_needs_you_change(status, home_running);
+            }
+
+            status.open_items.retain(|item| {
+                !active_open_item_effect(&self.suppressed_cards, item, snapshot_generation)
+                    .is_some_and(OptimisticCardEffect::removes_open_item)
+            });
+            for item in &mut status.open_items {
+                if let Some(effect) =
+                    active_open_item_effect(&self.suppressed_cards, item, snapshot_generation)
+                {
+                    match effect {
+                        OptimisticCardEffect::SnoozeItem { until_ms } => {
+                            item.snoozed_until_ms = Some(until_ms);
+                        }
+                        OptimisticCardEffect::UpdateItemStatus { status: new_status } => {
+                            item.status = new_status;
+                        }
+                        OptimisticCardEffect::HideCard
+                        | OptimisticCardEffect::SetInboxUnread { .. } => {}
+                    }
+                }
+            }
+
+            status.pending_offers.retain(|offer| {
+                !is_offer_suppressed(
+                    &self.suppressed_cards,
+                    &bot_id,
+                    &offer.offer_id,
+                    snapshot_generation,
+                )
+            });
+        }
+    }
+
+    pub fn record_fresh_chat_undo_target(
+        &mut self,
+        bot_id: &BotId,
+        previous_home_session_id: Option<VibexSessionId>,
+        new_home_session_id: &VibexSessionId,
+    ) {
+        if let Some(prev) = previous_home_session_id
+            && &prev != new_home_session_id
+        {
+            self.fresh_chat_undo_targets.insert(bot_id.clone(), prev);
+        } else {
+            self.fresh_chat_undo_targets.remove(bot_id);
+        }
+    }
+
+    pub fn clear_fresh_chat_undo_target(&mut self, bot_id: &BotId) -> bool {
+        self.fresh_chat_undo_targets.remove(bot_id).is_some()
+    }
+
+    pub fn active_fresh_chat_undo_target(
+        &self,
+        bot_id: &BotId,
+        active_home_session_id: Option<&VibexSessionId>,
+    ) -> Option<VibexSessionId> {
+        self.fresh_chat_undo_targets
+            .get(bot_id)
+            .filter(|prev| active_home_session_id != Some(*prev))
+            .cloned()
+    }
+
+    pub fn projected_home_sessions_for(
+        &self,
+        bot_id: &BotId,
+        active_home_session_id: Option<&VibexSessionId>,
+    ) -> Vec<BotHomeSessionSummary> {
+        let source: &[BotHomeSessionSummary] = self
+            .home_sessions_by_bot
+            .get(bot_id)
+            .filter(|list| !list.is_empty())
+            .map(Vec::as_slice)
+            .unwrap_or(self.selected_home_sessions.as_slice());
+        let mut out: Vec<BotHomeSessionSummary> = source
+            .iter()
+            .filter(|summary| &summary.bot_id == bot_id)
+            .cloned()
+            .collect();
+        if let Some(active_sid) = active_home_session_id {
+            for summary in &mut out {
+                summary.is_home = &summary.session_id == active_sid;
+            }
+        }
+        out.sort_by(|a, b| {
+            b.is_home
+                .cmp(&a.is_home)
+                .then_with(|| a.archived_at_ms.is_some().cmp(&b.archived_at_ms.is_some()))
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+                .then_with(|| a.session_id.as_str().cmp(b.session_id.as_str()))
+        });
+        out
+    }
 }
 
 impl VibexWorkbench {
+    /// Returns the set of Bots whose home session is currently `Running` or
+    /// `Initializing` so optimistic Needs-You expression downgrades match
+    /// backend `compute_expression_from_parts` without flashing `Idle`.
+    fn running_home_bot_ids(&self, statuses: &[BotStatusSnapshot]) -> HashSet<BotId> {
+        statuses
+            .iter()
+            .filter_map(|status| {
+                let mut running = status.bot.home_session_id.as_ref().is_some_and(|home_sid| {
+                    self.registered_session(home_sid.as_str()).is_some_and(|s| {
+                        matches!(
+                            s.state,
+                            AgentSessionState::Running | AgentSessionState::Initializing
+                        )
+                    })
+                });
+                if !running
+                    && let Some(topics) = self.bot_shell.home_sessions_by_bot.get(&status.bot.id)
+                {
+                    running = topics.iter().any(|t| {
+                        t.archived_at_ms.is_none()
+                            && (self
+                                .registered_session(t.session_id.as_str())
+                                .is_some_and(|s| {
+                                    matches!(
+                                        s.state,
+                                        AgentSessionState::Running
+                                            | AgentSessionState::Initializing
+                                    )
+                                })
+                                || matches!(
+                                    t.state,
+                                    AgentSessionState::Running | AgentSessionState::Initializing
+                                ))
+                    });
+                }
+                running.then(|| status.bot.id.clone())
+            })
+            .collect()
+    }
+
     /// Starts or restarts Bot data sync and live event streaming whenever a
     /// local or remote [`BackendFacade`] attaches to the workbench.
     pub(super) fn sync_bots_from_backend(&mut self, cx: &mut Context<Self>) {
+        self.bot_shell.reset_for_backend_switch();
         self.refresh_bots_snapshot(cx);
         self.start_bot_event_stream(cx);
     }
@@ -185,10 +1236,34 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let Some(generation) = self.bot_shell.begin_snapshot_sync() else {
+            return;
+        };
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let bots = backend.bot().list_bots(true).await?;
-            let statuses = backend.bot().list_bot_statuses().await?;
-            let rooms = backend.bot().list_bot_rooms().await.unwrap_or_default();
+            let bot_api = backend.bot();
+            let (bots_res, statuses_res, rooms_res) = tokio::join!(
+                bot_api.list_bots(true),
+                bot_api.list_bot_statuses(),
+                bot_api.list_bot_rooms(),
+            );
+            let bots = bots_res?;
+            let statuses = statuses_res?;
+            let rooms = rooms_res.unwrap_or_default();
+            let topic_futs = bots
+                .iter()
+                .filter(|bot| bot.archived_at_ms.is_none())
+                .map(|bot| {
+                    let bot_id = bot.id.clone();
+                    let api = backend.bot();
+                    async move { (bot_id.clone(), api.list_home_sessions(bot_id).await) }
+                });
+            let mut home_sessions_by_bot: HashMap<BotId, Vec<BotHomeSessionSummary>> =
+                HashMap::new();
+            for (bot_id, res) in futures_util::future::join_all(topic_futs).await {
+                if let Ok(topics) = res {
+                    home_sessions_by_bot.insert(bot_id, topics);
+                }
+            }
             // `list_bot_statuses` already computes every active Bot's `needs_you`
             // list in a single shared DB pass; derive the combined list locally
             // rather than triggering a duplicate full scan via `list_needs_you(None)`.
@@ -202,33 +1277,67 @@ impl VibexWorkbench {
                 }
             }
             needs_you.sort_by_key(|entry| std::cmp::Reverse(entry.created_at_ms));
-            Ok::<_, vibex_backend::BackendError>((bots, statuses, needs_you, rooms))
+            Ok::<_, vibex_backend::BackendError>((
+                bots,
+                statuses,
+                needs_you,
+                rooms,
+                home_sessions_by_bot,
+            ))
         });
         self.bot_shell.sync_task = Some(cx.spawn(async move |this, cx| {
-            let Ok(Ok((bots, statuses, needs_you, rooms))) = runner.await else {
-                let _ = this.update(cx, |this, cx| {
-                    if this.bot_shell.creating_bot_created_id.is_some() {
-                        this.bot_shell.creating_bot = None;
-                        this.bot_shell.creating_bot_created_id = None;
-                        cx.notify();
-                    }
-                });
-                return;
-            };
+            let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                this.apply_bots_snapshot(bots, statuses, needs_you, rooms, cx);
+                if this.bot_shell.sync_generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(Ok((bots, statuses, needs_you, rooms, home_sessions_by_bot))) => {
+                        this.apply_bots_snapshot(
+                            bots,
+                            statuses,
+                            needs_you,
+                            rooms,
+                            home_sessions_by_bot,
+                            generation,
+                            cx,
+                        );
+                    }
+                    _ => {
+                        if !this.bot_shell.sync_pending
+                            && this.bot_shell.creating_bot_created_id.is_some()
+                        {
+                            this.bot_shell.creating_bot = None;
+                            this.bot_shell.creating_bot_created_id = None;
+                            cx.notify();
+                        }
+                    }
+                }
+                if this.bot_shell.complete_snapshot_sync(generation) {
+                    this.refresh_bots_snapshot(cx);
+                }
             });
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_bots_snapshot(
         &mut self,
         bots: Vec<BotRecord>,
-        statuses: Vec<BotStatusSnapshot>,
-        needs_you: Vec<BotNeedsYouEntry>,
+        mut statuses: Vec<BotStatusSnapshot>,
+        mut needs_you: Vec<BotNeedsYouEntry>,
         rooms: Vec<BotRoomRecord>,
+        home_sessions_by_bot: HashMap<BotId, Vec<BotHomeSessionSummary>>,
+        snapshot_generation: u64,
         cx: &mut Context<Self>,
     ) {
+        let running_home_bot_ids = self.running_home_bot_ids(&statuses);
+        self.bot_shell.filter_snapshot_with_suppressions(
+            &mut statuses,
+            &mut needs_you,
+            snapshot_generation,
+            &running_home_bot_ids,
+        );
         let mut owned_workspaces = HashSet::new();
         let mut home_workspaces = HashSet::new();
         for bot in &bots {
@@ -238,6 +1347,13 @@ impl VibexWorkbench {
                 self.bot_shell
                     .session_to_bot
                     .insert(sid.clone(), bot.id.clone());
+            }
+        }
+        for (bot_id, topics) in &home_sessions_by_bot {
+            for topic in topics {
+                self.bot_shell
+                    .session_to_bot
+                    .insert(topic.session_id.clone(), bot_id.clone());
             }
         }
         // Only private Bot home workspaces belong in `bot_owned_workspace_ids`.
@@ -251,6 +1367,53 @@ impl VibexWorkbench {
             .into_iter()
             .filter(|bot| bot.archived_at_ms.is_none())
             .collect();
+        let active_bot_id_set: HashSet<BotId> =
+            self.bot_shell.bots.iter().map(|b| b.id.clone()).collect();
+        let stale_bot_ids: Vec<BotId> = self
+            .bot_shell
+            .home_sessions_by_bot
+            .keys()
+            .chain(self.bot_shell.unread_bot_counts.keys())
+            .chain(self.bot_shell.selected_session_by_bot.keys())
+            .filter(|bid| !active_bot_id_set.contains(*bid))
+            .cloned()
+            .collect();
+        for stale_bot_id in stale_bot_ids {
+            self.bot_shell.purge_deleted_bot(&stale_bot_id);
+        }
+        // Merge freshly fetched topic lists while keeping cached lists for any
+        // active bot whose `list_home_sessions` transiently failed.
+        for (bot_id, topics) in home_sessions_by_bot {
+            if active_bot_id_set.contains(&bot_id) {
+                self.bot_shell.home_sessions_by_bot.insert(bot_id, topics);
+            }
+        }
+        if let Some(selected_bot_id) = self.bot_shell.selected_bot_id.as_ref()
+            && let Some(topics) = self.bot_shell.home_sessions_by_bot.get(selected_bot_id)
+        {
+            self.bot_shell.selected_home_sessions = topics.clone();
+        }
+        self.bot_shell
+            .selected_session_by_bot
+            .retain(|bot_id, sid| {
+                let Some(bot) = self.bot_shell.bots.iter().find(|b| &b.id == bot_id) else {
+                    return false;
+                };
+                if bot.home_session_id.as_ref() == Some(sid) {
+                    return true;
+                }
+                self.bot_shell
+                    .home_sessions_by_bot
+                    .get(bot_id)
+                    .is_none_or(|topics| topics.iter().any(|t| &t.session_id == sid))
+            });
+        let active_bot_ids: Vec<BotId> = self.bot_shell.bots.iter().map(|b| b.id.clone()).collect();
+        for bot_id in &active_bot_ids {
+            self.bot_shell.recompute_unread_bot_count(bot_id);
+        }
+        self.bot_shell
+            .fresh_chat_undo_targets
+            .retain(|bot_id, _| self.bot_shell.bots.iter().any(|bot| &bot.id == bot_id));
         self.bot_shell
             .optimistic_bot_runtimes
             .retain(|bot_id, opt| {
@@ -297,16 +1460,11 @@ impl VibexWorkbench {
                     self.bot_shell.space_target = None;
                 }
             } else if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone()
-                && let Some(home_sid) = self
-                    .bot_shell
-                    .bots
-                    .iter()
-                    .find(|b| b.id == bot_id)
-                    .and_then(|b| b.home_session_id.clone())
-                && (self.selected_session_id.as_ref() != Some(&home_sid)
-                    || self.view_session_id.as_ref() != Some(&home_sid))
+                && let Some(active_sid) = self.bot_shell.active_session_id_for_bot(&bot_id)
+                && (self.selected_session_id.as_ref() != Some(&active_sid)
+                    || self.view_session_id.as_ref() != Some(&active_sid))
             {
-                self.select_session(home_sid, cx);
+                self.select_session(active_sid, cx);
             }
         } else {
             // Never allow a Bot home session to remain selected in Projects mode
@@ -402,11 +1560,21 @@ impl VibexWorkbench {
                         cx.notify();
                     }
                     BotEvent::BotExpressionChanged { bot_id, expression } => {
-                        if let Some(status) = this
+                        let should_apply = this
                             .bot_shell
                             .statuses
-                            .iter_mut()
+                            .iter()
                             .find(|status| status.bot.id == bot_id)
+                            .is_some_and(|status| {
+                                this.bot_shell
+                                    .should_apply_expression_event(status, expression)
+                            });
+                        if should_apply
+                            && let Some(status) = this
+                                .bot_shell
+                                .statuses
+                                .iter_mut()
+                                .find(|status| status.bot.id == bot_id)
                         {
                             status.expression = expression;
                             cx.notify();
@@ -422,11 +1590,18 @@ impl VibexWorkbench {
                                 == Some(&BotSpaceTarget::Bot(bot.id.clone()));
                         if let Some(home_sid) = bot.home_session_id.clone() {
                             this.register_bot_home_session(&bot.id, &home_sid);
+                            // Respect explicit parallel topic selection so a
+                            // `BotUpdated` event never snaps a sub-topic back
+                            // to the fixed main topic.
+                            let target_sid = this
+                                .bot_shell
+                                .active_session_id_for_bot(&bot.id)
+                                .unwrap_or(home_sid);
                             if viewing_bot
-                                && (this.selected_session_id.as_ref() != Some(&home_sid)
-                                    || this.view_session_id.as_ref() != Some(&home_sid))
+                                && (this.selected_session_id.as_ref() != Some(&target_sid)
+                                    || this.view_session_id.as_ref() != Some(&target_sid))
                             {
-                                this.select_session(home_sid, cx);
+                                this.select_session(target_sid, cx);
                             }
                         }
                         this.schedule_bot_event_refresh(true, cx);
@@ -446,9 +1621,9 @@ impl VibexWorkbench {
         }));
     }
 
-    /// Tracks unseen final replies for Bot direct-chat home sessions so the
-    /// `Bots` tab displays an unread bubble without polluting Projects unread
-    /// badges or Projects-level completion banners.
+    /// Tracks unseen final replies for Bot direct-chat topic sessions (both the
+    /// fixed main topic and parallel sub-topics) so the `Bots` tab and sidebar
+    /// display per-topic unread badges without polluting Projects unread badges.
     pub(super) fn update_unread_bot_replies(&mut self, events: &[TimelineLiveEvent]) -> bool {
         let mut changed = false;
         for event in events {
@@ -482,14 +1657,12 @@ impl VibexWorkbench {
             if !msg.is_final || msg.text.trim().is_empty() {
                 continue;
             }
-            // Only Bot 1:1 home sessions trigger direct Bot unread counts;
-            // group room threads emit `BotEvent::RoomReplyCompleted` instead.
+            // Only Bot 1:1 direct topic sessions (main + parallel sub-topics)
+            // trigger direct Bot unread counts; group room threads emit
+            // `BotEvent::RoomReplyCompleted` instead.
             let Some(bot_id) = self
                 .bot_shell
-                .bots
-                .iter()
-                .find(|bot| bot.home_session_id.as_ref() == Some(&event.session_id))
-                .map(|bot| bot.id.clone())
+                .bot_id_for_direct_topic_session(&event.session_id)
             else {
                 continue;
             };
@@ -511,25 +1684,31 @@ impl VibexWorkbench {
                 continue;
             }
 
-            let viewing_bot = self.bot_shell.bot_mode
+            let viewing_topic = self.bot_shell.bot_mode
                 && self.bot_shell.space_target.as_ref()
-                    == Some(&BotSpaceTarget::Bot(bot_id.clone()));
-            if !viewing_bot {
-                *self
-                    .bot_shell
-                    .unread_bot_counts
-                    .entry(bot_id.clone())
-                    .or_insert(0) += 1;
+                    == Some(&BotSpaceTarget::Bot(bot_id.clone()))
+                && self.bot_shell.active_session_id_for_bot(&bot_id).as_ref()
+                    == Some(&event.session_id);
+            if !viewing_topic {
+                self.bot_shell
+                    .record_topic_unread(&bot_id, &event.session_id);
                 changed = true;
+            }
+            let preview_text = msg.text.trim().to_string();
+            if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(&bot_id)
+                && let Some(topic) = topics.iter_mut().find(|t| t.session_id == event.session_id)
+            {
+                topic.preview = Some(preview_text.clone());
+                if event.item.timestamp_ms > 0 {
+                    topic.updated_at_ms = topic.updated_at_ms.max(event.item.timestamp_ms);
+                }
             }
             if event.item.timestamp_ms > 0 {
                 self.bot_shell
                     .bot_last_activity_ms
                     .insert(bot_id.clone(), event.item.timestamp_ms);
             }
-            self.bot_shell
-                .bot_previews
-                .insert(bot_id, msg.text.trim().to_string());
+            self.bot_shell.bot_previews.insert(bot_id, preview_text);
         }
         changed
     }
@@ -679,31 +1858,28 @@ impl VibexWorkbench {
         };
         let requested_id = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let memory = backend.bot().memory_snapshot(bot_id.clone()).await.ok();
-            let sessions = backend
-                .bot()
-                .list_bot_sessions(bot_id.clone())
-                .await
-                .unwrap_or_default();
-            let routines = backend
-                .bot()
-                .list_bot_routines(bot_id.clone())
-                .await
-                .unwrap_or_default();
-            let suggestions = backend
-                .bot()
-                .list_suggestions(bot_id.clone())
-                .await
-                .unwrap_or_default();
-            let today_digest = backend
-                .bot()
-                .get_today_digest(Some(bot_id), Some(24))
-                .await
-                .ok();
-            (memory, sessions, routines, suggestions, today_digest)
+            let bot_api = backend.bot();
+            let (memory, sessions, home_sessions, routines, suggestions, today_digest) = tokio::join!(
+                bot_api.memory_snapshot(bot_id.clone()),
+                bot_api.list_bot_sessions(bot_id.clone()),
+                bot_api.list_home_sessions(bot_id.clone()),
+                bot_api.list_bot_routines(bot_id.clone()),
+                bot_api.list_suggestions(bot_id.clone()),
+                bot_api.get_today_digest(Some(bot_id), Some(24)),
+            );
+            (
+                memory.ok(),
+                sessions.unwrap_or_default(),
+                home_sessions.unwrap_or_default(),
+                routines.unwrap_or_default(),
+                suggestions.unwrap_or_default(),
+                today_digest.ok(),
+            )
         });
         self.bot_shell.detail_task = Some(cx.spawn(async move |this, cx| {
-            let Ok((memory, sessions, routines, suggestions, today_digest)) = runner.await else {
+            let Ok((memory, sessions, home_sessions, routines, suggestions, today_digest)) =
+                runner.await
+            else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
@@ -712,12 +1888,54 @@ impl VibexWorkbench {
                         .session_to_bot
                         .insert(link.session_id.clone(), link.bot_id.clone());
                 }
+                for summary in &home_sessions {
+                    this.bot_shell
+                        .session_to_bot
+                        .insert(summary.session_id.clone(), summary.bot_id.clone());
+                }
+                this.bot_shell
+                    .home_sessions_by_bot
+                    .insert(requested_id.clone(), home_sessions.clone());
+                this.bot_shell.recompute_unread_bot_count(&requested_id);
                 if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
                     this.bot_shell.selected_memory = memory;
                     this.bot_shell.linked_sessions = sessions;
+                    this.bot_shell.selected_home_sessions = home_sessions;
                     this.bot_shell.selected_routines = routines;
                     this.bot_shell.selected_suggestions = suggestions;
                     this.bot_shell.selected_today_digest = today_digest;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn refresh_bot_home_sessions(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let requested_id = bot_id.clone();
+        let runner =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { backend.bot().list_home_sessions(bot_id).await },
+            );
+        self.bot_shell.home_sessions_refresh_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(Ok(home_sessions)) = runner.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                for summary in &home_sessions {
+                    this.bot_shell
+                        .session_to_bot
+                        .insert(summary.session_id.clone(), summary.bot_id.clone());
+                }
+                this.bot_shell
+                    .home_sessions_by_bot
+                    .insert(requested_id.clone(), home_sessions.clone());
+                this.bot_shell.recompute_unread_bot_count(&requested_id);
+                if this.bot_shell.selected_bot_id.as_ref() == Some(&requested_id) {
+                    this.bot_shell.selected_home_sessions = home_sessions;
                     cx.notify();
                 }
             });
@@ -760,6 +1978,8 @@ impl VibexWorkbench {
             return false;
         };
 
+        self.bot_shell.clear_fresh_chat_undo_target(&bot_id);
+
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
             session_id: Some(session_id.clone()),
@@ -768,7 +1988,9 @@ impl VibexWorkbench {
             sender_label: Some("Owner (Desktop)".to_string()),
             desired_runtime,
         };
-        self.bot_shell.sending_bot_ids.insert(bot_id.clone());
+        self.bot_shell
+            .sending_session_ids
+            .insert(session_id.clone());
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
@@ -784,11 +2006,13 @@ impl VibexWorkbench {
                 async move { backend.bot().send_bot_message(request).await },
             );
         let task_bot_id = bot_id.clone();
+        let task_sid = session_id.clone();
+        let map_sid = session_id.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                this.bot_shell.sending_bot_ids.remove(&task_bot_id);
-                this.bot_shell.bot_send_tasks.remove(&task_bot_id);
+                this.bot_shell.sending_session_ids.remove(&task_sid);
+                this.bot_shell.session_send_tasks.remove(&task_sid);
                 match result {
                     Ok(Ok(_)) => {
                         this.refresh_bots_snapshot(cx);
@@ -809,7 +2033,7 @@ impl VibexWorkbench {
                 this.maybe_drain_bot_composer_queue(cx);
             });
         });
-        self.bot_shell.bot_send_tasks.insert(bot_id, task);
+        self.bot_shell.session_send_tasks.insert(map_sid, task);
         true
     }
 
@@ -836,6 +2060,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let purge_ids = bot_ids.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             for bot_id in bot_ids {
                 let _ = backend.bot().delete_bot(bot_id).await;
@@ -844,7 +2069,11 @@ impl VibexWorkbench {
         self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
             let _ = runner.await;
             let _ = this.update(cx, |this, cx| {
+                for bot_id in &purge_ids {
+                    this.bot_shell.purge_deleted_bot(bot_id);
+                }
                 this.bot_shell.nsh_idle_review_open = false;
+                this.bot_shell.invalidate_in_flight_snapshot_sync();
                 this.refresh_bots_snapshot(cx);
                 this.load_agent_overview(cx);
                 cx.notify();
@@ -899,30 +2128,485 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        if self.bot_shell.home_session_tasks.contains_key(&bot_id) {
+            return;
+        }
+        let previous_home_session_id = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.home_session_id.clone());
         let target_bot_id = bot_id.clone();
+        let task_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().start_fresh_home_chat(bot_id).await
         });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(Ok(session)) = runner.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.bot_shell
-                        .bot_home_workspace_ids
-                        .insert(session.workspace_id.clone());
-                    this.bot_shell
-                        .bot_owned_workspace_ids
-                        .insert(session.workspace_id.clone());
-                    this.register_bot_home_session(&target_bot_id, &session.id);
-                    this.bot_shell.bot_previews.remove(&target_bot_id);
-                    if !this.sessions.iter().any(|s| s.id == session.id) {
-                        this.sessions.insert(0, session.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.home_session_tasks.remove(&target_bot_id);
+                match result {
+                    Ok(Ok(session)) => {
+                        this.bot_shell.record_fresh_chat_undo_target(
+                            &target_bot_id,
+                            previous_home_session_id,
+                            &session.id,
+                        );
+                        let viewing_target_bot = this.bot_shell.bot_mode
+                            && this.bot_shell.space_target.as_ref()
+                                == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+                        if viewing_target_bot && let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                            host.bridge.clear_active_bubble_selection();
+                        }
+                        this.bot_shell
+                            .bot_home_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell
+                            .bot_owned_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.register_bot_home_session(&target_bot_id, &session.id);
+                        this.bot_shell
+                            .selected_session_by_bot
+                            .insert(target_bot_id.clone(), session.id.clone());
+                        this.bot_shell.register_direct_topic_summary(
+                            &target_bot_id,
+                            &session,
+                            true,
+                        );
+                        this.bot_shell.bot_previews.remove(&target_bot_id);
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            *existing = session.clone();
+                        } else {
+                            this.sessions.insert(0, session.clone());
+                        }
+                        if viewing_target_bot {
+                            this.select_session(session.id, cx);
+                        }
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
+                            this.refresh_bot_detail(target_bot_id, cx);
+                        }
+                        this.load_agent_overview(cx);
                     }
-                    this.select_session(session.id, cx);
-                    this.refresh_bots_snapshot(cx);
-                    this.load_agent_overview(cx);
-                });
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.bot_shell.home_session_tasks.insert(task_bot_id, task);
+    }
+
+    pub(super) fn switch_bot_home_session_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.bot_shell.home_session_tasks.contains_key(&bot_id) {
+            return;
+        }
+        let already_active = self
+            .bot_shell
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.home_session_id.as_ref())
+            == Some(&session_id);
+        if already_active && self.view_session_id.as_ref() == Some(&session_id) {
+            if self.bot_shell.clear_fresh_chat_undo_target(&bot_id) {
+                cx.notify();
             }
+            return;
+        }
+        let target_bot_id = bot_id.clone();
+        let task_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().switch_home_session(bot_id, session_id).await
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.home_session_tasks.remove(&target_bot_id);
+                match result {
+                    Ok(Ok(session)) => {
+                        this.bot_shell.clear_fresh_chat_undo_target(&target_bot_id);
+                        let viewing_target_bot = this.bot_shell.bot_mode
+                            && this.bot_shell.space_target.as_ref()
+                                == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+                        if viewing_target_bot && let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                            host.bridge.clear_active_bubble_selection();
+                        }
+                        this.bot_shell
+                            .bot_home_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell
+                            .bot_owned_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.register_bot_home_session(&target_bot_id, &session.id);
+                        this.bot_shell
+                            .selected_session_by_bot
+                            .insert(target_bot_id.clone(), session.id.clone());
+                        this.bot_shell.register_direct_topic_summary(
+                            &target_bot_id,
+                            &session,
+                            true,
+                        );
+                        if let Some(preview) = this
+                            .bot_shell
+                            .selected_home_sessions
+                            .iter()
+                            .find(|s| s.bot_id == target_bot_id && s.session_id == session.id)
+                            .and_then(|s| s.preview.clone())
+                            .filter(|p| !p.trim().is_empty())
+                        {
+                            this.bot_shell
+                                .bot_previews
+                                .insert(target_bot_id.clone(), preview);
+                        } else {
+                            this.bot_shell.bot_previews.remove(&target_bot_id);
+                        }
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            *existing = session.clone();
+                        } else {
+                            this.sessions.insert(0, session.clone());
+                        }
+                        if viewing_target_bot {
+                            this.select_session(session.id, cx);
+                        }
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
+                            this.refresh_bot_detail(target_bot_id, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.bot_shell.home_session_tasks.insert(task_bot_id, task);
+    }
+
+    pub(super) fn create_direct_topic_from_ui(
+        &mut self,
+        bot_id: BotId,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.bot_shell.home_session_tasks.contains_key(&bot_id) {
+            return;
+        }
+        let target_bot_id = bot_id.clone();
+        let task_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend.bot().create_direct_topic(bot_id, title).await
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.home_session_tasks.remove(&target_bot_id);
+                match result {
+                    Ok(Ok(session)) => {
+                        this.bot_shell
+                            .bot_home_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell
+                            .bot_owned_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell.register_direct_topic_summary(
+                            &target_bot_id,
+                            &session,
+                            false,
+                        );
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            *existing = session.clone();
+                        } else {
+                            this.sessions.insert(0, session.clone());
+                        }
+                        this.select_bot_space_topic(target_bot_id.clone(), session.id, cx);
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(target_bot_id, cx);
+                        this.load_agent_overview(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.bot_shell.home_session_tasks.insert(task_bot_id, task);
+    }
+
+    pub(super) fn rename_direct_topic_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = title.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let target_bot_id = bot_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .rename_direct_topic(bot_id, session_id, trimmed)
+                .await
+        });
+        self.bot_shell.topic_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(session)) => {
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            existing.title = session.title.clone();
+                            existing.updated_at_ms = session.updated_at_ms;
+                        }
+                        if let Some(topics) =
+                            this.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id)
+                            && let Some(t) = topics.iter_mut().find(|t| t.session_id == session.id)
+                        {
+                            t.title = session.title.clone();
+                            t.updated_at_ms = session.updated_at_ms;
+                        }
+                        if let Some(t) = this
+                            .bot_shell
+                            .selected_home_sessions
+                            .iter_mut()
+                            .find(|t| t.session_id == session.id)
+                        {
+                            t.title = session.title.clone();
+                            t.updated_at_ms = session.updated_at_ms;
+                        }
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
+                            this.refresh_bot_detail(target_bot_id, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
         }));
+    }
+
+    pub(super) fn archive_direct_topic_from_ui(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let target_bot_id = bot_id.clone();
+        let target_sid = session_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .archive_direct_topic(bot_id, session_id, archived)
+                .await
+        });
+        self.bot_shell.topic_mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(session)) => {
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            existing.archived_at_ms = session.archived_at_ms;
+                            existing.updated_at_ms = session.updated_at_ms;
+                        }
+                        if let Some(topics) =
+                            this.bot_shell.home_sessions_by_bot.get_mut(&target_bot_id)
+                            && let Some(t) = topics.iter_mut().find(|t| t.session_id == session.id)
+                        {
+                            t.archived_at_ms = session.archived_at_ms;
+                            t.updated_at_ms = session.updated_at_ms;
+                        }
+                        if let Some(t) = this
+                            .bot_shell
+                            .selected_home_sessions
+                            .iter_mut()
+                            .find(|t| t.session_id == session.id)
+                        {
+                            t.archived_at_ms = session.archived_at_ms;
+                            t.updated_at_ms = session.updated_at_ms;
+                        }
+                        if archived {
+                            let scope_key = this
+                                .bot_shell
+                                .direct_scope_key_for_bot(&target_bot_id, Some(&target_sid));
+                            this.bot_shell.composer_queue.remove(&scope_key);
+                            this.bot_shell.composer_queue_paused.remove(&scope_key);
+                            this.bot_shell.selected_btw_by_session.remove(&target_sid);
+                            this.bot_shell.btw_tasks.remove(&target_sid);
+                            this.bot_shell
+                                .mark_topic_session_read(&target_bot_id, &target_sid);
+                            if this.bot_shell.selected_session_by_bot.get(&target_bot_id)
+                                == Some(&target_sid)
+                            {
+                                this.bot_shell
+                                    .selected_session_by_bot
+                                    .remove(&target_bot_id);
+                                let viewing_target_bot = this.bot_shell.bot_mode
+                                    && this.bot_shell.space_target.as_ref()
+                                        == Some(&BotSpaceTarget::Bot(target_bot_id.clone()));
+                                if viewing_target_bot {
+                                    if let Some(host) = this.bot_shell.nsh_host.as_ref() {
+                                        host.bridge.clear_active_bubble_selection();
+                                    }
+                                    if let Some(home_sid) = this
+                                        .bot_shell
+                                        .bots
+                                        .iter()
+                                        .find(|b| b.id == target_bot_id)
+                                        .and_then(|b| b.home_session_id.clone())
+                                    {
+                                        this.bot_shell
+                                            .mark_topic_session_read(&target_bot_id, &home_sid);
+                                        this.select_session(home_sid, cx);
+                                    }
+                                }
+                            }
+                        }
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
+                        if this.bot_shell.selected_bot_id.as_ref() == Some(&target_bot_id) {
+                            this.refresh_bot_detail(target_bot_id, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn fork_btw_to_topic_from_ui(
+        &mut self,
+        bot_id: BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if self.bot_shell.home_session_tasks.contains_key(&bot_id) {
+            return;
+        }
+        let target_bot_id = bot_id.clone();
+        let task_bot_id = bot_id.clone();
+        let source_sid = source_session_id.clone();
+        self.bot_shell.action_error = None;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .fork_btw_to_topic(bot_id, source_session_id, question, answer)
+                .await
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.home_session_tasks.remove(&target_bot_id);
+                match result {
+                    Ok(Ok(session)) => {
+                        this.bot_shell.selected_btw_by_session.remove(&source_sid);
+                        this.bot_shell
+                            .bot_home_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell
+                            .bot_owned_workspace_ids
+                            .insert(session.workspace_id.clone());
+                        this.bot_shell.register_direct_topic_summary(
+                            &target_bot_id,
+                            &session,
+                            false,
+                        );
+                        if let Some(existing) =
+                            this.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            *existing = session.clone();
+                        } else {
+                            this.sessions.insert(0, session.clone());
+                        }
+                        this.select_bot_space_topic(target_bot_id.clone(), session.id, cx);
+                        this.bot_shell.invalidate_in_flight_snapshot_sync();
+                        this.refresh_bots_snapshot(cx);
+                        this.refresh_bot_detail(target_bot_id, cx);
+                        this.load_agent_overview(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.bot_shell.home_session_tasks.insert(task_bot_id, task);
     }
 
     pub(super) fn set_bot_paused_from_ui(
@@ -947,6 +2631,22 @@ impl VibexWorkbench {
         }));
     }
 
+    fn begin_optimistic_bot_card_action(
+        &mut self,
+        key: BotCardSuppressionKey,
+        effect: OptimisticCardEffect,
+    ) {
+        let running_home_bot_ids = self.running_home_bot_ids(&self.bot_shell.statuses);
+        self.bot_shell
+            .begin_optimistic_card_action(key, effect, &running_home_bot_ids);
+    }
+
+    fn rollback_optimistic_bot_card_action(&mut self, key: &BotCardSuppressionKey) {
+        let running_home_bot_ids = self.running_home_bot_ids(&self.bot_shell.statuses);
+        self.bot_shell
+            .rollback_optimistic_card_action(key, &running_home_bot_ids);
+    }
+
     pub(super) fn dismiss_bot_item_from_ui(
         &mut self,
         bot_id: BotId,
@@ -956,15 +2656,46 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let suppression_key = BotCardSuppressionKey::NeedsYouItem(item_id.clone());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
+        self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
+        cx.notify();
+
         let runner =
             gpui_tokio::Tokio::spawn(cx, async move { backend.bot().dismiss_item(item_id).await });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
-            let _ = runner.await;
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
             let _ = this.update(cx, |this, cx| {
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
+                    Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
                 this.refresh_bots_snapshot(cx);
                 this.refresh_bot_detail(bot_id, cx);
+                cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn resolve_bot_permission_from_ui(
@@ -981,11 +2712,22 @@ impl VibexWorkbench {
         let Ok(parsed_request_id) = vibex_core::RequestId::parse(request_id) else {
             return;
         };
+        let suppression_key =
+            BotCardSuppressionKey::PermissionRequest(parsed_request_id.as_str().to_string());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
         let resolved_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or_default();
         self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
+        cx.notify();
+
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .agent()
@@ -1007,18 +2749,28 @@ impl VibexWorkbench {
                 ))
                 .await
         });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
                 match result {
-                    Ok(Ok(_)) => {}
+                    Ok(Ok(_)) => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
                     // Stale permission rows from before a restart are already resolved in SQLite
                     // even if the previous ACP process is gone; refresh silently to clear the card.
-                    Ok(Err(err)) if err.code == "acp_permission_process_missing" => {}
+                    Ok(Err(err)) if err.code == "acp_permission_process_missing" => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
                     Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                     Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
@@ -1026,7 +2778,10 @@ impl VibexWorkbench {
                 this.refresh_bot_detail(bot_id, cx);
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn accept_bot_offer_from_ui(
@@ -1039,6 +2794,20 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let suppression_key = BotCardSuppressionKey::Offer {
+            bot_id: bot_id.clone(),
+            offer_id: offer_key.clone(),
+        };
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
+        self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::HideCard,
+        );
+        cx.notify();
+
         let bid = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -1046,13 +2815,33 @@ impl VibexWorkbench {
                 .accept_offer(bot_id, offer_key, grant_project_id)
                 .await
         });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
-            let _ = runner.await;
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
             let _ = this.update(cx, |this, cx| {
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
+                    Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
+                }
                 this.refresh_bots_snapshot(cx);
                 this.refresh_bot_detail(bid, cx);
+                cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn export_bot_bundle_from_ui(&mut self, bot_id: BotId, cx: &mut Context<Self>) {
@@ -1523,16 +3312,89 @@ impl VibexWorkbench {
         self.bot_shell.copy_notice = None;
         self.bot_shell.export_notice = None;
         self.bot_shell.selected_dream_report = None;
-        self.bot_shell.unread_bot_counts.remove(&bot_id);
+        let switching_bot = self.bot_shell.selected_bot_id.as_ref() != Some(&bot_id);
         self.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot_id.clone()));
         self.bot_shell.selected_bot_id = Some(bot_id.clone());
+        if switching_bot {
+            self.bot_shell.selected_home_sessions = self
+                .bot_shell
+                .home_sessions_by_bot
+                .get(&bot_id)
+                .cloned()
+                .unwrap_or_default();
+            self.bot_shell.home_sessions_refresh_task = None;
+        }
         self.refresh_bot_detail(bot_id.clone(), cx);
-        if let Some(session_id) = self
+        if let Some(session_id) = self.bot_shell.active_session_id_for_bot(&bot_id) {
+            self.bot_shell.mark_topic_session_read(&bot_id, &session_id);
+            self.select_session(session_id, cx);
+        } else {
+            self.bot_shell.unread_bot_counts.remove(&bot_id);
+        }
+        self.notify_sidebar_surface(cx);
+        cx.notify();
+    }
+
+    /// Pure client-side topic view switch: selects `(bot_id, session_id)` in
+    /// the desktop shell without modifying the Bot's fixed `home_session_id` in
+    /// SQLite, clears unread count for that specific topic, and loads its
+    /// timeline.
+    pub(super) fn select_bot_space_topic(
+        &mut self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let is_bot_home = self
             .bot_shell
             .bots
             .iter()
             .find(|b| b.id == bot_id)
-            .and_then(|b| b.home_session_id.clone())
+            .and_then(|b| b.home_session_id.as_ref())
+            == Some(&session_id);
+        if !is_bot_home
+            && let Some(topics) = self.bot_shell.home_sessions_by_bot.get(&bot_id)
+            && !topics.iter().any(|t| t.session_id == session_id)
+        {
+            self.select_bot_space_bot(bot_id, cx);
+            return;
+        }
+        self.bot_shell.action_error = None;
+        self.bot_shell.copy_notice = None;
+        self.bot_shell.export_notice = None;
+        self.bot_shell.selected_dream_report = None;
+        if !self.bot_shell.bot_mode {
+            self.enter_bot_mode(cx);
+        }
+        self.bot_shell.nsh_subview = None;
+        self.bot_shell.nsh_file_preview = None;
+        let switching_bot = self.bot_shell.selected_bot_id.as_ref() != Some(&bot_id);
+        self.bot_shell.space_target = Some(BotSpaceTarget::Bot(bot_id.clone()));
+        self.bot_shell.selected_bot_id = Some(bot_id.clone());
+        self.bot_shell
+            .selected_session_by_bot
+            .insert(bot_id.clone(), session_id.clone());
+        self.bot_shell
+            .session_to_bot
+            .insert(session_id.clone(), bot_id.clone());
+        self.bot_shell.mark_topic_session_read(&bot_id, &session_id);
+        if let Some(host) = self.bot_shell.nsh_host.as_ref() {
+            host.bridge.clear_active_bubble_selection();
+        }
+        if switching_bot {
+            self.bot_shell.selected_home_sessions = self
+                .bot_shell
+                .home_sessions_by_bot
+                .get(&bot_id)
+                .cloned()
+                .unwrap_or_default();
+            self.bot_shell.home_sessions_refresh_task = None;
+            self.refresh_bot_detail(bot_id, cx);
+        } else if !self.bot_shell.home_sessions_by_bot.contains_key(&bot_id) {
+            self.refresh_bot_home_sessions(bot_id, cx);
+        }
+        if self.selected_session_id.as_ref() != Some(&session_id)
+            || self.view_session_id.as_ref() != Some(&session_id)
         {
             self.select_session(session_id, cx);
         }
@@ -2090,7 +3952,17 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let suppression_key = BotCardSuppressionKey::NeedsYouItem(item_id.clone());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
         self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::UpdateItemStatus { status },
+        );
+        cx.notify();
+
         let bid = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
@@ -2098,18 +3970,33 @@ impl VibexWorkbench {
                 .update_item_status(item_id, status, None)
                 .await
         });
-        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(Err(err)) = result {
-                    this.bot_shell.action_error = Some(err.message);
-                } else {
-                    this.refresh_bots_snapshot(cx);
-                    this.refresh_bot_detail(bid, cx);
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
+                    Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
                 }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn snooze_bot_item_from_ui(
@@ -2122,23 +4009,48 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let suppression_key = BotCardSuppressionKey::NeedsYouItem(item_id.clone());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
         self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(
+            suppression_key.clone(),
+            OptimisticCardEffect::SnoozeItem { until_ms },
+        );
+        cx.notify();
+
         let bid = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend.bot().snooze_item(item_id, until_ms).await
         });
-        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(Err(err)) = result {
-                    this.bot_shell.action_error = Some(err.message);
-                } else {
-                    this.refresh_bots_snapshot(cx);
-                    this.refresh_bot_detail(bid, cx);
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
+                match result {
+                    Ok(Ok(_)) => {
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
+                    }
+                    Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.message);
+                    }
+                    Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
+                        this.bot_shell.action_error = Some(err.to_string());
+                    }
                 }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn mark_bot_inbox_state_from_ui(
@@ -2151,30 +4063,51 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let suppression_key = BotCardSuppressionKey::InboxEntry(item_key.clone());
+        if self.bot_shell.is_card_action_in_flight(&suppression_key) {
+            return;
+        }
+        let effect = match state {
+            BotInboxMarkState::Cleared => OptimisticCardEffect::HideCard,
+            BotInboxMarkState::Read => OptimisticCardEffect::SetInboxUnread { unread: false },
+            BotInboxMarkState::Unread => OptimisticCardEffect::SetInboxUnread { unread: true },
+        };
         self.bot_shell.action_error = None;
+        self.begin_optimistic_bot_card_action(suppression_key.clone(), effect);
+        cx.notify();
+
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             backend
                 .bot()
                 .mark_inbox_state(bot_id, item_key, state)
                 .await
         });
-        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+        let key_for_task = suppression_key.clone();
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
+                this.bot_shell.card_action_tasks.remove(&key_for_task);
                 match result {
                     Ok(Ok(_)) => {
-                        this.refresh_bots_snapshot(cx);
+                        this.bot_shell
+                            .finish_optimistic_card_action_success(&key_for_task);
                     }
                     Ok(Err(err)) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.message);
                     }
                     Err(err) => {
+                        this.rollback_optimistic_bot_card_action(&key_for_task);
                         this.bot_shell.action_error = Some(err.to_string());
                     }
                 }
+                this.refresh_bots_snapshot(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell
+            .card_action_tasks
+            .insert(suppression_key, task);
     }
 
     pub(super) fn update_bot_suggestion_from_ui(
@@ -2284,6 +4217,7 @@ impl VibexWorkbench {
     pub(super) fn ask_bot_btw_from_ui(
         &mut self,
         bot_id: BotId,
+        session_id: Option<VibexSessionId>,
         question: String,
         cx: &mut Context<Self>,
     ) {
@@ -2294,12 +4228,8 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let session_id = self
-            .bot_shell
-            .bots
-            .iter()
-            .find(|b| b.id == bot_id)
-            .and_then(|b| b.home_session_id.clone())
+        let session_id = session_id
+            .or_else(|| self.bot_shell.active_session_id_for_bot(&bot_id))
             .or_else(|| {
                 self.bot_shell
                     .linked_sessions
@@ -2320,6 +4250,8 @@ impl VibexWorkbench {
             return;
         };
         self.bot_shell.action_error = None;
+        let target_sid = session_id.clone();
+        let task_sid = session_id.clone();
         let request = BotBtwRequest {
             bot_id,
             session_id,
@@ -2328,12 +4260,15 @@ impl VibexWorkbench {
         };
         let runner =
             gpui_tokio::Tokio::spawn(cx, async move { backend.bot().ask_btw(request).await });
-        self.bot_shell.action_task = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| {
+                this.bot_shell.btw_tasks.remove(&target_sid);
                 match result {
                     Ok(Ok(response)) => {
-                        this.bot_shell.selected_btw = Some(response);
+                        this.bot_shell
+                            .selected_btw_by_session
+                            .insert(target_sid, response);
                     }
                     Ok(Err(err)) => {
                         this.bot_shell.action_error = Some(err.message);
@@ -2344,7 +4279,8 @@ impl VibexWorkbench {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.bot_shell.btw_tasks.insert(task_sid, task);
     }
 
     pub(super) fn collaborate_between_bots_from_ui(
@@ -2362,12 +4298,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let from_session_id = self
-            .bot_shell
-            .bots
-            .iter()
-            .find(|b| b.id == from_bot_id)
-            .and_then(|b| b.home_session_id.clone());
+        let from_session_id = self.bot_shell.active_session_id_for_bot(&from_bot_id);
         let title: String = trimmed
             .lines()
             .next()
@@ -3295,4 +5226,640 @@ fn default_bundle_export_path(file_name: &str) -> PathBuf {
         return PathBuf::from(home).join("tmp").join(file_name);
     }
     PathBuf::from(file_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{
+        AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotExecutionPolicy,
+        BotLookAroundConfig, BotMemoryConfig, BotReplyStyle, BotWait, BotWaitStatus,
+        BotWorkerSummary, SessionToolSettings,
+    };
+
+    fn sample_bot(bot_id: BotId, paused: bool) -> BotRecord {
+        BotRecord {
+            id: bot_id,
+            slug: "nova".to_string(),
+            name: "Nova".to_string(),
+            description: String::new(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(VibexSessionId::new()),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        }
+    }
+
+    fn sample_permission_entry(
+        bot_id: &BotId,
+        request_id: &str,
+        created_at_ms: i64,
+    ) -> BotNeedsYouEntry {
+        BotNeedsYouEntry {
+            id: format!("perm:{request_id}"),
+            bot_id: bot_id.clone(),
+            bot_name: "Nova".to_string(),
+            item_id: None,
+            item_number: None,
+            session_id: VibexSessionId::new(),
+            worker_session_id: None,
+            title: "Run cargo test".to_string(),
+            detail: "Approval required".to_string(),
+            approval_request_id: Some(request_id.to_string()),
+            unread: true,
+            created_at_ms,
+        }
+    }
+
+    fn sample_item_entry(
+        bot_id: &BotId,
+        item_id: &BotItemId,
+        created_at_ms: i64,
+    ) -> BotNeedsYouEntry {
+        BotNeedsYouEntry {
+            id: format!("item:{}", item_id.as_str()),
+            bot_id: bot_id.clone(),
+            bot_name: "Nova".to_string(),
+            item_id: Some(item_id.clone()),
+            item_number: Some(7),
+            session_id: VibexSessionId::new(),
+            worker_session_id: None,
+            title: "#7 Confirm deployment target".to_string(),
+            detail: "Needs your decision".to_string(),
+            approval_request_id: None,
+            unread: true,
+            created_at_ms,
+        }
+    }
+
+    fn sample_offer(offer_id: &str) -> BotOfferCard {
+        BotOfferCard {
+            offer_id: offer_id.to_string(),
+            kind: "grant_project".to_string(),
+            title: "Grant access to vibex".to_string(),
+            description: "Allow Nova to inspect vibex".to_string(),
+            action_label: "Allow".to_string(),
+            payload: serde_json::json!({}),
+            accepted: false,
+        }
+    }
+
+    fn sample_status(
+        bot: BotRecord,
+        expression: BotExpressionState,
+        needs_you: Vec<BotNeedsYouEntry>,
+        pending_offers: Vec<BotOfferCard>,
+    ) -> BotStatusSnapshot {
+        let unread_count = needs_you.iter().filter(|e| e.unread).count();
+        BotStatusSnapshot {
+            bot,
+            expression,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you,
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count,
+            first_look: None,
+            authority_host_label: "local".to_string(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers,
+        }
+    }
+
+    fn sample_open_item(
+        bot_id: &BotId,
+        item_id: &BotItemId,
+        status: BotItemStatus,
+        updated_at_ms: i64,
+    ) -> BotItem {
+        BotItem {
+            id: item_id.clone(),
+            bot_id: bot_id.clone(),
+            number: 7,
+            title: "Confirm deployment target".to_string(),
+            summary: None,
+            status,
+            origin_session_id: None,
+            linked_delegation_ids: Vec::new(),
+            linked_pr_refs: Vec::new(),
+            linked_issue_refs: Vec::new(),
+            question: None,
+            snoozed_until_ms: None,
+            dismissed_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms,
+        }
+    }
+
+    #[test]
+    fn optimistic_permission_collapse_prevents_stale_bounce_and_rolls_back_on_error() {
+        let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
+        let perm_entry = sample_permission_entry(&bot_id, "req-allow-1", 2_000);
+        let mut status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![perm_entry.clone()],
+            Vec::new(),
+        );
+        status.active_workers.push(BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_id.clone(),
+            item_id: None,
+            item_number: None,
+            child_session_id: None,
+            project_id: None,
+            workspace_id: None,
+            title: "Worker".to_string(),
+            status: "running".to_string(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 2_000,
+        });
+
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![perm_entry.clone()],
+            ..Default::default()
+        };
+
+        // Suppose snapshot generation 1 is already in flight before user clicks Allow.
+        let gen1 = shell.begin_snapshot_sync().expect("start gen 1");
+        assert_eq!(gen1, 1);
+
+        let key = BotCardSuppressionKey::PermissionRequest("req-allow-1".to_string());
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+
+        // Immediately removed locally, unread count drops to 0, expression downgrades to Working.
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert_eq!(shell.statuses[0].unread_count, 0);
+        assert_eq!(shell.statuses[0].expression, BotExpressionState::Working);
+        assert!(shell.is_card_action_in_flight(&key));
+        assert_eq!(
+            shell.active_suppressed_permission_request_ids(),
+            vec!["req-allow-1".to_string()]
+        );
+
+        // Stale snapshot from gen 1 arrives while mutation is still in flight -> filtered out.
+        let mut stale_statuses = vec![status.clone()];
+        let mut stale_needs_you = vec![perm_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            gen1,
+            &no_running_homes,
+        );
+        assert!(stale_needs_you.is_empty());
+        assert!(stale_statuses[0].needs_you.is_empty());
+        assert_eq!(stale_statuses[0].unread_count, 0);
+        assert_eq!(stale_statuses[0].expression, BotExpressionState::Working);
+
+        // Mutation succeeds while gen 1 is still in flight -> suppression stays active for gen 1
+        // until post-mutation gen 2 completes.
+        shell.finish_optimistic_card_action_success(&key);
+        assert!(!shell.is_card_action_in_flight(&key));
+        assert_eq!(
+            shell.active_suppressed_permission_request_ids(),
+            vec!["req-allow-1".to_string()]
+        );
+        assert!(shell.begin_snapshot_sync().is_none()); // marks sync_pending = true
+
+        let mut stale_after_ok_statuses = vec![status.clone()];
+        let mut stale_after_ok_needs_you = vec![perm_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_after_ok_statuses,
+            &mut stale_after_ok_needs_you,
+            gen1,
+            &no_running_homes,
+        );
+        assert!(
+            stale_after_ok_needs_you.is_empty(),
+            "stale pre-mutation snapshot must not bounce card back after mutation settled"
+        );
+        assert!(stale_after_ok_statuses[0].needs_you.is_empty());
+
+        // Completing gen 1 triggers follow-up gen 2; gen 2 expires the settled suppression.
+        assert!(shell.complete_snapshot_sync(gen1));
+        let gen2 = shell.begin_snapshot_sync().expect("start gen 2");
+        assert_eq!(gen2, 2);
+        let mut fresh_statuses = vec![status.clone()];
+        let mut fresh_needs_you = vec![perm_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut fresh_statuses,
+            &mut fresh_needs_you,
+            gen2,
+            &no_running_homes,
+        );
+        assert_eq!(
+            fresh_needs_you.len(),
+            1,
+            "generation >= min_sync_generation must trust authoritative backend snapshot"
+        );
+        assert!(!shell.complete_snapshot_sync(gen2));
+        assert!(shell.active_suppressed_permission_request_ids().is_empty());
+
+        // Now test real error rollback + Waiting/Idle expression downgrade.
+        let perm2 = sample_permission_entry(&bot_id, "req-fail-2", 3_000);
+        let mut waiting_status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![perm2.clone()],
+            Vec::new(),
+        );
+        waiting_status.pending_waits.push(BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot_id.clone(),
+            session_id: VibexSessionId::new(),
+            item_id: None,
+            kind: BotWaitKind::CheckBack,
+            trigger: serde_json::json!({}),
+            prompt: "Check CI".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: 9_000,
+            status: BotWaitStatus::Pending,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        shell.statuses = vec![waiting_status];
+        shell.needs_you = vec![perm2];
+
+        let fail_key = BotCardSuppressionKey::PermissionRequest("req-fail-2".to_string());
+        shell.begin_optimistic_card_action(
+            fail_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+        assert!(shell.needs_you.is_empty());
+        assert_eq!(shell.statuses[0].expression, BotExpressionState::Waiting);
+
+        // Backend returns a real error -> immediate rollback restores card, unread_count, NeedsYou.
+        shell.rollback_optimistic_card_action(&fail_key, &no_running_homes);
+        assert!(!shell.is_card_action_in_flight(&fail_key));
+        assert_eq!(shell.needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].unread_count, 1);
+        assert_eq!(shell.statuses[0].expression, BotExpressionState::NeedsYou);
+    }
+
+    #[test]
+    fn optimistic_item_and_offer_collapse_prevent_bounce_and_rollback_on_error() {
+        let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
+        let item_id = BotItemId::new();
+        let item_entry = sample_item_entry(&bot_id, &item_id, 4_000);
+        let offer = sample_offer("offer-grant-1");
+        let status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![item_entry.clone()],
+            vec![offer.clone()],
+        );
+
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![item_entry.clone()],
+            ..Default::default()
+        };
+
+        let item_key = BotCardSuppressionKey::NeedsYouItem(item_id);
+        let offer_key = BotCardSuppressionKey::Offer {
+            bot_id: bot_id.clone(),
+            offer_id: "offer-grant-1".to_string(),
+        };
+
+        shell.begin_optimistic_card_action(
+            item_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+        shell.begin_optimistic_card_action(
+            offer_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert!(shell.statuses[0].pending_offers.is_empty());
+        assert_eq!(shell.statuses[0].unread_count, 0);
+        assert_eq!(shell.statuses[0].expression, BotExpressionState::Idle);
+
+        // Stale snapshot cannot bring either card back while in flight.
+        let mut stale_statuses = vec![status];
+        let mut stale_needs_you = vec![item_entry];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            1,
+            &no_running_homes,
+        );
+        assert!(stale_needs_you.is_empty());
+        assert!(stale_statuses[0].needs_you.is_empty());
+        assert!(stale_statuses[0].pending_offers.is_empty());
+        assert_eq!(stale_statuses[0].expression, BotExpressionState::Idle);
+
+        // Rolling back both restores both cards and Bot expression.
+        shell.rollback_optimistic_card_action(&item_key, &no_running_homes);
+        shell.rollback_optimistic_card_action(&offer_key, &no_running_homes);
+        assert_eq!(shell.needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].pending_offers.len(), 1);
+        assert_eq!(shell.statuses[0].unread_count, 1);
+        assert_eq!(shell.statuses[0].expression, BotExpressionState::NeedsYou);
+    }
+
+    #[test]
+    fn optimistic_snooze_and_item_status_patch_open_items_and_roll_back() {
+        let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
+        let item_id = BotItemId::new();
+        let item_entry = sample_item_entry(&bot_id, &item_id, 4_000);
+        let open_item = sample_open_item(&bot_id, &item_id, BotItemStatus::NeedsYou, 4_000);
+        let mut status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![item_entry.clone()],
+            Vec::new(),
+        );
+        status.open_items.push(open_item.clone());
+
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![item_entry.clone()],
+            ..Default::default()
+        };
+
+        // 1. Snooze hides Needs-You entry and immediately marks open_item as snoozed.
+        let key = BotCardSuppressionKey::NeedsYouItem(item_id.clone());
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::SnoozeItem { until_ms: 99_000 },
+            &no_running_homes,
+        );
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert_eq!(shell.statuses[0].open_items.len(), 1);
+        assert_eq!(
+            shell.statuses[0].open_items[0].snoozed_until_ms,
+            Some(99_000)
+        );
+
+        let mut stale_statuses = vec![status.clone()];
+        let mut stale_needs_you = vec![item_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            1,
+            &no_running_homes,
+        );
+        assert!(stale_needs_you.is_empty());
+        assert_eq!(
+            stale_statuses[0].open_items[0].snoozed_until_ms,
+            Some(99_000)
+        );
+
+        shell.rollback_optimistic_card_action(&key, &no_running_homes);
+        assert_eq!(shell.statuses[0].open_items[0].snoozed_until_ms, None);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+
+        // 2. UpdateItemStatus(Done) removes from both needs_you and open_items,
+        // and rolls back cleanly (e.g. if close guard rejects closing).
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::UpdateItemStatus {
+                status: BotItemStatus::Done,
+            },
+            &no_running_homes,
+        );
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert!(shell.statuses[0].open_items.is_empty());
+
+        let mut stale_done_statuses = vec![status.clone()];
+        let mut stale_done_needs_you = vec![item_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_done_statuses,
+            &mut stale_done_needs_you,
+            1,
+            &no_running_homes,
+        );
+        assert!(stale_done_needs_you.is_empty());
+        assert!(stale_done_statuses[0].open_items.is_empty());
+
+        shell.rollback_optimistic_card_action(&key, &no_running_homes);
+        assert_eq!(shell.statuses[0].open_items.len(), 1);
+        assert_eq!(shell.statuses[0].open_items[0].id, item_id);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+
+        // 3. Non-terminal UpdateItemStatus(Waiting) updates open_items status in place.
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::UpdateItemStatus {
+                status: BotItemStatus::Waiting,
+            },
+            &no_running_homes,
+        );
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert_eq!(shell.statuses[0].open_items.len(), 1);
+        assert_eq!(
+            shell.statuses[0].open_items[0].status,
+            BotItemStatus::Waiting
+        );
+        shell.rollback_optimistic_card_action(&key, &no_running_homes);
+        assert_eq!(
+            shell.statuses[0].open_items[0].status,
+            BotItemStatus::NeedsYou
+        );
+    }
+
+    #[test]
+    fn optimistic_inbox_mark_read_and_cleared_update_unread_and_roll_back() {
+        let bot_id = BotId::new();
+        let no_running_homes = HashSet::new();
+        let perm_entry = sample_permission_entry(&bot_id, "req-inbox-1", 5_000);
+        let status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![perm_entry.clone()],
+            Vec::new(),
+        );
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![perm_entry.clone()],
+            ..Default::default()
+        };
+
+        let inbox_key = BotCardSuppressionKey::InboxEntry(perm_entry.id.clone());
+
+        // Mark Read keeps entry visible while clearing unread count immediately.
+        shell.begin_optimistic_card_action(
+            inbox_key.clone(),
+            OptimisticCardEffect::SetInboxUnread { unread: false },
+            &no_running_homes,
+        );
+        assert_eq!(shell.needs_you.len(), 1);
+        assert!(!shell.needs_you[0].unread);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+        assert!(!shell.statuses[0].needs_you[0].unread);
+        assert_eq!(shell.statuses[0].unread_count, 0);
+        assert!(shell.active_suppressed_permission_request_ids().is_empty());
+
+        // Stale snapshot with unread=true is patched to unread=false.
+        let mut stale_statuses = vec![status.clone()];
+        let mut stale_needs_you = vec![perm_entry.clone()];
+        shell.filter_snapshot_with_suppressions(
+            &mut stale_statuses,
+            &mut stale_needs_you,
+            1,
+            &no_running_homes,
+        );
+        assert!(!stale_needs_you[0].unread);
+        assert_eq!(stale_statuses[0].unread_count, 0);
+
+        // Rollback restores unread=true and unread_count=1.
+        shell.rollback_optimistic_card_action(&inbox_key, &no_running_homes);
+        assert!(shell.needs_you[0].unread);
+        assert!(shell.statuses[0].needs_you[0].unread);
+        assert_eq!(shell.statuses[0].unread_count, 1);
+
+        // Mark Cleared hides entry and suppresses matching permission avatar state.
+        shell.begin_optimistic_card_action(
+            inbox_key.clone(),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+        assert!(shell.needs_you.is_empty());
+        assert!(shell.statuses[0].needs_you.is_empty());
+        assert_eq!(shell.statuses[0].unread_count, 0);
+        assert_eq!(
+            shell.active_suppressed_permission_request_ids(),
+            vec!["req-inbox-1".to_string()]
+        );
+
+        shell.rollback_optimistic_card_action(&inbox_key, &no_running_homes);
+        assert_eq!(shell.needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].needs_you.len(), 1);
+        assert_eq!(shell.statuses[0].unread_count, 1);
+    }
+
+    #[test]
+    fn running_home_session_and_expression_event_guard_prevent_flashes() {
+        let bot_id = BotId::new();
+        let running_homes = HashSet::from([bot_id.clone()]);
+        let perm_entry = sample_permission_entry(&bot_id, "req-home-1", 6_000);
+        let status = sample_status(
+            sample_bot(bot_id.clone(), false),
+            BotExpressionState::NeedsYou,
+            vec![perm_entry.clone()],
+            Vec::new(),
+        );
+        let mut shell = BotShellState {
+            statuses: vec![status.clone()],
+            needs_you: vec![perm_entry.clone()],
+            ..Default::default()
+        };
+
+        let key = BotCardSuppressionKey::PermissionRequest("req-home-1".to_string());
+        shell.begin_optimistic_card_action(
+            key.clone(),
+            OptimisticCardEffect::HideCard,
+            &running_homes,
+        );
+
+        // Active home session downgrades expression to Working (not Idle).
+        assert_eq!(shell.statuses[0].expression, BotExpressionState::Working);
+
+        // Stale BotExpressionChanged(NeedsYou) event is rejected while suppressed & empty.
+        assert!(
+            !shell.should_apply_expression_event(&shell.statuses[0], BotExpressionState::NeedsYou)
+        );
+        assert!(
+            shell.should_apply_expression_event(&shell.statuses[0], BotExpressionState::Working)
+        );
+
+        // Once settled with no in-flight sync, subsequent NeedsYou events apply normally.
+        shell.finish_optimistic_card_action_success(&key);
+        assert!(
+            shell.should_apply_expression_event(&shell.statuses[0], BotExpressionState::NeedsYou)
+        );
+    }
+
+    #[test]
+    fn refresh_bots_snapshot_coalesces_in_flight_and_resets_on_backend_switch() {
+        let mut shell = BotShellState::default();
+        let no_running_homes = HashSet::new();
+
+        // First call starts generation 1.
+        assert_eq!(shell.begin_snapshot_sync(), Some(1));
+        assert!(shell.sync_in_flight);
+        assert!(!shell.sync_pending);
+
+        // Repeated calls while in flight coalesce into a single pending dirty flag
+        // instead of dropping the active task and bumping the generation.
+        assert_eq!(shell.begin_snapshot_sync(), None);
+        assert_eq!(shell.begin_snapshot_sync(), None);
+        assert_eq!(shell.begin_snapshot_sync(), None);
+        assert!(shell.sync_in_flight);
+        assert!(shell.sync_pending);
+        assert_eq!(shell.sync_generation, 1);
+
+        // Completing generation 1 requests exactly one follow-up refresh.
+        assert!(shell.complete_snapshot_sync(1));
+        assert!(!shell.sync_in_flight);
+        assert!(!shell.sync_pending);
+
+        // Follow-up starts generation 2 and completes cleanly without further reruns.
+        assert_eq!(shell.begin_snapshot_sync(), Some(2));
+        assert!(!shell.complete_snapshot_sync(2));
+        assert!(!shell.sync_in_flight);
+        assert!(!shell.sync_pending);
+
+        // Backend switch resets in-flight flags, dirty flag, suppressions, and invalidates
+        // any stale generation completion callback.
+        assert_eq!(shell.begin_snapshot_sync(), Some(3));
+        assert_eq!(shell.begin_snapshot_sync(), None);
+        shell.begin_optimistic_card_action(
+            BotCardSuppressionKey::PermissionRequest("req-switch".to_string()),
+            OptimisticCardEffect::HideCard,
+            &no_running_homes,
+        );
+        shell.reset_for_backend_switch();
+
+        assert!(!shell.sync_in_flight);
+        assert!(!shell.sync_pending);
+        assert!(
+            !shell.is_card_action_in_flight(&BotCardSuppressionKey::PermissionRequest(
+                "req-switch".to_string(),
+            ))
+        );
+        // Outdated generation 3 completion is ignored after backend switch.
+        assert!(!shell.complete_snapshot_sync(3));
+        assert_eq!(shell.begin_snapshot_sync(), Some(5));
+    }
 }

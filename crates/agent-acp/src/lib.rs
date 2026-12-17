@@ -23,10 +23,10 @@ use thiserror::Error;
 use vibex_agent::{
     AgentProvider, AgentUsageTelemetryEvent, ProviderCreateRequest, ProviderElicitationResolution,
     ProviderEvent, ProviderGoalControlResult, ProviderPermissionResolution,
-    ProviderRuntimeResources, ProviderSessionHandle, ProviderSteerOutcome, ProviderSteerRequest,
-    ProviderTurnAttachment, ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
-    materialize_provider_attachments, reject_forbidden_agent_smoke_workspace,
-    resolve_agent_smoke_workspace,
+    ProviderRuntimeResources, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
+    ProviderSteerRequest, ProviderTurnAttachment, ProviderTurnExecutionIdentity,
+    ProviderTurnRequest, ProviderTurnResult, materialize_provider_attachments,
+    reject_forbidden_agent_smoke_workspace, resolve_agent_smoke_workspace,
 };
 use vibex_config_switch::{ProviderConfigService, acp_capabilities_from_config};
 use vibex_core::{
@@ -60,10 +60,13 @@ mod claude_session;
 mod codex;
 mod dialect;
 mod events;
+pub mod exit_diagnostics;
 mod goal;
 mod grok;
 mod host_fs;
 mod managed_adapter;
+pub mod memory_pressure;
+pub mod prepared_sessions;
 mod private_fs;
 mod process_environment;
 mod process_registry;
@@ -100,6 +103,10 @@ pub use events::{
     AgentEventEnricher, AgentEventInput, AgentEventInputSource, CanonicalAgentEvent,
     ClaudeEventEnricher, CodexEventEnricher, NormalizedAgentEvent, PassthroughEventEnricher,
     normalize_agent_event, parse_event_locations, parse_event_meta, stable_event_correlation_id,
+};
+pub use exit_diagnostics::{
+    ExitDiagnosticSummary, ProcessExitFailureKind, strip_ansi_escapes,
+    summarize_process_exit_stderr,
 };
 pub use goal::GoalDialect;
 pub use managed_adapter::{
@@ -660,14 +667,16 @@ pub trait AcpClient: Send + Sync {
         ))
     }
 
-    /// Registers the session-scoped sink for out-of-turn state events.
+    /// Registers the session-scoped sink for out-of-turn state events and for
+    /// the turns an Agent starts on its own.
     ///
     /// Returns whether the live attachment accepted it; adapters without
-    /// out-of-turn state answer `false`.
+    /// out-of-turn state answer `false`. Registering again replaces the sink
+    /// of the current attachment.
     async fn register_session_events(
         &self,
         _binding: &ProviderBinding,
-        _sender: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+        _sender: tokio::sync::mpsc::UnboundedSender<ProviderSessionEvent>,
     ) -> VibexResult<bool> {
         Ok(false)
     }
@@ -2783,7 +2792,7 @@ impl AgentProvider for AcpAgentProvider {
     async fn register_session_events(
         &self,
         binding: &ProviderBinding,
-        sender: tokio::sync::mpsc::UnboundedSender<ProviderEvent>,
+        sender: tokio::sync::mpsc::UnboundedSender<ProviderSessionEvent>,
     ) -> VibexResult<bool> {
         self.client.register_session_events(binding, sender).await
     }

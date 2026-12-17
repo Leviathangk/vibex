@@ -19,8 +19,9 @@ use vibex_core::{
     BotWorkerSummary, CommandStatus, ElicitationResolution, FileOperationKind, MessageProvenance,
     PlanStepPayload, PlanStepStatus, ProjectId, SessionRuntimeSelectionStatus, TimelineItem,
     TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, is_bot_quiet_reply, is_potential_bot_quiet_prefix,
-    split_bot_message_bubbles, split_bot_message_bubbles_streaming,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
+    is_potential_bot_quiet_prefix, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
+    unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -44,7 +45,11 @@ use crate::{
         filter_slash_commands, render_composer_action_buttons, render_composer_queue_tray,
         render_mention_popover_card, render_slash_popover_card, render_staged_attachments_strip,
     },
-    controls::{badge_pill, format_time_hm, gradient_button, icon_btn, pill_button},
+    controls::{
+        badge_pill, direct_topic_display_title, format_message_count, format_session_timestamp,
+        format_time_hm, gradient_button, home_session_display_label, icon_btn,
+        is_default_bot_home_title, pill_button,
+    },
     forms::{
         humanize_permission_card, humanize_tool_activity, render_bot_elicitation_card,
         render_bot_ui_surface_card,
@@ -2743,6 +2748,7 @@ fn derive_direct_avatar_behavior(
         has_action_error,
         user_is_typing,
         None,
+        &[],
     )
 }
 
@@ -2757,6 +2763,7 @@ fn derive_direct_avatar_behavior_with_session_state(
     has_action_error: bool,
     user_is_typing: bool,
     direct_session_running: Option<bool>,
+    suppressed_permission_ids: &[String],
 ) -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) {
     if status.bot.paused || matches!(status.expression, BotExpressionState::Paused) {
         return (AvatarMotionState::Paused, AvatarMood::Neutral, None);
@@ -2771,7 +2778,8 @@ fn derive_direct_avatar_behavior_with_session_state(
     let mut turn_has_final_answer = false;
     let mut turn_has_tool_activity = false;
     let mut turn_has_reasoning = false;
-    let mut pending_approval_depth = 0isize;
+    let mut pending_permission_ids = HashSet::new();
+    let mut pending_elicitation_depth = 0isize;
     for item in &timeline[turn_start..] {
         match &item.payload {
             TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
@@ -2787,12 +2795,20 @@ fn derive_direct_avatar_behavior_with_session_state(
             TimelinePayload::Reasoning(_) | TimelinePayload::Plan(_) => {
                 turn_has_reasoning = true;
             }
-            TimelinePayload::PermissionRequest(_) | TimelinePayload::ElicitationRequest(_) => {
-                pending_approval_depth += 1;
+            TimelinePayload::PermissionRequest(req) => {
+                let req_id = req.id.as_str();
+                if !suppressed_permission_ids.iter().any(|id| id == req_id) {
+                    pending_permission_ids.insert(req_id);
+                }
             }
-            TimelinePayload::PermissionResolution(_)
-            | TimelinePayload::ElicitationResolution(_) => {
-                pending_approval_depth = (pending_approval_depth - 1).max(0);
+            TimelinePayload::PermissionResolution(res) => {
+                pending_permission_ids.remove(res.request_id.as_str());
+            }
+            TimelinePayload::ElicitationRequest(_) => {
+                pending_elicitation_depth += 1;
+            }
+            TimelinePayload::ElicitationResolution(_) => {
+                pending_elicitation_depth = (pending_elicitation_depth - 1).max(0);
             }
             _ => {}
         }
@@ -2806,7 +2822,8 @@ fn derive_direct_avatar_behavior_with_session_state(
         || matches!(status.expression, BotExpressionState::NeedsYou)
         || has_action_error
         || has_soul_drift
-        || pending_approval_depth > 0
+        || !pending_permission_ids.is_empty()
+        || pending_elicitation_depth > 0
         || has_blocking_ui_surface
     {
         return (AvatarMotionState::Blocked, AvatarMood::Neutral, None);
@@ -2868,8 +2885,20 @@ struct DirectHeaderMemo {
     has_soul_drift: bool,
     managed_count: usize,
     managed_controlled_count: usize,
+    home_session_count: usize,
+    active_session_id: Option<VibexSessionId>,
+    active_topic_title: String,
+    active_topic_raw_title: String,
+    active_topic_is_home: bool,
+    active_topic_is_archived: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
+}
+
+fn is_btw_command(trimmed: &str) -> bool {
+    trimmed.len() >= 5
+        && trimmed[..4].eq_ignore_ascii_case("/btw")
+        && trimmed.as_bytes()[4].is_ascii_whitespace()
 }
 
 #[derive(Clone, PartialEq)]
@@ -2892,6 +2921,8 @@ pub fn render_direct_chat_stage(
     bubble_context_menu: Signal<Option<BubbleContextMenuState>>,
     quick_menu_open: Signal<bool>,
     runtime_menu_open: Signal<bool>,
+    history_menu_open: Signal<bool>,
+    renaming_topic: Signal<bool>,
     runtime_picker: BotRuntimePickerSignals,
     inspector_open: Signal<bool>,
     inspector_tab: Signal<usize>,
@@ -2918,13 +2949,55 @@ pub fn render_direct_chat_stage(
     let composer_history = stored(ComposerHistoryState::default());
     let popover_selected_idx = signal(0usize);
     let popover_dismissed_text = signal(Option::<String>::None);
-    let direct_scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+    let renaming_topic_draft = signal(String::new());
+    let direct_scope_key_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || snapshot.with(|snap| snap.direct_scope_key_for(&bot_id)))
+    };
+
+    // Clear transient chat state, bubble selections, and overlays whenever the
+    // active Bot's selected topic session switches.
+    {
+        let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
+        let auto_scroll = auto_scroll.clone();
+        let last_active_session_id =
+            stored(snapshot.with_untracked(|snap| snap.active_session_id_for(&bot_id)));
+        effect(move || {
+            let current_session = snapshot.with(|snap| snap.active_session_id_for(&bot_id));
+            let changed = last_active_session_id.with(|slot| {
+                if *slot != current_session {
+                    *slot = current_session.clone();
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                pending_outgoing.set(PendingOutgoingState::default());
+                reply_quote.set(None);
+                bubble_context_menu.set(None);
+                bubble_selections.with(|map| map.clear());
+                bridge.clear_active_bubble_selection();
+                history_menu_open.set(false);
+                quick_menu_open.set(false);
+                runtime_menu_open.set(false);
+                renaming_topic.set(false);
+                auto_scroll.scroll_to_end_on_send();
+            }
+        });
+    }
 
     // Reconcile optimistic user messages, awaiting-reply indicator, and celebrate
     // newly completed assistant replies with a brief joyful avatar hop.
     {
         let bot_id = bot_id.clone();
-        let reply_tracker = Rc::new(RefCell::new((false, 0usize, false)));
+        let reply_tracker = Rc::new(RefCell::new((
+            Option::<VibexSessionId>::None,
+            false,
+            0usize,
+            false,
+        )));
         effect(move || {
             let snap = snapshot.get();
             let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
@@ -2933,7 +3006,9 @@ pub fn render_direct_chat_stage(
             let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
             let (persisted_user_count, persisted_reply_count) =
                 direct_timeline_counts(&snap.direct_timeline);
-            let backend_busy = snap.is_direct_bot_generating(&bot_id, status);
+            let active_session_id = snap.active_session_id_for(&bot_id);
+            let backend_busy =
+                snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
                 probe.reconcile_direct(
@@ -2959,11 +3034,17 @@ pub fn render_direct_chat_stage(
             let awaiting_now = pending_outgoing.with_untracked(|s| s.awaiting_reply);
             let busy_now = backend_busy || has_active_streaming || awaiting_now;
             let mut tracker = reply_tracker.borrow_mut();
-            let (initialized, prev_replies, was_busy) = *tracker;
-            if initialized && was_busy && !busy_now && persisted_reply_count > prev_replies {
+            let same_session = tracker.0 == active_session_id;
+            let (initialized, prev_replies, was_busy) = (tracker.1, tracker.2, tracker.3);
+            if same_session
+                && initialized
+                && was_busy
+                && !busy_now
+                && persisted_reply_count > prev_replies
+            {
                 avatar_clock.trigger_happy();
             }
-            *tracker = (true, persisted_reply_count, busy_now);
+            *tracker = (active_session_id, true, persisted_reply_count, busy_now);
         });
     }
 
@@ -2974,7 +3055,11 @@ pub fn render_direct_chat_stage(
             pending_outgoing.update(|state| {
                 state.awaiting_reply = false;
             });
-            bridge.send(BotSpaceCommand::StopDirectBot(bot_id.clone()));
+            let session_id = snapshot.with_untracked(|snap| snap.active_session_id_for(&bot_id));
+            bridge.send(BotSpaceCommand::StopDirectBot {
+                bot_id: bot_id.clone(),
+                session_id,
+            });
         })
     };
 
@@ -2991,7 +3076,10 @@ pub fn render_direct_chat_stage(
                 }
                 BotSlashCommandKind::NewChat => {
                     composer_text.set(String::new());
-                    bridge.send(BotSpaceCommand::StartFreshChat(bot_id.clone()));
+                    bridge.send(BotSpaceCommand::CreateDirectTopic {
+                        bot_id: bot_id.clone(),
+                        title: None,
+                    });
                 }
                 BotSlashCommandKind::Soul => {
                     composer_text.set(String::new());
@@ -3025,14 +3113,24 @@ pub fn render_direct_chat_stage(
     type DirectSendFn = Rc<dyn Fn(&str, bool)>;
     let dispatch_direct_send: DirectSendFn = {
         let bot_id = bot_id.clone();
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         let auto_scroll = auto_scroll.clone();
         let exec_slash = execute_direct_slash.clone();
         Rc::new(move |raw_text: &str, use_quote: bool| {
             let trimmed = raw_text.trim();
-            let attachments =
-                snapshot.with_untracked(|snap| snap.staged_attachments_for(&scope_key).to_vec());
+            let (scope_key, active_session_id, attachments, active_topic_archived) = snapshot
+                .with_untracked(|snap| {
+                    let sk = snap.direct_scope_key_for(&bot_id);
+                    let sid = snap.active_session_id_for(&bot_id);
+                    let atts = snap.staged_attachments_for(&sk).to_vec();
+                    let archived = sid.as_ref().is_some_and(|active_sid| {
+                        snap.topics_for_bot(&bot_id)
+                            .iter()
+                            .find(|t| &t.session_id == active_sid)
+                            .is_some_and(|t| t.archived_at_ms.is_some())
+                    });
+                    (sk, sid, atts, archived)
+                });
             if trimmed.is_empty() && attachments.is_empty() {
                 return;
             }
@@ -3061,8 +3159,17 @@ pub fn render_direct_chat_stage(
                     _ => {}
                 }
             }
-            let full_text = if use_quote && !trimmed.is_empty() {
-                compose_with_quote(trimmed, reply_quote.get_untracked())
+            if active_topic_archived {
+                return;
+            }
+            let active_quote = if use_quote && !trimmed.is_empty() {
+                reply_quote.get_untracked()
+            } else {
+                None
+            };
+            let is_btw = is_btw_command(trimmed) && active_quote.is_none();
+            let full_text = if active_quote.is_some() {
+                compose_with_quote(trimmed, active_quote)
             } else {
                 trimmed.to_string()
             };
@@ -3081,8 +3188,9 @@ pub fn render_direct_chat_stage(
                     snap.active_bot_runtime.as_ref().or(bot_default),
                 );
                 let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
-                let busy = status.is_some_and(|st| snap.is_direct_bot_generating(&bot_id, st))
-                    || has_streaming
+                let busy = status.is_some_and(|st| {
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
+                }) || has_streaming
                     || pending_outgoing.with_untracked(|p| p.awaiting_reply);
                 (u, r, rt, snap.action_error.clone(), busy)
             });
@@ -3097,16 +3205,16 @@ pub fn render_direct_chat_stage(
             popover_dismissed_text.set(None);
             popover_selected_idx.set(0);
 
-            if is_generating && !trimmed.starts_with("/btw ") {
+            if is_generating && !is_btw {
                 bridge.send(BotSpaceCommand::EnqueueComposerMessage {
-                    scope_key: scope_key.clone(),
+                    scope_key,
                     text: full_text,
                     attachments,
                 });
                 return;
             }
 
-            if !full_text.trim().is_empty() {
+            if !full_text.trim().is_empty() && !is_btw {
                 pending_outgoing.update(|state| {
                     state.record_send(
                         full_text.clone(),
@@ -3119,6 +3227,7 @@ pub fn render_direct_chat_stage(
             auto_scroll.scroll_to_end_on_send();
             bridge.send(BotSpaceCommand::SendDirectMessage {
                 bot_id: bot_id.clone(),
+                session_id: active_session_id,
                 text: full_text,
                 attachments,
                 desired_runtime,
@@ -3137,6 +3246,34 @@ pub fn render_direct_chat_stage(
             let awaiting_reply = pending_outgoing.with(|p| p.awaiting_reply);
             snapshot.with(|snap| {
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id)?;
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let topics = snap.topics_for_bot(&bot_id);
+                let active_topic = active_session_id
+                    .as_ref()
+                    .and_then(|sid| topics.iter().find(|t| &t.session_id == sid));
+                let active_topic_is_home = active_topic.map(|t| t.is_home).unwrap_or_else(|| {
+                    active_session_id.is_none() || active_session_id == status.bot.home_session_id
+                });
+                let active_topic_is_archived =
+                    active_topic.is_some_and(|t| t.archived_at_ms.is_some());
+                let active_topic_title = active_topic
+                    .map(|t| direct_topic_display_title(t, &status.bot.name, snap.locale))
+                    .unwrap_or_else(|| {
+                        if active_topic_is_home {
+                            snap.locale.tr("Main", "主话题", "主話題").to_string()
+                        } else {
+                            snap.locale.tr("New Topic", "新话题", "新話題").to_string()
+                        }
+                    });
+                let active_topic_raw_title = active_topic
+                    .map(|t| t.title.trim())
+                    .filter(|t| !is_default_bot_home_title(t, &status.bot.name))
+                    .unwrap_or("")
+                    .to_string();
+                let is_sending_active = active_session_id
+                    .as_ref()
+                    .is_some_and(|sid| snap.is_sending_session(sid))
+                    || (active_session_id.is_none() && snap.is_sending_bot(&bot_id));
                 let has_soul_drift = snap
                     .direct_memory
                     .as_ref()
@@ -3147,12 +3284,13 @@ pub fn render_direct_chat_stage(
                         status,
                         &snap.direct_timeline,
                         has_active_streaming,
-                        snap.is_sending_bot(&bot_id),
+                        is_sending_active,
                         awaiting_reply,
                         has_soul_drift,
                         snap.action_error.is_some(),
                         user_is_typing,
                         snap.direct_session_running,
+                        &snap.suppressed_permission_request_ids,
                     );
                 let is_busy = matches!(
                     motion_state,
@@ -3174,6 +3312,8 @@ pub fn render_direct_chat_stage(
                         )
                     })
                     .count();
+                let home_session_count =
+                    topics.iter().filter(|t| t.archived_at_ms.is_none()).count();
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
                     name: status.bot.name.clone(),
@@ -3187,6 +3327,12 @@ pub fn render_direct_chat_stage(
                     has_soul_drift,
                     managed_count,
                     managed_controlled_count,
+                    home_session_count,
+                    active_session_id,
+                    active_topic_title,
+                    active_topic_raw_title,
+                    active_topic_is_home,
+                    active_topic_is_archived,
                     locale: snap.locale,
                     theme,
                 })
@@ -3206,7 +3352,9 @@ pub fn render_direct_chat_stage(
                     collect_direct_chat_entries(&snap.direct_timeline);
                 let (persisted_user_count, persisted_reply_count) =
                     direct_timeline_counts(&snap.direct_timeline);
-                let is_working = snap.is_direct_bot_generating(&bot_id, status);
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let is_working =
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
                 let effective_pending = pending.effective_direct(
                     persisted_user_count,
                     persisted_reply_count,
@@ -3342,102 +3490,639 @@ pub fn render_direct_chat_stage(
                 .into_element()
         }));
 
-    let managed_sessions_pill = view()
-        .absolute()
-        .top(px(14.0))
-        .right(px(16.0))
-        .z_index(3)
-        .pointer_events(PointerEvents::None)
-        .child(dynamic(move || {
-            let Some(hdr) = header_memo.get() else {
-                return view().into_element();
-            };
-            if hdr.managed_count == 0 {
-                return view().into_element();
-            }
-            let theme = hdr.theme;
-            let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
-            let is_active_drawer = inspector_open.get() && inspector_tab.get() == 2;
-            let dot_color = if hdr.managed_controlled_count > 0 {
-                pal.accent
-            } else {
-                theme.warning
-            };
-            let label = if hdr.managed_count == 1 {
-                hdr.locale.tr_fmt(
-                    "{count} managed session",
-                    "{count} 个托管会话",
-                    "{count} 個託管會話",
-                    &[("count", hdr.managed_count.to_string())],
-                )
-            } else {
-                hdr.locale.tr_fmt(
-                    "{count} managed sessions",
-                    "{count} 个托管会话",
-                    "{count} 個託管會話",
-                    &[("count", hdr.managed_count.to_string())],
-                )
-            };
-            let pill_bg = if is_active_drawer {
-                pal.soft_tint
-            } else {
-                with_alpha(theme.surface_elevated, 0.94)
-            };
-            let pill_border = if is_active_drawer {
-                with_alpha(pal.accent, 0.32)
-            } else {
-                theme.border_subtle
-            };
-            let pill_fg = if is_active_drawer {
-                pal.accent
-            } else {
-                theme.fg_secondary
-            };
-            let mut dot = view().size(px(6.0)).rounded_full().bg(dot_color);
-            if hdr.managed_controlled_count > 0 {
-                dot = dot.animate_pulse();
-            }
-            button()
-                .pointer_events(PointerEvents::Auto)
-                .on_press(move || {
-                    if inspector_open.get() && inspector_tab.get() == 2 {
-                        inspector_open.set(false);
+    let top_left_topic_bar = {
+        let bridge_topic = bridge.clone();
+        view()
+            .absolute()
+            .top(px(14.0))
+            .left(px(16.0))
+            .z_index(4)
+            .pointer_events(PointerEvents::None)
+            .child(dynamic(move || {
+                let Some(hdr) = header_memo.get() else {
+                    return view().into_element();
+                };
+                let theme = hdr.theme;
+                let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
+                let is_renaming = renaming_topic.get();
+
+                if is_renaming && let Some(active_sid) = hdr.active_session_id.clone() {
+                    let b_submit = bridge_topic.clone();
+                    let bid_submit = hdr.bot_id.clone();
+                    let sid_submit = active_sid.clone();
+                    let b_save = bridge_topic.clone();
+                    let bid_save = hdr.bot_id.clone();
+                    let sid_save = active_sid;
+                    return view()
+                        .pointer_events(PointerEvents::Auto)
+                        .h(px(28.0))
+                        .max_w(px(260.0))
+                        .px(px(8.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.96))
+                        .border_1()
+                        .border_color(theme.primary)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            input()
+                                .flex_1()
+                                .min_w(px(110.0))
+                                .value(move || renaming_topic_draft.get())
+                                .placeholder(hdr.locale.tr("Topic name", "话题名称", "話題名稱"))
+                                .placeholder_color(theme.fg_muted)
+                                .caret_color(theme.primary)
+                                .text_size(px(11.5))
+                                .text_color(theme.fg)
+                                .on_change(move |v: &str| renaming_topic_draft.set(v.to_string()))
+                                .on_key_press(move |key: &str| {
+                                    if key == "Escape" {
+                                        renaming_topic.set(false);
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    let title = v.trim().to_string();
+                                    if !title.is_empty() {
+                                        b_submit.send(BotSpaceCommand::RenameDirectTopic {
+                                            bot_id: bid_submit.clone(),
+                                            session_id: sid_submit.clone(),
+                                            title,
+                                        });
+                                    }
+                                    renaming_topic.set(false);
+                                }),
+                        )
+                        .child(icon_btn(
+                            icons::check(),
+                            20.0,
+                            11.0,
+                            theme.primary,
+                            theme.surface_hover,
+                            None,
+                            move || {
+                                let title = renaming_topic_draft.get_untracked().trim().to_string();
+                                if !title.is_empty() {
+                                    b_save.send(BotSpaceCommand::RenameDirectTopic {
+                                        bot_id: bid_save.clone(),
+                                        session_id: sid_save.clone(),
+                                        title,
+                                    });
+                                }
+                                renaming_topic.set(false);
+                            },
+                        ))
+                        .child(icon_btn(
+                            icons::x_mark(),
+                            20.0,
+                            11.0,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || renaming_topic.set(false),
+                        ))
+                        .into_element();
+                }
+
+                let mut pill = view()
+                    .pointer_events(PointerEvents::Auto)
+                    .h(px(28.0))
+                    .max_w(px(260.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(with_alpha(theme.surface_elevated, 0.94))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(view().flex_shrink_0().size(px(6.0)).rounded_full().bg(
+                        if hdr.active_topic_is_archived {
+                            theme.warning
+                        } else if hdr.active_topic_is_home {
+                            theme.primary
+                        } else {
+                            pal.accent
+                        },
+                    ))
+                    .child(
+                        text(hdr.active_topic_title.clone())
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg)
+                            .truncate(),
+                    );
+
+                if hdr.active_topic_is_home {
+                    pill = pill.child(badge_pill(
+                        hdr.locale.tr("Main", "主话题", "主話題"),
+                        theme.surface_subtle,
+                        theme.fg_muted,
+                    ));
+                }
+
+                if hdr.active_topic_is_archived {
+                    pill = pill.child(badge_pill(
+                        hdr.locale.tr("Archived", "已归档", "已封存"),
+                        with_alpha(theme.warning, 0.14),
+                        theme.warning,
+                    ));
+                }
+
+                if hdr.active_session_id.is_some() {
+                    let initial_draft = hdr.active_topic_raw_title.clone();
+                    pill = pill.child(icon_btn(
+                        icons::edit_pencil(),
+                        18.0,
+                        10.5,
+                        theme.fg_muted,
+                        theme.surface_hover,
+                        None,
+                        move || {
+                            renaming_topic_draft.set(initial_draft.clone());
+                            renaming_topic.set(true);
+                        },
+                    ));
+                }
+
+                pill.into_element()
+            }))
+    };
+
+    let top_right_controls = {
+        let bridge_top_right = bridge.clone();
+        let bid_top_right = bot_id.clone();
+        view()
+            .absolute()
+            .top(px(14.0))
+            .right(px(16.0))
+            .z_index(4)
+            .pointer_events(PointerEvents::None)
+            .child(dynamic(move || {
+                let Some(hdr) = header_memo.get() else {
+                    return view().into_element();
+                };
+                let theme = hdr.theme;
+                let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
+                let mut row = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .pointer_events(PointerEvents::None);
+
+                if hdr.managed_count > 0 {
+                    let is_active_drawer = inspector_open.get() && inspector_tab.get() == 2;
+                    let dot_color = if hdr.managed_controlled_count > 0 {
+                        pal.accent
                     } else {
-                        inspector_tab.set(2);
-                        inspector_open.set(true);
+                        theme.warning
+                    };
+                    let label = if hdr.managed_count == 1 {
+                        hdr.locale.tr_fmt(
+                            "{count} managed session",
+                            "{count} 个托管会话",
+                            "{count} 個託管會話",
+                            &[("count", hdr.managed_count.to_string())],
+                        )
+                    } else {
+                        hdr.locale.tr_fmt(
+                            "{count} managed sessions",
+                            "{count} 个托管会话",
+                            "{count} 個託管會話",
+                            &[("count", hdr.managed_count.to_string())],
+                        )
+                    };
+                    let pill_bg = if is_active_drawer {
+                        pal.soft_tint
+                    } else {
+                        with_alpha(theme.surface_elevated, 0.94)
+                    };
+                    let pill_border = if is_active_drawer {
+                        with_alpha(pal.accent, 0.32)
+                    } else {
+                        theme.border_subtle
+                    };
+                    let pill_fg = if is_active_drawer {
+                        pal.accent
+                    } else {
+                        theme.fg_secondary
+                    };
+                    let mut dot = view().size(px(6.0)).rounded_full().bg(dot_color);
+                    if hdr.managed_controlled_count > 0 {
+                        dot = dot.animate_pulse();
                     }
-                })
-                .h(px(28.0))
-                .px(px(11.0))
-                .rounded_full()
-                .bg(pill_bg)
-                .border_1()
-                .border_color(pill_border)
-                .shadow_sm()
+                    row = row.child(
+                        button()
+                            .pointer_events(PointerEvents::Auto)
+                            .on_press(move || {
+                                history_menu_open.set(false);
+                                if inspector_open.get() && inspector_tab.get() == 2 {
+                                    inspector_open.set(false);
+                                } else {
+                                    inspector_tab.set(2);
+                                    inspector_open.set(true);
+                                }
+                            })
+                            .h(px(28.0))
+                            .px(px(11.0))
+                            .rounded_full()
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(pill_border)
+                            .shadow_sm()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(130.0)
+                            .hover(move |s| {
+                                s.bg(if is_active_drawer {
+                                    pal.soft_tint
+                                } else {
+                                    theme.surface_hover
+                                })
+                            })
+                            .active(|s| s.scale(0.97))
+                            .child(dot)
+                            .child(svg(icons::layers()).size(px(12.5)).text_color(pill_fg))
+                            .child(
+                                text(label)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pill_fg),
+                            ),
+                    );
+                }
+
+                let bridge_new_topic = bridge_top_right.clone();
+                let bid_new_topic = bid_top_right.clone();
+                row = row.child(
+                    button()
+                        .pointer_events(PointerEvents::Auto)
+                        .on_press(move || {
+                            history_menu_open.set(false);
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
+                                bot_id: bid_new_topic.clone(),
+                                title: None,
+                            });
+                        })
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .bg(with_alpha(theme.surface_elevated, 0.94))
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .shadow_sm()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.5))
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .active(|s| s.scale(0.97))
+                        .child(
+                            svg(icons::plus())
+                                .size(px(12.0))
+                                .text_color(theme.fg_secondary),
+                        )
+                        .child(
+                            text(hdr.locale.tr("New topic", "新话题", "新話題"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        ),
+                );
+
+                let is_history_open = history_menu_open.get();
+                let history_bg = if is_history_open {
+                    pal.soft_tint
+                } else {
+                    with_alpha(theme.surface_elevated, 0.94)
+                };
+                let history_border = if is_history_open {
+                    with_alpha(pal.accent, 0.34)
+                } else {
+                    theme.border_subtle
+                };
+                let history_fg = if is_history_open {
+                    pal.accent
+                } else {
+                    theme.fg_secondary
+                };
+                let bridge_hist = bridge_top_right.clone();
+                let bid_hist = bid_top_right.clone();
+                let mut history_btn = button()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || {
+                        let next = !history_menu_open.get();
+                        if next {
+                            quick_menu_open.set(false);
+                            runtime_menu_open.set(false);
+                            bridge_hist
+                                .send(BotSpaceCommand::RefreshHomeSessions(bid_hist.clone()));
+                        }
+                        history_menu_open.set(next);
+                    })
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(history_bg)
+                    .border_1()
+                    .border_color(history_border)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| {
+                        s.bg(if is_history_open {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .active(|s| s.scale(0.97))
+                    .child(svg(icons::clock()).size(px(12.5)).text_color(history_fg))
+                    .child(
+                        text(hdr.locale.tr("Topics", "话题", "話題"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(history_fg),
+                    );
+                if hdr.home_session_count > 1 {
+                    history_btn = history_btn.child(badge_pill(
+                        hdr.home_session_count.to_string(),
+                        if is_history_open {
+                            with_alpha(pal.accent, 0.18)
+                        } else {
+                            theme.surface_subtle
+                        },
+                        history_fg,
+                    ));
+                }
+                history_btn = history_btn.child(
+                    svg(icons::chevron_down())
+                        .size(px(11.0))
+                        .text_color(history_fg),
+                );
+                row = row.child(history_btn);
+
+                row.into_element()
+            }))
+    };
+
+    let history_popover_overlay = {
+        let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
+        dynamic(move || {
+            if !history_menu_open.get() {
+                return view().into_element();
+            }
+            let snap = snapshot.get();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
+                return view().into_element();
+            };
+            let locale = snap.locale;
+            let bot = &status.bot;
+            let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+            let now_ms = unix_timestamp_ms();
+            let active_session_id = snap.active_session_id_for(&bot.id);
+            let home_sessions = snap.topics_for_bot(&bot.id);
+
+            let b_new = bridge.clone();
+            let bid_new = bot.id.clone();
+            let header = view()
+                .w_full()
+                .px(px(12.0))
+                .py(px(10.0))
+                .border_b_1()
+                .border_color(theme.border_subtle)
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .transition_all()
-                .duration(130.0)
-                .hover(move |s| {
-                    s.bg(if is_active_drawer {
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(svg(icons::clock()).size(px(13.0)).text_color(pal.accent))
+                        .child(
+                            text(locale.tr("Topics", "话题列表", "話題列表"))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(badge_pill(
+                            home_sessions
+                                .iter()
+                                .filter(|t| t.archived_at_ms.is_none())
+                                .count()
+                                .to_string(),
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        )),
+                )
+                .child(pill_button(
+                    locale.tr("New topic", "新建话题", "新建話題"),
+                    Some(icons::message_plus()),
+                    pal.soft_tint,
+                    theme.surface_hover,
+                    pal.accent,
+                    None,
+                    move || {
+                        history_menu_open.set(false);
+                        b_new.send(BotSpaceCommand::CreateDirectTopic {
+                            bot_id: bid_new.clone(),
+                            title: None,
+                        });
+                    },
+                ));
+
+            let mut list = view().w_full().p(px(6.0)).gap(px(3.0));
+            if home_sessions.is_empty() {
+                list = list.child(
+                    view().w_full().px(px(10.0)).py(px(14.0)).child(
+                        text(locale.tr("No topics yet.", "暂无话题。", "暫無話題。"))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted),
+                    ),
+                );
+            } else {
+                for summary in home_sessions {
+                    let is_current = active_session_id
+                        .as_ref()
+                        .is_some_and(|active| active == &summary.session_id);
+                    let is_archived = summary.archived_at_ms.is_some();
+                    let primary_label = direct_topic_display_title(summary, &bot.name, locale);
+                    let (_, secondary_preview) =
+                        home_session_display_label(summary, &bot.name, locale);
+                    let ts_label = format_session_timestamp(summary.updated_at_ms, now_ms, locale);
+                    let msg_label = format_message_count(summary.message_count, locale);
+                    let meta_line = format!("{ts_label} · {msg_label}");
+
+                    let mut title_line = view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(primary_label)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(if is_current {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_archived {
+                                    theme.fg_muted
+                                } else {
+                                    theme.fg
+                                })
+                                .truncate(),
+                        );
+                    if summary.is_home {
+                        title_line = title_line.child(badge_pill(
+                            locale.tr("Main", "主话题", "主話題"),
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        ));
+                    } else if is_archived {
+                        title_line = title_line.child(badge_pill(
+                            locale.tr("Archived", "已归档", "已封存"),
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        ));
+                    }
+                    if is_current {
+                        title_line = title_line.child(badge_pill(
+                            locale.tr("Current", "当前", "目前"),
+                            with_alpha(pal.accent, 0.16),
+                            pal.accent,
+                        ));
+                    }
+
+                    let mut text_col = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(title_line);
+                    if let Some(preview) = secondary_preview {
+                        text_col = text_col.child(
+                            text(preview)
+                                .w_full()
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_secondary)
+                                .truncate(),
+                        );
+                    }
+                    text_col = text_col.child(
+                        text(meta_line)
+                            .w_full()
+                            .text_size(px(10.5))
+                            .text_color(theme.fg_muted)
+                            .truncate(),
+                    );
+
+                    let b_switch = bridge.clone();
+                    let bid_switch = bot.id.clone();
+                    let sid_switch = summary.session_id.clone();
+                    let row_bg = if is_current {
+                        pal.soft_tint
+                    } else {
+                        Hsla::transparent_black()
+                    };
+                    let row_hover = if is_current {
                         pal.soft_tint
                     } else {
                         theme.surface_hover
-                    })
-                })
-                .active(|s| s.scale(0.97))
-                .child(dot)
-                .child(svg(icons::layers()).size(px(12.5)).text_color(pill_fg))
+                    };
+                    list = list.child(
+                        button()
+                            .on_press(move || {
+                                history_menu_open.set(false);
+                                if !is_current {
+                                    b_switch.send(BotSpaceCommand::SelectBotTopic {
+                                        bot_id: bid_switch.clone(),
+                                        session_id: sid_switch.clone(),
+                                    });
+                                }
+                            })
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(10.0))
+                            .bg(row_bg)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(120.0)
+                            .hover(move |s| s.bg(row_hover))
+                            .active(|s| s.scale(0.985))
+                            .child(if is_current {
+                                svg(icons::check())
+                                    .size(px(12.5))
+                                    .flex_shrink_0()
+                                    .text_color(pal.accent)
+                                    .into_element()
+                            } else {
+                                svg(icons::clock())
+                                    .size(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_color(theme.fg_muted)
+                                    .into_element()
+                            })
+                            .child(text_col),
+                    );
+                }
+            }
+
+            let card = view()
+                .absolute()
+                .top(px(48.0))
+                .right(px(16.0))
+                .w(px(336.0))
+                .max_h(px(420.0))
+                .rounded(px(16.0))
+                .bg(theme.surface_elevated)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .shadow_lg()
+                .overflow_hidden()
+                .child(header)
+                .child(scroll().w_full().max_h(px(360.0)).child(list));
+
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .z_index(12)
                 .child(
-                    text(label)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pill_fg),
+                    button()
+                        .absolute()
+                        .inset(px(0.0))
+                        .bg(Hsla::transparent_black())
+                        .on_press(move || history_menu_open.set(false)),
                 )
+                .child(card)
                 .into_element()
-        }));
+        })
+    };
 
     // 2. Scrollable conversation stream (kept inside a permanently mounted `scroll()`)
     let stream_view = {
@@ -3460,14 +4145,127 @@ pub fn render_direct_chat_stage(
                 .as_ref()
                 .is_some_and(|m| m.soul_drift.is_some());
             let has_active_workers = !status.active_workers.is_empty();
-            let is_working = snap.is_direct_bot_generating(&bot_id, status);
+            let active_session_id = snap.active_session_id_for(&bot_id);
+            let is_working =
+                snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
 
             let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
                 snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
 
-            // Optional banners (Paused / SOUL drift / Active workers)
+            // Optional banners (Fresh-chat Undo / Paused / SOUL drift / Active workers)
             let mut banners = view().w_full().min_w(px(0.0)).gap(px(6.0));
             let mut has_banners = false;
+
+            if let Some(prev_sid) = snap
+                .direct_undo_previous_home_session_id
+                .as_ref()
+                .filter(|sid| bot.home_session_id.as_ref() != Some(*sid))
+            {
+                has_banners = true;
+                let prev_msg_count = snap
+                    .direct_home_sessions
+                    .iter()
+                    .find(|s| s.bot_id == bot.id && &s.session_id == prev_sid)
+                    .map(|s| s.message_count)
+                    .unwrap_or(0);
+                let banner_copy = if prev_msg_count > 0 {
+                    locale.tr_fmt(
+                        "Started a fresh chat · Previous chat ({count} messages) is still saved.",
+                        "已开启新会话 · 上一个会话（{count} 条消息）仍已保留。",
+                        "已開啟新會話 · 上一個會話（{count} 則訊息）仍已保留。",
+                        &[("count", prev_msg_count.to_string())],
+                    )
+                } else {
+                    locale
+                        .tr(
+                            "Started a fresh chat · Your previous chat is still saved.",
+                            "已开启新会话 · 上一个会话仍已保留。",
+                            "已開啟新會話 · 上一個會話仍已保留。",
+                        )
+                        .to_string()
+                };
+                let b_undo = bridge.clone();
+                let b_dismiss = bridge.clone();
+                let bid_undo = bot.id.clone();
+                let bid_dismiss = bot.id.clone();
+                let sid_undo = prev_sid.clone();
+                banners = banners.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(14.0))
+                        .bg(pal.soft_tint)
+                        .border_1()
+                        .border_color(with_alpha(pal.accent, 0.24))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    svg(icons::undo_ccw())
+                                        .size(px(13.5))
+                                        .flex_shrink_0()
+                                        .text_color(pal.accent),
+                                )
+                                .child(
+                                    text(banner_copy)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.0))
+                                        .text_color(theme.fg),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(pill_button(
+                                    locale.tr(
+                                        "Undo · Back to previous",
+                                        "撤销 · 回到原会话",
+                                        "復原 · 回到原會話",
+                                    ),
+                                    Some(icons::undo_ccw()),
+                                    pal.accent,
+                                    with_alpha(pal.accent, 0.88),
+                                    contrast_fg(pal.accent),
+                                    None,
+                                    move || {
+                                        b_undo.send(BotSpaceCommand::SwitchHomeSession {
+                                            bot_id: bid_undo.clone(),
+                                            session_id: sid_undo.clone(),
+                                        })
+                                    },
+                                ))
+                                .child(icon_btn(
+                                    icons::x_mark(),
+                                    24.0,
+                                    12.0,
+                                    theme.fg_muted,
+                                    theme.surface_hover,
+                                    None,
+                                    move || {
+                                        b_dismiss.send(BotSpaceCommand::DismissFreshChatUndo(
+                                            bid_dismiss.clone(),
+                                        ))
+                                    },
+                                )),
+                        ),
+                );
+            }
+
             if bot.paused {
                 has_banners = true;
                 let b_resume = bridge.clone();
@@ -3689,7 +4487,7 @@ pub fn render_direct_chat_stage(
                 .max_w(content_max_w)
                 .px(px(24.0))
                 .pt(if is_initial_empty {
-                    px(48.0)
+                    if has_banners { px(56.0) } else { px(48.0) }
                 } else {
                     px(108.0)
                 })
@@ -3756,7 +4554,7 @@ pub fn render_direct_chat_stage(
                                     .justify_start()
                                     .child(render_bot_ui_surface_card(
                                         resolved,
-                                        bot.home_session_id.clone(),
+                                        active_session_id.clone(),
                                         bot.id.clone(),
                                         pal,
                                         theme,
@@ -4439,11 +5237,44 @@ pub fn render_direct_chat_stage(
                                             .truncate(),
                                     ),
                             )
-                            .child(badge_pill(
-                                locale.tr("Quick check", "请你确认", "請你確認"),
-                                pal.soft_tint,
-                                pal.accent,
-                            )),
+                            .child({
+                                let is_other_topic = active_session_id
+                                    .as_ref()
+                                    .is_some_and(|cur| cur != &entry.session_id)
+                                    && snap
+                                        .topics_for_bot(&bot.id)
+                                        .iter()
+                                        .any(|t| t.session_id == entry.session_id);
+                                let mut right = view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0));
+                                if is_other_topic {
+                                    let b_jump = bridge.clone();
+                                    let bid_jump = bot.id.clone();
+                                    let sid_jump = entry.session_id.clone();
+                                    right = right.child(pill_button(
+                                        locale.tr("Open topic", "跳转原话题", "跳轉原話題"),
+                                        None,
+                                        theme.surface_subtle,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            b_jump.send(BotSpaceCommand::SelectBotTopic {
+                                                bot_id: bid_jump.clone(),
+                                                session_id: sid_jump.clone(),
+                                            });
+                                        },
+                                    ));
+                                }
+                                right.child(badge_pill(
+                                    locale.tr("Quick check", "请你确认", "請你確認"),
+                                    pal.soft_tint,
+                                    pal.accent,
+                                ))
+                            }),
                     );
 
                 if !detail_text.trim().is_empty() {
@@ -4737,6 +5568,13 @@ pub fn render_direct_chat_stage(
             // Ephemeral zero-pollution `/btw` side question response card
             if let Some(btw) = snap.direct_btw.as_ref().filter(|b| b.bot_id == bot.id) {
                 let b_close = bridge.clone();
+                let bid_close = bot.id.clone();
+                let sid_close = Some(btw.session_id.clone());
+                let b_fork = bridge.clone();
+                let bid_fork = bot.id.clone();
+                let sid_fork = btw.session_id.clone();
+                let q_fork = btw.question.clone();
+                let a_fork = btw.answer.clone();
                 stream = stream.child(
                     view()
                         .w_full()
@@ -4753,6 +5591,8 @@ pub fn render_direct_chat_stage(
                                 .p(px(14.0))
                                 .rounded(px(16.0))
                                 .bg(theme.surface_card)
+                                .border_1()
+                                .border_color(theme.border_subtle)
                                 .gap(px(8.0))
                                 .child(
                                     view()
@@ -4790,7 +5630,12 @@ pub fn render_direct_chat_stage(
                                             theme.fg_muted,
                                             theme.surface_hover,
                                             None,
-                                            move || b_close.send(BotSpaceCommand::ClearBtw),
+                                            move || {
+                                                b_close.send(BotSpaceCommand::ClearBtw {
+                                                    bot_id: Some(bid_close.clone()),
+                                                    session_id: sid_close.clone(),
+                                                })
+                                            },
                                         )),
                                 )
                                 .child(
@@ -4799,13 +5644,38 @@ pub fn render_direct_chat_stage(
                                         .text_color(theme.fg_secondary),
                                 )
                                 .child(
-                                    text(locale.tr(
-                                        "Side answer (not added to chat history)",
-                                        "旁路回答（未写入主会话历史）",
-                                        "旁路回答（未寫入主會話歷史）",
-                                    ))
-                                    .text_size(px(10.5))
-                                    .text_color(theme.fg_muted),
+                                    view()
+                                        .w_full()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            text(locale.tr(
+                                                "Side answer (not added to chat history)",
+                                                "旁路回答（未写入主会话历史）",
+                                                "旁路回答（未寫入主會話歷史）",
+                                            ))
+                                            .text_size(px(10.5))
+                                            .text_color(theme.fg_muted),
+                                        )
+                                        .child(pill_button(
+                                            locale.tr("Fork to thread", "转成新话题", "轉成新話題"),
+                                            Some(icons::directions()),
+                                            pal.soft_tint,
+                                            theme.surface_hover,
+                                            pal.accent,
+                                            None,
+                                            move || {
+                                                b_fork.send(BotSpaceCommand::ForkBtwToTopic {
+                                                    bot_id: bid_fork.clone(),
+                                                    source_session_id: sid_fork.clone(),
+                                                    question: q_fork.clone(),
+                                                    answer: a_fork.clone(),
+                                                });
+                                            },
+                                        )),
                                 ),
                         ),
                 );
@@ -4814,10 +5684,12 @@ pub fn render_direct_chat_stage(
             // Immediate 3-dot generating indicator (appears immediately on send
             // and stays visible until the first streamed token, a blocking approval/form
             // prompt, or final reply arrives)
-            let has_pending_approval = status
-                .needs_you
-                .iter()
-                .any(|entry| entry.approval_request_id.is_some());
+            let has_pending_approval = status.needs_you.iter().any(|entry| {
+                entry.approval_request_id.is_some()
+                    && active_session_id
+                        .as_ref()
+                        .is_none_or(|sid| &entry.session_id == sid)
+            });
             let show_typing = (is_working || effective_pending.awaiting_reply)
                 && !has_active_streaming
                 && !has_pending_approval
@@ -5070,7 +5942,6 @@ pub fn render_direct_chat_stage(
     //    them floats over the conversation stream without pushing chat messages upward.
     let composer_top = {
         let bot_id = bot_id.clone();
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         dynamic(move || {
             let snap = snapshot.get();
@@ -5078,17 +5949,22 @@ pub fn render_direct_chat_stage(
             let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
                 return view().into_element();
             };
+            let scope_key = snap.direct_scope_key_for(&bot_id);
+            let active_session_id = snap.active_session_id_for(&bot_id);
             let locale = snap.locale;
             let content_max_w = content_max_w_length(&snap.appearance);
             let bot = &status.bot;
             let pal = bot_palette(bot.avatar.tile_color, theme.dark);
             let active_quote = reply_quote.get();
-            let is_working = snap.is_direct_bot_generating(&bot_id, status);
+            let is_working =
+                snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
             let (_, has_active_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
-            let has_pending_approval = status
-                .needs_you
-                .iter()
-                .any(|entry| entry.approval_request_id.is_some());
+            let has_pending_approval = status.needs_you.iter().any(|entry| {
+                entry.approval_request_id.is_some()
+                    && active_session_id
+                        .as_ref()
+                        .is_none_or(|sid| &entry.session_id == sid)
+            });
             let active_plan = collect_active_plan(&snap.direct_timeline);
             let dismissed_key = dismissed_plan_key.get();
             let activity =
@@ -5231,15 +6107,18 @@ pub fn render_direct_chat_stage(
             }
             snapshot.with(|snap| {
                 let status = snap.statuses.iter().find(|s| s.bot.id == bot_id);
+                let active_session_id = snap.active_session_id_for(&bot_id);
                 let (_, has_streaming) = collect_direct_chat_entries(&snap.direct_timeline);
-                status.is_some_and(|st| snap.is_direct_bot_generating(&bot_id, st)) || has_streaming
+                status.is_some_and(|st| {
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
+                }) || has_streaming
             })
         })
     };
-    let staged_attachments_memo = {
-        let scope_key = direct_scope_key.clone();
-        computed(move || snapshot.with(|snap| snap.staged_attachments_for(&scope_key).to_vec()))
-    };
+    let staged_attachments_memo = computed(move || {
+        let scope_key = direct_scope_key_memo.get();
+        snapshot.with(|snap| snap.staged_attachments_for(&scope_key).to_vec())
+    });
     let has_draft_memo = computed(move || {
         !composer_text.with(|t| t.trim().is_empty())
             || !staged_attachments_memo.with(|a| a.is_empty())
@@ -5582,13 +6461,13 @@ pub fn render_direct_chat_stage(
     // Permanently mounted at tree position [0] above the input row so `input()` stays fixed
     // at [1, 1] across Slim <-> Full and attachment staging transitions without dropping focus.
     let staged_attachments_slot = {
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         dynamic(move || {
             let atts = staged_attachments_memo.get();
             if atts.is_empty() {
                 return view().into_element();
             }
+            let scope_key = direct_scope_key_memo.get();
             let theme = theme_memo.get();
             view()
                 .w_full()
@@ -5607,7 +6486,6 @@ pub fn render_direct_chat_stage(
     // across Slim <-> Full auto-grow transitions without dropping focus.
     let top_leading_slot = {
         let bridge = bridge.clone();
-        let scope_key = direct_scope_key.clone();
         dynamic(move || {
             if !is_slim_memo.get() {
                 return view().into_element();
@@ -5616,7 +6494,7 @@ pub fn render_direct_chat_stage(
             let menu_open = quick_menu_open.get();
             let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
             let b_attach = bridge.clone();
-            let sk_attach = scope_key.clone();
+            let sk_attach = direct_scope_key_memo.get();
 
             view()
                 .flex_shrink_0()
@@ -5743,7 +6621,6 @@ pub fn render_direct_chat_stage(
 
     let bottom_toolbar_slot = {
         let bridge = bridge.clone();
-        let scope_key = direct_scope_key.clone();
         dynamic(move || {
             if is_slim_memo.get() {
                 return view().into_element();
@@ -5761,7 +6638,7 @@ pub fn render_direct_chat_stage(
             let empty_draft = composer_text.with(|t| t.is_empty())
                 && composer_composing_text.with(|c| c.is_empty());
             let b_attach = bridge.clone();
-            let sk_attach = scope_key.clone();
+            let sk_attach = direct_scope_key_memo.get();
 
             let mut right_cluster = view()
                 .flex_shrink(1.0)
@@ -6114,6 +6991,85 @@ pub fn render_direct_chat_stage(
         )
         .child(bottom_toolbar_slot);
 
+    let active_topic_archived_memo = computed(move || {
+        header_memo
+            .get()
+            .is_some_and(|h| h.active_topic_is_archived)
+    });
+    let archived_topic_banner = {
+        let bridge_restore = bridge.clone();
+        when(
+            move || active_topic_archived_memo.get(),
+            move || {
+                let b_restore = bridge_restore.clone();
+                dynamic(move || {
+                    let Some(hdr) = header_memo.get() else {
+                        return view().into_element();
+                    };
+                    let theme = hdr.theme;
+                    let content_max_w = content_max_w_memo.get();
+                    let mut bar = view()
+                        .w_full()
+                        .max_w(content_max_w)
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(16.0))
+                        .bg(theme.surface_card)
+                        .border_1()
+                        .border_color(with_alpha(theme.warning, 0.32))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    svg(icons::archive())
+                                        .size(px(14.0))
+                                        .text_color(theme.warning),
+                                )
+                                .child(
+                                    text(hdr.locale.tr(
+                                        "This topic is archived (read-only). Restore it to continue chatting.",
+                                        "该话题已归档（只读）。恢复后即可继续对话。",
+                                        "該話題已封存（唯讀）。恢復後即可繼續對話。",
+                                    ))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg_secondary),
+                                ),
+                        );
+                    if let Some(sid) = hdr.active_session_id.clone() {
+                        let b = b_restore.clone();
+                        let bid = hdr.bot_id.clone();
+                        bar = bar.child(pill_button(
+                            hdr.locale.tr("Restore topic", "恢复话题", "恢復話題"),
+                            Some(icons::undo_ccw()),
+                            with_alpha(theme.primary, 0.14),
+                            theme.surface_hover,
+                            theme.primary,
+                            None,
+                            move || {
+                                b.send(BotSpaceCommand::ArchiveDirectTopic {
+                                    bot_id: bid.clone(),
+                                    session_id: sid.clone(),
+                                    archived: false,
+                                });
+                            },
+                        ));
+                    }
+                    bar.into_element()
+                })
+            },
+        )
+    };
+
     let composer = view()
         .w_full()
         .items_center()
@@ -6127,7 +7083,23 @@ pub fn render_direct_chat_stage(
             }
         })
         .child(composer_top)
-        .child(composer_pill);
+        .child(archived_topic_banner)
+        .child(
+            view()
+                .w_full()
+                .items_center()
+                .style_with(move |s| {
+                    if active_topic_archived_memo.get() {
+                        s.h(px(0.0))
+                            .overflow_hidden()
+                            .opacity(0.0)
+                            .pointer_events(PointerEvents::None)
+                    } else {
+                        s
+                    }
+                })
+                .child(composer_pill),
+        );
 
     // Tab-accept binding active ONLY while predicted input placeholder is shown and input is focused.
     let predicted_tab_binding = when(
@@ -6156,7 +7128,6 @@ pub fn render_direct_chat_stage(
     //    resizes the conversation scroll viewport or pushes messages upward.
     let composer_overlay = {
         let bot_id = bot_id.clone();
-        let scope_key = direct_scope_key.clone();
         let bridge = bridge.clone();
         let exec_slash = execute_direct_slash.clone();
         let confirm_tab = confirm_active_popover;
@@ -6168,7 +7139,6 @@ pub fn render_direct_chat_stage(
             },
             move || {
                 let bot_id = bot_id.clone();
-                let scope_key = scope_key.clone();
                 let bridge = bridge.clone();
                 let exec_slash = exec_slash.clone();
                 let confirm_tab_inner = confirm_tab.clone();
@@ -6406,7 +7376,7 @@ pub fn render_direct_chat_stage(
                             )
                             .to_string();
                         let b_attach = bridge.clone();
-                        let sk_attach = scope_key.clone();
+                        let sk_attach = direct_scope_key_memo.get();
                         let b_fresh = bridge.clone();
                         let bid_fresh = bot.id.clone();
 
@@ -6530,11 +7500,11 @@ pub fn render_direct_chat_stage(
                                     )
                                     .child(render_quick_action_row(
                                         icons::message_plus(),
-                                        locale.tr("Start fresh chat", "开启新对话", "開啟新對話"),
+                                        locale.tr("New topic", "新建话题", "新建話題"),
                                         locale.tr(
-                                            "Begin a clean thread while keeping memory",
-                                            "开启全新上下文，保留长期记忆",
-                                            "開啟全新上下文，保留長期記憶",
+                                            "Open a parallel thread while keeping main chat intact",
+                                            "开启并行子话题，不影响主话题上下文",
+                                            "開啟並行子話題，不影響主話題上下文",
                                         ),
                                         theme.fg_secondary,
                                         theme,
@@ -6542,9 +7512,10 @@ pub fn render_direct_chat_stage(
                                             quick_menu_open.set(false);
                                             reply_quote.set(None);
                                             pending_outgoing.update(PendingOutgoingState::clear);
-                                            b_fresh.send(BotSpaceCommand::StartFreshChat(
-                                                bid_fresh.clone(),
-                                            ));
+                                            b_fresh.send(BotSpaceCommand::CreateDirectTopic {
+                                                bot_id: bid_fresh.clone(),
+                                                title: None,
+                                            });
                                         },
                                     )),
                             )
@@ -6645,10 +7616,12 @@ pub fn render_direct_chat_stage(
         )
         .child(dynamic(move || render_top_fade_glass(theme_memo.get())))
         .child(floating_capsule)
-        .child(managed_sessions_pill)
+        .child(top_left_topic_bar)
+        .child(top_right_controls)
         .child(composer)
         .child(predicted_tab_binding)
         .child(composer_overlay)
+        .child(history_popover_overlay)
 }
 
 fn same_room_sender(a: &BotRoomMessage, b: &BotRoomMessage) -> bool {
@@ -10020,6 +10993,8 @@ mod tests {
                     signal(None),
                     quick_menu_open,
                     runtime_menu_open,
+                    signal(false),
+                    signal(false),
                     runtime_picker,
                     inspector_open,
                     inspector_tab,
@@ -10746,6 +11721,8 @@ mod tests {
                     signal(None),
                     quick_menu_open,
                     runtime_menu_open,
+                    signal(false),
+                    signal(false),
                     runtime_picker,
                     inspector_open,
                     inspector_tab,
@@ -11224,6 +12201,8 @@ mod tests {
                     signal(None),
                     quick_menu_open,
                     runtime_menu_open,
+                    signal(false),
+                    signal(false),
                     runtime_picker,
                     inspector_open,
                     inspector_tab,
@@ -11526,6 +12505,8 @@ mod tests {
                     signal(None),
                     quick_menu_open,
                     runtime_menu_open,
+                    signal(false),
+                    signal(false),
                     runtime_picker,
                     inspector_open,
                     inspector_tab,
@@ -12103,6 +13084,8 @@ mod tests {
                     signal(None),
                     quick_menu_open,
                     runtime_menu_open,
+                    signal(false),
+                    signal(false),
                     runtime_picker,
                     inspector_open,
                     inspector_tab,
@@ -12304,6 +13287,8 @@ mod tests {
                     signal(None),
                     quick_menu_open,
                     runtime_menu_open,
+                    signal(false),
+                    signal(false),
                     runtime_picker,
                     inspector_open,
                     inspector_tab,
@@ -12431,6 +13416,7 @@ mod tests {
             false,
             false,
             Some(false),
+            &[],
         );
         assert_eq!(motion, vibex_ui::bot_avatar::AvatarMotionState::Idle);
 
@@ -12447,9 +13433,78 @@ mod tests {
             false,
             false,
             Some(true),
+            &[],
         );
         assert_eq!(
             motion_running,
+            vibex_ui::bot_avatar::AvatarMotionState::Thinking
+        );
+
+        // An unresolved PermissionRequest in the timeline keeps the avatar Blocked until
+        // either PermissionResolution lands or the request ID is optimistically suppressed.
+        let req_id = vibex_core::RequestId::parse("request_opt_avatar").expect("request id");
+        let perm_timeline = vec![vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: vibex_core::VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::Provider,
+            kind: vibex_core::TimelineItemKind::PermissionRequest,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::PermissionRequest(
+                vibex_core::PermissionRequest {
+                    id: req_id.clone(),
+                    session_id: vibex_core::VibexSessionId::new(),
+                    project_id: None,
+                    workspace_id: None,
+                    provider_request_id: None,
+                    risk_category: vibex_core::PermissionRiskCategory::Command,
+                    title: "Run cargo test".to_string(),
+                    details: Vec::new(),
+                    allowed_responses: vec![vibex_core::PermissionResponseKind::Approve],
+                    response_options: Vec::new(),
+                    status: vibex_core::PermissionRequestStatus::Pending,
+                    requested_at_ms: 1_000,
+                    expires_at_ms: None,
+                },
+            ),
+        }];
+        let (blocked_motion, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &status,
+            &perm_timeline,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(true),
+            &[],
+        );
+        assert_eq!(
+            blocked_motion,
+            vibex_ui::bot_avatar::AvatarMotionState::Blocked
+        );
+
+        let suppressed = vec![req_id.as_str().to_string()];
+        let (unblocked_motion, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &status,
+            &perm_timeline,
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(true),
+            &suppressed,
+        );
+        assert_eq!(
+            unblocked_motion,
             vibex_ui::bot_avatar::AvatarMotionState::Thinking
         );
     }

@@ -1190,6 +1190,18 @@ fn map_remote_event(event: RemoteInboundEvent) -> BackendEvent {
         {
             return BackendEvent::DeviceRenamed(renamed);
         }
+        if channel == "agent_quota"
+            && let Ok(quota) =
+                serde_json::from_value::<vibex_core::AgentSubscriptionQuota>(payload.clone())
+        {
+            return BackendEvent::AgentQuotaUpdated(Box::new(quota));
+        }
+        if channel == "agent_quota_notice"
+            && let Ok(notice) =
+                serde_json::from_value::<vibex_core::AgentQuotaLimitNotice>(payload.clone())
+        {
+            return BackendEvent::AgentQuotaLimitNotice(notice);
+        }
     }
     if let Some(projection) = projection_for_domain(channel) {
         return BackendEvent::ProjectionInvalidated(projection);
@@ -9714,6 +9726,70 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::StartFreshHomeChat { bot_id })
     }
 
+    fn switch_home_session(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SwitchHomeSession { bot_id, session_id })
+    }
+
+    fn create_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CreateDirectTopic { bot_id, title })
+    }
+
+    fn rename_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        title: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RenameDirectTopic {
+            bot_id,
+            session_id,
+            title,
+        })
+    }
+
+    fn archive_direct_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ArchiveDirectTopic {
+            bot_id,
+            session_id,
+            archived,
+        })
+    }
+
+    fn fork_btw_to_topic(
+        &self,
+        bot_id: vibex_core::BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    ) -> BackendFuture<'_, AgentSession> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ForkBtwToTopic {
+            bot_id,
+            source_session_id,
+            question,
+            answer,
+        })
+    }
+
+    fn list_home_sessions(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotHomeSessionSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListHomeSessions { bot_id })
+    }
+
     fn list_bot_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -10516,6 +10592,158 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
         &self,
     ) -> BackendFuture<'_, vibex_core::ForgeLedgerReconcileSummary> {
         self.forge_rpc(vibex_core::RemoteForgeAction::ReconcileUnknownLedger)
+    }
+
+    fn list_repo_labels(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeRepoLabel>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListRepoLabels { workspace_id, repo })
+    }
+
+    fn add_reaction(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::AddForgeReactionInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::AddReaction {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn list_repo_stewards(&self) -> BackendFuture<'_, Vec<vibex_core::RepoStewardBinding>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListRepoStewards)
+    }
+
+    fn bind_repo_steward(
+        &self,
+        input: vibex_core::BindRepoStewardInput,
+    ) -> BackendFuture<'_, vibex_core::BindRepoStewardOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::BindRepoSteward { input })
+    }
+
+    fn unbind_repo_steward(&self, repo_key: String) -> BackendFuture<'_, bool> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::UnbindRepoSteward { repo_key })
+    }
+
+    fn set_repo_steward_enabled(
+        &self,
+        repo_key: String,
+        enabled: bool,
+    ) -> BackendFuture<'_, Option<vibex_core::RepoStewardBinding>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SetRepoStewardEnabled { repo_key, enabled })
+    }
+
+    fn set_bot_repo_grant(
+        &self,
+        input: vibex_core::SetBotRepoGrantInput,
+    ) -> BackendFuture<'_, vibex_core::BotForgeRepoGrant> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SetBotRepoGrant { input })
+    }
+
+    fn list_bot_repo_grants(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotForgeRepoGrant>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListBotRepoGrants { bot_id })
+    }
+
+    fn list_automation_runs(
+        &self,
+        repo_key: Option<String>,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeAutomationRun>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListAutomationRuns { repo_key, limit })
+    }
+
+    fn run_ai_pr_review(
+        &self,
+        input: vibex_core::RunAiPrReviewInput,
+    ) -> BackendFuture<'_, vibex_core::AiPrReviewOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::RunAiPrReview { input })
+    }
+
+    fn draft_change_request_description(
+        &self,
+        input: vibex_core::DraftChangeRequestInput,
+    ) -> BackendFuture<'_, vibex_core::DraftChangeRequestOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DraftChangeRequestDescription { input })
+    }
+
+    fn list_steward_workflows(
+        &self,
+        repo_key: Option<String>,
+        active_only: bool,
+        limit: u32,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeStewardWorkflow>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListStewardWorkflows {
+            repo_key,
+            active_only,
+            limit,
+        })
+    }
+
+    fn list_workflows(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeWorkflowDefinition>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListWorkflows { workspace_id, repo })
+    }
+
+    fn dispatch_workflow(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::DispatchWorkflowInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DispatchWorkflow {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn cancel_ci_run(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CancelCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::CancelCiRun {
+            idempotency_key,
+            input,
+        })
+    }
+
+    fn list_check_annotations(
+        &self,
+        workspace_id: Option<WorkspaceId>,
+        repo: Option<vibex_core::ForgeRepoRef>,
+        run_id: u64,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeCheckAnnotation>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListCheckAnnotations {
+            workspace_id,
+            repo,
+            run_id,
+        })
+    }
+
+    fn triage_ci_run(
+        &self,
+        input: vibex_core::TriageCiRunInput,
+    ) -> BackendFuture<'_, vibex_core::CiTriageOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::TriageCiRun { input })
+    }
+
+    fn create_release_draft(
+        &self,
+        idempotency_key: String,
+        input: vibex_core::CreateReleaseDraftInput,
+    ) -> BackendFuture<'_, vibex_core::ForgeActionReceipt> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::CreateReleaseDraft {
+            idempotency_key,
+            input,
+        })
     }
 }
 

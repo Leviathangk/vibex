@@ -3,16 +3,16 @@
 
 use vibex_core::{
     AgentSession, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExportBundleResult,
-    BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId, BotItemStatus,
-    BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry, BotMemorySnapshot,
-    BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest, BotRecord,
-    BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink, BotSoulDriftResolution,
-    BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest,
-    BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest,
-    CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest, HandOverSessionResult,
-    HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest,
-    ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem, UpdateBotRequest,
-    UpdateBotRoomRequest, VibexSessionId,
+    BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
+    BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry,
+    BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
+    BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink,
+    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome,
+    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
+    CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest,
+    HandOverSessionResult, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
+    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem,
+    UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
 use crate::{BackendBound, BackendFuture, BackendResult};
@@ -45,6 +45,42 @@ pub trait BotBackend: BackendBound {
     fn resume_all_bots(&self) -> BackendFuture<'_, usize>;
 
     fn start_fresh_home_chat(&self, bot_id: BotId) -> BackendFuture<'_, AgentSession>;
+
+    fn switch_home_session(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn create_direct_topic(
+        &self,
+        bot_id: BotId,
+        title: Option<String>,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn rename_direct_topic(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        title: String,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn archive_direct_topic(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        archived: bool,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn fork_btw_to_topic(
+        &self,
+        bot_id: BotId,
+        source_session_id: VibexSessionId,
+        question: String,
+        answer: String,
+    ) -> BackendFuture<'_, AgentSession>;
+
+    fn list_home_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotHomeSessionSummary>>;
 
     fn list_bot_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotSessionLink>>;
 

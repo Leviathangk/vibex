@@ -255,12 +255,33 @@ pub struct RuntimeSummaryView {
     pub available: bool,
 }
 
+/// Compact, Zedra-aligned readiness summary for one Agent in the runtime picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentReadinessView {
+    pub origin_label: Option<String>,
+    pub plan_capsule: Option<String>,
+    pub remaining_label: Option<String>,
+    pub reset_hint: Option<String>,
+    pub quota_tone: vibex_ui::AgentQuotaTone,
+    pub needs_sign_in: bool,
+}
+
+impl AgentReadinessView {
+    pub fn is_empty(&self) -> bool {
+        self.origin_label.is_none()
+            && self.plan_capsule.is_none()
+            && self.remaining_label.is_none()
+            && !self.needs_sign_in
+    }
+}
+
 /// The state and callbacks shared by the Agent settings sheet in both an open
 /// session and a session being created.
 #[derive(Clone)]
 pub struct RuntimePickerHost {
     pub summary: Signal<Option<RuntimeSummaryView>>,
     pub options: Signal<Vec<RuntimeOptionView>>,
+    pub readiness: Signal<std::collections::BTreeMap<String, AgentReadinessView>>,
     pub reasoning: Signal<Vec<RuntimeChoiceView>>,
     pub modes: Signal<Vec<RuntimeChoiceView>>,
     pub features: Signal<Vec<RuntimeFeatureView>>,
@@ -757,6 +778,7 @@ pub struct SessionHost {
     /// The runtime the open session runs on, and the choices the runtime offers.
     pub runtime_summary: Signal<Option<RuntimeSummaryView>>,
     pub runtime_options: Signal<Vec<RuntimeOptionView>>,
+    pub agent_readiness: Signal<std::collections::BTreeMap<String, AgentReadinessView>>,
     pub runtime_reasoning: Signal<Vec<RuntimeChoiceView>>,
     pub runtime_modes: Signal<Vec<RuntimeChoiceView>>,
     pub runtime_features: Signal<Vec<RuntimeFeatureView>>,
@@ -1944,6 +1966,7 @@ fn shell(
             RuntimePickerHost {
                 summary: host.runtime_summary,
                 options: host.runtime_options,
+                readiness: host.agent_readiness,
                 reasoning: host.runtime_reasoning,
                 modes: host.runtime_modes,
                 features: host.runtime_features,
@@ -3334,6 +3357,54 @@ fn timeline_view(
                                         {
                                             on_load_older();
                                         }
+                                    }
+                                })
+                                // Proactive lookahead (`nsh 0.10.0`): while the
+                                // reader scrolls upward toward older history,
+                                // `on_prefetch` reports rows past the top of
+                                // the render window. Reaching index `0` only
+                                // occurs when traveling upward (`lead < 0`), so
+                                // starting the older-page fetch here loads the
+                                // next page before reaching `OLDER_TRIGGER`,
+                                // and upcoming remote Markdown images warm at
+                                // lowest priority before scrolling into view.
+                                .on_prefetch({
+                                    let on_load_older = on_load_older.clone();
+                                    move |range: &std::ops::RangeInclusive<usize>| {
+                                        if *range.start() == 0
+                                            && has_older.get_untracked()
+                                            && !loading_older.get_untracked()
+                                        {
+                                            on_load_older();
+                                        }
+                                        visible.with_untracked(|indices| {
+                                            source.with_untracked(|entries| {
+                                                for row_index in range.clone() {
+                                                    let Some(&entry_index) = indices.get(row_index)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    let Some(entry) = entries.get(entry_index)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    if entry.kind != EntryKind::Agent
+                                                        || !entry.body.contains("![")
+                                                    {
+                                                        continue;
+                                                    }
+                                                    for url in markdown_images(&entry.body) {
+                                                        if url.starts_with("http") {
+                                                            drop(
+                                                                nsh_core::prelude::prefetch_image(
+                                                                    url,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        });
                                     }
                                 })
                                 // The bar floats over the list rather than
@@ -6359,7 +6430,11 @@ fn question_card(
                     .any(|(required_id, _)| required_id == id)
                     && text.trim().is_empty()
                 {
-                    error.set(Some("Fill in the required fields."));
+                    error.set(Some(copy::text(
+                        "Fill in the required fields.",
+                        "请填写必填项。",
+                        "請填寫必填項目。",
+                    )));
                     return;
                 }
                 answers.push((id.clone(), QuestionAnswer::Text(text)));
@@ -6370,7 +6445,11 @@ fn question_card(
                         .iter()
                         .any(|(required_id, _)| required_id == id)
                     {
-                        error.set(Some("Choose an option for the required fields."));
+                        error.set(Some(copy::text(
+                            "Choose an option for the required fields.",
+                            "请为必填项选择一个选项。",
+                            "請為必填項目選擇一個選項。",
+                        )));
                         return;
                     }
                     continue;
@@ -6384,7 +6463,11 @@ fn question_card(
                     .any(|(required_id, _)| required_id == id)
                     && values.is_empty()
                 {
-                    error.set(Some("Choose at least one option for the required fields."));
+                    error.set(Some(copy::text(
+                        "Choose at least one option for the required fields.",
+                        "请为必填项至少选择一个选项。",
+                        "請為必填項目至少選擇一個選項。",
+                    )));
                     return;
                 }
                 if !values.is_empty() {
@@ -6397,7 +6480,11 @@ fn question_card(
                         .iter()
                         .any(|(required_id, _)| required_id == id)
                     {
-                        error.set(Some("Answer the required fields."));
+                        error.set(Some(copy::text(
+                            "Answer the required fields.",
+                            "请回答必填项。",
+                            "請回答必填項目。",
+                        )));
                         return;
                     }
                     continue;
@@ -8970,6 +9057,7 @@ pub(crate) fn runtime_sheet(
     let query = signal(String::new());
     let agent = signal(None::<String>);
     let options = host.options;
+    let readiness = host.readiness;
     let busy = host.busy;
     let reasoning = host.reasoning;
     let modes = host.modes;
@@ -9171,7 +9259,12 @@ pub(crate) fn runtime_sheet(
                         .gap(px(theme::SPACING_SM))
                         .pb(px(theme::SPACING_SM))
                         .child(
-                            scroll().horizontal().scrollbar(false).w_full().child(
+                            scroll()
+                                .horizontal()
+                                .scrollbar(false)
+                                .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
+                                .w_full()
+                                .child(
                                 view()
                                     .flex_row()
                                     .px(px(theme::SPACING_MD))
@@ -9279,6 +9372,84 @@ pub(crate) fn runtime_sheet(
                                     )),
                             ),
                         )
+                        .child(dynamic(move || {
+                            let summary = active_agent.get().and_then(|id| {
+                                readiness.with(|map| map.get(&id).cloned())
+                            });
+                            let Some(summary) = summary.filter(|s| !s.is_empty()) else {
+                                return view();
+                            };
+                            let quota_color = match summary.quota_tone {
+                                vibex_ui::AgentQuotaTone::Critical => theme::accent_red(),
+                                vibex_ui::AgentQuotaTone::Warning => theme::accent_yellow(),
+                                vibex_ui::AgentQuotaTone::Healthy => theme::accent_success(),
+                                vibex_ui::AgentQuotaTone::Unknown => theme::text_secondary(),
+                            };
+                            let mut row = view()
+                                .mx(px(theme::SPACING_MD))
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(theme::SPACING_SM))
+                                .rounded(px(theme::RADIUS_CONTROL))
+                                .bg(theme::fill())
+                                .border_1()
+                                .border_color(theme::hairline);
+                            if let Some(plan) = summary.plan_capsule {
+                                row = row.child(
+                                    view()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(theme::RADIUS_CHIP))
+                                        .bg(theme::fill_strong())
+                                        .child(
+                                            text(plan)
+                                                .text_size(px(theme::font_micro()))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme::foreground),
+                                        ),
+                                );
+                            }
+                            if let Some(remaining) = summary.remaining_label {
+                                let label = match summary.reset_hint {
+                                    Some(hint) => format!("{remaining} · {hint}"),
+                                    None => remaining,
+                                };
+                                row = row.child(
+                                    text(label)
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(theme::font_micro()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(quota_color),
+                                );
+                            } else {
+                                row = row.child(view().flex_1().min_w(px(0.0)));
+                            }
+                            if summary.needs_sign_in {
+                                row = row.child(
+                                    text(copy::text(
+                                        "Sign in needed",
+                                        "需登录",
+                                        "需登入",
+                                    ))
+                                    .flex_shrink_0()
+                                    .text_size(px(theme::font_micro()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::accent_yellow()),
+                                );
+                            } else if let Some(origin) = summary.origin_label {
+                                row = row.child(
+                                    text(origin)
+                                        .flex_shrink_0()
+                                        .text_size(px(theme::font_micro()))
+                                        .text_color(theme::text_muted),
+                                );
+                            }
+                            row
+                        }))
                         .child(
                             surface::field_pill()
                                 .mx(px(theme::SPACING_MD))
@@ -12272,37 +12443,32 @@ fn folder_archive_sheet(
 /// The entry that adds a session to one group, named after the group the way
 /// the desktop names it.
 fn add_to_group_label(name: &str) -> String {
-    match copy::language() {
-        copy::Language::SimplifiedChinese => format!("加入「{name}」"),
-        copy::Language::TraditionalChinese => format!("加入「{name}」"),
-        _ => format!("Add to {name}"),
-    }
+    copy::fill(
+        "Add to {name}",
+        "加入「{name}」",
+        "加入「{name}」",
+        &[("name", name.to_owned())],
+    )
 }
 
 /// The entry that starts a session inside one folder, in the desktop's words.
 fn new_chat_in_folder_label(name: &str) -> String {
-    match copy::language() {
-        copy::Language::SimplifiedChinese => {
-            format!("在「{name}」文件夹中新建会话")
-        }
-        copy::Language::TraditionalChinese => {
-            format!("在「{name}」資料夾中建立會話")
-        }
-        _ => format!("New chat in folder {name}"),
-    }
+    copy::fill(
+        "New chat in folder {name}",
+        "在「{name}」文件夹中新建会话",
+        "在「{name}」資料夾中建立會話",
+        &[("name", name.to_owned())],
+    )
 }
 
 /// The entry that starts a session inside one group, in the desktop's words.
 fn new_chat_in_group_label(name: &str) -> String {
-    match copy::language() {
-        copy::Language::SimplifiedChinese => {
-            format!("在「{name}」会话组中新建会话")
-        }
-        copy::Language::TraditionalChinese => {
-            format!("在「{name}」會話組中建立會話")
-        }
-        _ => format!("New chat in group {name}"),
-    }
+    copy::fill(
+        "New chat in group {name}",
+        "在「{name}」会话组中新建会话",
+        "在「{name}」會話組中建立會話",
+        &[("name", name.to_owned())],
+    )
 }
 
 /// The window a folder archives on, said the way the desktop says it.
@@ -12310,11 +12476,15 @@ fn folder_archive_label(days: Option<u8>) -> String {
     let Some(days) = days else {
         return copy::text("Off", "关闭", "關閉").to_owned();
     };
-    match copy::language() {
-        copy::Language::SimplifiedChinese => format!("{days}天后"),
-        copy::Language::TraditionalChinese => format!("{days}天後"),
-        _ if days == 1 => "After 1 day".to_owned(),
-        _ => format!("After {days} days"),
+    if days == 1 {
+        copy::text("After 1 day", "1天后", "1天後").to_owned()
+    } else {
+        copy::fill(
+            "After {days} days",
+            "{days}天后",
+            "{days}天後",
+            &[("days", days.to_string())],
+        )
     }
 }
 

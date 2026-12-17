@@ -30,6 +30,7 @@ pub mod ids;
 pub mod im;
 pub mod local_history;
 pub mod market;
+pub mod mode_ceiling;
 pub mod model_gateway;
 pub mod model_route;
 pub mod operator;
@@ -89,32 +90,35 @@ pub use agent::{
     normalize_agent_session_title,
 };
 pub use agent_auth::{
-    AgentAuthBrowserHandoff, AgentAuthCallbackForwardRequest, AgentAuthCallbackForwardResponse,
-    AgentAuthCatalog, AgentAuthContext, AgentAuthContextAuthenticateRequest,
-    AgentAuthContextAuthenticateResult, AgentAuthContextCancelAuthenticationRequest,
-    AgentAuthContextLogoutPreview, AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
+    AgentAccountKind, AgentAuthBrowserHandoff, AgentAuthCallbackForwardRequest,
+    AgentAuthCallbackForwardResponse, AgentAuthCatalog, AgentAuthContext,
+    AgentAuthContextAuthenticateRequest, AgentAuthContextAuthenticateResult,
+    AgentAuthContextCancelAuthenticationRequest, AgentAuthContextLogoutPreview,
+    AgentAuthContextLogoutRequest, AgentAuthContextMutationResult,
     AgentAuthContextRefreshModelsRequest, AgentAuthContextStatus, AgentAuthContextVerifyRequest,
     AgentAuthEnvironmentUpdateRequest, AgentAuthEnvironmentValue, AgentAuthEnvironmentVariable,
     AgentAuthExecutionLocation, AgentAuthMethod, AgentAuthMethodEffect, AgentAuthMethodKind,
     AgentAuthModelCatalogSnapshot, AgentAuthModelCatalogStatus, AgentAuthModelDescriptor,
-    AgentAuthStatus, AgentAuthenticateRequest, AgentAuthenticateResult,
-    AgentAuthenticationCancelRequest, AgentAuthenticationCompleteRequest,
+    AgentAuthStatus, AgentAuthVerificationSource, AgentAuthenticateRequest,
+    AgentAuthenticateResult, AgentAuthenticationCancelRequest, AgentAuthenticationCompleteRequest,
     AgentAuthenticationOperation, AgentAuthenticationOperationState, AgentLogoutRequest,
-    AgentModelDiscoverySource, VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV,
+    AgentModelDiscoverySource, ShellEnvSource, VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV,
     VIBEX_AUTH_COMMAND_PREFIX_JSON_ENV, extract_loopback_callback_target,
     extract_oauth_urls_from_text, is_interactive_oauth_browser_url,
 };
 pub use agent_config::{
     AgentCatalogListResponse, AgentCommandConfig, AgentConfig, AgentConfigStatus, AgentDefinition,
-    AgentDiscoveryRecord, AgentId, AgentInstallStatus, AgentListRequest, AgentListResponse,
-    AgentManagedDistributionKind, AgentManagedInstallState, AgentManagedInstallStatus,
-    AgentRefreshSnapshotRequest, AgentRefreshSnapshotResponse, AgentRuntimeKind,
-    AgentRuntimeOptionProbeRequest, AgentRuntimeOptionProbeResult, AgentRuntimeStatus,
-    AgentSnapshotEntry, AgentSourceKind, AgentUpdateConfigRequest, CustomAgentCreateRequest,
-    CustomAgentDeleteRequest, USER_VISIBLE_AGENT_IDS, acp_registry_agent_id,
+    AgentDiscoveryRecord, AgentId, AgentInstallStatus, AgentLaunchClass, AgentListRequest,
+    AgentListResponse, AgentManagedDistributionKind, AgentManagedInstallState,
+    AgentManagedInstallStatus, AgentProgramPreference, AgentRefreshSnapshotRequest,
+    AgentRefreshSnapshotResponse, AgentRuntimeKind, AgentRuntimeOptionProbeRequest,
+    AgentRuntimeOptionProbeResult, AgentRuntimeStatus, AgentSnapshotEntry, AgentSourceKind,
+    AgentUpdateConfigRequest, CliInstallMethod, CustomAgentCreateRequest, CustomAgentDeleteRequest,
+    ResolvedAgentProgramOrigin, USER_VISIBLE_AGENT_IDS, acp_registry_agent_id,
     agent_id_for_provider_kind, agent_install_url, builtin_agent_definitions,
-    custom_agent_definition, is_user_visible_agent, is_user_visible_agent_source,
-    supports_native_provider_import,
+    builtin_agent_launch_class, builtin_agent_user_acp_command_candidates,
+    builtin_agent_user_native_cli_names, custom_agent_definition, is_user_visible_agent,
+    is_user_visible_agent_source, supports_native_provider_import,
 };
 pub use agent_model_source::{
     AgentModelSourceDefault, AgentModelSourceDefaultRequest, AgentModelSourceRef,
@@ -122,8 +126,9 @@ pub use agent_model_source::{
 };
 pub use agent_provider_runtime::*;
 pub use agent_quota::{
-    AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaStatus, AgentQuotaWindow,
-    AgentQuotaWindowKind, AgentSubscriptionQuota, AgentSubscriptionQuotaList,
+    AgentQuotaBalance, AgentQuotaDetailItem, AgentQuotaLimitNotice, AgentQuotaLimitNoticeKind,
+    AgentQuotaStatus, AgentQuotaWindow, AgentQuotaWindowKind, AgentSubscriptionQuota,
+    AgentSubscriptionQuotaList,
 };
 pub use automation_graph::{
     AutomationAgentPromptConfig, AutomationApprovalGateConfig, AutomationEdge,
@@ -281,6 +286,7 @@ pub use local_history::{
     LocalHistorySessionSummary, LocalHistorySource, LocalHistoryTimelineEntry,
 };
 pub use market::*;
+pub use mode_ceiling::*;
 pub use model_gateway::*;
 pub use model_route::*;
 pub use operator::*;
@@ -705,19 +711,20 @@ pub use path_rewrite::{
 pub use session_clone::*;
 pub use team::*;
 pub use timeline::{
-    AgentEventContentBlock, AgentEventLocation, AgentEventRawExtension, AgentEventRawOutput,
-    AgentEventRawOutputMode, AgentMessageDeltaPayload, AgentMessagePayload, AgentMessagePhase,
-    AgentRetryPayload, CollaborationPayload, CommandPayload, CommandStatus, FileOperationKind,
-    FileOperationPatch, FileOperationPatchFormat, FileOperationPayload, GitNoticePayload,
-    INLINE_ATTACHMENT_URI_PREFIX, ImageGenerationPayload, MessageAttachment, PlanPayload,
-    PlanStepPayload, PlanStepStatus, ReasoningPayload, RetryKind, RetryPhase,
-    SESSION_INITIALIZING_NOTICE, SystemNoticeLevel, SystemNoticePayload, TimelineErrorPayload,
-    TimelineItem, TimelineItemKind, TimelineLiveEvent, TimelinePage, TimelinePayload,
-    TimelinePayloadDepth, TimelineRedactionState, TimelineSequenceGap, TimelineSource,
-    TimelineTurnIndex, TimelineTurnIndexEntry, TimelineTurnStart, TodoUpdatePayload,
-    ToolCallPayload, ToolCallStatus, TurnExecutionAttribution, TurnExecutionAttributionView,
-    UserMessageDelivery, UserMessagePayload, WebSearchPayload, host_local_image_attachment_mime,
-    infer_image_mime_from_path, inline_attachment_index, is_runtime_startup_message,
+    AGENT_INITIATED_TURN_CORRELATION_PREFIX, AgentEventContentBlock, AgentEventLocation,
+    AgentEventRawExtension, AgentEventRawOutput, AgentEventRawOutputMode, AgentMessageDeltaPayload,
+    AgentMessagePayload, AgentMessagePhase, AgentRetryPayload, CollaborationPayload,
+    CommandPayload, CommandStatus, FileOperationKind, FileOperationPatch, FileOperationPatchFormat,
+    FileOperationPayload, GitNoticePayload, INLINE_ATTACHMENT_URI_PREFIX, ImageGenerationPayload,
+    MessageAttachment, PlanPayload, PlanStepPayload, PlanStepStatus, ReasoningPayload, RetryKind,
+    RetryPhase, SESSION_INITIALIZING_NOTICE, SystemNoticeLevel, SystemNoticePayload,
+    TimelineErrorPayload, TimelineItem, TimelineItemKind, TimelineLiveEvent, TimelinePage,
+    TimelinePayload, TimelinePayloadDepth, TimelineRedactionState, TimelineSequenceGap,
+    TimelineSource, TimelineTurnIndex, TimelineTurnIndexEntry, TimelineTurnStart,
+    TodoUpdatePayload, ToolCallPayload, ToolCallStatus, TurnExecutionAttribution,
+    TurnExecutionAttributionView, UserMessageDelivery, UserMessagePayload, WebSearchPayload,
+    host_local_image_attachment_mime, infer_image_mime_from_path, inline_attachment_index,
+    is_agent_initiated_turn_notice, is_runtime_startup_message,
     latest_timeline_turn_ended_normally, turn_startup_notice, user_message_display_text,
     utf16_offset_to_byte,
 };

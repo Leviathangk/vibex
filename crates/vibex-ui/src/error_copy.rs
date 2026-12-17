@@ -45,6 +45,18 @@ const RUNTIME_ERRORS: &[ErrorCopy] = &[
         zh_tw: "模型供應商拒絕了請求，因為帳戶用量無法使用",
     },
     ErrorCopy {
+        code: "provider_access_unavailable",
+        en: "The model provider rejected the request because account credits are exhausted",
+        zh_cn: "账户余额或积分已耗尽，请充值、切换其他 Agent 账号或配置备用供应商",
+        zh_tw: "帳戶餘額或額度已耗盡，請加值、切換其他 Agent 帳號或設定備用供應商",
+    },
+    ErrorCopy {
+        code: "provider_access_unavailable",
+        en: "The model provider rejected the request because the current quota limit was reached",
+        zh_cn: "当前订阅额度窗口已达上限，请等待重置、切换其他 Agent 账号或使用备用供应商",
+        zh_tw: "目前訂閱額度視窗已達上限，請等待重設、切換其他 Agent 帳號或使用備用供應商",
+    },
+    ErrorCopy {
         code: "provider_authentication_required",
         en: "Agent authentication is required",
         zh_cn: "需要先完成 Agent 身份验证",
@@ -414,14 +426,11 @@ fn formatted_error(locale: Locale, code: &str, message: &str) -> Option<String> 
         }
         "codex_http_status_error" => {
             let status = message.strip_prefix("Codex model request failed with HTTP ")?;
-            Some(format!(
-                "{}{status}{}",
-                locale.text(
-                    "Codex model request failed with HTTP ",
-                    "Codex 模型请求失败（HTTP ",
-                    "Codex 模型請求失敗（HTTP ",
-                ),
-                locale.text(")", "）", "）"),
+            Some(locale.text_filled(
+                "Codex model request failed with HTTP {status}",
+                "Codex 模型请求失败（HTTP {status}）",
+                "Codex 模型請求失敗（HTTP {status}）",
+                &[("status", status.to_string())],
             ))
         }
         "acp_turn_stopped_abnormally" => {
@@ -557,7 +566,12 @@ fn retry_exhausted(locale: Locale, message: &str, subject: &str) -> Option<Strin
             && attempt.bytes().all(|byte| byte.is_ascii_digit())
             && max_attempts.bytes().all(|byte| byte.is_ascii_digit())
         {
-            return Some(format!("{body}（{attempt}/{max_attempts}）"));
+            return Some(match locale {
+                Locale::ZhCn | Locale::ZhTw | Locale::Ja => {
+                    format!("{body}（{attempt}/{max_attempts}）")
+                }
+                _ => format!("{body} ({attempt}/{max_attempts})"),
+            });
         }
         if let Some(attempt) = attempts.strip_prefix("attempt ")
             && attempt.bytes().all(|byte| byte.is_ascii_digit())
@@ -566,13 +580,21 @@ fn retry_exhausted(locale: Locale, message: &str, subject: &str) -> Option<Strin
                 Locale::En => unreachable!(),
                 Locale::ZhCn => format!("{body}（已尝试 {attempt} 次）"),
                 Locale::ZhTw => format!("{body}（已嘗試 {attempt} 次）"),
+                Locale::Ja => {
+                    let suffix = crate::locale_copy::fill(
+                        Locale::Ja,
+                        "(attempted {attempt} times)",
+                        &[("attempt", attempt.to_string())],
+                    );
+                    format!("{body}{suffix}")
+                }
                 other => {
                     let suffix = crate::locale_copy::fill(
                         other,
                         "(attempted {attempt} times)",
                         &[("attempt", attempt.to_string())],
                     );
-                    format!("{body}{suffix}")
+                    format!("{body} {suffix}")
                 }
             });
         }

@@ -82,6 +82,20 @@ impl UsageLocale {
             }
         }
     }
+
+    pub fn tr_fmt(
+        self,
+        en: &'static str,
+        zh_cn: &'static str,
+        zh_tw: &'static str,
+        args: &[(&str, String)],
+    ) -> String {
+        let mut rendered = self.tr(en, zh_cn, zh_tw).to_string();
+        for (key, value) in args {
+            rendered = rendered.replace(&format!("{{{key}}}"), value);
+        }
+        rendered
+    }
 }
 
 /// Active theme palette pushed from `cx.theme()` so the embedded NSH surface
@@ -140,9 +154,18 @@ impl Default for UsageAppearance {
 
 impl UsageAppearance {
     pub fn ui_font_scale(&self) -> f32 {
-        let iface = (self.interface_font_size_px.clamp(11, 22) as f32) / 14.0;
-        let zoom = (self.window_scale_percent.clamp(75, 200) as f32) / 100.0;
-        iface * zoom
+        self.font_scale() * self.ui_scale()
+    }
+
+    /// Proportional interface zoom factor for `nsh_platform_gpui::AppView::set_ui_scale`.
+    pub fn ui_scale(&self) -> f32 {
+        (self.window_scale_percent.clamp(75, 200) as f32) / 100.0
+    }
+
+    /// Relative typography scale for `nsh_platform_gpui::AppView::set_font_scale`
+    /// when paired with [`Self::ui_scale`].
+    pub fn font_scale(&self) -> f32 {
+        (self.interface_font_size_px.clamp(11, 22) as f32) / 14.0
     }
 }
 

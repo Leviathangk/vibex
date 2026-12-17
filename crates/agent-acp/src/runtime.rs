@@ -39,7 +39,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 use vibex_agent::runtime_switch::{
     OP_CANCEL_ACTIVE_TURN, OP_CANCEL_BACKGROUND_WORK, OP_CLOSE_TERMINAL,
@@ -50,13 +50,13 @@ use vibex_agent::{
     ContextBridgeService, JournaledOperation, OperationReconcileOutcome,
     PROVIDER_SELECTED_MODEL_METADATA_KEY, PreparedAttachment, PreparedProcess, ProviderEvent,
     ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
-    ProviderTurnAttachment, ProviderTurnExecutionIdentity, ResolvedInitialRuntimeSelection,
-    ResolvedRuntimeSelection, RestoreAssessment, RuntimeBackendSnapshot, RuntimeLeaseGuard,
-    RuntimeLeaseTarget, RuntimeLifecycleBackend, RuntimeLifecyclePublisher,
-    RuntimeLifecycleService, RuntimeLogContext, RuntimeLogLevel, RuntimeMetricName,
-    RuntimeMetricOperation, RuntimeMetricResult, RuntimeObservability, RuntimeSelectionResolver,
-    RuntimeSweepReport, RuntimeSwitchStrategy, SwitchIntent, SwitchTargetAssessment,
-    SwitchTargetExecutor, default_adapter_for_agent,
+    ProviderSessionEvent, ProviderTurnAttachment, ProviderTurnExecutionIdentity,
+    ResolvedInitialRuntimeSelection, ResolvedRuntimeSelection, RestoreAssessment,
+    RuntimeBackendSnapshot, RuntimeLeaseGuard, RuntimeLeaseTarget, RuntimeLifecycleBackend,
+    RuntimeLifecyclePublisher, RuntimeLifecycleService, RuntimeLogContext, RuntimeLogLevel,
+    RuntimeMetricName, RuntimeMetricOperation, RuntimeMetricResult, RuntimeObservability,
+    RuntimeSelectionResolver, RuntimeSweepReport, RuntimeSwitchStrategy, SwitchIntent,
+    SwitchTargetAssessment, SwitchTargetExecutor, default_adapter_for_agent,
 };
 use vibex_config_switch::{
     CODEX_MODEL_PROVIDER_ID_OPTION_KEY, LegacyAgentProviderModelIdProjection,
@@ -67,12 +67,11 @@ use vibex_config_switch::{
 use vibex_config_switch::{CodexProviderRuntimeConfig, codex_runtime_config_from_profile};
 use vibex_core::{
     AcpAdapterId, AcpProcessStrategy, AcpProviderConfig, AcpProviderEnvSource, ActiveWorkKind,
-    AgentAuthCatalog, AgentAuthContext, AgentAuthContextStatus, AgentAuthMethodKind,
-    AgentAuthModelCatalogSnapshot, AgentAuthModelCatalogStatus, AgentAuthModelDescriptor,
-    AgentAuthStatus, AgentAuthenticateRequest, AgentAuthenticateResult,
-    AgentAuthenticationCancelRequest, AgentAuthenticationCompleteRequest,
-    AgentAuthenticationOperationId, AgentCommandConfig, AgentEventRawOutput,
-    AgentEventRawOutputMode, AgentId, AgentLogoutRequest, AgentMessagePhase,
+    AgentAuthCatalog, AgentAuthContext, AgentAuthMethodKind, AgentAuthModelCatalogSnapshot,
+    AgentAuthModelCatalogStatus, AgentAuthModelDescriptor, AgentAuthStatus,
+    AgentAuthenticateRequest, AgentAuthenticateResult, AgentAuthenticationCancelRequest,
+    AgentAuthenticationCompleteRequest, AgentAuthenticationOperationId, AgentCommandConfig,
+    AgentEventRawOutput, AgentEventRawOutputMode, AgentId, AgentLogoutRequest, AgentMessagePhase,
     AgentModelCapabilities, AgentModelDiscoverySource, AgentModelListRequest, AgentModelListSource,
     AgentProviderProjectionRegistry, AgentReasoningEffort, AgentRuntimeProbeStatus,
     AgentRuntimeRouteKey, AgentSessionConfigProbe, AgentSessionRestoreCompatibility,
@@ -115,9 +114,11 @@ use vibex_db::{
 };
 
 use crate::antigravity::{
-    ANTIGRAVITY_AGENT_ID, AntigravityOrphanedTaskOutcome, AntigravityOrphanedTaskSettlement,
-    AntigravityTurnBaseline, antigravity_gemini_home, detect_antigravity_orphaned_task_completion,
-    format_antigravity_orphaned_tasks_prompt_notice, lookup_antigravity_step_description,
+    ANTIGRAVITY_AGENT_ID, AntigravityBackgroundContinuationResult,
+    AntigravityBackgroundContinuationStatus, AntigravityOrphanedTaskOutcome,
+    AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline, antigravity_gemini_home,
+    detect_antigravity_orphaned_task_completion, format_antigravity_orphaned_tasks_prompt_notice,
+    inspect_antigravity_background_continuation, lookup_antigravity_step_description,
     prepare_antigravity_turn_guard, read_antigravity_turn_usage_since,
     session_request_meta as antigravity_session_request_meta,
 };
@@ -276,6 +277,84 @@ const ANTIGRAVITY_ORPHAN_WEDGE_QUIET_WINDOW: Duration = Duration::from_millis(12
 const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Short read-only probe window after Antigravity's `agy_acp_server` returns an
+/// early `end_turn` with a staged error envelope (such as Google RPC 400
+/// `Request contains an invalid argument.`). If `localharness_external` is
+/// auto-continuing in the background, new steps appear after `ERROR_MESSAGE`
+/// within this window; otherwise Vibex fails promptly with
+/// `ANTIGRAVITY_EXECUTION_ERROR_CODE`.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_millis(250);
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_POLL_INTERVAL: Duration = Duration::from_millis(20);
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_millis(160);
+/// Maximum time a detected background continuation may remain at the same
+/// non-terminal step with zero active steps in SQLite before being treated as
+/// stalled instead of waiting until `ANTIGRAVITY_CONTINUATION_MAX_WAIT`.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+/// Grace window to wait for `transcript_full.jsonl` to flush a truncated
+/// terminal `PLANNER_RESPONSE` step before falling back to the compact
+/// `transcript.jsonl` content.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE: Duration = Duration::from_millis(100);
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_MAX_WAIT: Duration = Duration::from_secs(15 * 60);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_MAX_WAIT: Duration = Duration::from_secs(3);
+/// Agent-initiated turns.
+///
+/// ACP v1 gives a prompt an end (the `session/prompt` response) but gives an
+/// Agent no way to say that a turn it started on its own — Claude Code
+/// answering a background task that finished — is over. Such a turn opens
+/// with its first output and is settled by the watchdog below:
+///
+/// - a `usage_update` that carries a cost is the turn's result; the turn ends
+///   once nothing else arrives for [`ACP_AGENT_TURN_RESULT_GRACE`];
+/// - otherwise it ends after [`ACP_AGENT_TURN_QUIET_WINDOW`] without any update
+///   while no tool call it started is still running;
+/// - a running tool call holds it open, for at most
+///   [`ACP_AGENT_TURN_TOOL_STALL_WINDOW`] without an update.
+///
+/// A prompt the user sends, an interrupt, or the attachment going away ends
+/// it at once.
+#[cfg(not(test))]
+const ACP_AGENT_TURN_QUIET_WINDOW: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const ACP_AGENT_TURN_QUIET_WINDOW: Duration = Duration::from_secs(3);
+#[cfg(not(test))]
+const ACP_AGENT_TURN_RESULT_GRACE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const ACP_AGENT_TURN_RESULT_GRACE: Duration = Duration::from_millis(150);
+#[cfg(not(test))]
+const ACP_AGENT_TURN_TOOL_STALL_WINDOW: Duration = Duration::from_secs(10 * 60);
+#[cfg(test)]
+const ACP_AGENT_TURN_TOOL_STALL_WINDOW: Duration = Duration::from_secs(3);
+#[cfg(not(test))]
+const ACP_AGENT_TURN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const ACP_AGENT_TURN_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How long a command the Agent sent to the background keeps its attachment
+/// (and with it the Agent process) from the idle sweep.
+///
+/// The ACP wire shows when such a command starts (`rawInput.run_in_background`
+/// on the tool call) but not when it ends; the turn the Agent starts to
+/// report on it is the only sign. Each such turn releases one held command,
+/// and a command is released after this long regardless, so a lost
+/// notification cannot keep a process alive forever. The ordinary attachment
+/// and process idle timeouts apply after the release.
+const ACP_BACKGROUND_COMMAND_MAX_HOLD: Duration = Duration::from_secs(30 * 60);
 const ACP_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 const ACP_PERMISSION_CANCELLED_RESPONSE: &str = "cancelled";
 const OPENCODE_AGENT_ID: &str = "opencode";
@@ -1539,6 +1618,90 @@ fn opencode_stream_error_disposition(message: &str) -> OpenCodeStreamErrorDispos
 enum TurnSink {
     Channel(mpsc::UnboundedSender<AcpEvent>),
     Buffer(Vec<AcpEvent>),
+    /// A turn the Agent started on its own. No prompt is open to stream it
+    /// back on, so its events go to the session-scoped sink the manager
+    /// registered.
+    Session {
+        sender: mpsc::UnboundedSender<ProviderSessionEvent>,
+        session_id: VibexSessionId,
+    },
+}
+
+impl TurnSink {
+    fn deliver(&mut self, event: AcpEvent) -> bool {
+        match self {
+            Self::Channel(sender) => sender.send(event).is_ok(),
+            Self::Buffer(buffer) => {
+                buffer.push(event);
+                true
+            }
+            Self::Session { sender, session_id } => sender
+                .send(ProviderSessionEvent::Event(crate::map_acp_event(
+                    session_id.clone(),
+                    event,
+                )))
+                .is_ok(),
+        }
+    }
+}
+
+/// Bookkeeping of a turn the Agent started with no prompt open, such as
+/// Claude Code answering a background task that finished.
+struct AgentTurnState {
+    turn_id: String,
+    /// Tool calls the turn started that have not finished.
+    open_tool_calls: BTreeSet<String>,
+    /// The turn reported its result (a `usage_update` with a cost) and no
+    /// output has streamed since.
+    result_reported: bool,
+}
+
+/// Session updates that start a turn the Agent began on its own when they
+/// arrive while no turn is open: something the model said, thought, planned
+/// or set out to do.
+///
+/// A `tool_call_update` alone does not: an adapter can still be finishing the
+/// calls of the prompt that just ended, and that is no new turn.
+fn is_agent_turn_output_update(kind: &str) -> bool {
+    matches!(
+        kind,
+        "agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "plan"
+    )
+}
+
+fn agent_turn_tool_call_finished(update: &Value) -> bool {
+    matches!(
+        update.get("status").and_then(Value::as_str),
+        Some("completed" | "failed" | "cancelled" | "canceled")
+    )
+}
+
+static NEXT_AGENT_TURN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Takes the open turn when the Agent started it on its own.
+///
+/// Such a turn is how the Agent reports on a command it sent to the
+/// background, so ending one releases the oldest command the attachment
+/// holds for that (see [`ACP_BACKGROUND_COMMAND_MAX_HOLD`]).
+fn take_agent_turn(state: &mut AcpAttachmentShared) -> Option<ActiveTurn> {
+    if !state
+        .active_turn
+        .as_ref()
+        .is_some_and(|turn| turn.agent_turn.is_some())
+    {
+        return None;
+    }
+    state.background_commands.pop_front();
+    state.active_turn.take()
+}
+
+/// Whether a command the Agent sent to the background still holds the
+/// attachment. Commands held longer than the bound are released here.
+fn holds_background_command(state: &mut AcpAttachmentShared) -> bool {
+    state
+        .background_commands
+        .retain(|(_, since)| since.elapsed() < ACP_BACKGROUND_COMMAND_MAX_HOLD);
+    !state.background_commands.is_empty()
 }
 
 /// An Antigravity `agent_message_chunk` that matches a terminal error emitted
@@ -1594,11 +1757,108 @@ struct ActiveTurn {
     /// must never be reclassified as a provider failure, even when the Adapter
     /// answers the cancelled prompt with `end_turn` and no output.
     cancel_requested: bool,
+    /// Wakes async turn-side waiters (such as Antigravity background
+    /// continuation polling) immediately when `interrupt` marks this turn
+    /// cancelled.
+    cancel_notify: Arc<Notify>,
     assistant_text: String,
     assistant_text_truncated: bool,
     assistant_segment: String,
     assistant_segment_truncated: bool,
     assistant_segment_phase: Option<AgentMessagePhase>,
+    /// `Some` for a turn the Agent started on its own; `None` for a prompt
+    /// turn or a history replay.
+    agent_turn: Option<AgentTurnState>,
+}
+
+impl ActiveTurn {
+    fn new(
+        sink: TurnSink,
+        history_replay: bool,
+        retry_scope: u64,
+        usage: Option<ActiveUsageTurn>,
+        agent_turn: Option<AgentTurnState>,
+    ) -> Self {
+        Self {
+            sink,
+            history_replay,
+            retry_scope,
+            retry_progress: BTreeMap::new(),
+            retry_exhausted: BTreeMap::new(),
+            usage,
+            chunk_index: 0,
+            codex_reconnect: None,
+            codex_terminal_error: None,
+            antigravity_terminal_error: None,
+            provider_terminal_error: None,
+            opencode_stream_error_count: 0,
+            opencode_stream_error_epoch: 0,
+            latest_opencode_stream_error: None,
+            opencode_stream_error_watchdog: None,
+            turn_output_seen: false,
+            turn_activity_seen: false,
+            last_activity_at: Instant::now(),
+            cancel_requested: false,
+            cancel_notify: Arc::new(Notify::new()),
+            assistant_text: String::new(),
+            assistant_text_truncated: false,
+            assistant_segment: String::new(),
+            assistant_segment_truncated: false,
+            assistant_segment_phase: None,
+            agent_turn,
+        }
+    }
+
+    /// Hands the turn's last events to its sink and returns what a buffered
+    /// turn collected.
+    ///
+    /// A turn the Agent started on its own also tells the manager that it
+    /// ended, so the session settles.
+    fn close(self, emit_final_message: bool) -> Vec<AcpEvent> {
+        let ActiveTurn {
+            sink,
+            assistant_segment,
+            assistant_segment_truncated,
+            assistant_segment_phase,
+            agent_turn,
+            ..
+        } = self;
+        let final_message = (emit_final_message
+            && !assistant_segment_truncated
+            && assistant_segment_phase != Some(AgentMessagePhase::Commentary))
+        .then_some(AcpEvent::AssistantMessage {
+            text: assistant_segment,
+            is_final: true,
+        });
+        match sink {
+            TurnSink::Buffer(mut events) => {
+                events.extend(final_message);
+                events
+            }
+            TurnSink::Channel(sender) => {
+                if let Some(event) = final_message {
+                    let _ = sender.send(event);
+                }
+                Vec::new()
+            }
+            TurnSink::Session { sender, session_id } => {
+                // A turn of tool calls alone has no answer to finalize.
+                if let Some(event) = final_message.filter(|event| {
+                    matches!(event, AcpEvent::AssistantMessage { text, .. } if !text.is_empty())
+                }) {
+                    let _ = sender.send(ProviderSessionEvent::Event(crate::map_acp_event(
+                        session_id, event,
+                    )));
+                }
+                if let Some(agent_turn) = agent_turn {
+                    let _ = sender.send(ProviderSessionEvent::AgentTurnEnded {
+                        turn_id: agent_turn.turn_id,
+                    });
+                }
+                Vec::new()
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2202,30 +2462,139 @@ fn credential_shape_reason(message: &str) -> &'static str {
     }
 }
 
-fn provider_access_requires_user_action(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderAccessFailureKind {
+    OutOfCredit,
+    QuotaExceeded,
+    RateLimit,
+}
+
+impl ProviderAccessFailureKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OutOfCredit => "out_of_credit",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::RateLimit => "rate_limit",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::OutOfCredit => {
+                "The model provider rejected the request because account credits are exhausted"
+            }
+            Self::QuotaExceeded => {
+                "The model provider rejected the request because the current quota limit was reached"
+            }
+            Self::RateLimit => {
+                "The model provider rejected the request because account usage is unavailable"
+            }
+        }
+    }
+
+    fn recovery_hint(self) -> &'static str {
+        match self {
+            Self::OutOfCredit => {
+                "Top up account credits, switch to another Agent account, or select a configured provider/model."
+            }
+            Self::QuotaExceeded => {
+                "Wait for the subscription quota window to reset, switch to another Agent account, or select a configured provider/model."
+            }
+            Self::RateLimit => {
+                "Wait briefly and retry, or switch to another Agent account or configured provider/model."
+            }
+        }
+    }
+}
+
+fn contains_http_402_signal(lower: &str) -> bool {
     [
+        "http 402",
+        "http/1.1 402",
+        "http/2 402",
+        "status 402",
+        "status code 402",
+        "status: 402",
+        "status_code\":402",
+        "status_code\": 402",
+        "statuscode\":402",
+        "statuscode\": 402",
+        "error 402",
+        "code 402",
+        "code\":402",
+        "code\": 402",
+        "402 payment required",
+        "(402)",
+        "[402]",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailureKind> {
+    let lower = message.to_ascii_lowercase();
+    if contains_http_402_signal(&lower)
+        || [
+            "credit balance is too low",
+            "ai credits balance is too low",
+            "out of credits",
+            "credits exhausted",
+            "insufficient account balance",
+            "insufficient account funds",
+            "insufficient balance",
+            "insufficient credit",
+            "insufficient funds",
+            "payment required",
+            "billing limit",
+            "spending limit reached",
+            "余额不足",
+            "无可用资源包",
+            "请充值",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return Some(ProviderAccessFailureKind::OutOfCredit);
+    }
+
+    if [
+        "insufficient_quota",
+        "exceeded your current quota",
+        "you exceeded your current quota",
+        "quota exceeded",
+        "quota limit reached",
+        "usage limit reached",
+        "usage limit exceeded",
         "free usage exceeded",
+        "plan limit reached",
+        "额度已用尽",
+        "额度不足",
+        "配额已用尽",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some(ProviderAccessFailureKind::QuotaExceeded);
+    }
+
+    if [
         "rate limit exceeded",
         "rate limit reached",
         "rate limited",
         "too many requests",
-        "usage limit reached",
-        "usage limit exceeded",
-        "quota exceeded",
-        "insufficient account balance",
-        "insufficient account funds",
-        "insufficient balance",
-        "insufficient credit",
-        "insufficient funds",
-        "payment required",
-        "billing limit",
-        "余额不足",
-        "无可用资源包",
-        "请充值",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+    {
+        return Some(ProviderAccessFailureKind::RateLimit);
+    }
+
+    None
+}
+
+#[cfg(test)]
+fn provider_access_requires_user_action(message: &str) -> bool {
+    classify_provider_access_failure(message).is_some()
 }
 
 /// The model gateway's stable error codes, with the sentence to show for each.
@@ -2433,6 +2802,222 @@ async fn wait_for_antigravity_orphaned_task_completion(
     }
 }
 
+enum AntigravityContinuationWaitOutcome {
+    NotContinuing,
+    Recovered(AntigravityBackgroundContinuationResult),
+    Cancelled {
+        continuation_detected: bool,
+    },
+    Stalled {
+        error_step_idx: i64,
+        latest_step_idx: i64,
+    },
+    TimedOut {
+        error_step_idx: i64,
+        latest_step_idx: i64,
+    },
+}
+
+async fn wait_for_antigravity_background_continuation(
+    payload: Arc<AcpSessionAttachment>,
+    gemini_home: PathBuf,
+    native_session_id: String,
+    baseline: AntigravityTurnBaseline,
+) -> AntigravityContinuationWaitOutcome {
+    let started_at = Instant::now();
+    let mut continuation_detected = false;
+    let mut initial_observed_step_idx: Option<i64> = None;
+    let mut last_error_step_idx = baseline.turn_max_step_idx;
+    let mut last_step_idx = baseline.turn_max_step_idx;
+    let mut error_stall_since: Option<Instant> = None;
+    let mut idle_stall_since: Option<Instant> = None;
+    let mut full_transcript_wait_since: Option<(i64, Instant)> = None;
+
+    loop {
+        if payload.turn_cancel_requested() {
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected,
+            };
+        }
+
+        let status = tokio::task::spawn_blocking({
+            let gemini_home = gemini_home.clone();
+            let native_session_id = native_session_id.clone();
+            move || {
+                inspect_antigravity_background_continuation(
+                    &gemini_home,
+                    &native_session_id,
+                    baseline,
+                )
+            }
+        })
+        .await
+        .unwrap_or(AntigravityBackgroundContinuationStatus::NoTrajectory);
+
+        if payload.turn_cancel_requested() {
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected,
+            };
+        }
+
+        match status {
+            AntigravityBackgroundContinuationStatus::NoTrajectory => {
+                idle_stall_since = None;
+                full_transcript_wait_since = None;
+                if !continuation_detected {
+                    if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
+                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                    }
+                } else {
+                    let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
+                    if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
+                        return AntigravityContinuationWaitOutcome::Stalled {
+                            error_step_idx: last_error_step_idx,
+                            latest_step_idx: last_step_idx,
+                        };
+                    }
+                }
+            }
+            AntigravityBackgroundContinuationStatus::NoContinuation => {
+                idle_stall_since = None;
+                full_transcript_wait_since = None;
+                if !continuation_detected {
+                    if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
+                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                    }
+                } else {
+                    let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
+                    if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
+                        return AntigravityContinuationWaitOutcome::Stalled {
+                            error_step_idx: last_error_step_idx,
+                            latest_step_idx: last_step_idx,
+                        };
+                    }
+                }
+            }
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx,
+                latest_step_idx,
+                active_step_count,
+            } => {
+                let advanced_from_initial =
+                    initial_observed_step_idx.is_some_and(|initial| latest_step_idx > initial);
+                initial_observed_step_idx.get_or_insert(latest_step_idx);
+                let prev_step_idx = last_step_idx;
+                last_error_step_idx = error_step_idx;
+                last_step_idx = latest_step_idx;
+                full_transcript_wait_since = None;
+                if !continuation_detected {
+                    if active_step_count > 0 || advanced_from_initial {
+                        continuation_detected = true;
+                        error_stall_since = None;
+                        idle_stall_since = None;
+                        payload.emit_turn_event(AcpEvent::SystemNotice {
+                            level: SystemNoticeLevel::Info,
+                            message: "Antigravity encountered a transient stream error and is continuing in the background; waiting for the final reply.".to_string(),
+                        });
+                    } else if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
+                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                    }
+                } else {
+                    error_stall_since = None;
+                    if active_step_count > 0 || latest_step_idx > prev_step_idx {
+                        idle_stall_since = None;
+                    } else {
+                        let idle_started = *idle_stall_since.get_or_insert_with(Instant::now);
+                        if idle_started.elapsed() >= ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT {
+                            return AntigravityContinuationWaitOutcome::Stalled {
+                                error_step_idx,
+                                latest_step_idx,
+                            };
+                        }
+                    }
+                }
+            }
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx,
+                latest_step_idx,
+            } => {
+                let progressed = latest_step_idx > last_step_idx;
+                last_error_step_idx = error_step_idx;
+                last_step_idx = latest_step_idx;
+                idle_stall_since = None;
+                full_transcript_wait_since = None;
+                if progressed {
+                    error_stall_since = None;
+                }
+                if !continuation_detected {
+                    continuation_detected = true;
+                }
+                let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
+                if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
+                    return AntigravityContinuationWaitOutcome::Stalled {
+                        error_step_idx,
+                        latest_step_idx,
+                    };
+                }
+            }
+            AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(fallback) => {
+                last_error_step_idx = fallback.error_step_idx;
+                last_step_idx = fallback.final_step_idx;
+                error_stall_since = None;
+                idle_stall_since = None;
+                if !continuation_detected {
+                    continuation_detected = true;
+                }
+                let wait_started = match full_transcript_wait_since {
+                    Some((step_idx, started)) if step_idx == fallback.final_step_idx => started,
+                    _ => {
+                        let now = Instant::now();
+                        full_transcript_wait_since = Some((fallback.final_step_idx, now));
+                        now
+                    }
+                };
+                if wait_started.elapsed() >= ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE {
+                    return AntigravityContinuationWaitOutcome::Recovered(fallback);
+                }
+            }
+            AntigravityBackgroundContinuationStatus::Completed(result) => {
+                return AntigravityContinuationWaitOutcome::Recovered(result);
+            }
+        }
+
+        if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_MAX_WAIT {
+            return if continuation_detected {
+                AntigravityContinuationWaitOutcome::TimedOut {
+                    error_step_idx: last_error_step_idx,
+                    latest_step_idx: last_step_idx,
+                }
+            } else {
+                AntigravityContinuationWaitOutcome::NotContinuing
+            };
+        }
+
+        if let Some(cancel_notify) = payload.turn_cancel_notify() {
+            let notified = cancel_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if payload.turn_cancel_requested() {
+                return AntigravityContinuationWaitOutcome::Cancelled {
+                    continuation_detected,
+                };
+            }
+            tokio::select! {
+                _ = &mut notified => {
+                    if payload.turn_cancel_requested() {
+                        return AntigravityContinuationWaitOutcome::Cancelled {
+                            continuation_detected,
+                        };
+                    }
+                }
+                _ = sleep(ANTIGRAVITY_CONTINUATION_POLL_INTERVAL) => {}
+            }
+        } else {
+            sleep(ANTIGRAVITY_CONTINUATION_POLL_INTERVAL).await;
+        }
+    }
+}
+
 /// Some ACP adapters surface a terminal provider failure as an ordinary
 /// `agent_message_chunk` and still complete the prompt with `end_turn`.  The
 /// absence of `messageId` is the strongest signal, but Codex has also emitted
@@ -2562,6 +3147,9 @@ fn antigravity_terminal_error_text(text: &str) -> bool {
         "service is currently unavailable",
         "the service is currently unavailable",
         "deadline expired before operation could complete",
+        "request contains an invalid argument",
+        "invalid json payload received",
+        "unable to submit request because",
         "request payload size exceeds the limit",
         "the input token count exceeds the maximum number of tokens",
     ]
@@ -2602,6 +3190,42 @@ fn antigravity_terminal_error(text: &str) -> Option<VibexError> {
         )
         .with_recovery_hint("Continue the session to retry from the failed turn"),
     )
+}
+
+/// Returns `true` when an Antigravity staged early-error envelope represents a
+/// stream/API/execution error after which `localharness_external` may
+/// auto-continue in the background.
+///
+/// Deterministic terminal failures (evicted connection, invalid/expired API
+/// key, quota/usage limits, Google account verification/appeal prompts,
+/// browser/MCP initialization failures, or payload/token hard limits) fail
+/// immediately without incurring the background continuation probe window.
+fn antigravity_error_eligible_for_background_continuation(error: &VibexError) -> bool {
+    if error.code != ANTIGRAVITY_EXECUTION_ERROR_CODE || acp_prompt_error_evicted_session(error) {
+        return false;
+    }
+    let trimmed = error.message.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(
+            "Usage Limit Reached\n\nYou have reached your current quota for this period.",
+        )
+        || trimmed.starts_with("Browser automation could not start (")
+        || (trimmed.starts_with("The MCP server '") && trimmed.contains("' failed to initialize"))
+        || antigravity_has_google_account_action_link(trimmed)
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    ![
+        "api key not valid",
+        "api key expired",
+        "you exceeded your current quota",
+        "quota exceeded for quota metric",
+        "request payload size exceeds the limit",
+        "the input token count exceeds the maximum number of tokens",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
 }
 
 /// Returns true when a `session/prompt` failure means the adapter has already
@@ -2812,7 +3436,7 @@ struct AcpAttachmentShared {
     /// Session-scoped sink for state events that arrive while no turn is
     /// active. The provider registers it; `None` keeps the historical
     /// drop-without-a-turn behavior.
-    session_event_sender: Option<mpsc::UnboundedSender<ProviderEvent>>,
+    session_event_sender: Option<mpsc::UnboundedSender<ProviderSessionEvent>>,
     current_mode_id: Option<String>,
     model_ids: Vec<String>,
     current_model_id: Option<String>,
@@ -2827,6 +3451,9 @@ struct AcpAttachmentShared {
     tool_calls: HashMap<String, ToolCallSnapshot>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
+    /// Tool calls whose command the Agent sent to the background, oldest
+    /// first, with when each was seen. See [`ACP_BACKGROUND_COMMAND_MAX_HOLD`].
+    background_commands: VecDeque<(String, Instant)>,
 }
 
 struct AcpSessionAttachment {
@@ -3764,10 +4391,27 @@ impl AcpSessionAttachment {
         usage_counter_origin: AgentUsageCounterOrigin,
         usage_event_sender: Option<mpsc::UnboundedSender<AgentUsageTelemetryEvent>>,
     ) -> VibexResult<()> {
+        let has_agent_turn = self
+            .state
+            .lock()
+            .map_err(|_| lock_poisoned_error("attachmentState"))?
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.agent_turn.is_some());
+        if has_agent_turn {
+            self.cancel_pending_host_requests();
+        }
         let mut state = self
             .state
             .lock()
             .map_err(|_| lock_poisoned_error("attachmentState"))?;
+        // A prompt takes the session over from a turn the Agent started on
+        // its own: that turn ends here without emitting a late final message
+        // after the new prompt, and whatever the Agent still streams belongs
+        // to the prompt.
+        if let Some(agent_turn) = take_agent_turn(&mut state) {
+            agent_turn.close(false);
+        }
         if state.active_turn.is_some() {
             return Err(VibexError::conflict(
                 "acp_turn_already_running",
@@ -3784,47 +4428,41 @@ impl AcpSessionAttachment {
         } else {
             usage_counter_origin
         };
-        state.active_turn = Some(ActiveTurn {
+        state.active_turn = Some(ActiveTurn::new(
             sink,
-            history_replay: false,
+            false,
             retry_scope,
-            retry_progress: BTreeMap::new(),
-            retry_exhausted: BTreeMap::new(),
-            usage: usage_execution_context.zip(usage_event_sender).map(
-                |(context, event_sender)| ActiveUsageTurn {
+            usage_execution_context
+                .zip(usage_event_sender)
+                .map(|(context, event_sender)| ActiveUsageTurn {
                     context,
                     execution: None,
                     counter_origin: usage_counter_origin,
                     event_sender,
-                },
-            ),
-            chunk_index: 0,
-            codex_reconnect: None,
-            codex_terminal_error: None,
-            antigravity_terminal_error: None,
-            provider_terminal_error: None,
-            opencode_stream_error_count: 0,
-            opencode_stream_error_epoch: 0,
-            latest_opencode_stream_error: None,
-            opencode_stream_error_watchdog: None,
-            turn_output_seen: false,
-            turn_activity_seen: false,
-            last_activity_at: Instant::now(),
-            cancel_requested: false,
-            assistant_text: String::new(),
-            assistant_text_truncated: false,
-            assistant_segment: String::new(),
-            assistant_segment_truncated: false,
-            assistant_segment_phase: None,
-        });
+                }),
+            None,
+        ));
         Ok(())
     }
 
     fn begin_history_replay(&self) -> VibexResult<()> {
+        let has_agent_turn = self
+            .state
+            .lock()
+            .map_err(|_| lock_poisoned_error("attachmentState"))?
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.agent_turn.is_some());
+        if has_agent_turn {
+            self.cancel_pending_host_requests();
+        }
         let mut state = self
             .state
             .lock()
             .map_err(|_| lock_poisoned_error("attachmentState"))?;
+        if let Some(agent_turn) = take_agent_turn(&mut state) {
+            agent_turn.close(false);
+        }
         if state.active_turn.is_some() {
             return Err(VibexError::conflict(
                 "acp_turn_already_running",
@@ -3834,32 +4472,13 @@ impl AcpSessionAttachment {
         state.recent_usage_turn = None;
         state.next_retry_scope = state.next_retry_scope.wrapping_add(1);
         let retry_scope = state.next_retry_scope;
-        state.active_turn = Some(ActiveTurn {
-            sink: TurnSink::Buffer(Vec::new()),
-            history_replay: true,
+        state.active_turn = Some(ActiveTurn::new(
+            TurnSink::Buffer(Vec::new()),
+            true,
             retry_scope,
-            retry_progress: BTreeMap::new(),
-            retry_exhausted: BTreeMap::new(),
-            usage: None,
-            chunk_index: 0,
-            codex_reconnect: None,
-            codex_terminal_error: None,
-            antigravity_terminal_error: None,
-            provider_terminal_error: None,
-            opencode_stream_error_count: 0,
-            opencode_stream_error_epoch: 0,
-            latest_opencode_stream_error: None,
-            opencode_stream_error_watchdog: None,
-            turn_output_seen: false,
-            turn_activity_seen: false,
-            last_activity_at: Instant::now(),
-            cancel_requested: false,
-            assistant_text: String::new(),
-            assistant_text_truncated: false,
-            assistant_segment: String::new(),
-            assistant_segment_truncated: false,
-            assistant_segment_phase: None,
-        });
+            None,
+            None,
+        ));
         Ok(())
     }
 
@@ -3934,49 +4553,243 @@ impl AcpSessionAttachment {
                 .state
                 .lock()
                 .map_err(|_| lock_poisoned_error("attachmentState"))?;
-            let active_turn = state.active_turn.take();
-            state.recent_usage_turn = active_turn
-                .as_ref()
-                .and_then(|turn| turn.usage.as_ref())
-                .and_then(|usage| {
-                    usage.execution.clone().map(|execution| RecentUsageTurn {
-                        execution,
-                        counter_origin: usage.counter_origin,
-                        event_sender: usage.event_sender.clone(),
-                    })
-                });
-            active_turn
+            if let Some(agent_turn) = take_agent_turn(&mut state) {
+                // A turn the Agent started on its own has no usage execution
+                // of its own: its usage stays with the prompt before it, so
+                // the recent turn is left as it is.
+                Some(agent_turn)
+            } else {
+                let active_turn = state.active_turn.take();
+                state.recent_usage_turn = active_turn
+                    .as_ref()
+                    .and_then(|turn| turn.usage.as_ref())
+                    .and_then(|usage| {
+                        usage.execution.clone().map(|execution| RecentUsageTurn {
+                            execution,
+                            counter_origin: usage.counter_origin,
+                            event_sender: usage.event_sender.clone(),
+                        })
+                    });
+                active_turn
+            }
         };
-        Ok(match active_turn {
-            Some(ActiveTurn {
-                sink,
-                assistant_segment,
-                assistant_segment_truncated,
-                assistant_segment_phase,
-                ..
-            }) => {
-                let final_message = (emit_final_message
-                    && !assistant_segment_truncated
-                    && assistant_segment_phase != Some(AgentMessagePhase::Commentary))
-                .then_some(AcpEvent::AssistantMessage {
-                    text: assistant_segment,
-                    is_final: true,
-                });
-                match sink {
-                    TurnSink::Buffer(mut events) => {
-                        events.extend(final_message);
-                        events
-                    }
-                    TurnSink::Channel(sender) => {
-                        if let Some(event) = final_message {
-                            let _ = sender.send(event);
-                        }
-                        Vec::new()
+        Ok(active_turn
+            .map(|turn| turn.close(emit_final_message))
+            .unwrap_or_default())
+    }
+
+    /// Opens a turn the Agent started on its own when `kind` carries output
+    /// and no turn is open, and returns its id.
+    ///
+    /// Without a session-scoped sink there is nowhere to record the turn, so
+    /// the update is dropped as it always was.
+    fn begin_agent_turn_for_update(&self, kind: &str) -> Option<String> {
+        if !is_agent_turn_output_update(kind) {
+            return None;
+        }
+        self.begin_agent_turn_if_idle()
+    }
+
+    /// Opens an Agent-initiated turn when a host request (permission,
+    /// elicitation, or terminal approval) arrives with no active turn open.
+    fn begin_agent_turn_for_host_request(&self) -> Option<String> {
+        self.begin_agent_turn_if_idle()
+    }
+
+    fn begin_agent_turn_if_idle(&self) -> Option<String> {
+        let turn_id = {
+            let mut state = self.state.lock().ok()?;
+            if state.active_turn.is_some() {
+                return None;
+            }
+            let sender = state.session_event_sender.clone()?;
+            let turn_id = format!(
+                "agent-turn-{}",
+                NEXT_AGENT_TURN_ID.fetch_add(1, Ordering::Relaxed)
+            );
+            if sender
+                .send(ProviderSessionEvent::AgentTurnStarted {
+                    turn_id: turn_id.clone(),
+                })
+                .is_err()
+            {
+                state.session_event_sender = None;
+                return None;
+            }
+            // The usage the turn reports is folded into the prompt before it
+            // (see `merge_and_publish_usage`), so `recent_usage_turn` stays.
+            state.next_retry_scope = state.next_retry_scope.wrapping_add(1);
+            let retry_scope = state.next_retry_scope;
+            state.active_turn = Some(ActiveTurn::new(
+                TurnSink::Session {
+                    sender,
+                    session_id: self.logical_session_id.clone(),
+                },
+                false,
+                retry_scope,
+                None,
+                Some(AgentTurnState {
+                    turn_id: turn_id.clone(),
+                    open_tool_calls: BTreeSet::new(),
+                    result_reported: false,
+                }),
+            ));
+            turn_id
+        };
+        self.process()
+            .spawn_agent_turn_watchdog(self.native_session_id.clone(), turn_id.clone());
+        Some(turn_id)
+    }
+
+    /// Follows what an update says about the open Agent turn: the tool calls
+    /// it still runs and whether it reported its result.
+    fn observe_agent_turn_update(&self, kind: &str, update: &Value) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some(agent_turn) = state
+            .active_turn
+            .as_mut()
+            .and_then(|turn| turn.agent_turn.as_mut())
+        else {
+            return;
+        };
+        match kind {
+            "tool_call" | "tool_call_update" => {
+                if kind == "tool_call" {
+                    agent_turn.result_reported = false;
+                }
+                if let Some(raw_tool_call_id) = update
+                    .get("toolCallId")
+                    .or_else(|| update.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    let scoped_id = subagent_scoped_id(
+                        acp_subagent_attribution(update).as_ref(),
+                        raw_tool_call_id,
+                    );
+                    if agent_turn_tool_call_finished(update) {
+                        agent_turn.open_tool_calls.remove(&scoped_id);
+                    } else if kind == "tool_call" {
+                        agent_turn.open_tool_calls.insert(scoped_id);
                     }
                 }
             }
-            None => Vec::new(),
-        })
+            "agent_message_chunk" | "agent_thought_chunk" | "plan" => {
+                agent_turn.result_reported = false;
+            }
+            "usage_update" => {
+                // Claude Code reports a cost only with the result that ends a
+                // model cycle; the usage it streams meanwhile has none.
+                if update.get("cost").is_some_and(|cost| !cost.is_null()) {
+                    agent_turn.result_reported = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Holds a command the Agent sent to the background, so the idle sweep
+    /// leaves its process running until the command reports back.
+    fn observe_background_command(&self, update: &Value) {
+        let backgrounded = update
+            .get("rawInput")
+            .and_then(|input| input.get("run_in_background"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let Some(tool_call_id) = update
+            .get("toolCallId")
+            .or_else(|| update.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        if !backgrounded {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock()
+            && !state
+                .background_commands
+                .iter()
+                .any(|(id, _)| id == tool_call_id)
+        {
+            state
+                .background_commands
+                .push_back((tool_call_id.to_string(), Instant::now()));
+        }
+    }
+
+    fn clear_background_commands(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.background_commands.clear();
+        }
+    }
+
+    /// Polled by the watchdog of the Agent turn `turn_id`. Settles the turn
+    /// once it went quiet (see [`ACP_AGENT_TURN_QUIET_WINDOW`]) and returns
+    /// whether it is still open.
+    fn poll_agent_turn(&self, turn_id: &str) -> bool {
+        let settle = {
+            let Ok(state) = self.state.lock() else {
+                return false;
+            };
+            let Some(turn) = state.active_turn.as_ref() else {
+                return false;
+            };
+            let Some(agent_turn) = turn.agent_turn.as_ref() else {
+                return false;
+            };
+            if agent_turn.turn_id != turn_id {
+                return false;
+            }
+            // A card the user has not answered holds the turn, as it holds a
+            // prompt turn.
+            let waiting_on_user = !state.pending_permissions.is_empty()
+                || !state.pending_elicitations.is_empty()
+                || !state.pending_terminal_creates.is_empty()
+                || state.terminal_creates_in_flight > 0;
+            let quiet = turn.last_activity_at.elapsed();
+            !waiting_on_user
+                && if !agent_turn.open_tool_calls.is_empty() {
+                    quiet >= ACP_AGENT_TURN_TOOL_STALL_WINDOW
+                } else if agent_turn.result_reported {
+                    quiet >= ACP_AGENT_TURN_RESULT_GRACE
+                } else {
+                    quiet >= ACP_AGENT_TURN_QUIET_WINDOW
+                }
+        };
+        if settle {
+            self.end_agent_turn(Some(turn_id));
+            return false;
+        }
+        true
+    }
+
+    /// Ends the open turn the Agent started on its own, when there is one
+    /// (and it is `turn_id`, when given). Returns whether a turn ended.
+    fn end_agent_turn(&self, turn_id: Option<&str>) -> bool {
+        let turn = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            let matches = state
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.agent_turn.as_ref())
+                .is_some_and(|agent_turn| turn_id.is_none_or(|id| id == agent_turn.turn_id));
+            if !matches {
+                return false;
+            }
+            take_agent_turn(&mut state)
+        };
+        match turn {
+            Some(turn) => {
+                let emit_final_message = !turn.cancel_requested;
+                turn.close(emit_final_message);
+                true
+            }
+            None => false,
+        }
     }
 
     fn merge_and_publish_usage(&self, decoded: DecodedAcpUsage, allow_recent: bool) -> bool {
@@ -4069,13 +4882,7 @@ impl AcpSessionAttachment {
         let Some(turn) = state.active_turn.as_mut() else {
             return false;
         };
-        match &mut turn.sink {
-            TurnSink::Channel(sender) => sender.send(event).is_ok(),
-            TurnSink::Buffer(buffer) => {
-                buffer.push(event);
-                true
-            }
-        }
+        turn.sink.deliver(event)
     }
 
     /// Emits one state event, into the open turn when there is one and through
@@ -4094,10 +4901,10 @@ impl AcpSessionAttachment {
             .and_then(|state| state.session_event_sender.clone());
         sender.is_some_and(|sender| {
             sender
-                .send(crate::map_acp_event(
+                .send(ProviderSessionEvent::Event(crate::map_acp_event(
                     self.logical_session_id().clone(),
                     event,
-                ))
+                )))
                 .is_ok()
         })
     }
@@ -4210,7 +5017,7 @@ impl AcpSessionAttachment {
     }
 
     /// Registers the session-scoped sink for out-of-turn state events.
-    fn set_session_event_sender(&self, sender: mpsc::UnboundedSender<ProviderEvent>) {
+    fn set_session_event_sender(&self, sender: mpsc::UnboundedSender<ProviderSessionEvent>) {
         if let Ok(mut state) = self.state.lock() {
             state.session_event_sender = Some(sender);
         }
@@ -4233,8 +5040,8 @@ impl AcpSessionAttachment {
             .and_then(|state| state.session_event_sender.clone());
         sender.is_some_and(|sender| {
             sender
-                .send(ProviderEvent::provider(vibex_core::TimelinePayload::Goal(
-                    payload,
+                .send(ProviderSessionEvent::Event(ProviderEvent::provider(
+                    vibex_core::TimelinePayload::Goal(payload),
                 )))
                 .is_ok()
         })
@@ -4299,31 +5106,15 @@ impl AcpSessionAttachment {
                 turn.retry_exhausted.insert(signal.kind, signal.clone());
             }
         }
-        match &mut turn.sink {
-            TurnSink::Channel(sender) => sender
-                .send(AcpEvent::Retry {
-                    kind: signal.kind,
-                    phase: signal.phase,
-                    attempt: signal.attempt,
-                    max_attempts: signal.max_attempts,
-                    delay_ms: signal.delay_ms,
-                    reason: signal.reason,
-                    provider_correlation_id,
-                })
-                .is_ok(),
-            TurnSink::Buffer(buffer) => {
-                buffer.push(AcpEvent::Retry {
-                    kind: signal.kind,
-                    phase: signal.phase,
-                    attempt: signal.attempt,
-                    max_attempts: signal.max_attempts,
-                    delay_ms: signal.delay_ms,
-                    reason: signal.reason,
-                    provider_correlation_id,
-                });
-                true
-            }
-        }
+        turn.sink.deliver(AcpEvent::Retry {
+            kind: signal.kind,
+            phase: signal.phase,
+            attempt: signal.attempt,
+            max_attempts: signal.max_attempts,
+            delay_ms: signal.delay_ms,
+            reason: signal.reason,
+            provider_correlation_id,
+        })
     }
 
     fn recover_retry_if_active(&self, kind: RetryKind) {
@@ -4639,6 +5430,24 @@ impl AcpSessionAttachment {
             .unwrap_or(false)
     }
 
+    fn pending_antigravity_terminal_error(&self) -> Option<VibexError> {
+        self.state.lock().ok().and_then(|state| {
+            state
+                .active_turn
+                .as_ref()
+                .and_then(|turn| turn.antigravity_terminal_error.as_ref())
+                .map(|pending| pending.error.clone())
+        })
+    }
+
+    fn clear_pending_antigravity_terminal_error(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(turn) = state.active_turn.as_mut()
+        {
+            turn.antigravity_terminal_error = None;
+        }
+    }
+
     fn stage_antigravity_terminal_error(
         &self,
         text: String,
@@ -4681,6 +5490,82 @@ impl AcpSessionAttachment {
             phase: pending.phase,
             message_id: pending.message_id,
         });
+    }
+
+    /// Delivers the final reply recovered from Antigravity's native trajectory
+    /// after a background continuation and clears the staged early-error chunk.
+    ///
+    /// Deduplicates against any text already streamed in the current assistant
+    /// segment so the timeline never shows duplicated prose.
+    fn deliver_antigravity_recovered_reply(&self, final_text: &str) {
+        let mut emit_payload: Option<(String, Option<AgentMessagePhase>, u32)> = None;
+        if let Ok(mut state) = self.state.lock()
+            && let Some(turn) = state.active_turn.as_mut()
+        {
+            turn.antigravity_terminal_error = None;
+            turn.turn_activity_seen = true;
+            turn.turn_output_seen = true;
+            turn.last_activity_at = Instant::now();
+
+            let existing_segment = turn.assistant_segment.as_str();
+            if !existing_segment.is_empty() && existing_segment.trim() == final_text.trim() {
+                // Already streamed identically on the wire; finish_turn will
+                // emit the final AssistantMessage without duplicating deltas.
+            } else if !existing_segment.is_empty()
+                && let Some(suffix) = final_text.strip_prefix(existing_segment)
+            {
+                if !suffix.is_empty() {
+                    let phase = turn.assistant_segment_phase;
+                    append_bounded_assistant_text(
+                        &mut turn.assistant_text,
+                        &mut turn.assistant_text_truncated,
+                        suffix,
+                    );
+                    append_bounded_assistant_text(
+                        &mut turn.assistant_segment,
+                        &mut turn.assistant_segment_truncated,
+                        suffix,
+                    );
+                    let chunk_index = turn.chunk_index;
+                    turn.chunk_index = turn.chunk_index.saturating_add(1);
+                    emit_payload = Some((suffix.to_string(), phase, chunk_index));
+                }
+            } else {
+                let phase = Some(AgentMessagePhase::FinalAnswer);
+                if !turn.assistant_text.is_empty() && !turn.assistant_text.ends_with('\n') {
+                    append_bounded_assistant_text(
+                        &mut turn.assistant_text,
+                        &mut turn.assistant_text_truncated,
+                        "\n\n",
+                    );
+                }
+                append_bounded_assistant_text(
+                    &mut turn.assistant_text,
+                    &mut turn.assistant_text_truncated,
+                    final_text,
+                );
+                turn.assistant_segment.clear();
+                turn.assistant_segment_truncated = false;
+                turn.assistant_segment_phase = phase;
+                append_bounded_assistant_text(
+                    &mut turn.assistant_segment,
+                    &mut turn.assistant_segment_truncated,
+                    final_text,
+                );
+                let chunk_index = turn.chunk_index;
+                turn.chunk_index = turn.chunk_index.saturating_add(1);
+                emit_payload = Some((final_text.to_string(), phase, chunk_index));
+            }
+        }
+        if let Some((text_delta, phase, chunk_index)) = emit_payload {
+            self.recover_active_retries();
+            self.emit_turn_event(AcpEvent::AssistantDelta {
+                text_delta,
+                chunk_index,
+                phase,
+                message_id: None,
+            });
+        }
     }
 
     fn terminal_turn_error(&self) -> Option<VibexError> {
@@ -4825,6 +5710,15 @@ impl AcpSessionAttachment {
             .unwrap_or(false)
     }
 
+    fn turn_cancel_notify(&self) -> Option<Arc<Notify>> {
+        self.state.lock().ok().and_then(|state| {
+            state
+                .active_turn
+                .as_ref()
+                .map(|turn| Arc::clone(&turn.cancel_notify))
+        })
+    }
+
     /// Whether the turn received any `session/update` notification at all.
     fn has_turn_activity(&self) -> bool {
         self.state
@@ -4897,10 +5791,13 @@ impl AcpSessionAttachment {
     /// receives `session/cancel`, so a prompt that answers `end_turn` with no
     /// output is still treated as a requested stop rather than a failure.
     fn mark_turn_cancel_requested(&self) {
-        if let Ok(mut state) = self.state.lock()
-            && let Some(turn) = state.active_turn.as_mut()
-        {
+        let notify = self.state.lock().ok().and_then(|mut state| {
+            let turn = state.active_turn.as_mut()?;
             turn.cancel_requested = true;
+            Some(Arc::clone(&turn.cancel_notify))
+        });
+        if let Some(notify) = notify {
+            notify.notify_waiters();
         }
     }
 
@@ -5109,6 +6006,16 @@ impl AcpSessionAttachment {
                 active_terminal: true,
                 background_work: true,
             })
+    }
+
+    /// Whether a recently backgrounded command still protects this attachment
+    /// from idle sweeping. Kept separate from [`Self::active_work_snapshot`]
+    /// so heuristic background-command holds cannot wedge runtime switches.
+    fn has_background_command_hold(&self) -> bool {
+        self.state
+            .lock()
+            .map(|mut state| holds_background_command(&mut state))
+            .unwrap_or(false)
     }
 
     fn pending_host_callback_count(&self) -> usize {
@@ -5563,12 +6470,20 @@ impl AcpSessionAttachment {
 
     fn clear_turn_and_host_requests(&self) {
         self.cancel_pending_host_requests();
-        if let Ok(mut state) = self.state.lock() {
+        let agent_turn = if let Ok(mut state) = self.state.lock() {
+            let agent_turn = take_agent_turn(&mut state);
             state.active_turn = None;
             state.tool_calls.clear();
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
+            state.background_commands.clear();
             state.active_terminal_ids.clear();
+            agent_turn
+        } else {
+            None
+        };
+        if let Some(agent_turn) = agent_turn {
+            agent_turn.close(false);
         }
         self.process()
             .clear_pending_prompt_for_session(&self.native_session_id);
@@ -5581,12 +6496,16 @@ impl AcpSessionAttachment {
             recoverable: true,
             provider_correlation_id: None,
         });
+        // A turn the Agent started on its own has no prompt that the crash
+        // could fail, so it ends here.
+        self.end_agent_turn(None);
         if let Ok(mut state) = self.state.lock() {
             state.pending_permissions.clear();
             state.pending_elicitations.clear();
             state.pending_terminal_creates.clear();
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
+            state.background_commands.clear();
         }
     }
 
@@ -5656,6 +6575,14 @@ impl AcpSessionAttachment {
         let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
             return;
         };
+        // Output with no turn open is a turn the Agent started on its own,
+        // for example Claude Code answering a background task that finished.
+        // It used to be dropped here, since only a prompt had a sink.
+        self.begin_agent_turn_for_update(kind);
+        self.observe_agent_turn_update(kind, update);
+        if matches!(kind, "tool_call" | "tool_call_update") {
+            self.observe_background_command(update);
+        }
         // Any recognized session update proves the Adapter was alive during the
         // turn, even when it carries no model output (command confirmations,
         // title, mode, config, or usage updates).
@@ -6541,6 +7468,13 @@ impl Drop for AcpSessionAttachment {
                 watcher.abort();
             }
         }
+        // The manager keeps the session running while the Agent's own turn
+        // streams; a detached attachment must still settle it.
+        if let Ok(state) = self.state.get_mut()
+            && let Some(agent_turn) = take_agent_turn(state)
+        {
+            agent_turn.close(false);
+        }
     }
 }
 
@@ -7287,19 +8221,17 @@ impl AcpProcess {
                     .with_diagnostic("rpcMessage", rpc_message)
                     .with_diagnostic("stderrSummary", stderr_summary))
                 } else if method == AcpOperation::SessionPrompt.method()
-                    && provider_access_requires_user_action(&rpc_message)
+                    && let Some(failure_kind) = classify_provider_access_failure(&rpc_message)
                 {
-                    Err(VibexError::provider(
-                        "provider_access_unavailable",
-                        "The model provider rejected the request because account usage is unavailable",
+                    Err(
+                        VibexError::provider("provider_access_unavailable", failure_kind.message())
+                            .with_recovery_hint(failure_kind.recovery_hint())
+                            .with_diagnostic("accessFailureKind", failure_kind.as_str())
+                            .with_diagnostic("method", method)
+                            .with_diagnostic("rpcCode", failure.code)
+                            .with_diagnostic("rpcMessage", rpc_message)
+                            .with_diagnostic("stderrSummary", stderr_summary),
                     )
-                    .with_recovery_hint(
-                        "Recharge or enable a usable resource package for this API key, or switch to another configured provider/model.",
-                    )
-                    .with_diagnostic("method", method)
-                    .with_diagnostic("rpcCode", failure.code)
-                    .with_diagnostic("rpcMessage", rpc_message)
-                    .with_diagnostic("stderrSummary", stderr_summary))
                 } else {
                     // §7.2 error taxonomy: `-32601` is a single-operation
                     // downgrade signal; callers inspect `protocolErrorKind`
@@ -7332,13 +8264,25 @@ impl AcpProcess {
                         &stderr_summary,
                     ))
                 } else {
-                    Err(VibexError::process(
+                    let exit_diag =
+                        crate::exit_diagnostics::summarize_process_exit_stderr(&stderr_summary);
+                    let mut err = VibexError::process(
                         "acp_process_exited",
                         "ACP agent process exited before returning a JSON-RPC response",
                     )
                     .with_diagnostic("method", method)
                     .with_diagnostic("command", self.command_display.clone())
-                    .with_diagnostic("stderrSummary", stderr_summary))
+                    .with_diagnostic("stderrSummary", stderr_summary);
+                    if !exit_diag.excerpt.is_empty() {
+                        err = err.with_diagnostic("stderrExcerpt", exit_diag.excerpt);
+                    }
+                    if exit_diag.kind != crate::exit_diagnostics::ProcessExitFailureKind::Generic {
+                        err = err.with_diagnostic("exitFailureKind", exit_diag.kind.as_str());
+                    }
+                    if let Some(hint) = exit_diag.recovery_hint {
+                        err = err.with_recovery_hint(hint);
+                    }
+                    Err(err)
                 }
             }
             RequestOutcome::TimedOut => Err(VibexError::process(
@@ -8047,6 +8991,7 @@ impl AcpProcess {
                 ) {
                     return PermissionAdmission::Rejected;
                 }
+                attachment.begin_agent_turn_for_host_request();
                 let delivered = attachment.emit_turn_event(AcpEvent::PermissionRequest {
                     request_id: Some(request_id.clone()),
                     provider_request_id: Some(request_id.as_str().to_string()),
@@ -8120,6 +9065,7 @@ impl AcpProcess {
                 ) {
                     return false;
                 }
+                attachment.begin_agent_turn_for_host_request();
                 let delivered =
                     attachment.emit_turn_event(AcpEvent::ElicitationRequest(normalized));
                 if !delivered {
@@ -8266,6 +9212,7 @@ impl AcpProcess {
                         "terminal attachment state is unavailable".to_string(),
                     ));
                 }
+                attachment.begin_agent_turn_for_host_request();
                 let delivered = attachment.emit_turn_event(AcpEvent::PermissionRequest {
                     request_id: Some(request_id.clone()),
                     provider_request_id: Some(request_id.as_str().to_string()),
@@ -8490,6 +9437,39 @@ impl AcpProcess {
             })
         };
         let _ = routed;
+    }
+
+    /// Watches one turn the Agent started on its own until it settles.
+    ///
+    /// The turn is reached through the attachment that currently owns
+    /// `native_session_id`; once that attachment is gone, or its open turn is
+    /// another one, there is nothing left to watch.
+    fn spawn_agent_turn_watchdog(self: &Arc<Self>, native_session_id: String, turn_id: String) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let process = Arc::downgrade(self);
+        runtime.spawn(async move {
+            loop {
+                sleep(ACP_AGENT_TURN_POLL_INTERVAL).await;
+                let Some(process) = process.upgrade() else {
+                    return;
+                };
+                let open = match process.route_native(
+                    Some(&native_session_id),
+                    "acp/agent_turn_watchdog",
+                    false,
+                    false,
+                    |attachment| attachment.poll_agent_turn(&turn_id),
+                ) {
+                    AcpNativeRouteOutcome::Delivered(open) => open,
+                    AcpNativeRouteOutcome::Consumed | AcpNativeRouteOutcome::Diagnostic(_) => false,
+                };
+                if !open {
+                    return;
+                }
+            }
+        });
     }
 
     fn register_probe_config_update(&self, native_session_id: &str) -> oneshot::Receiver<Value> {
@@ -8942,6 +9922,8 @@ pub struct AcpRuntimeClient {
     agent_authentication_operations:
         Arc<Mutex<HashMap<AgentAuthenticationOperationId, ActiveAgentAuthentication>>>,
     prompt_gate_sessions: Mutex<BTreeSet<VibexSessionId>>,
+    session_event_senders:
+        Mutex<HashMap<VibexSessionId, mpsc::UnboundedSender<ProviderSessionEvent>>>,
     process_registry: AcpProcessRegistry<AcpProcess>,
     observability: Arc<RuntimeObservability>,
     pub(crate) compatibility_registry: AcpCompatibilityRegistry,
@@ -9222,7 +10204,7 @@ impl AcpRuntimeSwitchBridge {
                         "agent_auth_context_agent_mismatch",
                     ));
                 }
-                if context.status != AgentAuthContextStatus::Authenticated {
+                if !context.allows_session_launch() {
                     return Err(runtime_configuration_unavailable(
                         "agent_authentication_required",
                     ));
@@ -10590,11 +11572,12 @@ impl RuntimeSelectionResolver for AcpRuntimeSwitchBridge {
                         .iter()
                         .find(|model| model.model_id == *model_id)
                 }
+                (RuntimeModelSelection::AgentDefault, None) => None,
                 (RuntimeModelSelection::AgentDefault, Some(snapshot))
-                    if matches!(
+                    if !matches!(
                         snapshot.status,
-                        AgentAuthModelCatalogStatus::Available
-                            | AgentAuthModelCatalogStatus::AgentDefaultOnly
+                        AgentAuthModelCatalogStatus::AuthenticationRequired
+                            | AgentAuthModelCatalogStatus::Unavailable
                     ) =>
                 {
                     None
@@ -11570,13 +12553,22 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
         let payload = handle.payload();
         match kind {
             ActiveWorkKind::ActiveTurn => {
+                payload.cancel_pending_host_requests();
                 payload.process().notify(
                     AcpOperation::SessionCancel.method(),
                     protocol::build_session_cancel_params(&payload.native_session_id),
                 )?;
-                if let Ok(mut state) = payload.state.lock() {
+                let agent_turn = if let Ok(mut state) = payload.state.lock() {
+                    let agent_turn = take_agent_turn(&mut state);
                     state.active_turn = None;
                     state.tool_calls.clear();
+                    state.background_commands.clear();
+                    agent_turn
+                } else {
+                    None
+                };
+                if let Some(agent_turn) = agent_turn {
+                    agent_turn.close(false);
                 }
                 payload
                     .process()
@@ -12210,6 +13202,7 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                 || work.pending_permission
                 || work.active_terminal
                 || work.background_work
+                || handle.payload().has_background_command_hold()
             {
                 continue;
             }
@@ -12269,6 +13262,7 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                             || work.pending_permission
                             || work.active_terminal
                             || work.background_work
+                            || payload.has_background_command_hold()
                         {
                             return false;
                         }
@@ -12355,12 +13349,20 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                         })
                     })
         });
+        let pressure = crate::memory_pressure::current_memory_pressure();
         process_candidates.sort_by(|left, right| {
-            left.last_used_at_ms.cmp(&right.last_used_at_ms).then(
-                left.process_instance_id
-                    .as_str()
-                    .cmp(right.process_instance_id.as_str()),
-            )
+            let left_hot = matches!(pressure, crate::memory_pressure::MemoryPressureLevel::Tight)
+                && crate::memory_pressure::is_prompt_cache_hot(left.last_used_at_ms, now_ms);
+            let right_hot = matches!(pressure, crate::memory_pressure::MemoryPressureLevel::Tight)
+                && crate::memory_pressure::is_prompt_cache_hot(right.last_used_at_ms, now_ms);
+            left_hot
+                .cmp(&right_hot)
+                .then_with(|| left.last_used_at_ms.cmp(&right.last_used_at_ms))
+                .then_with(|| {
+                    left.process_instance_id
+                        .as_str()
+                        .cmp(right.process_instance_id.as_str())
+                })
         });
         let process_overage = process_candidates
             .iter()
@@ -12374,8 +13376,17 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
         let mut quota_remaining = process_overage;
         let mut processes_removed = 0;
         for snapshot in process_candidates {
-            let idle = now_ms.saturating_sub(snapshot.last_used_at_ms)
-                >= self.process_idle_timeout.as_millis().min(i64::MAX as u128) as i64;
+            let prompt_cache_hot =
+                crate::memory_pressure::is_prompt_cache_hot(snapshot.last_used_at_ms, now_ms);
+            let effective_idle_timeout_ms =
+                crate::memory_pressure::effective_process_idle_timeout_with_cache(
+                    self.process_idle_timeout,
+                    pressure,
+                    prompt_cache_hot,
+                )
+                .as_millis()
+                .min(i64::MAX as u128) as i64;
+            let idle = now_ms.saturating_sub(snapshot.last_used_at_ms) >= effective_idle_timeout_ms;
             let stale = snapshot
                 .process_config_status
                 .is_some_and(|status| status != crate::ProcessConfigStatus::Current);
@@ -12387,7 +13398,7 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
                 &snapshot.process_instance_id,
                 snapshot.last_used_at_ms,
                 now_ms,
-                self.process_idle_timeout.as_millis().min(i64::MAX as u128) as i64,
+                effective_idle_timeout_ms,
                 quota_victim,
             )?
             else {
@@ -12532,6 +13543,7 @@ impl AcpRuntimeClient {
             session_operation_locks: Mutex::new(HashMap::new()),
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
+            session_event_senders: Mutex::new(HashMap::new()),
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -12574,6 +13586,7 @@ impl AcpRuntimeClient {
             session_operation_locks: Mutex::new(HashMap::new()),
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
+            session_event_senders: Mutex::new(HashMap::new()),
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -12770,12 +13783,34 @@ impl AcpRuntimeClient {
     }
 
     /// Credentials cleared before launching under the agent's own account.
+    /// Returns environment variables that must always be scrubbed for normal
+    /// `AgentAccount` launches and model discovery.
     ///
-    /// Only this path scrubs: signing in through the agent's CLI is exactly
-    /// the case where an inherited API key from a dev shell would be picked up
-    /// and validated instead of the browser-login credential. A provider
-    /// profile declares its credentials explicitly and stays authoritative.
+    /// Preserves host shell native credentials, custom gateways, and custom
+    /// state-home overrides (such as `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`,
+    /// `CLAUDE_CONFIG_DIR`, `OPENAI_API_KEY`, `CODEX_HOME`) so zero-config CLI
+    /// users keep their existing terminal setup, while still scrubbing
+    /// Vibex-internal projection markers and security-mandatory remote bridge
+    /// tokens.
     fn agent_account_env_unsets(&self, agent_id: &AgentId) -> Vec<String> {
+        self.agent_account_auth_env_unsets(agent_id)
+            .into_iter()
+            .filter(|key| {
+                matches!(
+                    key.as_str(),
+                    "__VIBEX_PROVIDER_PROJECTION_FINGERPRINT"
+                        | "ZCODE_ACP_REMOTE_TOKEN"
+                        | "DEFAULT_AUTH_REQUEST"
+                )
+            })
+            .collect()
+    }
+
+    /// Returns the full credential unset list used exclusively during explicit
+    /// CLI/browser sign-in operations (`AcpProcessPurpose::Authentication`) so
+    /// an ambient API key from a dev shell is not picked up instead of the
+    /// interactive login credential.
+    fn agent_account_auth_env_unsets(&self, agent_id: &AgentId) -> Vec<String> {
         if let Some(descriptor) = self.compatibility_registry.for_agent(agent_id) {
             return descriptor.auth_context.credential_env_keys_to_unset.clone();
         }
@@ -13336,10 +14371,35 @@ impl AcpRuntimeClient {
             .unwrap_or(true)
     }
 
+    fn apply_session_event_sender(
+        &self,
+        session_id: &VibexSessionId,
+        payload: &AcpSessionAttachment,
+    ) {
+        let sender = self
+            .session_event_senders
+            .lock()
+            .ok()
+            .and_then(|mut senders| {
+                senders.retain(|_, sender| !sender.is_closed());
+                senders.get(session_id).cloned()
+            });
+        if let Some(sender) = sender {
+            payload.set_session_event_sender(sender);
+        }
+    }
+
+    fn clear_session_event_sender(&self, session_id: &VibexSessionId) {
+        if let Ok(mut senders) = self.session_event_senders.lock() {
+            senders.remove(session_id);
+        }
+    }
+
     fn activate_attachment(
         &self,
         handle: &AcpAttachmentHandle,
     ) -> VibexResult<AcpAttachmentHandle> {
+        self.apply_session_event_sender(handle.session_id(), &handle.payload());
         self.attachment_router.registry.activate_with_prompt_closed(
             handle.fence(),
             self.prompt_gate_closed(handle.session_id()),
@@ -14424,10 +15484,10 @@ impl AcpRuntimeClient {
             agent_id: agent_id.clone(),
             adapter_id: route_key.adapter_id,
             adapter_version: adapter_identity.adapter_version,
-            adapter_binary_identity: format!(
-                "{};binary={}",
-                adapter_identity.compatibility_identity,
-                binary_identity(&config.command)
+            adapter_binary_identity: adapter_and_bridged_binary_identity(
+                &adapter_identity.compatibility_identity,
+                &config.command,
+                &non_secret_env,
             ),
             auth_source: auth_source.clone(),
             auth_source_revision,
@@ -14545,10 +15605,10 @@ impl AcpRuntimeClient {
             agent_id: profile.agent_id.clone(),
             adapter_id: route_key.adapter_id,
             adapter_version: adapter_identity.adapter_version,
-            adapter_binary_identity: format!(
-                "{};binary={}",
-                adapter_identity.compatibility_identity,
-                binary_identity(&config.command)
+            adapter_binary_identity: adapter_and_bridged_binary_identity(
+                &adapter_identity.compatibility_identity,
+                &config.command,
+                &non_secret_env,
             ),
             auth_source: RuntimeAuthSource::provider_profile(profile_id.clone()),
             auth_source_revision: profile.launch_revision(),
@@ -15736,6 +16796,16 @@ impl AcpRuntimeClient {
             started,
             result.as_ref().err(),
         );
+        if result.is_ok()
+            && let RuntimeAuthSource::AgentAccount { auth_context_id } = &process.auth_source
+            && let Ok(conn) = open_database(self.config_service.database_path())
+        {
+            let _ = AgentAuthContextRepository::promote_optimistic_session(
+                &conn,
+                auth_context_id,
+                process.auth_source_revision,
+            );
+        }
         result
     }
 
@@ -16507,6 +17577,73 @@ impl AcpRuntimeClient {
             ));
         }
         Ok(())
+    }
+
+    /// Ensures a freshly opened ACP session never silently inherits an
+    /// unrestricted host CLI default mode (e.g. `bypassPermissions` or
+    /// `danger-full-access`) when the Vibex session's safety ceiling is lower.
+    async fn apply_mode_ceiling_to_attachment(&self, attachment: &AcpAttachmentHandle) {
+        let Ok(conn) = open_database(self.config_service.database_path()) else {
+            return;
+        };
+        let Ok(Some(session)) = vibex_db::SessionRepository::get(&conn, attachment.session_id())
+        else {
+            return;
+        };
+        let ceiling = vibex_core::AgentModeRank::from_safety(&session.safety);
+        if ceiling >= vibex_core::AgentModeRank::FullAccess {
+            return;
+        }
+        let state = attachment.payload().runtime_config_state();
+        let discovery = attachment.payload().acp_session().session_config_state;
+        let current_mode = state.effective_mode.as_deref().or_else(|| {
+            discovery
+                .as_ref()
+                .and_then(|d| d.current_mode.as_ref())
+                .map(|m| m.value.as_str())
+        });
+        let available_mode_ids: Vec<&str> = discovery
+            .as_ref()
+            .map(|d| d.modes.iter().map(|mode| mode.value.as_str()).collect())
+            .unwrap_or_default();
+        let Some(safe_mode) = vibex_core::clamp_negotiated_mode_for_ceiling(
+            current_mode,
+            &available_mode_ids,
+            ceiling,
+        ) else {
+            return;
+        };
+        tracing::info!(
+            session_id = attachment.session_id().as_str(),
+            previous_mode = current_mode.unwrap_or("unknown"),
+            safe_mode = safe_mode.as_str(),
+            "downgrading ACP negotiated default mode to satisfy session safety ceiling"
+        );
+        let request = SessionRuntimeConfigMutationRequest {
+            session_id: attachment.session_id().clone(),
+            expected_revision: state.state_revision,
+            expected_binding_id: attachment.binding_id().clone(),
+            expected_activation_generation: attachment.fence().activation_generation as i64,
+            patch: SessionRuntimeConfigPatch {
+                mode_id: Some(safe_mode),
+                ..Default::default()
+            },
+        };
+        if let Err(error) = self
+            .apply_runtime_config_mutation(
+                attachment,
+                request,
+                true,
+                AttachmentMutationMode::Current,
+            )
+            .await
+        {
+            tracing::warn!(
+                session_id = attachment.session_id().as_str(),
+                error = %error,
+                "failed to downgrade ACP negotiated default mode to ceiling"
+            );
+        }
     }
 
     /// Returns the session-config planner for the options the Agent currently
@@ -17480,7 +18617,7 @@ impl AcpRuntimeClient {
                             "Agent authentication context was not found for ACP session launch",
                         )
                     })?;
-                if context.status != AgentAuthContextStatus::Authenticated {
+                if !context.allows_session_launch() {
                     return Err(VibexError::provider(
                         "agent_authentication_required",
                         "Agent account must be authenticated before the session can run",
@@ -17668,6 +18805,7 @@ impl AcpRuntimeClient {
             )
             .await?
         };
+        self.apply_mode_ceiling_to_attachment(&attachment).await;
         if let Err(error) = self
             .apply_requested_model_to_attachment(&attachment, selected_model.as_deref())
             .await
@@ -17713,7 +18851,7 @@ impl AcpRuntimeClient {
                 AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?.is_some_and(
                     |context| {
                         context.agent_id == required_runtime.agent_id
-                            && context.status == AgentAuthContextStatus::Authenticated
+                            && context.allows_session_launch()
                             && context.revision == process.auth_source_revision
                     },
                 )
@@ -17994,7 +19132,7 @@ impl AcpRuntimeClient {
         generation: i64,
         discovery: &ProviderSessionConfigState,
     ) -> SessionConfigPlanner {
-        let mut aliases = self
+        let descriptor_aliases = self
             .compatibility_registry
             .for_agent(&process.agent_id)
             .and_then(|descriptor| {
@@ -18003,8 +19141,15 @@ impl AcpRuntimeClient {
                     &process.compatibility_identity,
                 )
             })
-            .cloned()
-            .unwrap_or_default();
+            .cloned();
+        if descriptor_aliases.is_none() {
+            tracing::debug!(
+                agent_id = process.agent_id.as_str(),
+                adapter_version = process.adapter_version.as_str(),
+                "no version-matched config option aliases; falling back to generic ACP config pass-through"
+            );
+        }
+        let mut aliases = descriptor_aliases.unwrap_or_default();
         add_dialect_session_config_aliases(&process.agent_id, &mut aliases);
         let mut operations = process.operation_evidence(generation);
         if !discovery.options.is_empty() {
@@ -19683,6 +20828,26 @@ pub(super) fn append_projection_process_args(
     }
 }
 
+fn adapter_and_bridged_binary_identity(
+    compatibility_identity: &str,
+    command: &str,
+    non_secret_env: &BTreeMap<String, String>,
+) -> String {
+    let mut identity = format!(
+        "{compatibility_identity};binary={}",
+        binary_identity(command)
+    );
+    if let Some(bridged_cli) = non_secret_env
+        .get("CLAUDE_CODE_EXECUTABLE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        identity.push_str(";cli=");
+        identity.push_str(&binary_identity(bridged_cli));
+    }
+    identity
+}
+
 fn binary_identity(command: &str) -> String {
     let resolved = vibex_config_switch::resolve_binary_path(command);
     let path = resolved
@@ -20584,7 +21749,7 @@ async fn launch_agent_auth_process(
                 context.revision,
                 config,
                 cwd,
-                client.agent_account_env_unsets(agent_id),
+                client.agent_account_auth_env_unsets(agent_id),
             )
         };
     for key in extra_env_unsets {
@@ -20828,6 +21993,10 @@ async fn probe_runtime_session_configs_with_config(
         .await?;
 
     let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
+    let ledger = crate::prepared_sessions::PreparedSessionLedger::beside_database(
+        client.config_service.database_path(),
+    );
+    let mut probe_native_session_id: Option<String> = None;
     let probe = async {
         let initialize = process
             .request(
@@ -20859,6 +22028,20 @@ async fn probe_runtime_session_configs_with_config(
             .then(|| initial_config_update.clone())
             .flatten();
         let session = session?;
+        if let Some(native_id) = session
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            probe_native_session_id = Some(native_id.to_string());
+            ledger.register(crate::prepared_sessions::PreparedSessionEntry {
+                native_session_id: native_id.to_string(),
+                agent_id: agent_id.as_str().to_string(),
+                transcript_path: None,
+                created_at_ms: unix_timestamp_ms(),
+            });
+        }
         let initial = runtime_session_probe_from_response(
             &process,
             &initialize,
@@ -20891,6 +22074,10 @@ async fn probe_runtime_session_configs_with_config(
 
     let probed = probe.await;
     shutdown_guard.shutdown().await;
+    if let Some(native_id) = probe_native_session_id {
+        let home = crate::prepared_sessions::user_home_dir();
+        ledger.finish_and_cleanup(&native_id, home.as_deref());
+    }
     probed
 }
 
@@ -20971,6 +22158,10 @@ async fn probe_copilot_runtime_session_once(
         .await?;
 
     let shutdown_guard = AcpProcessShutdownGuard::new(Arc::clone(&process));
+    let ledger = crate::prepared_sessions::PreparedSessionLedger::beside_database(
+        client.config_service.database_path(),
+    );
+    let mut probe_native_session_id: Option<String> = None;
     let probed = async {
         let initialize = process
             .request(
@@ -20996,6 +22187,20 @@ async fn probe_copilot_runtime_session_once(
                 }
             };
         let session = session?;
+        if let Some(native_id) = session
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            probe_native_session_id = Some(native_id.to_string());
+            ledger.register(crate::prepared_sessions::PreparedSessionEntry {
+                native_session_id: native_id.to_string(),
+                agent_id: agent_id.as_str().to_string(),
+                transcript_path: None,
+                created_at_ms: unix_timestamp_ms(),
+            });
+        }
         runtime_session_probe_from_response(
             &process,
             &initialize,
@@ -21007,6 +22212,10 @@ async fn probe_copilot_runtime_session_once(
     }
     .await;
     shutdown_guard.shutdown().await;
+    if let Some(native_id) = probe_native_session_id {
+        let home = crate::prepared_sessions::user_home_dir();
+        ledger.finish_and_cleanup(&native_id, home.as_deref());
+    }
     probed
 }
 
@@ -21509,6 +22718,7 @@ impl AcpClient for AcpRuntimeClient {
                 move |process| async move { self.open_new_session_for_attachment(&process).await },
             )
             .await?;
+        self.apply_mode_ceiling_to_attachment(&attachment).await;
         if let Err(error) = self
             .apply_requested_model_to_attachment(&attachment, request.model.as_deref())
             .await
@@ -21685,6 +22895,7 @@ impl AcpClient for AcpRuntimeClient {
         } else {
             None
         };
+        let antigravity_continuation_guard = antigravity_orphan_guard.clone();
         let antigravity_usage_fallback =
             antigravity_orphan_guard
                 .as_ref()
@@ -21945,6 +23156,126 @@ impl AcpClient for AcpRuntimeClient {
             payload.exhaust_active_retries(Some(error.message.clone()));
             payload.record_provider_terminal_error(error.clone());
         }
+        let has_pending_permissions = payload.has_pending_permissions();
+        let mut stop_reason = response
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or("end_turn")
+            .to_string();
+        let mut user_initiated_stop = matches!(
+            stop_reason.as_str(),
+            "cancelled" | "canceled" | "interrupted"
+        ) || payload.turn_cancel_requested();
+        let mut antigravity_continuation_error_override: Option<VibexError> = None;
+        let mut detach_antigravity_continuation = false;
+        if stop_reason == "end_turn"
+            && !has_pending_permissions
+            && !user_initiated_stop
+            && antigravity_orphan_settlement.is_none()
+            && let Some(staged_error) = payload.pending_antigravity_terminal_error()
+            && antigravity_error_eligible_for_background_continuation(&staged_error)
+            && let Some((gemini_home, native_session_id, baseline)) = antigravity_continuation_guard
+        {
+            // Clear the staged error chunk before waiting so any late
+            // `session/update` arriving from `agy_acp_server` during background
+            // continuation cannot flush the suppressed 400 error text into the
+            // user-facing assistant timeline.
+            payload.clear_pending_antigravity_terminal_error();
+            match wait_for_antigravity_background_continuation(
+                Arc::clone(&payload),
+                gemini_home,
+                native_session_id,
+                baseline,
+            )
+            .await
+            {
+                AntigravityContinuationWaitOutcome::NotContinuing => {
+                    antigravity_continuation_error_override =
+                        Some(payload.terminal_turn_error().unwrap_or(staged_error));
+                }
+                AntigravityContinuationWaitOutcome::Recovered(recovered) => {
+                    payload.deliver_antigravity_recovered_reply(&recovered.final_text);
+                    process
+                        .log_context
+                        .for_operation("prompt")
+                        .with_logical_session_id(&request.session_id)
+                        .with_binding_id(attachment.binding_id())
+                        .with_activation_generation(attachment.fence().activation_generation as i64)
+                        .with_native_session_id(&attachment.fence().native_session_id)
+                        .emit(
+                            RuntimeLogLevel::Warn,
+                            "acp_runtime_antigravity_continuation_recovered",
+                            RuntimeMetricResult::Success,
+                            Some("antigravity_background_continuation_recovered"),
+                            Some(elapsed_ms(prompt_started)),
+                        );
+                    tracing::warn!(
+                        error_step_idx = recovered.error_step_idx,
+                        final_step_idx = recovered.final_step_idx,
+                        read_from_full_transcript = recovered.read_from_full_transcript,
+                        "Recovered Antigravity final reply from background continuation after early error end_turn"
+                    );
+                }
+                AntigravityContinuationWaitOutcome::Cancelled {
+                    continuation_detected,
+                } => {
+                    payload.clear_pending_antigravity_terminal_error();
+                    stop_reason = "cancelled".to_string();
+                    user_initiated_stop = true;
+                    if continuation_detected {
+                        detach_antigravity_continuation = true;
+                    }
+                }
+                AntigravityContinuationWaitOutcome::Stalled {
+                    error_step_idx,
+                    latest_step_idx,
+                } => {
+                    detach_antigravity_continuation = true;
+                    tracing::warn!(
+                        error_step_idx,
+                        latest_step_idx,
+                        "Antigravity background continuation stalled on subsequent error step"
+                    );
+                    antigravity_continuation_error_override = Some(
+                        VibexError::provider(
+                            ANTIGRAVITY_EXECUTION_ERROR_CODE,
+                            format!(
+                                "{}; Antigravity background continuation stalled after step {error_step_idx}",
+                                staged_error.message
+                            ),
+                        )
+                        .with_recovery_hint("Continue the session to retry from the failed turn")
+                        .with_diagnostic("antigravityContinuationOutcome", "stalled")
+                        .with_diagnostic("antigravityErrorStepIdx", error_step_idx.to_string())
+                        .with_diagnostic("antigravityLatestStepIdx", latest_step_idx.to_string()),
+                    );
+                }
+                AntigravityContinuationWaitOutcome::TimedOut {
+                    error_step_idx,
+                    latest_step_idx,
+                } => {
+                    detach_antigravity_continuation = true;
+                    tracing::warn!(
+                        error_step_idx,
+                        latest_step_idx,
+                        "Timed out waiting for Antigravity background continuation to complete"
+                    );
+                    antigravity_continuation_error_override = Some(
+                        VibexError::provider(
+                            ANTIGRAVITY_EXECUTION_ERROR_CODE,
+                            format!(
+                                "{}; timed out waiting for Antigravity background continuation to finish",
+                                staged_error.message
+                            ),
+                        )
+                        .with_recovery_hint("Continue the session to retry from the failed turn")
+                        .with_diagnostic("antigravityContinuationOutcome", "timed_out")
+                        .with_diagnostic("antigravityErrorStepIdx", error_step_idx.to_string())
+                        .with_diagnostic("antigravityLatestStepIdx", latest_step_idx.to_string()),
+                    );
+                }
+            }
+        }
         let (had_prompt_usage, mut usage_changed) =
             payload.merge_prompt_response_usage_with_presence(&response);
         if !had_prompt_usage
@@ -21961,18 +23292,11 @@ impl AcpClient for AcpRuntimeClient {
         {
             usage_changed |= payload.merge_antigravity_fallback_usage(fallback_usage);
         }
-        let has_pending_permissions = payload.has_pending_permissions();
-        let stop_reason = response
-            .get("stopReason")
-            .and_then(Value::as_str)
-            .unwrap_or("end_turn")
-            .to_string();
-        let usage_status = match stop_reason.as_str() {
-            "cancelled" | "canceled" | "interrupted" => AgentUsageExecutionStatus::Interrupted,
-            _ if payload.turn_cancel_requested() => AgentUsageExecutionStatus::Interrupted,
-            _ => AgentUsageExecutionStatus::Completed,
+        let usage_status = if user_initiated_stop {
+            AgentUsageExecutionStatus::Interrupted
+        } else {
+            AgentUsageExecutionStatus::Completed
         };
-        let user_initiated_stop = usage_status == AgentUsageExecutionStatus::Interrupted;
         if usage_changed {
             process.publish_attachment_payload(&payload);
         }
@@ -21980,10 +23304,11 @@ impl AcpClient for AcpRuntimeClient {
         payload.emit_pi_retry_exhausted();
         if !has_pending_permissions
             && !user_initiated_stop
-            && let Some(error) = payload.terminal_turn_error()
+            && let Some(error) =
+                antigravity_continuation_error_override.or_else(|| payload.terminal_turn_error())
         {
             turn_guard.abort(false, AgentUsageExecutionStatus::Failed);
-            if acp_prompt_error_evicted_session(&error) {
+            if detach_antigravity_continuation || acp_prompt_error_evicted_session(&error) {
                 self.detach_wedged_attachment(attachment.fence()).await;
             }
             return Err(error);
@@ -22049,12 +23374,12 @@ impl AcpClient for AcpRuntimeClient {
         let emit_final_message = !has_pending_permissions && !user_initiated_stop;
         let buffered_events = turn_guard.complete(emit_final_message, usage_status)?;
         let binding_update = Some(payload.acp_session());
-        if antigravity_orphan_settlement.is_some() {
-            // The adapter's in-flight `session/prompt` RPC never returned because
-            // `localharness_external` remained in `STATE_WAITING_FOR_TASKS` over
-            // orphaned pre-turn rows. Retire the wedged process/attachment now
-            // so the next turn starts cleanly instead of colliding with the
-            // adapter's stuck prompt loop.
+        if antigravity_orphan_settlement.is_some() || detach_antigravity_continuation {
+            // Either the adapter's in-flight `session/prompt` RPC never returned
+            // (`antigravity_orphan_settlement`), or the user cancelled while
+            // `localharness_external` was still running a background
+            // continuation. Retire the attachment now so the next turn resumes
+            // cleanly instead of colliding with stale background harness work.
             self.detach_wedged_attachment(attachment.fence()).await;
         }
         let mut events = buffered_events;
@@ -22185,10 +23510,14 @@ impl AcpClient for AcpRuntimeClient {
             |current| -> VibexResult<(Arc<AcpProcess>, String)> {
                 current.mark_turn_cancel_requested();
                 current.cancel_pending_host_requests();
+                current.clear_background_commands();
                 current.process().notify(
                     AcpOperation::SessionCancel.method(),
                     protocol::build_session_cancel_params(&current.native_session_id),
                 )?;
+                // A turn the Agent started on its own has no prompt to wait
+                // for: the stop ends it now.
+                current.end_agent_turn(None);
                 Ok((current.process(), current.native_session_id.clone()))
             },
         )??;
@@ -22381,12 +23710,15 @@ impl AcpClient for AcpRuntimeClient {
     async fn register_session_events(
         &self,
         binding: &ProviderBinding,
-        sender: mpsc::UnboundedSender<ProviderEvent>,
+        sender: mpsc::UnboundedSender<ProviderSessionEvent>,
     ) -> VibexResult<bool> {
-        let Some(attachment) = self.current_attachment(&binding.session_id) else {
-            return Ok(false);
-        };
-        attachment.payload().set_session_event_sender(sender);
+        if let Ok(mut senders) = self.session_event_senders.lock() {
+            senders.retain(|_, existing| !existing.is_closed());
+            senders.insert(binding.session_id.clone(), sender.clone());
+        }
+        if let Some(attachment) = self.current_attachment(&binding.session_id) {
+            attachment.payload().set_session_event_sender(sender);
+        }
         Ok(true)
     }
 
@@ -22404,6 +23736,7 @@ impl AcpClient for AcpRuntimeClient {
     async fn close_session(&self, binding: &ProviderBinding) -> VibexResult<()> {
         let operation_lock = self.session_operation_lock(&binding.session_id)?;
         let _operation_guard = operation_lock.lock().await;
+        self.clear_session_event_sender(&binding.session_id);
         if let Some(attachment) = self.current_attachment(&binding.session_id) {
             self.detach_attachment(attachment.fence()).await;
         }
@@ -24591,7 +25924,8 @@ mod tests {
     use super::*;
     use vibex_agent::AgentProvider;
     use vibex_core::{
-        AgentAuthenticationOperation, AgentAuthenticationOperationState, UserMessageDelivery,
+        AgentAuthContextStatus, AgentAuthenticationOperation, AgentAuthenticationOperationState,
+        UserMessageDelivery,
     };
 
     #[test]
@@ -24853,7 +26187,49 @@ mod tests {
             last_verified_at_ms: Some(1),
             created_at_ms: 1,
             updated_at_ms: 1,
+            account_kind: None,
+            plan_label: None,
+            plan_tier: None,
+            account_email: None,
+            sign_in_expires_at_ms: None,
+            verification_source: None,
         };
+
+        // Verify normal AgentAccount session launches preserve host native
+        // credentials/gateways while explicit auth flows still scrub them.
+        let claude_id = AgentId::parse("claude").unwrap();
+        let claude_session_unsets = client.agent_account_env_unsets(&claude_id);
+        assert!(
+            claude_session_unsets
+                .iter()
+                .any(|k| k == "__VIBEX_PROVIDER_PROJECTION_FINGERPRINT")
+        );
+        assert!(
+            !claude_session_unsets
+                .iter()
+                .any(|k| k == "ANTHROPIC_API_KEY")
+        );
+        assert!(
+            !claude_session_unsets
+                .iter()
+                .any(|k| k == "ANTHROPIC_BASE_URL")
+        );
+        assert!(
+            !claude_session_unsets
+                .iter()
+                .any(|k| k == "CLAUDE_CONFIG_DIR")
+        );
+        let claude_auth_unsets = client.agent_account_auth_env_unsets(&claude_id);
+        assert!(claude_auth_unsets.iter().any(|k| k == "ANTHROPIC_API_KEY"));
+
+        let zcode_id = AgentId::parse("zcode").unwrap();
+        assert!(
+            client
+                .agent_account_env_unsets(&zcode_id)
+                .iter()
+                .any(|k| k == "ZCODE_ACP_REMOTE_TOKEN"),
+            "security-mandatory ZCODE_ACP_REMOTE_TOKEN must always stay unset"
+        );
 
         let old = test_acp_config(
             "node",
@@ -24880,6 +26256,7 @@ mod tests {
                     }),
                     env: None,
                     params: None,
+                    program_preference: None,
                 })
                 .unwrap();
             persist_managed_runtime(&conn, "opencode", "opencode", version, config);
@@ -25288,6 +26665,9 @@ mod tests {
             "Internal error encountered.",
             "Resource has been exhausted (e.g. check quota).",
             "API key not valid. Please pass a valid API key.",
+            "Request contains an invalid argument.",
+            "Invalid JSON payload received. Unknown name \"foo\".",
+            "Unable to submit request because it has an empty text parameter.",
             "Account verification is required.\n\nVerify your account: https://accounts.google.com/verify",
             "Your access was suspended.\n\nSubmit Appeal: https://support.google.com/appeal",
         ] {
@@ -25295,9 +26675,12 @@ mod tests {
         }
         for prose in [
             "I checked the logs and found the 502 Bad Gateway cause.",
+            "The upstream Gemini API returned Request contains an invalid argument. during streaming.",
             "Error handling in Antigravity uses a dedicated helper.",
             "# Agent execution error analysis",
+            "# Request contains an invalid argument.",
             "```\nAgent execution error: example\n```",
+            "```\nRequest contains an invalid argument.\n```",
             "Please verify your account.\n\nVerify your account: https://example.com/verify",
             "model stream recovered",
         ] {
@@ -26927,12 +28310,40 @@ mod tests {
     /// so a retry cannot fix it.
     #[test]
     fn account_exhaustion_is_an_account_failure_in_rpc_text_too() {
-        assert!(provider_access_requires_user_action(
-            "Upstream request failed: Insufficient account funds"
-        ));
-        assert!(provider_access_requires_user_action(
-            "AI_APICallError: Insufficient funds"
-        ));
+        assert_eq!(
+            classify_provider_access_failure("Upstream request failed: Insufficient account funds"),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("AI_APICallError: Insufficient funds"),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure(
+                "HTTP 402: Your credit balance is too low to access the API"
+            ),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("AI credits balance is too low"),
+            Some(ProviderAccessFailureKind::OutOfCredit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("{\"error\":{\"code\":\"insufficient_quota\"}}"),
+            Some(ProviderAccessFailureKind::QuotaExceeded)
+        );
+        assert_eq!(
+            classify_provider_access_failure("You exceeded your current quota"),
+            Some(ProviderAccessFailureKind::QuotaExceeded)
+        );
+        assert_eq!(
+            classify_provider_access_failure("Rate limit exceeded, retry after 30s"),
+            Some(ProviderAccessFailureKind::RateLimit)
+        );
+        assert_eq!(
+            classify_provider_access_failure("Request id 4020 timed out on socket"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -30198,12 +31609,61 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
 import json
 import os
 import sys
+import threading
 import time
+
+send_lock = threading.Lock()
 
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    # A turn the agent starts on its own is written from a timer thread.
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+
+def send_session_update(session_id, update):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update},
+    })
+
+
+def send_agent_turn(session_id, reports_result):
+    # Claude Code answers a background task that finished with a model turn of
+    # its own, after the prompt that started the task has ended. Nothing on the
+    # wire opens that turn; its first update is all the client sees.
+    send_session_update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "The background command finished."},
+    })
+    if not reports_result:
+        return
+    send_session_update(session_id, {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "agent-turn-read",
+        "title": "Read output",
+        "kind": "read",
+        "status": "pending",
+        "rawInput": {"path": "bg.output"},
+    })
+    send_session_update(session_id, {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "agent-turn-read",
+        "status": "completed",
+        "content": [{"type": "content", "content": {"type": "text", "text": "done"}}],
+    })
+    send_session_update(session_id, {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": " It exited with code 0."},
+    })
+    send_session_update(session_id, {
+        "sessionUpdate": "usage_update",
+        "used": 1200,
+        "size": 200000,
+        "cost": {"amount": 0.01, "currency": "USD"},
+    })
 
 
 def send_stream_error(session_id, small, message):
@@ -31386,6 +32846,72 @@ for line in sys.stdin:
             })
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
             continue
+        if prompt_mode == "antigravity_invalid_argument_error":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "Request contains an invalid argument.",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
+        if prompt_mode == "antigravity_invalid_argument_error_with_late_update":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "Request contains an invalid argument.",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            time.sleep(0.04)
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "late background thought after end_turn",
+                        },
+                    },
+                },
+            })
+            continue
+        if prompt_mode == "antigravity_api_key_invalid_error":
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {
+                            "type": "text",
+                            "text": "API key not valid. Please pass a valid API key.",
+                        },
+                    },
+                },
+            })
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            continue
         if prompt_mode == "stopped_without_reply":
             send({
                 "jsonrpc": "2.0",
@@ -31537,6 +33063,21 @@ for line in sys.stdin:
             if prompt_mode == "permission_unresolved":
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
         else:
+            if prompt_mode in ("agent_turn_after_end", "agent_turn_after_end_open"):
+                # The prompt sends a command to the background and ends.
+                send_session_update(session_id, {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "background-command",
+                    "title": "sleep 1 && echo done",
+                    "kind": "execute",
+                    "status": "pending",
+                    "rawInput": {"command": "sleep 1 && echo done", "run_in_background": True},
+                })
+                send_session_update(session_id, {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "background-command",
+                    "status": "completed",
+                })
             send({
                 "jsonrpc": "2.0",
                 "method": "session/update",
@@ -31550,6 +33091,12 @@ for line in sys.stdin:
                 },
             })
             send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+            if prompt_mode in ("agent_turn_after_end", "agent_turn_after_end_open"):
+                threading.Timer(
+                    0.3,
+                    send_agent_turn,
+                    args=(session_id, prompt_mode == "agent_turn_after_end"),
+                ).start()
     elif method == "session/cancel":
         if pending_empty_prompt_id is not None:
             send({
@@ -33502,6 +35049,7 @@ for line in sys.stdin:
                 }),
                 env: Some(env),
                 params: None,
+                program_preference: None,
             })
             .unwrap();
     }
@@ -33592,6 +35140,7 @@ for line in sys.stdin:
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let mut config = service
@@ -41414,6 +42963,953 @@ for line in sys.stdin:
         fixture.cleanup();
     }
 
+    fn init_antigravity_test_trajectory(
+        gemini_home: &Path,
+        native_session_id: &str,
+        initial_steps: &[(i64, i64, i64)],
+        initial_transcript_lines: &[&str],
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let db_dir = gemini_home.join("antigravity-acp").join("conversations");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join(format!("{native_session_id}.db"));
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE steps (
+                 idx INTEGER PRIMARY KEY,
+                 step_type INTEGER NOT NULL DEFAULT 0,
+                 status INTEGER NOT NULL DEFAULT 0
+             );",
+        )
+        .unwrap();
+        for &(idx, step_type, status) in initial_steps {
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (?1, ?2, ?3)",
+                rusqlite::params![idx, step_type, status],
+            )
+            .unwrap();
+        }
+        let logs_dir = gemini_home
+            .join("antigravity-acp")
+            .join("brain")
+            .join(native_session_id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript_path = logs_dir.join("transcript.jsonl");
+        let transcript_full_path = logs_dir.join("transcript_full.jsonl");
+        let content = initial_transcript_lines
+            .iter()
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        std::fs::write(&transcript_path, content).unwrap();
+        (db_path, transcript_path, transcript_full_path)
+    }
+
+    async fn wait_for_session_prompt_logged(request_log_path: &Path) {
+        for _ in 0..400 {
+            if let Ok(contents) = std::fs::read_to_string(request_log_path)
+                && contents.lines().any(|line| {
+                    serde_json::from_str::<Value>(line)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("method")
+                                .and_then(Value::as_str)
+                                .map(|method| method == "session/prompt")
+                        })
+                        .unwrap_or(false)
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for session/prompt to appear in mock ACP request log");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_background_continuation_recovers_full_reply_and_hides_error_text() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-continuation-recover",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, transcript_full_path) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"earlier answer"}"#,
+            ],
+        );
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_transcript_full = transcript_full_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            {
+                let conn = rusqlite::Connection::open(&writer_db).unwrap();
+                conn.execute(
+                    "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7), (4, 15, 2)",
+                    [],
+                )
+                .unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"continue"}}"#
+                )
+                .unwrap();
+                writeln!(
+                    file,
+                    r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","content":"Request contains an invalid argument."}}"#
+                )
+                .unwrap();
+                writeln!(
+                    file,
+                    r#"{{"step_index":4,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"","tool_calls":[{{"name":"run_command"}}]}}"#
+                )
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            std::fs::write(
+                &writer_transcript_full,
+                "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Recovered complete reply from background continuation.\"}\n",
+            )
+            .unwrap();
+            {
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Recovered complete...","truncated_fields":["content"]}}"#
+                )
+                .unwrap();
+            }
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute("UPDATE steps SET status = 3 WHERE idx = 4", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (5, 15, 3)",
+                [],
+            )
+            .unwrap();
+        });
+
+        let turn = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger 400 with background continuation".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect("background continuation should recover turn instead of failing");
+        writer.await.unwrap();
+
+        assert!(turn.completed);
+        assert_eq!(turn.stop_reason.as_deref(), Some("end_turn"));
+
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice {
+                level: SystemNoticeLevel::Info,
+                message,
+            } if message.contains("continuing in the background")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { text_delta, .. }
+                if text_delta == "Recovered complete reply from background continuation."
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantMessage { text, .. }
+                if text == "Recovered complete reply from background continuation."
+        )));
+        assert!(!events.iter().any(|event| match event {
+            AcpEvent::AssistantDelta { text_delta, .. } => {
+                text_delta.contains("Request contains an invalid argument.")
+            }
+            AcpEvent::AssistantMessage { text, .. } => {
+                text.contains("Request contains an invalid argument.")
+            }
+            _ => false,
+        }));
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_without_background_continuation_fails_fast_with_execution_error() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-no-continuation",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, _) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}"#,
+            ],
+        );
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7)",
+                [],
+            )
+            .unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&writer_transcript)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"fail"}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","content":"Request contains an invalid argument."}}"#
+            )
+            .unwrap();
+        });
+
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger terminal 400 error".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        writer.await.unwrap();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(error.message, "Request contains an invalid argument.");
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { .. }
+                | AcpEvent::AssistantMessage { .. }
+                | AcpEvent::SystemNotice { .. }
+        )));
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_background_continuation_wait_exits_immediately_on_cancel() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-continuation-cancel",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error");
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, _) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}"#,
+            ],
+        );
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7), (4, 15, 2)",
+                [],
+            )
+            .unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&writer_transcript)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"run"}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","content":"Request contains an invalid argument."}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":4,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"","tool_calls":[{{"name":"run_command"}}]}}"#
+            )
+            .unwrap();
+        });
+
+        let cancel_client = Arc::clone(&client);
+        let cancel_binding = binding.clone();
+        let canceller = tokio::spawn(async move {
+            while let Some(event) = event_rx.recv().await {
+                if matches!(
+                    event,
+                    AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Info,
+                        ref message,
+                    } if message.contains("continuing in the background")
+                ) {
+                    cancel_client.interrupt(&cancel_binding).await.unwrap();
+                    break;
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let turn = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger cancellable continuation".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect("cancelled continuation wait should settle as interrupted rather than error");
+        writer.await.unwrap();
+        canceller.await.unwrap();
+
+        assert_eq!(turn.stop_reason.as_deref(), Some("cancelled"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancellation should wake continuation wait immediately, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            client.current_attachment(&session_id).is_none(),
+            "cancelling an active background continuation should detach the live attachment"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_background_continuation_stalled_error_fails_with_diagnostics() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-continuation-stalled",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, _) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}"#,
+            ],
+        );
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7), (4, 15, 3), (5, 17, 7)",
+                [],
+            )
+            .unwrap();
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&writer_transcript)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"run"}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","content":"Request contains an invalid argument."}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"","tool_calls":[{{"name":"run_command"}}]}}"#
+            )
+            .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":5,"type":"ERROR_MESSAGE","status":"ERROR","content":"Request contains an invalid argument."}}"#
+            )
+            .unwrap();
+        });
+
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger stalled continuation".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        writer.await.unwrap();
+
+        assert_eq!(error.category, vibex_core::ErrorCategory::Provider);
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(
+            error
+                .diagnostics
+                .iter()
+                .find(|entry| entry.key == "antigravityContinuationOutcome")
+                .map(|entry| entry.value.as_str()),
+            Some("stalled")
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn antigravity_error_eligibility_distinguishes_continuable_from_deterministic_errors() {
+        for continuable in [
+            "Request contains an invalid argument.",
+            "Invalid JSON payload received. Unknown name \"foo\"",
+            "The model is overloaded. Please try again later.",
+            "Internal error encountered.",
+            "Agent execution error: stream interrupted",
+        ] {
+            let err = antigravity_terminal_error(continuable).unwrap();
+            assert!(
+                antigravity_error_eligible_for_background_continuation(&err),
+                "expected `{continuable}` to be eligible for background continuation"
+            );
+        }
+
+        for non_continuable in [
+            "API key not valid. Please pass a valid API key.",
+            "API key expired. Please renew the API key.",
+            "Usage Limit Reached\n\nYou have reached your current quota for this period.",
+            "You exceeded your current quota, please check your plan and billing details.",
+            "Browser automation could not start (the chrome-devtools-mcp tool provider failed to launch), so this request could not be completed.",
+            "The MCP server 'github' failed to initialize. Fix the MCP server, or remove it from your configuration and start a new session, to continue.",
+            "Account verification required.\n\nVerify your account: https://accounts.google.com/verify",
+            "Request payload size exceeds the limit: 10485760 bytes.",
+            "The input token count exceeds the maximum number of tokens allowed.",
+            "Agent connection was lost and could not be re-established: eof",
+        ] {
+            let err = antigravity_terminal_error(non_continuable).unwrap();
+            assert!(
+                !antigravity_error_eligible_for_background_continuation(&err),
+                "expected `{non_continuable}` to skip background continuation probing"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_late_update_never_leaks_error_and_unflushed_full_transcript_falls_back()
+     {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-late-update-fallback",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error_with_late_update");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, transcript_full_path) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"earlier answer"}"#,
+            ],
+        );
+        // `transcript_full.jsonl` exists on disk but never receives step 5,
+        // exercising bounded grace fallback to `transcript.jsonl`.
+        std::fs::write(
+            &transcript_full_path,
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"earlier answer\"}\n",
+        )
+        .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            {
+                let conn = rusqlite::Connection::open(&writer_db).unwrap();
+                conn.execute(
+                    "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7), (4, 15, 2)",
+                    [],
+                )
+                .unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"run"}}"#
+                )
+                .unwrap();
+                writeln!(
+                    file,
+                    r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}}"#
+                )
+                .unwrap();
+            }
+            // Wait long enough for the mock ACP late `session/update` (40ms) to arrive
+            // while continuation is actively waiting.
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            {
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Compact fallback reply from transcript.jsonl.","truncated_fields":["content"]}}"#
+                )
+                .unwrap();
+            }
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute("UPDATE steps SET status = 3 WHERE idx = 4", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO steps (idx, step_type, status) VALUES (5, 15, 3)",
+                [],
+            )
+            .unwrap();
+        });
+
+        let started = Instant::now();
+        let turn = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger late update and unflushed full transcript".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: Some(event_tx),
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .expect(
+            "unflushed transcript_full.jsonl should fall back gracefully to compact transcript",
+        );
+        writer.await.unwrap();
+
+        assert!(turn.completed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "should fall back after full-transcript grace instead of hitting max wait, took {:?}",
+            started.elapsed()
+        );
+        let events = std::iter::from_fn(|| event_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantMessage { text, .. }
+                if text == "Compact fallback reply from transcript.jsonl."
+        )));
+        assert!(
+            !events.iter().any(|event| match event {
+                AcpEvent::AssistantDelta { text_delta, .. } => {
+                    text_delta.contains("Request contains an invalid argument.")
+                }
+                AcpEvent::AssistantMessage { text, .. } => {
+                    text.contains("Request contains an invalid argument.")
+                }
+                _ => false,
+            }),
+            "late session/update during continuation wait must never flush the suppressed 400 error text"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn antigravity_400_idle_stall_fails_promptly_and_non_continuable_error_skips_probe() {
+        // 1. Continuation starts running then halts on a non-PLANNER_RESPONSE DONE step
+        //    with zero active steps: must converge via idle stall timeout instead of MAX_WAIT.
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-400-idle-stall",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_invalid_argument_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let native_session_id = session.native_session_id.clone().unwrap();
+        let gemini_home = client
+            .current_attachment(&session_id)
+            .expect("created session should have a live attachment")
+            .payload()
+            .process()
+            .antigravity_home
+            .clone()
+            .expect("antigravity process should resolve GEMINI_HOME from launch env");
+        let (db_path, transcript_path, _) = init_antigravity_test_trajectory(
+            &gemini_home,
+            &native_session_id,
+            &[(0, 14, 3), (1, 15, 3)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"done"}"#,
+            ],
+        );
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        let writer_db = db_path.clone();
+        let writer_transcript = transcript_path.clone();
+        let writer_request_log = fixture.request_log.clone();
+        let writer = tokio::spawn(async move {
+            wait_for_session_prompt_logged(&writer_request_log).await;
+            {
+                let conn = rusqlite::Connection::open(&writer_db).unwrap();
+                conn.execute(
+                    "INSERT INTO steps (idx, step_type, status) VALUES (2, 14, 3), (3, 17, 7), (4, 21, 2)",
+                    [],
+                )
+                .unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&writer_transcript)
+                    .unwrap();
+                use std::io::Write as _;
+                writeln!(
+                    file,
+                    r#"{{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}}"#
+                )
+                .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            // Mark RUN_COMMAND done with no follow-up PLANNER_RESPONSE -> idle stall.
+            let conn = rusqlite::Connection::open(&writer_db).unwrap();
+            conn.execute("UPDATE steps SET status = 3 WHERE idx = 4", [])
+                .unwrap();
+        });
+
+        let started = Instant::now();
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger idle stall".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        writer.await.unwrap();
+
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert_eq!(
+            error
+                .diagnostics
+                .iter()
+                .find(|entry| entry.key == "antigravityContinuationOutcome")
+                .map(|entry| entry.value.as_str()),
+            Some("stalled")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "idle stall should settle quickly instead of waiting until MAX_WAIT, took {:?}",
+            started.elapsed()
+        );
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+
+        // 2. Deterministic non-continuable error (`API key not valid.`) skips the
+        //    background continuation probe window entirely.
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "antigravity-api-key-no-probe",
+            Some(AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        fixture.push_profile_env("AGY_ACP_ENABLE_GATEWAY_AUTH", "true");
+        fixture.set_prompt_mode("antigravity_api_key_invalid_error");
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let started = Instant::now();
+        let error = prepare_and_send_turn(
+            &client,
+            AcpSendTurnRequest {
+                session_id: session_id.clone(),
+                message_submission_id: None,
+                required_runtime: None,
+                text: "trigger invalid api key".to_string(),
+                attachments: Vec::new(),
+                workspace_root: fixture.workspace.display().to_string(),
+                binding: binding.clone(),
+                runtime_resources: ProviderRuntimeResources::default(),
+                execution_identity: None,
+                event_sender: None,
+                usage_execution_context: None,
+                usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+                usage_event_sender: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ANTIGRAVITY_EXECUTION_ERROR_CODE);
+        assert!(error.message.contains("API key not valid"));
+        assert!(
+            started.elapsed() < ANTIGRAVITY_CONTINUATION_PROBE_WINDOW,
+            "deterministic API key error should fail before probe window, took {:?}",
+            started.elapsed()
+        );
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn antigravity_session_requests_disable_run_workflow_on_new_resume_and_load() {
         let expected_meta = json!({
@@ -43569,6 +46065,383 @@ for line in sys.stdin:
         fixture.cleanup();
     }
 
+    fn agent_turn_test_request(
+        fixture: &MockAcpFixture,
+        session_id: &VibexSessionId,
+        binding: &ProviderBinding,
+        text: &str,
+    ) -> AcpSendTurnRequest {
+        AcpSendTurnRequest {
+            session_id: session_id.clone(),
+            message_submission_id: None,
+            required_runtime: None,
+            text: text.to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.workspace.display().to_string(),
+            binding: binding.clone(),
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: None,
+            event_sender: None,
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        }
+    }
+
+    async fn next_session_event(
+        receiver: &mut mpsc::UnboundedReceiver<ProviderSessionEvent>,
+    ) -> ProviderSessionEvent {
+        timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("the Agent's own turn must reach the session sink")
+            .expect("the session sink stays open")
+    }
+
+    /// Reproduces Claude Code answering a background task that finished: the
+    /// prompt that started the task has already ended, and the Agent streams a
+    /// model turn of its own. That output used to be dropped because only a
+    /// prompt had a sink.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_the_agent_starts_after_its_prompt_ended_reaches_the_session_and_settles() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-after-end") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        assert!(
+            client
+                .register_session_events(&binding, sender)
+                .await
+                .unwrap()
+        );
+
+        fixture.set_prompt_mode("agent_turn_after_end");
+        let turn = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "run it in the background"),
+        )
+        .await
+        .unwrap();
+        assert!(turn.completed);
+        let payload = client
+            .current_attachment(&session_id)
+            .unwrap()
+            .payload()
+            .clone();
+        // The command the prompt sent to the background holds the attachment
+        // against idle sweeping until the Agent reports on it, without
+        // blocking runtime switches as confirmed background work.
+        assert!(payload.has_background_command_hold());
+        assert!(!payload.active_work_snapshot().background_work);
+
+        let ProviderSessionEvent::AgentTurnStarted { turn_id } =
+            next_session_event(&mut receiver).await
+        else {
+            panic!("the Agent's own turn must open before its output");
+        };
+        let mut events = Vec::new();
+        let ended = loop {
+            match next_session_event(&mut receiver).await {
+                ProviderSessionEvent::Event(event) => events.push(event),
+                ProviderSessionEvent::AgentTurnEnded { turn_id } => break turn_id,
+                other => panic!("one Agent turn at a time, got {other:?}"),
+            }
+        };
+        assert_eq!(ended, turn_id);
+        let streamed = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                vibex_core::TimelinePayload::AgentMessageDelta(delta) => {
+                    Some(delta.text_delta.as_str())
+                }
+                _ => None,
+            })
+            .collect::<String>();
+        assert_eq!(
+            streamed,
+            "The background command finished. It exited with code 0."
+        );
+        assert!(
+            events.iter().any(|event| !matches!(
+                event.payload,
+                vibex_core::TimelinePayload::AgentMessageDelta(_)
+                    | vibex_core::TimelinePayload::AgentMessage(_)
+            )),
+            "the tool call of the Agent's own turn is recorded too: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| event.source != vibex_core::TimelineSource::User),
+            "an Agent turn must not be recorded as a user message: {events:?}"
+        );
+        // The turn settled on its result, and the report released the hold.
+        let work = payload.active_work_snapshot();
+        assert!(!work.active_turn);
+        assert!(!work.background_work);
+        assert!(!payload.has_background_command_hold());
+
+        // The next prompt is an ordinary turn again.
+        fixture.set_prompt_mode("success");
+        let next = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "and now?"),
+        )
+        .await
+        .unwrap();
+        assert!(next.completed);
+        assert!(next.events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { text_delta, .. } if text_delta.ends_with(":and now?")
+        )));
+        assert!(
+            receiver.try_recv().is_err(),
+            "a prompt's own output stays with the prompt"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_event_sink_registered_before_attachment_captures_agent_turn() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-pre-register") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let pre_binding = test_restore_binding(&session_id, &fixture.profile_id, "pending");
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        assert!(
+            client
+                .register_session_events(&pre_binding, sender)
+                .await
+                .unwrap()
+        );
+
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+
+        fixture.set_prompt_mode("agent_turn_after_end");
+        let turn = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "run in background"),
+        )
+        .await
+        .unwrap();
+        assert!(turn.completed);
+
+        assert!(matches!(
+            next_session_event(&mut receiver).await,
+            ProviderSessionEvent::AgentTurnStarted { .. }
+        ));
+        loop {
+            if matches!(
+                next_session_event(&mut receiver).await,
+                ProviderSessionEvent::AgentTurnEnded { .. }
+            ) {
+                break;
+            }
+        }
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prompt_takes_the_session_over_from_an_open_agent_turn() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-prompt-takeover") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        assert!(
+            client
+                .register_session_events(&binding, sender)
+                .await
+                .unwrap()
+        );
+
+        // The Agent's own turn streams a line and reports no result, so only
+        // the quiet window would end it.
+        fixture.set_prompt_mode("agent_turn_after_end_open");
+        prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "start"),
+        )
+        .await
+        .unwrap();
+        let ProviderSessionEvent::AgentTurnStarted { turn_id } =
+            next_session_event(&mut receiver).await
+        else {
+            panic!("the Agent's own turn must open first");
+        };
+        assert!(matches!(
+            next_session_event(&mut receiver).await,
+            ProviderSessionEvent::Event(_)
+        ));
+
+        fixture.set_prompt_mode("success");
+        let started = Instant::now();
+        let next = prepare_and_send_turn(
+            &client,
+            agent_turn_test_request(&fixture, &session_id, &binding, "follow-up"),
+        )
+        .await
+        .expect("a prompt must not be refused while the Agent's own turn is open");
+        assert!(next.completed);
+        assert!(next.events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta { text_delta, .. } if text_delta.ends_with(":follow-up")
+        )));
+        let events = std::iter::from_fn(|| receiver.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ProviderSessionEvent::AgentTurnEnded { turn_id: ended } if *ended == turn_id
+            )),
+            "the prompt ends the Agent's own turn: {events:?}"
+        );
+        assert!(
+            started.elapsed() < ACP_AGENT_TURN_QUIET_WINDOW,
+            "the prompt ended the Agent's own turn before its quiet window could"
+        );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_of_an_agent_turn_stays_with_the_prompt_before_it() {
+        let Some(fixture) = MockAcpFixture::create("agent-turn-usage") else {
+            return;
+        };
+        let client = Arc::new(fixture.client());
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let attachment = client.current_attachment(&session_id).unwrap();
+        let payload = attachment.payload();
+        let (usage_tx, mut usage_rx) = mpsc::unbounded_channel();
+        let execution_id = vibex_core::UsageExecutionId::new();
+        payload
+            .begin_turn_with_usage(
+                TurnSink::Buffer(Vec::new()),
+                Some(AgentUsageExecutionContext {
+                    usage_execution_id: execution_id.clone(),
+                    message_submission_id: None,
+                    project_id: vibex_core::ProjectId::new(),
+                    workspace_id: vibex_core::WorkspaceId::new(),
+                    stream: vibex_core::AgentUsageStreamAttribution {
+                        session_id: session_id.clone(),
+                        binding_id: attachment.binding_id().clone(),
+                        activation_generation: attachment.fence().activation_generation as i64,
+                        agent_id: AgentId::parse(OPENCODE_AGENT_ID).unwrap(),
+                        auth_source: binding.auth_source.clone(),
+                        auth_source_revision: binding.auth_source_revision,
+                        model_id: Some("mock/model-1".to_string()),
+                    },
+                }),
+                AgentUsageCounterOrigin::KnownZero,
+                Some(usage_tx),
+            )
+            .unwrap();
+        payload.mark_turn_dispatched(unix_timestamp_ms()).unwrap();
+        payload.finish_turn(true).unwrap();
+        assert!(matches!(
+            usage_rx.recv().await.unwrap(),
+            AgentUsageTelemetryEvent::ExecutionDispatched { .. }
+        ));
+
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        payload.set_session_event_sender(sender);
+        payload.process().handle_session_update(&json!({
+            "sessionId": payload.native_session_id,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "reporting back"}
+            }
+        }));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(ProviderSessionEvent::AgentTurnStarted { .. })
+        ));
+        payload.process().handle_session_update(&json!({
+            "sessionId": payload.native_session_id,
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 30_000,
+                "size": 200_000,
+                "cost": {"amount": 0.02, "currency": "USD"}
+            }
+        }));
+        let AgentUsageTelemetryEvent::Observation(observation) = usage_rx.recv().await.unwrap()
+        else {
+            panic!("the Agent turn's usage must be observed");
+        };
+        assert_eq!(
+            observation.execution.unwrap().usage_execution_id,
+            execution_id
+        );
+        assert_eq!(observation.context_window_used_tokens, Some(30_000));
+        // The cost marks the turn's result: the watchdog settles it.
+        loop {
+            if matches!(
+                next_session_event(&mut receiver).await,
+                ProviderSessionEvent::AgentTurnEnded { .. }
+            ) {
+                break;
+            }
+        }
+        assert!(!payload.active_work_snapshot().active_turn);
+
+        client.close_session(&binding).await.unwrap();
+        drop(client);
+        fixture.cleanup();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mock_acp_agent_advertises_and_answers_goal_control() {
         let Some(fixture) = MockAcpFixture::create("goal-control") else {
@@ -43614,6 +46487,9 @@ for line in sys.stdin:
             .await
             .expect("an out-of-turn goal update must arrive")
             .expect("the goal sink stays open");
+        let ProviderSessionEvent::Event(event) = event else {
+            panic!("a goal update is session state, not a turn boundary: {event:?}");
+        };
         match event.payload {
             vibex_core::TimelinePayload::Goal(payload) => {
                 let goal = payload.goal.expect("goal snapshot");
@@ -43638,6 +46514,9 @@ for line in sys.stdin:
             .await
             .expect("an out-of-turn goal update must arrive")
             .expect("the goal sink stays open");
+        let ProviderSessionEvent::Event(event) = event else {
+            panic!("a goal update is session state, not a turn boundary: {event:?}");
+        };
         match event.payload {
             vibex_core::TimelinePayload::Goal(payload) => {
                 let goal = payload.goal.expect("goal snapshot");
@@ -46070,6 +48949,7 @@ for line in sys.stdin:
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
 

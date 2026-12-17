@@ -130,6 +130,7 @@ pub enum AppMessage {
     },
     TimelineRefreshed(BackendResult<i64>),
     RuntimeOptions(BackendResult<vibex_core::SessionRuntimeOptionCatalog>),
+    AgentQuotas(BackendResult<vibex_core::AgentSubscriptionQuotaList>),
     SessionCreated {
         request_id: VibexSessionId,
         result: BackendResult<AgentSession>,
@@ -664,6 +665,7 @@ impl Dispatch {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 });
                 self.facade
                     .management()
@@ -819,6 +821,7 @@ impl Dispatch {
                         command: None,
                         env: None,
                         params: None,
+                        program_preference: None,
                     });
                 self.facade
                     .management()
@@ -2181,7 +2184,9 @@ impl Dispatch {
                         Some(record),
                         crate::app::MutationOutcome::Auth {
                             methods: 0,
-                            account: Some(result.context.account_hint.clone().unwrap_or_default()),
+                            account: Some(
+                                result.context.display_account_summary().unwrap_or_default(),
+                            ),
                             authenticated: result.context.status
                                 == vibex_core::AgentAuthContextStatus::Authenticated,
                         },
@@ -2719,7 +2724,7 @@ impl Dispatch {
                     });
                     crate::app::MutationOutcome::Auth {
                         methods: mine.len(),
-                        account: signed_in.and_then(|context| context.account_hint.clone()),
+                        account: signed_in.and_then(|context| context.display_account_summary()),
                         authenticated: signed_in.is_some(),
                     }
                 });
@@ -2736,6 +2741,14 @@ impl Dispatch {
                     }
                     (Ok(_), None) => {}
                 }
+            }
+            Effect::ListAgentQuotas { force_refresh } => {
+                let result = self
+                    .facade
+                    .agent()
+                    .list_agent_subscription_quotas(force_refresh)
+                    .await;
+                self.send(AppMessage::AgentQuotas(result));
             }
             Effect::LogoutAgent { agent_id } => {
                 let record = agent_id.as_str().to_string();
@@ -3201,7 +3214,7 @@ impl Dispatch {
                 if result.context.status == vibex_core::AgentAuthContextStatus::Authenticated {
                     return Ok(crate::app::MutationOutcome::Auth {
                         methods: 0,
-                        account: result.context.account_hint.clone(),
+                        account: result.context.display_account_summary(),
                         authenticated: true,
                     });
                 }
@@ -3214,7 +3227,7 @@ impl Dispatch {
                     .as_ref()
                     .map(|terminal| terminal.title.clone())
                     .filter(|title| !title.trim().is_empty())
-                    .or_else(|| result.context.account_hint.clone());
+                    .or_else(|| result.context.display_account_summary());
                 Ok(crate::app::MutationOutcome::AuthWaiting {
                     location: result.execution_location,
                     detail,
@@ -3260,6 +3273,7 @@ impl Dispatch {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             });
             self.facade.management().update_agent_config(add).await?;
             let refreshed = self
@@ -3284,6 +3298,7 @@ impl Dispatch {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 });
             self.facade.management().update_agent_config(enable).await?;
             // The runtime options are what the Agent's own CLI advertises; a
@@ -3318,6 +3333,7 @@ impl Dispatch {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
         };
         self.facade

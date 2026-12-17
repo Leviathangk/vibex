@@ -14,6 +14,7 @@ pub mod issue_detail;
 pub mod master_list;
 pub mod overlays;
 pub mod pr_detail;
+pub mod steward;
 pub mod theme;
 
 use std::sync::Arc;
@@ -24,9 +25,10 @@ use vibex_ui::RepoHubTab;
 
 pub use crate::bridge::{
     CreateComposerMode, DEFAULT_LIST_PANE_WIDTH, ForgeHubAppearance, ForgeHubBridge,
-    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette, MAX_LIST_PANE_WIDTH,
-    MIN_DETAIL_PANE_WIDTH, MIN_LIST_PANE_WIDTH, PendingForkPreviewConfirmation,
-    PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba, clamp_list_pane_width,
+    ForgeHubCommand, ForgeHubLocale, ForgeHubSnapshot, ForgeHubThemePalette, ForgeStewardBotOption,
+    MAX_LIST_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_LIST_PANE_WIDTH,
+    PendingForkPreviewConfirmation, PendingMergeConfirmation, PrQuickFilter, PrSubTab, ThemeRgba,
+    clamp_list_pane_width,
 };
 
 use crate::{
@@ -36,6 +38,7 @@ use crate::{
     issue_detail::IssueDetailSignals,
     master_list::CiListFilterSignals,
     pr_detail::PrDetailSignals,
+    steward::StewardDraftSignals,
     theme::ForgeTheme,
 };
 
@@ -119,8 +122,11 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let projects_signals = ProjectsBoardSignals::new();
     let pr_signals = PrDetailSignals::new();
     let issue_signals = IssueDetailSignals::new();
+    let steward_signals = StewardDraftSignals::new();
     let create_title_draft = signal(String::new());
     let create_body_draft = signal(String::new());
+    let dispatch_workflow_id = signal(String::new());
+    let dispatch_git_ref = signal("main".to_string());
 
     let last_pr = stored(Option::<u64>::None);
     let last_issue = stored(Option::<u64>::None);
@@ -128,6 +134,12 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_release_tag = stored(Option::<String>::None);
     let last_board_id = stored(Option::<String>::None);
     let last_create_mode = stored(CreateComposerMode::None);
+    let last_dispatch_open = stored(false);
+    let last_drafted_pr_rev = stored(0_u64);
+    let last_steward_sync = stored((
+        Option::<String>::None,
+        Option::<vibex_core::RepoStewardBinding>::None,
+    ));
 
     let theme_memo = computed(move || snapshot.with(ForgeTheme::from_snapshot));
     let show_inspector_memo = computed(move || {
@@ -139,18 +151,20 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     // Reset transient per-PR, per-Issue, per-CI-run, per-release, and per-board
     // state when selection changes, and prefill PR template when Create PR modal opens.
     effect(move || {
-        let (sel_pr, sel_issue, sel_ci, sel_rel, sel_board, create_mode, pr_template) = snapshot
-            .with(|s| {
-                (
-                    s.selected_pr_number,
-                    s.selected_issue_number,
-                    s.selected_ci_run_id,
-                    s.selected_release_tag.clone(),
-                    s.selected_board_id.clone(),
-                    s.create_mode,
-                    s.conventions.pr_template.clone(),
-                )
-            });
+        let snap_ref = snapshot.get();
+        let sel_pr = snap_ref.selected_pr_number;
+        let sel_issue = snap_ref.selected_issue_number;
+        let sel_ci = snap_ref.selected_ci_run_id;
+        let sel_rel = snap_ref.selected_release_tag.clone();
+        let sel_board = snap_ref.selected_board_id.clone();
+        let create_mode = snap_ref.create_mode;
+        let pr_template = snap_ref.conventions.pr_template.clone();
+        let drafted_proposal = snap_ref.drafted_pr_proposal.clone();
+        let steward_key = (
+            snap_ref.repo.as_ref().map(|r| r.repo_key()),
+            snap_ref.steward_binding.clone(),
+        );
+
         let prev_pr = last_pr.with(|slot| std::mem::replace(slot, sel_pr));
         if prev_pr != sel_pr {
             pr_signals.reset_for_pr();
@@ -179,6 +193,41 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             } else {
                 String::new()
             });
+        }
+        if create_mode == CreateComposerMode::CreatePr
+            && let Some((rev, title, body)) = drafted_proposal
+        {
+            let prev_rev = last_drafted_pr_rev.with(|slot| std::mem::replace(slot, rev));
+            if prev_rev != rev {
+                create_title_draft.set(title);
+                create_body_draft.set(body);
+            }
+        }
+        let prev_steward =
+            last_steward_sync.with(|slot| std::mem::replace(slot, steward_key.clone()));
+        if prev_steward != steward_key
+            || (steward_signals.selected_bot_id.get_untracked().is_none()
+                && !snap_ref.steward_bots.is_empty())
+        {
+            steward_signals.sync_from_snapshot(&snap_ref);
+        }
+        let dispatch_open = snap_ref.dispatch_workflow_open;
+        let prev_dispatch_open =
+            last_dispatch_open.with(|slot| std::mem::replace(slot, dispatch_open));
+        if dispatch_open && !prev_dispatch_open {
+            let default_wf = snap_ref
+                .ci_workflows
+                .first()
+                .map(|w| w.id.to_string())
+                .unwrap_or_default();
+            dispatch_workflow_id.set(default_wf);
+            let default_ref = snap_ref
+                .selected_ci_run_id
+                .and_then(|id| snap_ref.ci_runs.iter().find(|r| r.run_id == id))
+                .map(|r| r.head_branch.clone())
+                .filter(|b| !b.trim().is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            dispatch_git_ref.set(default_ref);
         }
     });
 
@@ -217,6 +266,8 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             && !readiness.is_ready()
         {
             overlays::render_readiness_setup(readiness, &snap, theme, b_main.clone()).into_element()
+        } else if snap.active_tab == RepoHubTab::Automation {
+            steward::render_steward_console(&snap, theme, b_main.clone(), steward_signals)
         } else {
             let detail_el: AnyElement = match snap.active_tab {
                 RepoHubTab::ChangeRequests => {
@@ -305,6 +356,9 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                     b_main.clone(),
                     projects_signals,
                 ),
+                RepoHubTab::Automation => {
+                    steward::render_steward_console(&snap, theme, b_main.clone(), steward_signals)
+                }
             };
 
             let list_pane = view()
@@ -367,7 +421,8 @@ pub fn ForgeHubRoot() -> impl IntoElement {
         let has_popover = header_popover.get() != HeaderPopover::None;
         let has_modal = snap.create_mode != CreateComposerMode::None
             || snap.pending_merge.is_some()
-            || snap.pending_fork_preview.is_some();
+            || snap.pending_fork_preview.is_some()
+            || snap.dispatch_workflow_open;
 
         if !has_popover && !has_modal {
             return stack.into_element();
@@ -405,6 +460,15 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 &snap,
                 theme,
                 b_overlays.clone(),
+            ));
+        }
+        if snap.dispatch_workflow_open {
+            stack = stack.child(overlays::render_dispatch_workflow_modal(
+                &snap,
+                theme,
+                b_overlays.clone(),
+                dispatch_workflow_id,
+                dispatch_git_ref,
             ));
         }
         stack.into_element()

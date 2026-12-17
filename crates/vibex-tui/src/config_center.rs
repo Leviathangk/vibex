@@ -1521,6 +1521,26 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                     ),
                 )
                 .detail(strings.config_field_version(), managed_line(agent, strings))
+                .detail(
+                    "Upgrade",
+                    match &agent.resolved_origin {
+                        Some(vibex_core::ResolvedAgentProgramOrigin::UserCli {
+                            install_method,
+                            ..
+                        }) => install_method
+                            .upgrade_command(agent.id.as_str())
+                            .unwrap_or_default(),
+                        Some(
+                            vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+                                cli_install_method,
+                                ..
+                            },
+                        ) => cli_install_method
+                            .upgrade_command(agent.id.as_str())
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    },
+                )
                 // A failure the reader cannot see is a failure they will meet
                 // again: the authority's own words are kept on the record, and
                 // the row is where they are read.
@@ -1589,10 +1609,42 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                             .unwrap_or_else(|| strings.config_result_signed_in().to_string()),
                     },
                 )
-                .detail(
-                    strings.config_field_source(),
-                    format!("{:?}", agent.source_kind),
-                )
+                .detail(strings.config_field_source(), {
+                    let auth_ctx = data.agent_auth.iter().find(|ctx| ctx.agent_id == agent.id);
+                    let summary = vibex_ui::project_agent_readiness_summary(agent, auth_ctx, None);
+                    let origin = summary.origin_badge.label(strings.locale);
+                    let plan = data
+                        .agent_quota_displays
+                        .get(&agent.id)
+                        .and_then(|q| q.plan_label.as_deref())
+                        .or(summary.plan_capsule.as_deref());
+                    let quota_note = data.agent_quota_displays.get(&agent.id).and_then(|q| {
+                        let pct = q.tightest_remaining_percent?;
+                        if pct == 0 {
+                            Some(
+                                strings
+                                    .locale
+                                    .text("Quota exhausted", "额度已耗尽", "額度已耗盡")
+                                    .to_string(),
+                            )
+                        } else {
+                            Some(strings.locale.text_filled(
+                                "{pct}% left",
+                                "剩余 {pct}%",
+                                "剩餘 {pct}%",
+                                &[("pct", pct.to_string())],
+                            ))
+                        }
+                    });
+                    let mut parts = vec![origin.to_string()];
+                    if let Some(plan) = plan {
+                        parts.push(plan.to_string());
+                    }
+                    if let Some(quota_note) = quota_note {
+                        parts.push(quota_note);
+                    }
+                    parts.join(" · ")
+                })
                 .detail(
                     strings.config_field_configured(),
                     if agent.configured {
@@ -1620,10 +1672,44 @@ pub fn agent_rows(data: &ManagementData, strings: Strings) -> Vec<ConfigRow> {
                     agent.native_config_paths.join("\n"),
                 )
                 .actions(&actions);
+            if let Some(origin) = agent.resolved_origin.as_ref() {
+                row = row.detail(
+                    strings.config_field_runtime(),
+                    resolved_origin_summary(origin),
+                );
+            }
             row.enabled = agent.enabled;
             row
         })
         .collect()
+}
+
+fn resolved_origin_summary(origin: &vibex_core::ResolvedAgentProgramOrigin) -> String {
+    match origin {
+        vibex_core::ResolvedAgentProgramOrigin::UserCli {
+            binary_path,
+            install_method,
+            ..
+        } => format!("local CLI ({install_method:?}) · {binary_path}"),
+        vibex_core::ResolvedAgentProgramOrigin::UserCliWithManagedAdapter {
+            cli_path,
+            cli_install_method,
+            ..
+        } => format!("local CLI ({cli_install_method:?}) + managed adapter · {cli_path}"),
+        vibex_core::ResolvedAgentProgramOrigin::ManagedCopy {
+            binary_path,
+            version,
+        } => match version.as_deref() {
+            Some(version) => format!("managed v{version} · {binary_path}"),
+            None => format!("managed · {binary_path}"),
+        },
+        vibex_core::ResolvedAgentProgramOrigin::Custom { command } => {
+            format!("custom · {command}")
+        }
+        vibex_core::ResolvedAgentProgramOrigin::Unavailable { reason } => {
+            format!("unavailable · {reason}")
+        }
+    }
 }
 
 /// What the runtime last said about one Agent's account.
@@ -1674,7 +1760,7 @@ fn auth_state(data: &ManagementData, agent_id: &vibex_core::AgentId) -> AuthStat
         .find(|context| context.status == vibex_core::AgentAuthContextStatus::Authenticated);
     match authenticated {
         Some(context) => AuthState::SignedIn {
-            account: context.account_hint.clone(),
+            account: context.display_account_summary(),
         },
         None => AuthState::Required {
             methods: contexts.len(),

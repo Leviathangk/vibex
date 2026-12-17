@@ -46,6 +46,7 @@ pub(crate) struct RuntimeManagerNshHost {
 pub(crate) struct TopbarNshEnv {
     pub(crate) last_dark: bool,
     pub(crate) last_theme_overrides: Option<String>,
+    pub(crate) last_ui_scale: f32,
     pub(crate) last_font_scale: f32,
     pub(crate) last_nsh_locale: Option<nsh_core::platform::Locale>,
     pub(crate) last_locale: TopbarLocale,
@@ -62,8 +63,8 @@ impl TopbarNshEnv {
         cx.text_system().all_font_names().len() != self.text_system_font_count
     }
 
-    /// Synchronize dark/light appearance, theme CSS overrides, font scale, and
-    /// locale onto an existing `nsh_platform_gpui::AppView`.
+    /// Synchronize dark/light appearance, theme CSS overrides, interface zoom,
+    /// font scale, and locale onto an existing `nsh_platform_gpui::AppView`.
     ///
     /// Returns `true` if any environment property changed and callers should
     /// push a fresh snapshot to their bridge.
@@ -76,7 +77,8 @@ impl TopbarNshEnv {
         let is_dark = cx.theme().is_dark();
         let topbar_locale = TopbarLocale::from_shared(locale::shared_locale());
         let appearance = current_topbar_appearance(reduced_motion, cx);
-        let font_scale = appearance.ui_font_scale();
+        let ui_scale = appearance.ui_scale();
+        let font_scale = appearance.font_scale();
         let nsh_locale = topbar_locale_to_nsh_locale(topbar_locale);
         let theme_overrides_json = build_topbar_nsh_theme_overrides_json(&appearance, cx);
 
@@ -100,6 +102,14 @@ impl TopbarNshEnv {
             changed = true;
             nsh_view.update(cx, |v, cx| {
                 let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
+            });
+        }
+
+        if (self.last_ui_scale - ui_scale).abs() > 1e-4 {
+            self.last_ui_scale = ui_scale;
+            changed = true;
+            nsh_view.update(cx, |v, cx| {
+                v.set_ui_scale(ui_scale, cx);
             });
         }
 
@@ -156,7 +166,8 @@ where
     let is_dark = cx.theme().is_dark();
     let topbar_locale = TopbarLocale::from_shared(locale::shared_locale());
     let appearance = current_topbar_appearance(reduced_motion, cx);
-    let font_scale = appearance.ui_font_scale();
+    let ui_scale = appearance.ui_scale();
+    let font_scale = appearance.font_scale();
     let nsh_locale = topbar_locale_to_nsh_locale(topbar_locale);
     let theme_overrides_json = build_topbar_nsh_theme_overrides_json(&appearance, cx);
 
@@ -168,8 +179,9 @@ where
 
     let options = nsh_platform_gpui::AppOptions {
         inline_root: true,
+        transparent: true,
         app_id: app_id.to_owned(),
-        appearance: nsh_appearance,
+        appearance: nsh_platform_gpui::Appearance::System,
         context: nsh_core::element::EngineContext::default().with(bridge),
         ..Default::default()
     };
@@ -177,12 +189,14 @@ where
     let overrides_init = theme_overrides_json.clone();
     let nsh_view = cx.new(|cx| {
         let view = nsh_platform_gpui::AppView::new(options, window, cx);
+        view.set_appearance(nsh_appearance, cx);
         let mut root = nsh_platform_gpui::Root::of::<C>().app_id(app_id);
         if let Ok(tokens) = nsh_base::tokens_of(None) {
             root = root.tokens(tokens);
         }
         view.load(nsh_platform_gpui::App::Rust(root));
         let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+        view.set_ui_scale(ui_scale, cx);
         view.set_font_scale(Some(font_scale), cx);
         view.set_locale(nsh_locale, cx);
         view
@@ -191,6 +205,7 @@ where
     let env = TopbarNshEnv {
         last_dark: is_dark,
         last_theme_overrides: Some(theme_overrides_json),
+        last_ui_scale: ui_scale,
         last_font_scale: font_scale,
         last_nsh_locale: nsh_locale,
         last_locale: topbar_locale,
@@ -211,8 +226,11 @@ pub(crate) fn current_topbar_appearance<T>(
     cx: &Context<T>,
 ) -> TopbarAppearance {
     let t = cx.theme();
-    let iface_px = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
-    let mono_px = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
+    let fallback_iface = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
+    let fallback_mono = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
+    let iface_px = crate::theme::active_interface_font_size_px(fallback_iface);
+    let mono_px = crate::theme::active_code_font_size_px(fallback_mono);
+    let window_scale_percent = crate::theme::active_window_scale_percent();
     let ui_font_family = {
         let trimmed = t.font_family.as_ref().trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(".SystemUIFont") {
@@ -232,7 +250,7 @@ pub(crate) fn current_topbar_appearance<T>(
     TopbarAppearance {
         interface_font_size_px: iface_px,
         code_font_size_px: mono_px,
-        window_scale_percent: 100,
+        window_scale_percent,
         ui_font_family,
         code_font_family,
         reduced_motion,
@@ -465,6 +483,7 @@ pub(crate) struct SshHomeConflictDialogView {
     spec: SshHomeConflictDialogSpec,
     focus_handle: FocusHandle,
     host: Option<SshHomeConflictHost>,
+    closing_dialog: bool,
     on_command: SshHomeConflictCommandHandler,
 }
 
@@ -478,14 +497,15 @@ impl SshHomeConflictDialogView {
             spec,
             focus_handle: cx.focus_handle(),
             host: None,
+            closing_dialog: false,
             on_command: Arc::new(on_command),
         }
     }
 
-    pub(crate) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if let Some(host) = self.host.take() {
-            host.view.read(cx).stop();
-        }
+    pub(crate) fn dismiss(&mut self, _cx: &mut Context<Self>) {
+        // Keep the NSH host frozen while the dialog's exit fade plays;
+        // `AppView::drop` stops the NSH surface when the closed dialog drops us.
+        self.closing_dialog = true;
     }
 
     fn build_snapshot(&self, revision: u64, cx: &Context<Self>) -> SshHomeConflictSnapshot {
@@ -513,6 +533,12 @@ impl SshHomeConflictDialogView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<nsh_platform_gpui::AppView> {
+        if self.closing_dialog
+            && let Some(host) = self.host.as_ref()
+        {
+            return host.view.clone();
+        }
+
         let needs_reset = self
             .host
             .as_ref()
@@ -534,8 +560,14 @@ impl SshHomeConflictDialogView {
             let on_command = self.on_command.clone();
             let command_task = cx.spawn_in(
                 window,
-                async move |_entity: WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
+                async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
                     while let Some(cmd) = cmd_rx.next().await {
+                        let closing = entity
+                            .read_with(cx, |this, _| this.closing_dialog)
+                            .unwrap_or(true);
+                        if closing {
+                            continue;
+                        }
                         let cb = on_command.clone();
                         let _ = cx.update(|window, cx| {
                             cb(cmd, window, cx);
@@ -585,6 +617,10 @@ impl Focusable for SshHomeConflictDialogView {
 impl Render for SshHomeConflictDialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
         let nsh_view = self.ensure_host(window, cx);
-        div().size_full().child(nsh_view)
+        div()
+            .size_full()
+            .rounded(gpui::px(16.0))
+            .overflow_hidden()
+            .child(nsh_view)
     }
 }

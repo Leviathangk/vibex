@@ -99,6 +99,52 @@ pub fn git_status(repo_path: impl AsRef<Path>) -> VibexResult<GitStatusSummary> 
     status(WorkspaceId::new(), repo_path)
 }
 
+/// Reads the checked-out local branch name directly from `.git/HEAD` (or a
+/// linked worktree's `.git` `gitdir:` target) without spawning any `git`
+/// subprocess.
+///
+/// Walks ancestor directories when `repo_path` is a subdirectory of a Git
+/// repository or linked worktree. Returns `None` for detached `HEAD`,
+/// non-Git directories, or missing/invalid paths and metadata files.
+pub fn current_branch_fast(repo_path: impl AsRef<Path>) -> Option<String> {
+    let repo_path = repo_path.as_ref();
+    if !repo_path.is_dir() {
+        return None;
+    }
+
+    let git_dir = repo_path.ancestors().find_map(|candidate| {
+        let dot_git = candidate.join(".git");
+        if dot_git.is_dir() {
+            Some(Some(dot_git))
+        } else if dot_git.is_file() {
+            let parsed = std::fs::read_to_string(&dot_git)
+                .ok()
+                .and_then(|raw| {
+                    let first_line = raw.lines().next()?.trim();
+                    let gitdir_spec = first_line.strip_prefix("gitdir:")?.trim();
+                    (!gitdir_spec.is_empty()).then(|| PathBuf::from(gitdir_spec))
+                })
+                .map(|parsed| {
+                    if parsed.is_absolute() {
+                        parsed
+                    } else {
+                        candidate.join(parsed)
+                    }
+                });
+            // A `.git` file establishes a repository boundary; if it is
+            // malformed, stop rather than leaking an unrelated outer repo.
+            Some(parsed)
+        } else {
+            None
+        }
+    })??;
+
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let target = head.trim().strip_prefix("ref:")?.trim();
+    let branch = target.strip_prefix("refs/heads/")?.trim();
+    (!branch.is_empty()).then(|| branch.to_string())
+}
+
 pub fn status(
     workspace_id: WorkspaceId,
     repo_path: impl AsRef<Path>,
@@ -5517,5 +5563,115 @@ mod tests {
         assert!(dir.join("rebased.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn current_branch_fast_handles_regular_repo_worktrees_detached_and_missing() {
+        let base = temp_repo("current-branch-fast");
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Regular Git repository (.git/HEAD)
+        let regular_repo = base.join("regular");
+        std::fs::create_dir_all(regular_repo.join(".git")).unwrap();
+        std::fs::write(
+            regular_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/perf/fast-branch\n",
+        )
+        .unwrap();
+        assert_eq!(
+            current_branch_fast(&regular_repo).as_deref(),
+            Some("perf/fast-branch")
+        );
+
+        // 2. Linked worktree with absolute gitdir (including CRLF and trailing spaces)
+        let abs_gitdir = base
+            .join("main-repo")
+            .join(".git")
+            .join("worktrees")
+            .join("wt-abs");
+        std::fs::create_dir_all(&abs_gitdir).unwrap();
+        std::fs::write(
+            abs_gitdir.join("HEAD"),
+            "ref: refs/heads/bot/nova/pr-42 \r\n",
+        )
+        .unwrap();
+        let wt_abs = base.join("wt-abs");
+        std::fs::create_dir_all(&wt_abs).unwrap();
+        std::fs::write(
+            wt_abs.join(".git"),
+            format!("  gitdir: {}  \r\n", abs_gitdir.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            current_branch_fast(&wt_abs).as_deref(),
+            Some("bot/nova/pr-42")
+        );
+
+        // 3. Linked worktree with relative gitdir
+        let rel_gitdir = base
+            .join("main-repo")
+            .join(".git")
+            .join("worktrees")
+            .join("wt-rel");
+        std::fs::create_dir_all(&rel_gitdir).unwrap();
+        std::fs::write(
+            rel_gitdir.join("HEAD"),
+            "ref: refs/heads/feat/rel-worktree\n",
+        )
+        .unwrap();
+        let wt_rel = base.join("worktrees").join("wt-rel");
+        std::fs::create_dir_all(&wt_rel).unwrap();
+        std::fs::write(
+            wt_rel.join(".git"),
+            "gitdir: ../../main-repo/.git/worktrees/wt-rel\n",
+        )
+        .unwrap();
+        assert_eq!(
+            current_branch_fast(&wt_rel).as_deref(),
+            Some("feat/rel-worktree")
+        );
+
+        // 3b. Nested subdirectories inside regular repo & linked worktree
+        let regular_sub = regular_repo.join("crates").join("deep").join("src");
+        std::fs::create_dir_all(&regular_sub).unwrap();
+        assert_eq!(
+            current_branch_fast(&regular_sub).as_deref(),
+            Some("perf/fast-branch")
+        );
+        let wt_rel_sub = wt_rel.join("apps").join("desktop");
+        std::fs::create_dir_all(&wt_rel_sub).unwrap();
+        assert_eq!(
+            current_branch_fast(&wt_rel_sub).as_deref(),
+            Some("feat/rel-worktree")
+        );
+        // Non-existent subdirectory inside a valid repo must still return None.
+        assert_eq!(current_branch_fast(regular_repo.join("missing-dir")), None);
+
+        // 4. Detached HEAD (raw commit SHA)
+        let detached_repo = base.join("detached");
+        std::fs::create_dir_all(detached_repo.join(".git")).unwrap();
+        std::fs::write(
+            detached_repo.join(".git").join("HEAD"),
+            "392447f0a1b2c3d4e5f60718293a4b5c6d7e8f90\n",
+        )
+        .unwrap();
+        assert_eq!(current_branch_fast(&detached_repo), None);
+
+        // 5. Non-Git directory and missing directory
+        let non_git = base.join("not-a-repo");
+        std::fs::create_dir_all(&non_git).unwrap();
+        assert_eq!(current_branch_fast(&non_git), None);
+        assert_eq!(current_branch_fast(base.join("does-not-exist")), None);
+
+        // 6. Malformed .git file (missing gitdir prefix / empty gitdir),
+        //    including nested inside a valid outer repo so it must not leak.
+        let malformed = regular_repo.join("malformed");
+        std::fs::create_dir_all(&malformed).unwrap();
+        std::fs::write(malformed.join(".git"), "not-a-gitdir-pointer\n").unwrap();
+        assert_eq!(current_branch_fast(&malformed), None);
+        std::fs::write(malformed.join(".git"), "gitdir:   \n").unwrap();
+        assert_eq!(current_branch_fast(&malformed), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

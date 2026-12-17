@@ -476,6 +476,30 @@ fn RuntimeShell() -> impl IntoElement {
             model_id: "openai/o3".to_owned(),
         },
     ]);
+    host.agent_readiness = signal(std::collections::BTreeMap::from([
+        (
+            "claude".to_owned(),
+            vibex_mobile_ui::screens::session::AgentReadinessView {
+                origin_label: Some("Local CLI".to_owned()),
+                plan_capsule: Some("Max".to_owned()),
+                remaining_label: Some("72% left".to_owned()),
+                reset_hint: Some("Resets in 2h".to_owned()),
+                quota_tone: vibex_ui::AgentQuotaTone::Healthy,
+                needs_sign_in: false,
+            },
+        ),
+        (
+            "codex".to_owned(),
+            vibex_mobile_ui::screens::session::AgentReadinessView {
+                origin_label: Some("Local CLI".to_owned()),
+                plan_capsule: Some("Plus".to_owned()),
+                remaining_label: Some("12% left".to_owned()),
+                reset_hint: None,
+                quota_tone: vibex_ui::AgentQuotaTone::Warning,
+                needs_sign_in: false,
+            },
+        ),
+    ]));
     host.runtime_reasoning = signal(vec![RuntimeChoiceView {
         value: "default".to_owned(),
         label: "Default".to_owned(),
@@ -1248,6 +1272,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
     let new_runtime = RuntimePickerHost {
         summary: new_runtime_summary,
         options: new_runtime_options,
+        readiness: signal(std::collections::BTreeMap::new()),
         reasoning: new_runtime_reasoning,
         modes: signal(Vec::new()),
         features: signal(Vec::new()),
@@ -1461,6 +1486,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         loading_older,
         runtime_summary,
         runtime_options,
+        agent_readiness: signal(std::collections::BTreeMap::new()),
         runtime_reasoning,
         runtime_modes,
         runtime_features,
@@ -1876,6 +1902,10 @@ fn the_composer_opens_the_runtime_choices() {
     );
     app.press("Claude 4").unwrap();
     app.wait_for("Session settings").unwrap();
+    // Compact readiness strip displays the selected Agent's plan, remaining quota, and origin.
+    assert!(app.screen().shows("Max"));
+    assert!(app.screen().shows("72% left · Resets in 2h"));
+    assert!(app.screen().shows("Local CLI"));
     // The fold header shows the provider's name ("Pro"), not the Agent's name.
     assert!(app.screen().shows("Pro"));
     assert!(!app.screen().shows("GPT-5"));
@@ -1884,6 +1914,8 @@ fn the_composer_opens_the_runtime_choices() {
     // first provider ("Team") while keeping sibling providers ("OpenRouter")
     // folded, and provider fold headers never repeat the Agent name.
     app.wait_for("role:button[Team]").unwrap();
+    assert!(app.screen().shows("Plus"));
+    assert!(app.screen().shows("12% left"));
     assert!(app.screen().shows("OpenRouter"));
     assert!(
         !app.screen().matches("role:button[Codex] >> nth=1").unwrap(),
@@ -2132,6 +2164,70 @@ fn loading_older_history_keeps_reading_position_anchored() {
         !app.screen()
             .shows("Older page 2 row 0, prepended above what the reader was viewing."),
         "viewport should not jump to the earliest message on the final older page"
+    );
+}
+
+#[component]
+fn PrefetchOlderShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let has_older = signal(true);
+    let loading = signal(false);
+    let mut entries = Vec::new();
+    for index in 0..36 {
+        let mut answer = entry(
+            &format!("s1:prefetch:{index}"),
+            EntryKind::Agent,
+            "Claude",
+            &format!(
+                "Prefetch transcript row {index}, long enough to span a couple of lines in the viewport."
+            ),
+        );
+        answer.conclusion = true;
+        entries.push(answer);
+    }
+    host.has_older = has_older;
+    host.loading_older = loading;
+    host.timeline = signal(entries);
+    host.on_load_older = Rc::new(move || loading.set(true));
+    view()
+        .size_full()
+        .child(session::session(host))
+        .child(text(move || format!("prefetch-loading={}", loading.get())))
+}
+
+#[test]
+fn older_history_prefetches_ahead_of_top_scroll_trigger() {
+    let mut config = EngineConfig::new(Root::of::<PrefetchOlderShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(700.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Good morning").unwrap();
+
+    // At rest on the latest turn, `on_prefetch` looks downward (towards the end)
+    // and must not eagerly fetch older history.
+    assert!(
+        app.screen().shows("prefetch-loading=false"),
+        "older history should not prefetch while idle at the bottom"
+    );
+
+    // Scroll upward partway through the transcript in moderate steps so the
+    // upward lookahead reaches row 0 before row 0 itself enters the viewport.
+    let mut triggered_before_top = false;
+    for _ in 0..20 {
+        app.scroll("id:transcript", px(-220.0)).unwrap();
+        if app.screen().shows("prefetch-loading=true") {
+            triggered_before_top = !app.screen().shows(
+                "Prefetch transcript row 0, long enough to span a couple of lines in the viewport.",
+            );
+            break;
+        }
+    }
+    assert!(
+        app.screen().shows("prefetch-loading=true"),
+        "scrolling upward should trigger older-history loading"
+    );
+    assert!(
+        triggered_before_top,
+        "List::on_prefetch should start loading older history before row 0 reaches the viewport"
     );
 }
 
@@ -2849,7 +2945,8 @@ fn a_new_session_picks_a_workspace_and_runtime_then_opens() {
         std::time::Duration::from_secs(3),
     )
     .unwrap();
-    assert!(app.screen().shows("Start something new with"));
+    assert!(app.screen().shows("Start something new"));
+    assert!(app.screen().shows("with"));
     assert!(!app.screen().shows("Tour this project"));
     app.press("role:button[Create]").unwrap();
     app.wait_for("Created session").unwrap();
@@ -2871,7 +2968,7 @@ fn the_new_session_page_opens_again_after_it_is_closed() {
         )
         .unwrap();
         assert!(
-            app.screen().shows("Start something new with"),
+            app.screen().shows("Start something new") && app.screen().shows("with"),
             "the page is shown on attempt {attempt}"
         );
         app.press("role:button[Cancel]").unwrap();
@@ -2904,7 +3001,8 @@ fn a_session_is_written_under_the_conversations_own_header() {
     assert!(!app.screen().shows("Morning. The build is green."));
     // The centered Agent mark opens Session settings directly, and `/`, `@`, `$`
     // palettes work in the new-session composer.
-    assert!(app.screen().shows("Start something new with"));
+    assert!(app.screen().shows("Start something new"));
+    assert!(app.screen().shows("with"));
     app.press("id:new-session-agent-mark").unwrap();
     app.wait_for("Session settings").unwrap();
     app.press("role:button[Close]").unwrap();
@@ -5815,7 +5913,7 @@ fn composer_palette_shows_loading_error_retry_and_cjk_triggers() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
-    app.wait_for("Start something new with").unwrap();
+    app.wait_for("Start something new").unwrap();
     app.wait_for_gone(
         "role:button[Back to session]",
         std::time::Duration::from_secs(3),
@@ -5857,7 +5955,7 @@ fn composer_palette_renders_loading_state_in_normal_and_new_session() {
     app.press("role:button[Sessions]").unwrap();
     app.wait_for(NEW_SESSION).unwrap();
     app.press(NEW_SESSION).unwrap();
-    app.wait_for("Start something new with").unwrap();
+    app.wait_for("Start something new").unwrap();
     app.wait_for_gone(
         "role:button[Back to session]",
         std::time::Duration::from_secs(3),

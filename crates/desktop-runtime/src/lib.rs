@@ -5,7 +5,10 @@ mod agent_auth_browser_bridge;
 mod agent_auth_context;
 mod agent_daemons;
 mod agent_install;
+mod agent_limit_notices;
+pub mod agent_local_account;
 mod agent_quota;
+mod agent_self_check;
 mod auth_catalog;
 mod bot;
 mod browser;
@@ -14,15 +17,22 @@ pub mod composer;
 mod composer_drafts;
 mod computer;
 mod events;
+mod first_start;
 mod fixture;
 mod forge;
+pub mod forge_ci;
+pub mod forge_review;
+mod forge_watcher;
+pub mod forge_workflow;
 pub mod helper_ai;
 mod home_lock;
 mod home_owner;
 mod im_channel;
 mod lan_pairing;
+mod lightweight_models;
 mod management;
 pub mod mcp_app_bridge;
+mod native_config_watch;
 pub mod network_proxy;
 mod operator;
 mod phone;
@@ -30,6 +40,7 @@ mod rc_import;
 mod relay;
 mod remote_connectivity;
 mod session_terminal;
+pub mod shell_env;
 mod sidebar_organization;
 mod storage;
 mod terminal_observation;
@@ -101,8 +112,10 @@ pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
+pub use forge_watcher::{RepoWatcherTickReport, poll_steward_repos_once};
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
+pub use agent_limit_notices::AgentLimitNoticeTracker;
 pub use agent_quota::AgentSubscriptionQuotaService;
 pub use auth_catalog::AgentAuthCatalogService;
 pub use catalog::{
@@ -3376,6 +3389,7 @@ impl DesktopRuntime {
             Ok(None) => {}
             Err(error) => eprintln!("vibex-network-proxy: ignored forwarded route: {error}"),
         }
+        shell_env::ensure_host_shell_search_paths_captured_async(false);
         vibex_config_switch::secrets::configure_provider_secret_store(
             provider_secret_store_config(&config),
         );
@@ -3595,6 +3609,7 @@ impl DesktopRuntime {
         bots.attach_forge(forge.clone());
         vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
+        vibex_use.attach_forge(forge.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let remote_dispatcher = remote_dispatcher
@@ -3807,6 +3822,11 @@ impl DesktopRuntime {
             provider_config_service.clone(),
             ModelGatewayLimits::default(),
         );
+        forge.attach_ai_completer(Arc::new(crate::forge_review::RuntimeForgeAiCompleter::new(
+            db_path.clone(),
+            model_gateway.clone(),
+            Arc::new(provider_config_service.clone()),
+        )));
         let workspace_handle = WorkspaceHandle {
             db_path: db_path.clone(),
             home_dir: config.home_dir.clone(),
@@ -3895,6 +3915,9 @@ impl DesktopRuntime {
             home_lock: Mutex::new(home_lock),
             shutting_down: AtomicBool::new(false),
         });
+        runtime
+            .agent_quota
+            .attach_event_publishers(runtime.events.clone(), runtime.remote.gateway.clone());
         {
             let bot_tasks = runtime.bots.start_background_tasks();
             if let Ok(mut guard) = runtime.tasks.lock() {
@@ -4162,6 +4185,25 @@ impl DesktopRuntime {
         startup_stage("agent_daemon_sweep_spawn", || {
             runtime.spawn_agent_daemon_sweep()
         })?;
+        startup_stage("agent_quota_refresh_spawn", || {
+            runtime.spawn_agent_quota_refresh_loop()
+        })?;
+        startup_stage("native_config_watch_spawn", || {
+            runtime.spawn_native_config_watch()
+        })?;
+        startup_stage("prepared_sessions_sweep", || {
+            if !cfg!(test) {
+                let ledger =
+                    vibex_agent_acp::prepared_sessions::PreparedSessionLedger::beside_database(
+                        runtime.providers.service().database_path(),
+                    );
+                let swept = ledger.sweep_stale_default();
+                if swept > 0 {
+                    tracing::info!(swept, "swept stale hidden ACP probe sessions on startup");
+                }
+            }
+            Ok(())
+        })?;
         let bootstrap_started = Instant::now();
         eprintln!("vibex-startup: stage-begin stage=managed_agent_bootstrap_spawn");
         let bootstrap = (|| {
@@ -4274,6 +4316,143 @@ impl DesktopRuntime {
                     }
                 })
                 .await;
+            }
+        }));
+        Ok(())
+    }
+
+    fn spawn_native_config_watch(self: &Arc<Self>) -> VibexResult<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        tasks.push(crate::native_config_watch::spawn_native_config_watcher(
+            Arc::downgrade(self),
+        ));
+        Ok(())
+    }
+
+    /// Periodically refreshes subscription quotas only for Agents with active
+    /// sessions (or whose tightest quota window just crossed its reset boundary).
+    /// Performs zero network or subprocess work when no sessions are active.
+    fn spawn_agent_quota_refresh_loop(self: &Arc<Self>) -> VibexResult<()> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let weak_runtime = Arc::downgrade(self);
+        tasks.push(tokio::spawn(async move {
+            const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+            const ACTIVE_SESSION_LOOKBACK_MS: i64 = 15 * 60 * 1_000;
+            const QUOTA_STALE_MS: i64 = 5 * 60 * 1_000;
+
+            let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate tick: Tier 1 cold-start warmup already handles
+            // initial quota loading shortly after bootstrap.
+            interval.tick().await;
+            let mut last_tick_wall_ms = unix_timestamp_ms();
+            loop {
+                interval.tick().await;
+                let Some(runtime) = weak_runtime.upgrade() else {
+                    break;
+                };
+                if runtime.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let now_ms = unix_timestamp_ms();
+                let wake_recovered =
+                    crate::agent_self_check::is_wake_clock_jump(last_tick_wall_ms, now_ms);
+                last_tick_wall_ms = now_ms;
+
+                if wake_recovered {
+                    let _ = runtime.agent_quota.reset_transient_backoffs();
+                    let _ = runtime.reconcile_agent_readiness().await;
+                }
+
+                let sessions = match runtime.agent.list_sessions(false).await {
+                    Ok(sessions) => sessions,
+                    Err(_) => continue,
+                };
+                let mut target_agent_ids: BTreeSet<AgentId> = sessions
+                    .into_iter()
+                    .filter(|session| {
+                        session.archived_at_ms.is_none()
+                            && session.deleted_at_ms.is_none()
+                            && (matches!(
+                                session.state,
+                                vibex_core::AgentSessionState::Initializing
+                                    | vibex_core::AgentSessionState::Running
+                                    | vibex_core::AgentSessionState::NeedsInput
+                            ) || (!matches!(
+                                session.state,
+                                vibex_core::AgentSessionState::Closed
+                                    | vibex_core::AgentSessionState::Archived
+                            ) && now_ms.saturating_sub(
+                                session.last_message_at_ms.max(session.updated_at_ms),
+                            ) <= ACTIVE_SESSION_LOOKBACK_MS))
+                    })
+                    .map(|session| session.agent_id)
+                    .collect();
+
+                // On active ticks (when not already run during wake recovery),
+                // run the zero-subprocess Tier-0 self-check so external CLI
+                // logins or expired tokens propagate automatically.
+                if !wake_recovered && !target_agent_ids.is_empty() {
+                    let _ = runtime.reconcile_agent_readiness().await;
+                }
+
+                // After sleep/wake recovery, also re-check any Agent that had a
+                // cached quota snapshot prior to sleep so reset windows show up
+                // promptly across Desktop, Mobile, and TUI.
+                if wake_recovered {
+                    target_agent_ids.extend(runtime.agent_quota.cached_agent_ids());
+                }
+
+                if target_agent_ids.is_empty() {
+                    continue;
+                }
+                let eligible = collect_eligible_background_quota_agents(
+                    &runtime.providers.service(),
+                    &runtime.agent.auth_contexts(),
+                    Some(&target_agent_ids),
+                );
+                let due: Vec<AgentId> = eligible
+                    .into_iter()
+                    .filter(|agent_id| {
+                        if wake_recovered {
+                            return true;
+                        }
+                        match runtime.agent_quota.cached_quota(agent_id) {
+                            None => true,
+                            Some((snapshot, cached_at_ms)) => {
+                                let stale = now_ms.saturating_sub(cached_at_ms) >= QUOTA_STALE_MS;
+                                let reset_crossed = snapshot
+                                    .tightest_window()
+                                    .and_then(|window| window.resets_at_ms)
+                                    .is_some_and(|resets_at_ms| resets_at_ms <= now_ms);
+                                stale || reset_crossed
+                            }
+                        }
+                    })
+                    .collect();
+                if due.is_empty() {
+                    continue;
+                }
+                runtime
+                    .agent_quota
+                    .warm_subscription_quotas(due, true)
+                    .await;
             }
         }));
         Ok(())
@@ -4470,6 +4649,7 @@ impl DesktopRuntime {
         })?;
         let manager = Arc::downgrade(&self.agent.manager);
         let bots = self.bots.clone();
+        let forge = self.forge.clone();
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -4477,6 +4657,7 @@ impl DesktopRuntime {
             let mut last_triage_ms: std::collections::HashMap<vibex_core::BotId, i64> =
                 std::collections::HashMap::new();
             let mut triage_backoff_until_ms: i64 = 0;
+            let mut steward_backoff_until_ms: i64 = 0;
             loop {
                 interval.tick().await;
                 let Some(manager) = manager.upgrade() else {
@@ -4544,6 +4725,38 @@ impl DesktopRuntime {
                         }
                     }
                 }
+
+                // Bound Repo Steward incremental polling: cold-starts silently by
+                // seeding cursors, enforces daily budget & dedup, and backs off on
+                // Forge rate limits.
+                if now_ms >= steward_backoff_until_ms {
+                    match forge_watcher::poll_steward_repos_once(&forge, &bots, now_ms).await {
+                        Ok(report) => {
+                            if report.events_dispatched > 0 || report.cold_starts_seeded > 0 {
+                                tracing::debug!(
+                                    target: "vibex_forge",
+                                    repos_polled = report.repos_polled,
+                                    cold_starts_seeded = report.cold_starts_seeded,
+                                    events_detected = report.events_detected,
+                                    events_dispatched = report.events_dispatched,
+                                    events_deduped = report.events_deduped,
+                                    events_budget_blocked = report.events_budget_blocked,
+                                    "repo steward watcher tick completed"
+                                );
+                            }
+                            if report.rate_limited {
+                                steward_backoff_until_ms = now_ms.saturating_add(15 * 60_000);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "vibex_forge",
+                                error_code = %error.code,
+                                "repo steward watcher tick failed"
+                            );
+                        }
+                    }
+                }
             }
         }));
         Ok(())
@@ -4561,9 +4774,29 @@ impl DesktopRuntime {
         let runtime_catalog = self.agent.runtime_catalog();
         let auth_contexts = self.agent.auth_contexts();
         let provider_config = self.providers.service();
+        let db_path = provider_config.database_path().to_path_buf();
+        let ui_state_path = self.ui_state_path();
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
+        let agent_quota = self.agent_quota.clone();
         tasks.push(tokio::spawn(async move {
+            if !cfg!(test)
+                && let Err(error) = first_start::run_first_start_agent_discovery(
+                    db_path,
+                    ui_state_path,
+                    provider_config.clone(),
+                    auth_contexts.clone(),
+                    runtime_option_events.clone(),
+                    runtime_option_gateway.clone(),
+                )
+                .await
+            {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    error_code = %error.code,
+                    "first-start zero-config Agent auto-discovery failed"
+                );
+            }
             if install_managed_adapters {
                 let agent_ids = match install_service.bootstrap_agent_ids() {
                     Ok(agent_ids) => agent_ids,
@@ -4619,6 +4852,7 @@ impl DesktopRuntime {
                     let _ = runtime_option_gateway.publish_provider_invalidation();
                 }
             }
+            let host_env = shell_env::host_shell_env_snapshot();
             match provider_config.list_agents(vibex_core::AgentListRequest {
                 include_disabled: false,
             }) {
@@ -4640,6 +4874,15 @@ impl DesktopRuntime {
                                 );
                                 continue;
                             }
+                        };
+                        let context = if !cfg!(test) {
+                            auth_contexts
+                                .apply_tier0_local_discovery(&agent.id, &host_env)
+                                .ok()
+                                .flatten()
+                                .unwrap_or(context)
+                        } else {
+                            context
                         };
                         if context.status != vibex_core::AgentAuthContextStatus::Unverified {
                             continue;
@@ -4737,6 +4980,17 @@ impl DesktopRuntime {
                         error_code = %error.code,
                         "Remote runtime option catalog invalidation failed"
                     );
+                }
+            }
+            if !cfg!(test) {
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                let eligible = collect_eligible_background_quota_agents(
+                    &provider_config,
+                    &auth_contexts,
+                    None,
+                );
+                if !eligible.is_empty() {
+                    agent_quota.warm_subscription_quotas(eligible, false).await;
                 }
             }
         }));
@@ -5711,6 +5965,72 @@ impl DesktopRuntime {
         self.agent_quota.clone()
     }
 
+    /// Runs a zero-subprocess, zero-keychain Tier-0 self-check across added &
+    /// enabled Agents to detect external CLI logins, plan/account metadata
+    /// updates, or expired sign-in tokens, broadcasting updates to all
+    /// connected surfaces when state changes.
+    pub async fn reconcile_agent_readiness(
+        &self,
+    ) -> VibexResult<crate::agent_self_check::AgentReadinessSelfCheckReport> {
+        let host_env = crate::shell_env::host_shell_env_snapshot();
+        let Some(home) = crate::agent_local_account::resolve_user_home(&host_env) else {
+            return Ok(crate::agent_self_check::AgentReadinessSelfCheckReport::default());
+        };
+        let db_path = self.config.database_path.clone();
+        let provider_config = self.providers.service();
+        let auth_contexts = self.agent.auth_contexts();
+        let now_ms = unix_timestamp_ms();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::agent_self_check::reconcile_agent_readiness_with_home(
+                &db_path,
+                &provider_config,
+                &auth_contexts,
+                &home,
+                &host_env,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|error| {
+            VibexError::process(
+                "agent_self_check_join_failed",
+                format!("Agent readiness self-check panicked: {error}"),
+            )
+        })??;
+
+        if report.has_changes() {
+            let _ = self.events.send(DesktopEvent::ProviderConfigChanged(
+                ProviderConfigChangedEvent {
+                    provider_profile_ids: Vec::new(),
+                    phase: ProviderConfigChangePhase::ProfilesChanged,
+                },
+            ));
+            let _ = self.events.send(DesktopEvent::ProviderConfigChanged(
+                ProviderConfigChangedEvent {
+                    provider_profile_ids: Vec::new(),
+                    phase: ProviderConfigChangePhase::RuntimeOptionsChanged,
+                },
+            ));
+            let _ = self.remote.gateway().publish_provider_invalidation();
+        }
+
+        if !report.promoted_agents.is_empty() {
+            let promoted_set: BTreeSet<AgentId> = report.promoted_agents.iter().cloned().collect();
+            let eligible = collect_eligible_background_quota_agents(
+                &self.providers.service(),
+                &self.agent.auth_contexts(),
+                Some(&promoted_set),
+            );
+            if !eligible.is_empty() {
+                self.agent_quota
+                    .warm_subscription_quotas(eligible, false)
+                    .await;
+            }
+        }
+
+        Ok(report)
+    }
+
     pub fn agent_token_usage_snapshot(
         &self,
         session_id: &VibexSessionId,
@@ -6603,6 +6923,61 @@ impl Drop for DesktopRuntime {
     }
 }
 
+fn collect_eligible_background_quota_agents(
+    provider_config: &ProviderConfigService,
+    auth_contexts: &AgentAuthContextService,
+    only_agents: Option<&BTreeSet<AgentId>>,
+) -> Vec<AgentId> {
+    let Ok(agent_list) = provider_config.list_agents(vibex_core::AgentListRequest {
+        include_disabled: false,
+    }) else {
+        return Vec::new();
+    };
+    let mut contexts_by_agent: BTreeMap<String, AgentAuthContext> = BTreeMap::new();
+    if let Ok(contexts) = auth_contexts.list() {
+        for context in contexts {
+            let key = context.agent_id.as_str().to_string();
+            let replace = match contexts_by_agent.get(&key) {
+                None => true,
+                Some(existing) => {
+                    let new_auth =
+                        context.status == vibex_core::AgentAuthContextStatus::Authenticated;
+                    let old_auth =
+                        existing.status == vibex_core::AgentAuthContextStatus::Authenticated;
+                    (new_auth && !old_auth)
+                        || (new_auth == old_auth && context.updated_at_ms > existing.updated_at_ms)
+                }
+            };
+            if replace {
+                contexts_by_agent.insert(key, context);
+            }
+        }
+    }
+    agent_list
+        .agents
+        .into_iter()
+        .filter(|agent| agent.added && agent.enabled && agent.installed)
+        .filter(|agent| only_agents.is_none_or(|allowed| allowed.contains(&agent.id)))
+        .filter(|agent| {
+            let (status, account_kind) = contexts_by_agent
+                .get(agent.id.as_str())
+                .map(|ctx| (ctx.status, ctx.account_kind))
+                .unwrap_or_else(|| {
+                    if agent.id.as_str() == "deepseek-harness" {
+                        (
+                            vibex_core::AgentAuthContextStatus::Unverified,
+                            Some(vibex_core::AgentAccountKind::ApiKey),
+                        )
+                    } else {
+                        (vibex_core::AgentAuthContextStatus::Unverified, None)
+                    }
+                });
+            agent_quota::is_eligible_for_background_quota_probe(&agent.id, status, account_kind)
+        })
+        .map(|agent| agent.id)
+        .collect()
+}
+
 fn build_agent_manager(
     config: &DesktopRuntimeConfig,
     observability: Arc<RuntimeObservability>,
@@ -7020,6 +7395,7 @@ mod tests {
                 command: None,
                 env: None,
                 params: None,
+                program_preference: None,
             })
             .unwrap();
         let runtime = DesktopRuntime::start(config.clone()).await.unwrap();
@@ -7192,6 +7568,7 @@ mod tests {
                     command: None,
                     env: None,
                     params: None,
+                    program_preference: None,
                 })
                 .unwrap();
         }

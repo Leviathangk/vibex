@@ -15,6 +15,8 @@ use vibex_core::{VibexError, VibexResult};
 #[cfg(target_os = "linux")]
 pub mod bounded_text;
 mod http;
+#[cfg(any(target_os = "windows", test))]
+mod windows_frame_schedule;
 
 // Only the regression tests name the client type; production code reaches it
 // through `http::client`.
@@ -26,14 +28,19 @@ pub const DESKTOP_UI_STATE_FILE: &str = "desktop-ui-state.json";
 /// The GPUI application entry point for the desktop shell.
 ///
 /// Linux gets a platform wrapper that keeps the process font database bounded
-/// (see [`bounded_text`]); every other platform uses the stock one. The HTTP
-/// client is installed here rather than per surface: GPUI's asset loader reads
-/// it from the application, and the platform constructor leaves it refusing
-/// every request, which is what kept remote Markdown images from loading.
+/// (see [`bounded_text`]); Windows gets a temporary platform wrapper that works
+/// around `gpui-fast-windows 0.1.23`'s lost VSync wakeup when a window is not
+/// presentable (see `windows_frame_schedule`); every other platform uses the
+/// stock one. The HTTP client is installed here rather than per surface: GPUI's
+/// asset loader reads it from the application, and the platform constructor
+/// leaves it refusing every request, which is what kept remote Markdown images
+/// from loading.
 pub fn application() -> gpui::Application {
     #[cfg(target_os = "linux")]
     let application = gpui::Application::with_platform(bounded_text::platform());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    let application = gpui::Application::with_platform(windows_frame_schedule::platform());
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let application = gpui_platform::application();
     application.with_http_client(http::client())
 }
@@ -432,6 +439,18 @@ struct LoadedSystemFontPaths(BTreeSet<PathBuf>);
 impl gpui::Global for LoadedSystemFontPaths {}
 
 #[cfg(target_os = "linux")]
+fn system_font_match_patterns(family: &str) -> [String; 6] {
+    [
+        family.to_string(),
+        format!("{family}:weight=medium"),
+        format!("{family}:weight=semibold"),
+        format!("{family}:weight=bold"),
+        format!("{family}:slant=italic"),
+        format!("{family}:weight=bold:slant=italic"),
+    ]
+}
+
+#[cfg(target_os = "linux")]
 fn system_font_paths(family: &str) -> Vec<PathBuf> {
     let family = family.trim();
     if family.is_empty()
@@ -444,12 +463,7 @@ fn system_font_paths(family: &str) -> Vec<PathBuf> {
     }
 
     let mut paths = BTreeSet::new();
-    for pattern in [
-        family.to_string(),
-        format!("{family}:weight=bold"),
-        format!("{family}:slant=italic"),
-        format!("{family}:weight=bold:slant=italic"),
-    ] {
+    for pattern in system_font_match_patterns(family) {
         if let Some(path) = fc_match_path(&pattern, family) {
             paths.insert(path);
         }
@@ -1173,8 +1187,13 @@ mod tests {
         assert!(system_font_paths("monospace").is_empty());
         assert!(system_font_paths("sans-serif").is_empty());
 
+        let patterns = system_font_match_patterns("Example Sans");
+        assert!(patterns.iter().any(|p| p == "Example Sans:weight=medium"));
+        assert!(patterns.iter().any(|p| p == "Example Sans:weight=semibold"));
+        assert!(patterns.iter().any(|p| p == "Example Sans:weight=bold"));
+
         let selected = system_font_paths("JetBrains Mono");
-        assert!(selected.len() <= 4);
+        assert!(selected.len() <= patterns.len());
         assert!(selected.iter().all(|path| path.is_file()));
     }
 

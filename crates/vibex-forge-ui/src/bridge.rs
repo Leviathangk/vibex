@@ -8,12 +8,14 @@ use std::sync::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    ChangeRequestDetail, ChangeRequestSummary, ForgeCapabilities, ForgeCiJob, ForgeDiffFile,
-    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail,
-    ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeWorkflowRun,
-    MergeMethod, PreviewPrOutcome, RedactedLogTail, ReviewEvent, WorkspaceId,
+    BotId, ChangeRequestDetail, ChangeRequestSummary, CiTriageOutcome, ForgeAutomationRun,
+    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary,
+    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
+    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
+    ForgeWorkflowDefinition, ForgeWorkflowRun, MergeMethod, PreviewPrOutcome, RedactedLogTail,
+    RepoAutomationPolicy, RepoStewardBinding, ReviewEvent, VibexSessionId, WorkspaceId,
 };
-use vibex_ui::RepoHubTab;
+use vibex_ui::{RepoHubTab, StewardPendingOffer};
 
 pub const DEFAULT_LIST_PANE_WIDTH: f32 = 324.0;
 pub const MIN_LIST_PANE_WIDTH: f32 = 260.0;
@@ -167,9 +169,18 @@ impl Default for ForgeHubAppearance {
 
 impl ForgeHubAppearance {
     pub fn ui_font_scale(&self) -> f32 {
-        let iface = (self.interface_font_size_px.clamp(11, 22) as f32) / 14.0;
-        let zoom = (self.window_scale_percent.clamp(75, 200) as f32) / 100.0;
-        iface * zoom
+        self.font_scale() * self.ui_scale()
+    }
+
+    /// Proportional interface zoom factor for `nsh_platform_gpui::AppView::set_ui_scale`.
+    pub fn ui_scale(&self) -> f32 {
+        (self.window_scale_percent.clamp(75, 200) as f32) / 100.0
+    }
+
+    /// Relative typography scale for `nsh_platform_gpui::AppView::set_font_scale`
+    /// when paired with [`Self::ui_scale`].
+    pub fn font_scale(&self) -> f32 {
+        (self.interface_font_size_px.clamp(11, 22) as f32) / 14.0
     }
 
     pub fn code_font_base_px(&self) -> f32 {
@@ -217,6 +228,16 @@ pub struct PendingForkPreviewConfirmation {
     pub pr_number: u64,
     pub head_ref: String,
     pub author_login: String,
+}
+
+/// Lightweight Bot descriptor projected into the Repo Hub Steward picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgeStewardBotOption {
+    pub id: BotId,
+    pub name: String,
+    pub slug: String,
+    pub paused: bool,
+    pub is_repo_steward_template: bool,
 }
 
 /// Complete immutable snapshot projected from the GPUI desktop host into NSH.
@@ -270,9 +291,13 @@ pub struct ForgeHubSnapshot {
     pub selected_issue_detail: Option<ForgeIssueDetail>,
 
     pub ci_runs: Vec<ForgeWorkflowRun>,
+    pub ci_workflows: Vec<ForgeWorkflowDefinition>,
     pub selected_ci_run_id: Option<u64>,
     pub selected_ci_jobs: Vec<ForgeCiJob>,
     pub selected_log_tail: Option<RedactedLogTail>,
+    pub ci_triage_running: bool,
+    pub selected_ci_triage: Option<CiTriageOutcome>,
+    pub dispatch_workflow_open: bool,
 
     pub releases: Vec<ForgeReleaseSummary>,
     pub selected_release_tag: Option<String>,
@@ -281,7 +306,20 @@ pub struct ForgeHubSnapshot {
     pub project_boards: Vec<ForgeProjectBoard>,
     pub selected_board_id: Option<String>,
 
+    pub steward_binding: Option<RepoStewardBinding>,
+    pub steward_runs: Vec<ForgeAutomationRun>,
+    pub steward_workflows: Vec<ForgeStewardWorkflow>,
+    pub steward_pending_offers: Vec<StewardPendingOffer>,
+    pub steward_active_worker_count: usize,
+    pub steward_quota_resume_at_ms: Option<i64>,
+    pub steward_bots: Vec<ForgeStewardBotOption>,
+    pub steward_loading: bool,
+    pub steward_saving: bool,
+
     pub create_mode: CreateComposerMode,
+    pub ai_review_running: bool,
+    pub ai_draft_running: bool,
+    pub drafted_pr_proposal: Option<(u64, String, String)>,
     pub pending_merge: Option<PendingMergeConfirmation>,
     pub pending_fork_preview: Option<PendingForkPreviewConfirmation>,
 }
@@ -332,15 +370,31 @@ impl Default for ForgeHubSnapshot {
             selected_issue_number: None,
             selected_issue_detail: None,
             ci_runs: Vec::new(),
+            ci_workflows: Vec::new(),
             selected_ci_run_id: None,
             selected_ci_jobs: Vec::new(),
             selected_log_tail: None,
+            ci_triage_running: false,
+            selected_ci_triage: None,
+            dispatch_workflow_open: false,
             releases: Vec::new(),
             selected_release_tag: None,
             selected_release_detail: None,
             project_boards: Vec::new(),
             selected_board_id: None,
+            steward_binding: None,
+            steward_runs: Vec::new(),
+            steward_workflows: Vec::new(),
+            steward_pending_offers: Vec::new(),
+            steward_active_worker_count: 0,
+            steward_quota_resume_at_ms: None,
+            steward_bots: Vec::new(),
+            steward_loading: false,
+            steward_saving: false,
             create_mode: CreateComposerMode::None,
+            ai_review_running: false,
+            ai_draft_running: false,
+            drafted_pr_proposal: None,
             pending_merge: None,
             pending_fork_preview: None,
         }
@@ -386,6 +440,11 @@ pub enum ForgeHubCommand {
         pr_number: u64,
         thread_id: String,
         resolved: bool,
+    },
+    HandoffAddressReview,
+    HandoffResolveConflicts,
+    RunDeepAiPrReview {
+        deep_multi_expert: bool,
     },
     OpenMergeModal,
     CancelMergeModal,
@@ -439,6 +498,20 @@ pub enum ForgeHubCommand {
         run_id: u64,
         repo: Option<ForgeRepoRef>,
     },
+    CancelCiRun {
+        run_id: u64,
+        repo: Option<ForgeRepoRef>,
+    },
+    TriageCiRun {
+        run_id: u64,
+        repo: Option<ForgeRepoRef>,
+    },
+    OpenDispatchWorkflowModal,
+    CloseDispatchWorkflowModal,
+    DispatchWorkflow {
+        workflow_id: String,
+        git_ref: String,
+    },
 
     SelectRelease(String),
     SelectProjectBoard(String),
@@ -464,8 +537,33 @@ pub enum ForgeHubCommand {
         issue_number: u64,
     },
 
+    BindRepoSteward {
+        bot_id: BotId,
+        also_grant_project: bool,
+        policy: RepoAutomationPolicy,
+        poll_interval_secs: u32,
+        daily_budget_micro_usd: Option<u64>,
+        max_concurrent_workers: u32,
+    },
+    CreateAndBindRepoSteward {
+        also_grant_project: bool,
+        policy: RepoAutomationPolicy,
+        poll_interval_secs: u32,
+        daily_budget_micro_usd: Option<u64>,
+        max_concurrent_workers: u32,
+    },
+    UnbindRepoSteward,
+    SetRepoStewardEnabled(bool),
+    RefreshSteward,
+    AcceptStewardOffer {
+        bot_id: BotId,
+        offer_id: String,
+    },
+    OpenLinkedSession(VibexSessionId),
+
     OpenCreateModal(CreateComposerMode),
     CloseCreateModal,
+    DraftPrWithAi,
     SubmitCreate {
         title: String,
         body: String,

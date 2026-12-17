@@ -22,8 +22,10 @@ use crate::{
     carousel::{AvatarCarouselSignals, avatar_preset_carousel},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
     controls::{
-        badge_pill, choice_pill, format_bytes, format_schedule_label, gradient_button, icon_btn,
-        pill_button, section_header, segmented_tabs, toggle_switch,
+        badge_pill, choice_pill, direct_topic_display_title, format_bytes, format_message_count,
+        format_schedule_label, format_session_timestamp, gradient_button,
+        home_session_display_label, icon_btn, pill_button, section_header, segmented_tabs,
+        toggle_switch,
     },
     icons,
     runtime_picker::{
@@ -40,6 +42,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub struct BotInspectorSignals {
     pub tab: Signal<usize>,
+    pub history_expanded: Signal<bool>,
     pub runtime_edit_open: Signal<bool>,
     pub runtime_picker: BotRuntimePickerSignals,
     pub routine_form_open: Signal<bool>,
@@ -80,6 +83,7 @@ impl BotInspectorSignals {
     pub fn new() -> Self {
         Self {
             tab: signal(0usize),
+            history_expanded: signal(false),
             runtime_edit_open: signal(false),
             runtime_picker: BotRuntimePickerSignals::new(),
             routine_form_open: signal(false),
@@ -136,6 +140,7 @@ impl BotInspectorSignals {
     pub fn sync_for_bot(&self, status: &BotStatusSnapshot, current_tag: &str) {
         if self.profile_synced_bot.get().as_ref() != Some(&status.bot.id) {
             self.profile_synced_bot.set(Some(status.bot.id.clone()));
+            self.history_expanded.set(false);
             self.runtime_edit_open.set(false);
             self.runtime_picker.reset();
             self.profile_edit_open.set(false);
@@ -448,11 +453,16 @@ pub fn render_bot_inspector(
                 ))
                 .child(contact_action_tile(
                     icons::message_plus(),
-                    locale.tr("New chat", "新对话", "新對話"),
+                    locale.tr("New topic", "新话题", "新話題"),
                     theme.fg_secondary,
                     None,
                     theme,
-                    move || b_fresh.send(BotSpaceCommand::StartFreshChat(bid_fresh.clone())),
+                    move || {
+                        b_fresh.send(BotSpaceCommand::CreateDirectTopic {
+                            bot_id: bid_fresh.clone(),
+                            title: None,
+                        })
+                    },
                 ))
                 .child(contact_action_tile(
                     icons::sparkles(),
@@ -1675,6 +1685,227 @@ fn render_bot_details_tab(
     };
 
     let now_ms = unix_timestamp_ms();
+    let pal = bot_palette(bot.avatar.tile_color, theme.dark);
+    let active_session_id = snap.active_session_id_for(&bot.id);
+    let home_sessions = snap.topics_for_bot(&bot.id);
+    let history_expanded = sig.history_expanded.get();
+    let visible_history_limit = if history_expanded {
+        home_sessions.len()
+    } else {
+        5
+    };
+    let mut history_card = card_box(theme).child({
+        let b_new = bridge.clone();
+        let bid_new = bot.id.clone();
+        view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(section_header(
+                        locale.tr("Topics", "话题列表", "話題列表"),
+                        theme,
+                    ))
+                    .child(badge_pill(
+                        home_sessions.len().to_string(),
+                        theme.surface_subtle,
+                        theme.fg_muted,
+                    )),
+            )
+            .child(pill_button(
+                locale.tr("New topic", "新建话题", "新建話題"),
+                Some(icons::message_plus()),
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_secondary,
+                None,
+                move || {
+                    b_new.send(BotSpaceCommand::CreateDirectTopic {
+                        bot_id: bid_new.clone(),
+                        title: None,
+                    })
+                },
+            ))
+    });
+
+    if home_sessions.is_empty() {
+        history_card = history_card.child(
+            text(locale.tr("No topics yet.", "暂无话题。", "暫無話題。"))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+        );
+    } else {
+        let mut list = view().w_full().gap(px(4.0));
+        for summary in home_sessions.iter().take(visible_history_limit) {
+            let is_current = active_session_id
+                .as_ref()
+                .is_some_and(|active| active == &summary.session_id);
+            let is_archived = summary.archived_at_ms.is_some();
+            let primary_label = direct_topic_display_title(summary, &bot.name, locale);
+            let (_, secondary_preview) = home_session_display_label(summary, &bot.name, locale);
+            let ts_label = format_session_timestamp(summary.updated_at_ms, now_ms, locale);
+            let msg_label = format_message_count(summary.message_count, locale);
+            let meta_line = format!("{ts_label} · {msg_label}");
+
+            let mut title_line = view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(primary_label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .font_weight(if is_current {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if is_archived {
+                            theme.fg_muted
+                        } else {
+                            theme.fg
+                        })
+                        .truncate(),
+                );
+            if summary.is_home {
+                title_line = title_line.child(badge_pill(
+                    locale.tr("Main", "主话题", "主話題"),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                ));
+            } else if is_archived {
+                title_line = title_line.child(badge_pill(
+                    locale.tr("Archived", "已归档", "已封存"),
+                    theme.surface_subtle,
+                    theme.fg_muted,
+                ));
+            }
+            if is_current {
+                title_line = title_line.child(badge_pill(
+                    locale.tr("Current", "当前", "目前"),
+                    with_alpha(pal.accent, 0.16),
+                    pal.accent,
+                ));
+            }
+
+            let mut content_col = view()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(title_line);
+            if let Some(preview) = secondary_preview {
+                content_col = content_col.child(
+                    text(preview)
+                        .w_full()
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_secondary)
+                        .truncate(),
+                );
+            }
+            content_col = content_col.child(
+                text(meta_line)
+                    .w_full()
+                    .text_size(px(10.5))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            );
+
+            let b_switch = bridge.clone();
+            let bid_switch = bot.id.clone();
+            let sid_switch = summary.session_id.clone();
+            let row_bg = if is_current {
+                pal.soft_tint
+            } else {
+                theme.surface_subtle
+            };
+            let row_hover = if is_current {
+                pal.soft_tint
+            } else {
+                theme.surface_hover
+            };
+            let mut row_btn = button()
+                .on_press(move || {
+                    if !is_current {
+                        b_switch.send(BotSpaceCommand::SelectBotTopic {
+                            bot_id: bid_switch.clone(),
+                            session_id: sid_switch.clone(),
+                        });
+                    }
+                })
+                .w_full()
+                .min_w(px(0.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(10.0))
+                .bg(row_bg)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .transition_all()
+                .duration(130.0)
+                .hover(move |s| s.bg(row_hover));
+            if !is_current {
+                row_btn = row_btn.cursor_pointer().active(|s| s.scale(0.985));
+            }
+            row_btn = row_btn
+                .child(if is_current {
+                    svg(icons::check())
+                        .size(px(12.5))
+                        .flex_shrink_0()
+                        .text_color(pal.accent)
+                        .into_element()
+                } else {
+                    svg(icons::clock())
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.fg_muted)
+                        .into_element()
+                })
+                .child(content_col);
+            list = list.child(row_btn);
+        }
+        history_card = history_card.child(list);
+
+        if home_sessions.len() > 5 {
+            let toggle_label = if history_expanded {
+                locale.tr("Show less", "收起", "收合").to_string()
+            } else {
+                locale.tr_fmt(
+                    "Show all ({count})",
+                    "展开全部（{count}）",
+                    "展開全部（{count}）",
+                    &[("count", home_sessions.len().to_string())],
+                )
+            };
+            history_card = history_card.child(
+                button()
+                    .on_press(move || sig.history_expanded.set(!sig.history_expanded.get()))
+                    .w_full()
+                    .h(px(26.0))
+                    .rounded(px(8.0))
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.surface_subtle)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .child(
+                        text(toggle_label)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+    }
+
     let partitioned = partition_bot_items(&status.open_items, BotItemFilter::All, now_ms);
     let snooze_presets = build_smart_snooze_presets(now_ms, 0);
     let has_items_or_waits = !status.open_items.is_empty() || !status.pending_waits.is_empty();
@@ -1683,6 +1914,7 @@ fn render_bot_details_tab(
         .p(px(14.0))
         .gap(px(10.0))
         .child(runtime_card)
+        .child(history_card)
         .child(organization_card);
 
     if has_items_or_waits {

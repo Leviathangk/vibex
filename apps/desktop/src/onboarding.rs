@@ -6082,6 +6082,7 @@ pub(crate) fn open_onboarding_proxy_dialog(
         let content_view = dialog_view.clone();
 
         dialog
+            .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
             .title(title)
             .w(px(dialog_width))
             .max_w(px(dialog_width))
@@ -6152,6 +6153,8 @@ mod tests {
             command: None,
             env: BTreeMap::new(),
             params: serde_json::Value::Null,
+            program_preference: vibex_core::AgentProgramPreference::PreferUser,
+            resolved_origin: None,
             models: Vec::new(),
             modes: Vec::new(),
             capability_hints: Vec::new(),
