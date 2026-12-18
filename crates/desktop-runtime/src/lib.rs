@@ -15,14 +15,17 @@ mod browser;
 mod catalog;
 pub mod composer;
 mod composer_drafts;
+mod compute;
 mod computer;
 mod events;
 mod first_start;
 mod fixture;
 mod forge;
 pub mod forge_ci;
+pub mod forge_policy_file;
 pub mod forge_review;
 mod forge_watcher;
+pub mod forge_webhook;
 pub mod forge_workflow;
 pub mod helper_ai;
 mod home_lock;
@@ -38,6 +41,7 @@ mod operator;
 mod phone;
 mod rc_import;
 mod relay;
+mod relay_pacer;
 mod remote_connectivity;
 mod session_terminal;
 pub mod shell_env;
@@ -112,7 +116,13 @@ pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
-pub use forge_watcher::{RepoWatcherTickReport, poll_steward_repos_once};
+pub use forge_watcher::{
+    RepoWatcherTickReport, StewardIngestReport, ingest_steward_events, poll_steward_repos_once,
+};
+pub use forge_webhook::{
+    ForgeWebhookOutcome, ForgeWebhookProvider, ForgeWebhookRequest, ForgeWebhookSecrets,
+    ForgeWebhookStatus, handle_forge_webhook, hmac_sha256_hex,
+};
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_limit_notices::AgentLimitNoticeTracker;
@@ -128,6 +138,9 @@ pub use composer::{
     COMPOSER_SESSION_REFERENCE_KEY, ComposerCommandSource, discover_composer_commands,
 };
 pub use composer_drafts::ComposerDraftsBridge;
+pub use compute::{
+    ComputeJobSummary, ComputeRuntime, ComputeWorkerSummary, job_states as compute_job_states,
+};
 pub use events::{
     AuthoritativeRefetch, DesktopEvent, DesktopEventReceiver, DesktopEventReceiverClosed,
     DesktopEventStream, ProviderConfigChangePhase, ProviderConfigChangedEvent,
@@ -1175,7 +1188,11 @@ impl WorkspaceHandle {
 
     pub fn rename_project(&self, project_id: &ProjectId, name: &str) -> VibexResult<ProjectRecord> {
         let mut connection = open_database(&self.db_path)?;
-        WorkspaceRepository::rename_project(&mut connection, project_id, name)
+        let project = WorkspaceRepository::rename_project(&mut connection, project_id, name)?;
+        // A rename from this shell reaches paired clients the way a remote
+        // `RenameProject` does: as a workspace-list change in their catalogue.
+        let _ = self.remote_gateway.publish_workspaces_changed();
+        Ok(project)
     }
 
     pub fn delete_project(&self, project_id: &ProjectId) -> VibexResult<()> {
@@ -3244,6 +3261,8 @@ pub struct DesktopRuntime {
     browser: Arc<BrowserRuntime>,
     /// Android virtual-screen phone control runtime over `RemoteGateway`.
     phone: Arc<PhoneRuntime>,
+    /// Compute-worker jobs (`vibex_remote_exec`) over `RemoteGateway`.
+    compute: Arc<ComputeRuntime>,
     /// The local model gateway. It owns one loopback listener and the
     /// request-level routing state Agents never see; the durable Provider
     /// configuration stays in the Provider service.
@@ -3812,6 +3831,18 @@ impl DesktopRuntime {
             agent.clone(),
             remote.gateway.clone(),
         );
+        // Compute-worker jobs ride the same reverse device RPCs. Jobs a
+        // previous run left unfinished are settled as lost (the worker wipes
+        // them on its own); a ledger failure only disables the tools.
+        let compute = ComputeRuntime::new(
+            config.home_dir.clone(),
+            agent.manager(),
+            remote.gateway.clone(),
+        );
+        if let Err(error) = compute.start() {
+            tracing::warn!(target: "vibex_compute", code = %error.code, "compute job ledger recovery failed");
+        }
+        vibex_use.attach_compute(compute.clone());
         // The gateway reads the same Provider configuration the Config Center
         // writes, so it is assembled beside them. Its listener starts after the
         // runtime exists, and a bind failure degrades to direct Provider use
@@ -3906,6 +3937,7 @@ impl DesktopRuntime {
             browser: browser.clone(),
             computer: computer.clone(),
             phone: phone.clone(),
+            compute,
             model_gateway: model_gateway.clone(),
             model_catalog: Arc::clone(&model_catalog),
             im_channels: Arc::clone(&im_channels),
@@ -5796,6 +5828,23 @@ impl DesktopRuntime {
         self.forge.clone()
     }
 
+    /// Verifies and ingests one real-time inbound Forge webhook (GitHub, GitLab,
+    /// or Forgejo/Gitea) directly into this runtime's Repo Steward pipeline.
+    pub async fn ingest_forge_webhook(
+        &self,
+        secrets: &ForgeWebhookSecrets,
+        req: ForgeWebhookRequest,
+    ) -> VibexResult<ForgeWebhookOutcome> {
+        forge_webhook::handle_forge_webhook(
+            &self.forge,
+            &self.bots,
+            secrets,
+            req,
+            unix_timestamp_ms(),
+        )
+        .await
+    }
+
     /// Starts serving Vibex-use tool calls for one shell.
     pub fn start_vibex_use_presentation(
         &self,
@@ -5889,6 +5938,10 @@ impl DesktopRuntime {
 
     pub fn phone(&self) -> Arc<PhoneRuntime> {
         Arc::clone(&self.phone)
+    }
+
+    pub fn compute(&self) -> Arc<ComputeRuntime> {
+        Arc::clone(&self.compute)
     }
 
     pub fn providers(&self) -> ProviderHandle {
@@ -6026,6 +6079,33 @@ impl DesktopRuntime {
                     .warm_subscription_quotas(eligible, false)
                     .await;
             }
+        }
+
+        if !cfg!(test) && !self.shutting_down.load(Ordering::Acquire) {
+            let auth_contexts = self.agent.auth_contexts();
+            let events = self.events.clone();
+            let gateway = self.remote.gateway();
+            tokio::spawn(async move {
+                match auth_contexts.refresh_incomplete_model_catalogs().await {
+                    Ok(refreshed) if refreshed > 0 => {
+                        let _ = events.send(DesktopEvent::ProviderConfigChanged(
+                            ProviderConfigChangedEvent {
+                                provider_profile_ids: Vec::new(),
+                                phase: ProviderConfigChangePhase::RuntimeOptionsChanged,
+                            },
+                        ));
+                        let _ = gateway.publish_provider_invalidation();
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "vibex_desktop",
+                            error_code = %error.code,
+                            "Agent account model catalog refresh after readiness check failed"
+                        );
+                    }
+                }
+            });
         }
 
         Ok(report)

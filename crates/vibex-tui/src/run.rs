@@ -1054,6 +1054,18 @@ fn handle_key(
                 return Ok(false);
             }
         }
+        // The Bot `Needs you` approval overlay owns plain navigation and action
+        // keys (`j`/`k`/arrows, `a` approve, `d` dismiss, `o`/`Enter` open,
+        // `q`/`Esc` close) while letting control/alt chords fall through.
+        if matches!(app.overlay, Some(Overlay::BotNeedsYou(_)))
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            let outcome = app.handle_bot_needs_you_key(key);
+            dispatch_all(worker, &outcome);
+            return Ok(false);
+        }
         // The elicitation form is a set of controls, and two of its keys are
         // also text: a character the cursor's field types, and a digit that
         // chooses an option when the field offers them. Both are answered
@@ -2324,6 +2336,24 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
                     .set_known_entities(app.known_inline_entities());
             }
         }
+        AppMessage::BotStatuses(result) => {
+            if let Ok(statuses) = result {
+                app.apply_bot_statuses(&statuses);
+            }
+        }
+        AppMessage::BotEvent(event) => {
+            if matches!(
+                event,
+                vibex_core::BotEvent::BotCreated { .. }
+                    | vibex_core::BotEvent::BotUpdated { .. }
+                    | vibex_core::BotEvent::BotDeleted { .. }
+                    | vibex_core::BotEvent::BotExpressionChanged { .. }
+                    | vibex_core::BotEvent::ItemUpserted { .. }
+                    | vibex_core::BotEvent::NeedsYouUpdated { .. }
+            ) {
+                worker.dispatch(crate::app::Effect::RefreshBotNeedsYou);
+            }
+        }
         AppMessage::SessionTree {
             parent_session_id,
             append,
@@ -2366,20 +2396,35 @@ fn apply_message(app: &mut App, worker: &Worker, message: AppMessage) -> Backend
             session_id,
             updated_at_ms,
             ended_normally,
+            explicitly_cancelled,
         } => {
             // The runtime could not answer; when the session is the one on
             // screen, this client's own copy of the timeline can. That is the
             // same fallback the Desktop makes when its probe fails.
-            let ended_normally = ended_normally.or_else(|| {
-                let timeline = &app.agent.state.timeline;
-                (timeline.session_id.as_ref() == Some(&session_id))
-                    .then(|| vibex_core::latest_timeline_turn_ended_normally(&timeline.items))
-                    .flatten()
-            });
+            let (ended_normally, explicitly_cancelled) = match ended_normally {
+                Some(ended) => (Some(ended), explicitly_cancelled),
+                None => {
+                    let timeline = &app.agent.state.timeline;
+                    if timeline.session_id.as_ref() == Some(&session_id) {
+                        (
+                            vibex_core::latest_timeline_turn_ended_normally(&timeline.items),
+                            vibex_core::latest_timeline_turn_was_explicitly_cancelled(
+                                &timeline.items,
+                            ),
+                        )
+                    } else {
+                        (None, explicitly_cancelled)
+                    }
+                }
+            };
             // An answer for a revision the session has left is dropped by the
             // state machine; nothing here has to judge it.
-            app.auto_continue
-                .note_status(&session_id, updated_at_ms, ended_normally);
+            app.auto_continue.note_status_with_cancellation(
+                &session_id,
+                updated_at_ms,
+                ended_normally,
+                explicitly_cancelled,
+            );
             let effects = app.sync_auto_continue();
             for effect in effects {
                 worker.dispatch(effect);

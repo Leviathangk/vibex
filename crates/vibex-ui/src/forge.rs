@@ -1125,6 +1125,8 @@ pub fn automation_event_kind_label(event_kind: &str, locale: Locale) -> &'static
         "pr_merge_conflict_detected" => locale.text("Merge conflict", "合并冲突", "合併衝突"),
         "ci_run_failed" => locale.text("CI failed", "CI 失败", "CI 失敗"),
         "ci_flake_detected" => locale.text("Flaky CI", "CI 偶发失败", "CI 偶發失敗"),
+        "ci_flake_rerun" => locale.text("Flaky CI rerun", "偶发 CI 自动重跑", "偶發 CI 自動重跑"),
+        "ci_run_stuck" => locale.text("Stuck CI", "CI 运行卡死", "CI 執行卡死"),
         "ci_default_branch_failed" => {
             locale.text("Default-branch CI", "默认分支 CI 失败", "預設分支 CI 失敗")
         }
@@ -1417,6 +1419,12 @@ pub fn steward_offer_kind_label(kind: &str, locale: Locale) -> &'static str {
     match kind {
         "forge_approve_pr_merge" => locale.text("Merge PR", "合并 PR", "合併 PR"),
         "forge_rerun_ci_flake" => locale.text("Rerun Flaky CI", "重跑偶发 CI", "重跑偶發 CI"),
+        "forge_cancel_ci_run" => locale.text("Cancel Stuck CI", "取消卡死 CI", "取消卡死 CI"),
+        "forge_ci_permission_escalation" => locale.text(
+            "CI Permission Alert",
+            "CI 权限/配额告警",
+            "CI 權限/配額告警",
+        ),
         "forge_dispatch_workflow" => locale.text("Dispatch Workflow", "触发工作流", "觸發工作流"),
         "forge_default_branch_ci_fix" => {
             locale.text("Default-Branch CI", "默认分支 CI 修复", "預設分支 CI 修復")
@@ -1434,10 +1442,11 @@ pub fn steward_offer_kind_label(kind: &str, locale: Locale) -> &'static str {
 pub fn steward_offer_kind_tone(kind: &str) -> ForgeStatusTone {
     match kind {
         "forge_approve_pr_merge" => ForgeStatusTone::Success,
-        "forge_default_branch_ci_fix" => ForgeStatusTone::Danger,
-        "forge_rerun_ci_flake" | "forge_dispatch_workflow" | "forge_approve_issue_comment" => {
-            ForgeStatusTone::Warning
-        }
+        "forge_default_branch_ci_fix" | "forge_ci_permission_escalation" => ForgeStatusTone::Danger,
+        "forge_rerun_ci_flake"
+        | "forge_cancel_ci_run"
+        | "forge_dispatch_workflow"
+        | "forge_approve_issue_comment" => ForgeStatusTone::Warning,
         "forge_ai_review_staged" | "forge_cleanup_worktree" => ForgeStatusTone::Info,
         _ => ForgeStatusTone::Warning,
     }
@@ -1467,7 +1476,7 @@ pub fn extract_repo_steward_pending_offers(
 ) -> Vec<StewardPendingOffer> {
     let mut out = Vec::new();
     for card in offers {
-        if card.accepted || !card.kind.starts_with("forge_") {
+        if card.accepted || card.dismissed || !card.kind.starts_with("forge_") {
             continue;
         }
         if !offer_matches_repo_key(card, repo_key) {
@@ -2255,6 +2264,9 @@ mod tests {
                     "expectedHeadSha": "deadbeef"
                 }),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             BotOfferCard {
                 offer_id: "forge_approve_pr_merge:github.com/other/repo#1:abc".to_string(),
@@ -2264,6 +2276,9 @@ mod tests {
                 action_label: "Merge".to_string(),
                 payload: serde_json::json!({ "repoKey": "github.com/other/repo", "prNumber": 1 }),
                 accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
             },
             BotOfferCard {
                 offer_id: format!("forge_rerun_ci_flake:{repo_key}:run:999"),
@@ -2273,11 +2288,54 @@ mod tests {
                 action_label: "Rerun".to_string(),
                 payload: serde_json::json!({ "repoKey": repo_key }),
                 accepted: true,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
+            },
+            BotOfferCard {
+                offer_id: format!("forge_investigate_ci:{repo_key}:run:1000"),
+                kind: "forge_investigate_ci".to_string(),
+                title: "Already dismissed".to_string(),
+                description: "Dismissed by user".to_string(),
+                action_label: "Investigate".to_string(),
+                payload: serde_json::json!({ "repoKey": repo_key }),
+                accepted: false,
+                dismissed: true,
+                created_at_ms: 0,
+                session_id: None,
             },
         ];
         let extracted = extract_repo_steward_pending_offers(&bot_id, &repo_key, &cards);
         assert_eq!(extracted.len(), 1);
         assert_eq!(extracted[0].linked_pr, Some(88));
         assert_eq!(extracted[0].head_sha.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn m6_ci_offer_and_event_labels_map_cleanly() {
+        assert_eq!(
+            steward_offer_kind_label("forge_cancel_ci_run", Locale::En),
+            "Cancel Stuck CI"
+        );
+        assert_eq!(
+            steward_offer_kind_tone("forge_cancel_ci_run"),
+            ForgeStatusTone::Warning
+        );
+        assert_eq!(
+            steward_offer_kind_label("forge_ci_permission_escalation", Locale::ZhCn),
+            "CI 权限/配额告警"
+        );
+        assert_eq!(
+            steward_offer_kind_tone("forge_ci_permission_escalation"),
+            ForgeStatusTone::Danger
+        );
+        assert_eq!(
+            automation_event_kind_label("ci_flake_rerun", Locale::En),
+            "Flaky CI rerun"
+        );
+        assert_eq!(
+            automation_event_kind_label("ci_run_stuck", Locale::ZhCn),
+            "CI 运行卡死"
+        );
     }
 }

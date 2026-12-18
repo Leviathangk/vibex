@@ -2,20 +2,21 @@
 //! clients.
 
 use vibex_core::{
-    AgentSession, BotBtwRequest, BotBtwResponse, BotDreamReport, BotEvent, BotExportBundleResult,
-    BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState, BotItem, BotItemId,
-    BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary, BotMemoryJournalEntry,
-    BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome, BotPeerCollaborationRequest,
-    BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome, BotSessionLink,
-    BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus, BotTidyUpOutcome,
-    BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId, CreateBotRequest,
-    CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest, HandOverSessionRequest,
-    HandOverSessionResult, HandOverWorkspaceRequest, HandOverWorkspaceResult, ProjectId,
-    SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId, SendBotMessageRequest, TimelineItem,
+    AgentSession, BotBtwRequest, BotBtwResponse, BotDirectContextResetState, BotDreamReport,
+    BotEvent, BotExportBundleResult, BotHomeSessionSummary, BotId, BotInboxMark, BotInboxMarkState,
+    BotItem, BotItemId, BotItemStatus, BotManagedSessionRecord, BotManagedSessionSummary,
+    BotMemoryJournalEntry, BotMemorySnapshot, BotNeedsYouEntry, BotPeerCollaborationOutcome,
+    BotPeerCollaborationRequest, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomRouteOutcome,
+    BotSessionLink, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTidyUpOutcome, BotTidyUpProposal, BotTodayDigest, BotUpNextSuggestion, BotWait, BotWaitId,
+    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, ForgetBotMemoryRequest,
+    HandOverSessionRequest, HandOverSessionResult, HandOverWorkspaceRequest,
+    HandOverWorkspaceResult, ProjectId, SaveBotMemoryRequest, ScheduledTask, ScheduledTaskId,
+    SendBotMessageRequest, SteerAgentMessageRequest, SteerAgentMessageResult, TimelineItem,
     UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
-use crate::{BackendBound, BackendFuture, BackendResult};
+use crate::{BackendBound, BackendError, BackendFuture, BackendResult, MutationRequest};
 
 /// Live Bot event stream subscription (expression changes, Needs You updates,
 /// First Look check updates, and Bot CRUD).
@@ -80,6 +81,18 @@ pub trait BotBackend: BackendBound {
         answer: String,
     ) -> BackendFuture<'_, AgentSession>;
 
+    fn request_direct_context_reset(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, BotDirectContextResetState>;
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, BotDirectContextResetState>;
+
     fn list_home_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotHomeSessionSummary>>;
 
     fn list_bot_sessions(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotSessionLink>>;
@@ -88,6 +101,21 @@ pub trait BotBackend: BackendBound {
         &self,
         request: SendBotMessageRequest,
     ) -> BackendFuture<'_, Vec<TimelineItem>>;
+
+    /// Bot-aware native steering into an active owner Bot turn. Backends
+    /// without native Bot steering return a capability error so callers fall
+    /// back to serialized interrupt + `send_bot_message`.
+    fn steer_bot_message(
+        &self,
+        _request: MutationRequest<SteerAgentMessageRequest>,
+    ) -> BackendFuture<'_, SteerAgentMessageResult> {
+        Box::pin(async {
+            Err(BackendError::unsupported(
+                "bot_steering_unavailable",
+                "Native Bot steering is unavailable on this backend",
+            ))
+        })
+    }
 
     fn get_bot_status(&self, bot_id: BotId) -> BackendFuture<'_, BotStatusSnapshot>;
 
@@ -145,6 +173,8 @@ pub trait BotBackend: BackendBound {
         offer_key: String,
         grant_project_id: Option<ProjectId>,
     ) -> BackendFuture<'_, BotRecord>;
+
+    fn dismiss_offer(&self, bot_id: BotId, offer_key: String) -> BackendFuture<'_, BotRecord>;
 
     fn list_waits(&self, bot_id: BotId) -> BackendFuture<'_, Vec<BotWait>>;
 

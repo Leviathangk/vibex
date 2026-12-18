@@ -882,8 +882,7 @@ fn render_bot_row(
         let txt = snap
             .bot_previews
             .get(&s.bot.id)
-            .cloned()
-            .filter(|p| !p.trim().is_empty())
+            .and_then(|p| vibex_core::sanitize_bot_preview_text(p))
             .or_else(|| {
                 if s.bot.description.trim().is_empty() {
                     None
@@ -1360,6 +1359,7 @@ fn render_bot_topic_sublist(
             message_count: 0,
             preview: None,
             archived_at_ms: None,
+            pending_context_reset_at_ms: None,
         });
 
     let mut list = view()
@@ -1949,8 +1949,7 @@ fn render_room_row(
     let preview_text = snap
         .room_previews
         .get(&r.id)
-        .cloned()
-        .filter(|p| !p.trim().is_empty())
+        .and_then(|p| vibex_core::sanitize_bot_preview_text(p))
         .unwrap_or_else(|| {
             locale.tr_fmt(
                 "{count} bots in group",
@@ -4534,6 +4533,7 @@ mod tests {
             message_count: 0,
             preview: None,
             archived_at_ms,
+            pending_context_reset_at_ms: None,
         }
     }
 

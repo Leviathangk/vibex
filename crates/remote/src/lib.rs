@@ -103,6 +103,7 @@ use catalog::{CatalogChangeKind, CatalogDeltaPlan, RemoteCatalogLog};
 mod gateway;
 mod lan_pairing;
 mod pairing_v2;
+mod project_port;
 mod zero_config_pairing;
 pub use gateway::{
     ConnectedDeviceCapabilitySnapshot, DeviceRpcCallOutcome, GatewayEventTasks,
@@ -932,6 +933,9 @@ pub struct RemoteWorkbenchRuntime {
     terminals: TerminalManager,
     worktrees: Option<Arc<dyn RemoteWorktreeSnapshotSource>>,
     worktree_lifecycle: Option<Arc<dyn RemoteWorktreeLifecycleSource>>,
+    /// Project Port exports (`project_port.v1`), staged under
+    /// `<runtime home>/snapshot-staging`.
+    project_port: vibex_workspace_snapshot::SnapshotExports,
 }
 
 impl RemoteWorkbenchRuntime {
@@ -943,6 +947,9 @@ impl RemoteWorkbenchRuntime {
             .map(|home| vec![home.to_path_buf()])
             .unwrap_or_default();
         Self {
+            project_port: vibex_workspace_snapshot::SnapshotExports::new(
+                project_port::staging_root_for_database(&db_path),
+            ),
             db_path,
             temp_session_root,
             browse_roots,
@@ -950,6 +957,17 @@ impl RemoteWorkbenchRuntime {
             worktrees: None,
             worktree_lifecycle: None,
         }
+    }
+
+    /// Overrides where Project Port exports are staged. Deployments use
+    /// `<runtime home>/snapshot-staging`; tests pin their own.
+    pub fn with_project_port_staging_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.project_port = vibex_workspace_snapshot::SnapshotExports::new(root);
+        self
+    }
+
+    pub(crate) fn project_port(&self) -> &vibex_workspace_snapshot::SnapshotExports {
+        &self.project_port
     }
 
     /// Overrides where temporary session workspaces are created. Deployments
@@ -6044,9 +6062,25 @@ async fn dispatch_agent_request(
                 .list_root_sessions(request.include_archived.unwrap_or(false))
                 .await?;
             let mut summaries = Vec::with_capacity(sessions.len());
+            // Every preview spends one shared budget, so a catalogue of many
+            // long sessions cannot add up to tens of MB. A session past it gets
+            // the explicitly omitted preview a `timeline_limit` of 0 asks for.
+            let mut preview_budget = vibex_core::REMOTE_SESSION_LIST_PREVIEW_MAX_BYTES as usize;
             for session in sessions {
-                let latest_timeline =
-                    session_timeline_preview(&manager, &session.id, request.timeline_limit).await?;
+                let limit = if preview_budget == 0 {
+                    Some(0)
+                } else {
+                    request.timeline_limit
+                };
+                let latest_timeline = session_timeline_preview(
+                    &manager,
+                    &session.id,
+                    limit,
+                    u32::try_from(preview_budget).ok(),
+                )
+                .await?;
+                preview_budget =
+                    preview_budget.saturating_sub(timeline_items_bytes(&latest_timeline.items));
                 summaries.push(vibex_core::AgentSessionSummary {
                     session,
                     latest_timeline,
@@ -6105,7 +6139,8 @@ async fn dispatch_agent_request(
             )?;
             let session = manager.get_session(&request.session_id).await?;
             let latest_timeline =
-                session_timeline_preview(&manager, &session.id, request.timeline_limit).await?;
+                session_timeline_preview(&manager, &session.id, request.timeline_limit, None)
+                    .await?;
             serde_json::to_value(RemoteAgentSessionDetailResponse {
                 session,
                 latest_timeline,
@@ -8092,8 +8127,12 @@ async fn dispatch_workbench_request(
             )?;
             let (conn, service) =
                 file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
-            let file = service.read_file(&request.request)?;
-            RecentFileRepository::touch(&conn, &request.request.workspace_id, &file.path)?;
+            let mut read = request.request;
+            // The largest read a current client asks for; the response says
+            // `truncated` past it, as it does past the default.
+            read.max_bytes = Some(remote_file_read_bytes(read.max_bytes));
+            let file = service.read_file(&read)?;
+            RecentFileRepository::touch(&conn, &read.workspace_id, &file.path)?;
             serde_json::to_value(RemoteFileReadResponse { file })
                 .map_err(remote_payload_encode_error)
         }
@@ -8852,9 +8891,10 @@ async fn dispatch_workbench_request(
                 Some(request_id),
                 correlation_id,
             )?;
-            let snapshot = runtime.terminals.snapshot(&request.terminal_id)?;
+            let mut snapshot = runtime.terminals.snapshot(&request.terminal_id)?;
             let conn = open_migrated_database(&runtime.db_path)?;
             TerminalSessionRepository::upsert(&conn, &snapshot.session)?;
+            keep_newest_terminal_output(&mut snapshot.chunks, REMOTE_TERMINAL_SNAPSHOT_MAX_BYTES);
             serde_json::to_value(RemoteTerminalSnapshotResponse { snapshot })
                 .map_err(remote_payload_encode_error)
         }
@@ -8905,6 +8945,18 @@ async fn dispatch_workbench_request(
             TerminalSessionRepository::upsert(&conn, &terminal)?;
             serde_json::to_value(RemoteTerminalResizeResponse { terminal })
                 .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::ProjectPortExportStart(request) => {
+            project_port::export_start(runtime, request, request_id, correlation_id)
+        }
+        RemoteWorkbenchRequest::ProjectPortExportStatus(request) => {
+            project_port::export_status(runtime, request, request_id, correlation_id)
+        }
+        RemoteWorkbenchRequest::ProjectPortDownloadChunk(request) => {
+            project_port::download_chunk(runtime, request, request_id, correlation_id)
+        }
+        RemoteWorkbenchRequest::ProjectPortRelease(request) => {
+            project_port::release(runtime, request, request_id, correlation_id)
         }
         RemoteWorkbenchRequest::TerminalKill(request) => {
             let auth = authorize_workbench_action(
@@ -9506,15 +9558,32 @@ async fn resolve_opaque_locator(
     }
 }
 
+/// Answers `CatchUp`: the items each cursor's session gained after it.
+///
+/// One byte budget covers the whole answer, not each cursor: a request naming
+/// many sessions used to read a full page for every one of them. The budget is
+/// the request's `max_bytes`, clamped to
+/// [`vibex_core::REMOTE_TIMELINE_PAGE_MAX_BYTES`];
+/// the first page is always read, so an item larger than the budget still
+/// arrives alone. A cursor the budget did not reach comes back unchanged, and
+/// `has_more` tells the reader to ask again from `next_cursors`.
 async fn catch_up_agent_timeline(
     manager: &AgentManager,
     request: RemoteAgentCatchUpRequest,
 ) -> VibexResult<RemoteAgentCatchUpResponse> {
     let limit = normalize_timeline_limit(request.limit);
+    let budget = clamp_remote_read_bytes(request.max_bytes);
+    let mut spent = 0_usize;
     let mut events = Vec::new();
     let mut next_cursors = Vec::with_capacity(request.cursors.len());
+    let mut has_more = false;
 
     for cursor in request.cursors {
+        if spent >= budget {
+            has_more = true;
+            next_cursors.push(cursor);
+            continue;
+        }
         let page = manager
             .fetch_timeline_remote(FetchTimelineRequest {
                 session_id: cursor.session_id.clone(),
@@ -9522,19 +9591,29 @@ async fn catch_up_agent_timeline(
                 before_sequence: None,
                 limit,
                 max_turns: None,
-                max_bytes: None,
+                max_bytes: Some(u32::try_from(budget - spent).unwrap_or(u32::MAX).max(1)),
             })
             .await?;
-        for item in &page.items {
+        let mut after_sequence = cursor.after_sequence;
+        for item in page.items {
+            let bytes = item.payload.approximate_bytes();
+            // Only the answer's first item may exceed the budget.
+            if !events.is_empty() && spent.saturating_add(bytes) > budget {
+                has_more = true;
+                break;
+            }
+            spent = spent.saturating_add(bytes);
+            after_sequence = after_sequence.max(item.sequence);
             events.push(remote_timeline_event(TimelineLiveEvent {
                 session_id: item.session_id.clone(),
                 sequence: item.sequence,
-                item: item.clone(),
+                item,
             })?);
         }
+        has_more |= page.has_newer;
         next_cursors.push(RemoteAgentTimelineCursor {
             session_id: cursor.session_id,
-            after_sequence: page.end_sequence.unwrap_or(cursor.after_sequence),
+            after_sequence,
         });
     }
 
@@ -9542,7 +9621,165 @@ async fn catch_up_agent_timeline(
         events,
         next_cursors,
         compacted: false,
+        has_more: Some(has_more),
     })
+}
+
+/// A remote read's byte budget: what the reader asked for, never more than one
+/// timeline page, and at least one byte (the "one item" rule does the rest).
+fn clamp_remote_read_bytes(requested: Option<u32>) -> usize {
+    requested
+        .unwrap_or(vibex_core::REMOTE_TIMELINE_PAGE_MAX_BYTES)
+        .clamp(1, vibex_core::REMOTE_TIMELINE_PAGE_MAX_BYTES) as usize
+}
+
+fn timeline_items_bytes(items: &[vibex_core::TimelineItem]) -> usize {
+    items
+        .iter()
+        .map(|item| item.payload.approximate_bytes())
+        .fold(0, usize::saturating_add)
+}
+
+/// What a subscription's `event_replay_v1` replay found.
+#[derive(Debug, Default)]
+pub(crate) struct TimelineReplay {
+    /// The missed items, oldest first per session, to send as live events.
+    pub(crate) events: Vec<TimelineLiveEvent>,
+    /// Some cursor could not be answered: its session is gone, its position is
+    /// past the end of the stored timeline (the history was rewritten), or its
+    /// backlog does not fit the replay budget. The client re-reads.
+    pub(crate) out_of_range: bool,
+}
+
+/// Reads what a resubscribing client missed, all or nothing per session.
+///
+/// A session's backlog is replayed only when it fits what is left of the
+/// shared budget whole ([`vibex_core::REMOTE_REPLAY_MAX_BYTES`] and
+/// [`vibex_core::REMOTE_REPLAY_MAX_ITEMS`], both across every session): a
+/// partial replay would leave the client holding a gap it cannot see. Anything else is out of range, and
+/// the caller answers it with a resync, which is what every reconnect got
+/// before.
+pub(crate) async fn replay_agent_timelines(
+    manager: &AgentManager,
+    cursors: &[RemoteAgentTimelineCursor],
+) -> TimelineReplay {
+    let budget = vibex_core::REMOTE_REPLAY_MAX_BYTES as usize;
+    let mut replay = TimelineReplay {
+        out_of_range: cursors.len() > vibex_core::REMOTE_REPLAY_MAX_SESSIONS,
+        ..TimelineReplay::default()
+    };
+    let mut spent = 0_usize;
+    let mut seen = std::collections::HashSet::new();
+    for cursor in cursors.iter().take(vibex_core::REMOTE_REPLAY_MAX_SESSIONS) {
+        if !seen.insert(cursor.session_id.clone()) {
+            continue;
+        }
+        let items_left = vibex_core::REMOTE_REPLAY_MAX_ITEMS
+            .saturating_sub(u32::try_from(replay.events.len()).unwrap_or(u32::MAX));
+        let after_sequence = cursor.after_sequence.max(0);
+        let page = manager
+            .fetch_timeline_remote(FetchTimelineRequest {
+                session_id: cursor.session_id.clone(),
+                after_sequence: Some(after_sequence),
+                before_sequence: None,
+                // One more than fits, so a backlog that does not fit shows.
+                limit: items_left.saturating_add(1),
+                max_turns: None,
+                max_bytes: Some(
+                    u32::try_from(budget.saturating_sub(spent))
+                        .unwrap_or(u32::MAX)
+                        .max(1),
+                ),
+            })
+            .await;
+        let Ok(page) = page else {
+            replay.out_of_range = true;
+            continue;
+        };
+        let bytes = timeline_items_bytes(&page.items);
+        if page.has_newer
+            || page.omitted.is_some()
+            || page.items.len() > items_left as usize
+            || spent.saturating_add(bytes) > budget
+        {
+            replay.out_of_range = true;
+            continue;
+        }
+        if page.items.is_empty() {
+            // Nothing new, or a position past the stored end: a client that
+            // holds rows the runtime no longer has must not keep them.
+            if timeline_end_sequence(manager, &cursor.session_id)
+                .await
+                .is_none_or(|end| end < after_sequence)
+            {
+                replay.out_of_range = true;
+            }
+            continue;
+        }
+        spent = spent.saturating_add(bytes);
+        replay
+            .events
+            .extend(page.items.into_iter().map(|item| TimelineLiveEvent {
+                session_id: item.session_id.clone(),
+                sequence: item.sequence,
+                item,
+            }));
+    }
+    replay
+}
+
+/// The newest stored sequence of a session (zero for an empty timeline), or
+/// `None` when the session cannot be read.
+async fn timeline_end_sequence(
+    manager: &AgentManager,
+    session_id: &vibex_core::VibexSessionId,
+) -> Option<i64> {
+    let page = manager
+        .fetch_timeline_remote(FetchTimelineRequest {
+            session_id: session_id.clone(),
+            after_sequence: None,
+            before_sequence: None,
+            limit: 1,
+            max_turns: None,
+            max_bytes: Some(1),
+        })
+        .await
+        .ok()?;
+    Some(page.end_sequence.unwrap_or(0))
+}
+
+/// The largest file a remote `FileRead` returns: the desktop editor's own
+/// preview limit. A request without `max_bytes` keeps the 1 MiB default.
+const REMOTE_FILE_READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const REMOTE_FILE_READ_DEFAULT_BYTES: u64 = 1024 * 1024;
+
+fn remote_file_read_bytes(requested: Option<u64>) -> u64 {
+    requested.map_or(REMOTE_FILE_READ_DEFAULT_BYTES, |bytes| {
+        bytes.min(REMOTE_FILE_READ_MAX_BYTES)
+    })
+}
+
+/// The most scrollback a remote `TerminalSnapshot` carries. The ring behind it
+/// holds up to about 8 MiB; a client already starts from whatever sequence the
+/// ring still has, and the live stream continues from `next_sequence`.
+const REMOTE_TERMINAL_SNAPSHOT_MAX_BYTES: usize = 1024 * 1024;
+
+/// Drops the oldest chunks until the rest fit `max_bytes`, always keeping the
+/// newest one.
+fn keep_newest_terminal_output(
+    chunks: &mut Vec<vibex_core::TerminalOutputChunk>,
+    max_bytes: usize,
+) {
+    let mut kept = 0_usize;
+    let mut first = chunks.len();
+    for (index, chunk) in chunks.iter().enumerate().rev() {
+        kept = kept.saturating_add(chunk.data.len());
+        if kept > max_bytes && first < chunks.len() {
+            break;
+        }
+        first = index;
+    }
+    chunks.drain(..first);
 }
 
 /// Maximum total raw image bytes inlined into a single remote `FetchTimelineItem`
@@ -9653,6 +9890,7 @@ async fn session_timeline_preview(
     manager: &AgentManager,
     session_id: &vibex_core::VibexSessionId,
     limit: Option<u32>,
+    max_bytes: Option<u32>,
 ) -> VibexResult<vibex_core::TimelinePage> {
     if limit == Some(0) {
         // This is an explicitly omitted preview, not an authoritative empty
@@ -9676,7 +9914,7 @@ async fn session_timeline_preview(
             before_sequence: None,
             limit: normalize_timeline_limit(limit),
             max_turns: None,
-            max_bytes: None,
+            max_bytes: max_bytes.map(|bytes| bytes.max(1)),
         })
         .await
 }
@@ -11495,6 +11733,7 @@ mod tests {
                     after_sequence: 0,
                 }],
                 limit: Some(100),
+                max_bytes: None,
             }),
         )
         .await;
@@ -12976,6 +13215,7 @@ mod tests {
                     after_sequence: 0,
                 }],
                 limit: Some(100),
+                max_bytes: None,
             }))
             .unwrap(),
         );
@@ -13696,6 +13936,248 @@ mod tests {
 
         cleanup_db(db_path);
         cleanup_workspace(workspace_root);
+    }
+
+    fn project_port_git(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    }
+
+    fn project_port_payload(
+        kind: &str,
+        auth: &RemoteAuthProof,
+        request: serde_json::Value,
+    ) -> RemoteWorkbenchRequest {
+        serde_json::from_value(serde_json::json!({
+            "type": kind,
+            "data": { "auth": auth, "request": request },
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn project_port_exports_need_full_control_are_bound_and_audited() {
+        use base64::Engine as _;
+        use vibex_core::project_port::{
+            PROJECT_PORT_MANIFEST_PART_ID, ProjectPortChunk, ProjectPortExportState,
+            ProjectPortTransferStatus,
+        };
+
+        let (db_path, manager) = test_agent_manager("project-port");
+        let workspace_root = temp_workspace_root("project-port");
+        std::fs::create_dir_all(workspace_root.join("src")).unwrap();
+        project_port_git(&workspace_root, &["init", "-q", "-b", "main"]);
+        std::fs::write(workspace_root.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        project_port_git(&workspace_root, &["add", "-A"]);
+        project_port_git(&workspace_root, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(workspace_root.join("notes.txt"), "untracked\n").unwrap();
+        let project_id = ensure_workspace(&db_path, &workspace_root).project_id;
+        let staging = temp_workspace_root("project-port-staging");
+        let reader = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let approver = pair_device(
+            &db_path,
+            RemoteDevicePermissionLevel::ApproveOnly,
+            "Approver",
+        );
+        let admin = pair_device(&db_path, RemoteDevicePermissionLevel::FullControl, "Admin");
+        let other_admin = pair_device(&db_path, RemoteDevicePermissionLevel::FullControl, "Other");
+        let router = build_router_with_agent_and_workbench(
+            RemoteServiceConfig::loopback_disabled(),
+            manager,
+            RemoteWorkbenchRuntime::new(db_path.clone(), TerminalManager::new())
+                .with_project_port_staging_root(&staging),
+        );
+        let start = serde_json::json!({ "projectId": project_id });
+        let call = |kind: &'static str, auth: RemoteAuthProof, request: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                post_workbench(
+                    router,
+                    RemoteOperationKind::WorkspaceFile,
+                    project_port_payload(kind, &auth, request),
+                )
+                .await
+            }
+        };
+
+        // Read-only and approve-only devices can neither export nor poll.
+        for auth in [reader.clone(), approver.clone()] {
+            let denied = call("project_port_export_start", auth.clone(), start.clone()).await;
+            assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+            let denied = call(
+                "project_port_export_status",
+                auth,
+                serde_json::json!({ "transferId": "6f1c1f5e-2b0a-4c3e-9a7d-0f6f1f0b8e21" }),
+            )
+            .await;
+            assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+        }
+        assert!(
+            !staging.join("exports").exists()
+                || std::fs::read_dir(staging.join("exports"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+
+        let missing = call(
+            "project_port_export_start",
+            admin.clone(),
+            serde_json::json!({ "projectId": vibex_core::ProjectId::new() }),
+        )
+        .await;
+        assert_eq!(missing.error.unwrap().code, "project_not_found");
+
+        let started = call("project_port_export_start", admin.clone(), start).await;
+        let transfer: ProjectPortTransferStatus =
+            serde_json::from_value(started.payload.expect("export starts")["transfer"].clone())
+                .unwrap();
+        let transfer_request = serde_json::json!({ "transferId": transfer.transfer_id });
+        // Every poll is audited (authentication and permission), so poll
+        // slowly enough that the rows below stay in the listed window even
+        // when packing is slow on a loaded runner.
+        let mut ready = None;
+        for _ in 0..600 {
+            let polled = call(
+                "project_port_export_status",
+                admin.clone(),
+                transfer_request.clone(),
+            )
+            .await;
+            let status: ProjectPortTransferStatus =
+                serde_json::from_value(polled.payload.unwrap()["transfer"].clone()).unwrap();
+            if status.state != ProjectPortExportState::Packing {
+                ready = Some(status);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let ready = ready.expect("the export finishes packing");
+        assert_eq!(ready.state, ProjectPortExportState::Ready, "{ready:?}");
+
+        let chunk_request = serde_json::json!({
+            "transferId": transfer.transfer_id,
+            "partId": PROJECT_PORT_MANIFEST_PART_ID,
+            "chunkIndex": 0,
+        });
+        let chunk = call(
+            "project_port_download_chunk",
+            admin.clone(),
+            chunk_request.clone(),
+        )
+        .await;
+        let chunk: ProjectPortChunk =
+            serde_json::from_value(chunk.payload.unwrap()["chunk"].clone()).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&chunk.data_base64)
+            .unwrap();
+        let manifest: vibex_core::workspace_snapshot::WorkspaceSnapshotManifest =
+            serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            manifest.source.project_id.as_deref(),
+            Some(project_id.as_str())
+        );
+
+        // A reader cannot use the transfer id; another full-control device is
+        // refused by the binding, not by its level.
+        let denied = call(
+            "project_port_download_chunk",
+            reader.clone(),
+            chunk_request.clone(),
+        )
+        .await;
+        assert_eq!(denied.error.unwrap().code, "remote_permission_denied");
+        let foreign = call(
+            "project_port_download_chunk",
+            other_admin.clone(),
+            chunk_request,
+        )
+        .await;
+        assert_eq!(
+            foreign.error.unwrap().code,
+            "snapshot_transfer_scope_denied"
+        );
+        let foreign = call(
+            "project_port_release",
+            other_admin,
+            transfer_request.clone(),
+        )
+        .await;
+        assert_eq!(
+            foreign.error.unwrap().code,
+            "snapshot_transfer_scope_denied"
+        );
+
+        let released = call(
+            "project_port_release",
+            admin.clone(),
+            transfer_request.clone(),
+        )
+        .await;
+        assert_eq!(released.payload.unwrap()["released"], true);
+        assert!(!staging.join("exports").join(&transfer.transfer_id).exists());
+        let gone = call(
+            "project_port_export_status",
+            admin.clone(),
+            transfer_request,
+        )
+        .await;
+        assert_eq!(gone.error.unwrap().code, "snapshot_transfer_expired");
+
+        let mut conn = open_database(&db_path).unwrap();
+        apply_migrations(&mut conn).unwrap();
+        let audits = RemoteAuditRepository::list(
+            &conn,
+            &RemoteAuditListRequest {
+                device_id: Some(admin.device_id.clone()),
+                limit: Some(500),
+            },
+        )
+        .unwrap();
+        let mutation = |summary: &str, action: RemoteAuditAction| {
+            audits
+                .iter()
+                .any(|record| record.action == action && record.redacted_summary.contains(summary))
+        };
+        assert!(mutation(
+            "Project export: ",
+            RemoteAuditAction::MutationAllowed
+        ));
+        assert!(mutation(
+            "Project export: ",
+            RemoteAuditAction::MutationDenied
+        ));
+        assert!(mutation(
+            "Project export released",
+            RemoteAuditAction::MutationAllowed
+        ));
+        let denied_reader = RemoteAuditRepository::list(
+            &conn,
+            &RemoteAuditListRequest {
+                device_id: Some(reader.device_id),
+                limit: Some(100),
+            },
+        )
+        .unwrap();
+        assert!(
+            denied_reader
+                .iter()
+                .any(|record| record.action == RemoteAuditAction::PermissionDenied)
+        );
+
+        cleanup_db(db_path);
+        cleanup_workspace(workspace_root);
+        cleanup_workspace(staging);
     }
 
     #[tokio::test]
@@ -15230,6 +15712,278 @@ mod tests {
         assert_eq!(
             live_msg.attachments[0].uri.as_deref(),
             Some("vibex-inline-attachment://0")
+        );
+    }
+
+    /// Appends `count` final Agent messages of about `bytes` bytes each.
+    fn append_sized_timeline(
+        manager: &AgentManager,
+        session: &AgentSession,
+        count: usize,
+        bytes: usize,
+    ) {
+        let mut conn = open_database(manager.database_path()).unwrap();
+        for index in 0..count {
+            TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::Agent,
+                vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: format!("{index:04}{}", "x".repeat(bytes)),
+                    is_final: true,
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .unwrap();
+        }
+    }
+
+    fn timeline_cursor(session: &AgentSession, after_sequence: i64) -> RemoteAgentTimelineCursor {
+        RemoteAgentTimelineCursor {
+            session_id: session.id.clone(),
+            after_sequence,
+        }
+    }
+
+    fn caught_up_sequences(response: &RemoteAgentCatchUpResponse) -> Vec<(String, i64)> {
+        response
+            .events
+            .iter()
+            .map(|envelope| {
+                let event: TimelineLiveEvent =
+                    serde_json::from_value(envelope.payload.clone().unwrap()).unwrap();
+                (event.session_id.as_str().to_owned(), event.sequence)
+            })
+            .collect()
+    }
+
+    /// One byte budget covers every cursor of a `CatchUp`. A cursor the budget
+    /// did not reach comes back unchanged, `has_more` says so, and reading on
+    /// from `next_cursors` returns each item exactly once.
+    #[tokio::test]
+    async fn catch_up_spends_one_byte_budget_across_cursors_and_continues() {
+        let (db_path, manager) = test_agent_manager("catch-up-budget");
+        let first = create_mock_session(&manager, "catch-up-budget-a").await;
+        let second = create_mock_session(&manager, "catch-up-budget-b").await;
+        append_sized_timeline(&manager, &first, 6, 40 * 1024);
+        append_sized_timeline(&manager, &second, 6, 40 * 1024);
+        let auth = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let budget = 100 * 1024;
+
+        let mut cursors = vec![timeline_cursor(&first, 0), timeline_cursor(&second, 0)];
+        let mut seen = Vec::new();
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            assert!(rounds < 20, "catch-up never finished");
+            let response = catch_up_agent_timeline(
+                &manager,
+                RemoteAgentCatchUpRequest {
+                    auth: auth.clone(),
+                    cursors: cursors.clone(),
+                    limit: Some(500),
+                    max_bytes: Some(budget),
+                },
+            )
+            .await
+            .unwrap();
+            let page = caught_up_sequences(&response);
+            assert!(!page.is_empty(), "every round makes progress");
+            // At most one item past the budget: the "one item" rule.
+            assert!(page.len() <= 3, "{page:?}");
+            if rounds == 1 {
+                assert!(page.iter().all(|(id, _)| id == first.id.as_str()));
+                assert_eq!(response.next_cursors[1], cursors[1], "untouched cursor");
+            }
+            seen.extend(page);
+            cursors = response.next_cursors.clone();
+            if response.has_more == Some(false) {
+                break;
+            }
+            assert_eq!(response.has_more, Some(true));
+        }
+        let expected = [&first, &second]
+            .iter()
+            .flat_map(|session| (1..=6).map(|sequence| (session.id.as_str().to_owned(), sequence)))
+            .collect::<Vec<_>>();
+        assert_eq!(seen, expected);
+
+        // A budget above one page is clamped to one page.
+        let response = catch_up_agent_timeline(
+            &manager,
+            RemoteAgentCatchUpRequest {
+                auth,
+                cursors: vec![timeline_cursor(&first, 0), timeline_cursor(&second, 0)],
+                limit: Some(500),
+                max_bytes: Some(u32::MAX),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(caught_up_sequences(&response).len() <= 7);
+        assert_eq!(response.has_more, Some(true));
+
+        cleanup_db(db_path);
+    }
+
+    /// A resubscription's replay answers a position it can serve whole and
+    /// refuses one it cannot: past the stored end, an unknown session, or a
+    /// backlog larger than the replay budget.
+    #[tokio::test]
+    async fn replay_answers_positions_in_range_and_refuses_the_rest() {
+        let (db_path, manager) = test_agent_manager("replay-range");
+        let small = create_mock_session(&manager, "replay-range-small").await;
+        let large = create_mock_session(&manager, "replay-range-large").await;
+        append_sized_timeline(&manager, &small, 5, 64);
+        append_sized_timeline(&manager, &large, 8, 40 * 1024);
+
+        let replay = replay_agent_timelines(&manager, &[timeline_cursor(&small, 2)]).await;
+        assert!(!replay.out_of_range);
+        assert_eq!(
+            replay
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+
+        let current = replay_agent_timelines(&manager, &[timeline_cursor(&small, 5)]).await;
+        assert!(!current.out_of_range && current.events.is_empty());
+
+        let past_end = replay_agent_timelines(&manager, &[timeline_cursor(&small, 99)]).await;
+        assert!(past_end.out_of_range && past_end.events.is_empty());
+
+        let too_large = replay_agent_timelines(&manager, &[timeline_cursor(&large, 0)]).await;
+        assert!(too_large.out_of_range && too_large.events.is_empty());
+        // The tail of the same session fits.
+        let tail = replay_agent_timelines(&manager, &[timeline_cursor(&large, 6)]).await;
+        assert!(!tail.out_of_range);
+        assert_eq!(tail.events.len(), 2);
+
+        let unknown = replay_agent_timelines(
+            &manager,
+            &[RemoteAgentTimelineCursor {
+                session_id: vibex_core::VibexSessionId::new(),
+                after_sequence: 3,
+            }],
+        )
+        .await;
+        assert!(unknown.out_of_range);
+
+        // A session that fits is still replayed next to one that does not.
+        let mixed = replay_agent_timelines(
+            &manager,
+            &[timeline_cursor(&large, 0), timeline_cursor(&small, 4)],
+        )
+        .await;
+        assert!(mixed.out_of_range);
+        assert_eq!(mixed.events.len(), 1);
+
+        cleanup_db(db_path);
+    }
+
+    /// The item cap covers the whole replay, not each session, and one item
+    /// larger than the byte budget is refused rather than sent alone.
+    #[tokio::test]
+    async fn replay_caps_items_across_sessions_and_refuses_an_oversized_item() {
+        let (db_path, manager) = test_agent_manager("replay-caps");
+        let first = create_mock_session(&manager, "replay-caps-first").await;
+        let second = create_mock_session(&manager, "replay-caps-second").await;
+        let huge = create_mock_session(&manager, "replay-caps-huge").await;
+        append_sized_timeline(&manager, &first, 100, 16);
+        append_sized_timeline(&manager, &second, 100, 16);
+        append_sized_timeline(&manager, &huge, 1, 300 * 1024);
+        // One session's 100 rows fit the total cap; both sessions' 200 do not.
+        const { assert!(100 < vibex_core::REMOTE_REPLAY_MAX_ITEMS) };
+        const { assert!(200 > vibex_core::REMOTE_REPLAY_MAX_ITEMS) };
+
+        let both = replay_agent_timelines(
+            &manager,
+            &[timeline_cursor(&first, 0), timeline_cursor(&second, 0)],
+        )
+        .await;
+        assert!(both.out_of_range);
+        assert_eq!(both.events.len(), 100);
+        assert!(both.events.iter().all(|event| event.session_id == first.id));
+
+        let oversized = replay_agent_timelines(&manager, &[timeline_cursor(&huge, 0)]).await;
+        assert!(oversized.out_of_range && oversized.events.is_empty());
+
+        cleanup_db(db_path);
+    }
+
+    /// `ListSessions` previews share one budget; sessions past it get the
+    /// omitted preview a `timeline_limit` of 0 asks for.
+    #[tokio::test]
+    async fn session_list_previews_share_one_byte_budget() {
+        let (db_path, manager) = test_agent_manager("preview-budget");
+        for index in 0..6 {
+            let session = create_mock_session(&manager, &format!("preview-budget-{index}")).await;
+            append_sized_timeline(&manager, &session, 1, 300 * 1024);
+        }
+        let auth = pair_device(&db_path, RemoteDevicePermissionLevel::ReadOnly, "Reader");
+        let router = build_router_with_agent(RemoteServiceConfig::loopback_disabled(), manager);
+        let response = post_agent(
+            router,
+            RemoteAgentRequest::ListSessions(RemoteAgentSessionListRequest {
+                auth,
+                include_archived: Some(false),
+                timeline_limit: Some(50),
+            }),
+        )
+        .await;
+        let list: RemoteAgentSessionListResponse =
+            serde_json::from_value(response.payload.unwrap()).unwrap();
+        assert_eq!(list.sessions.len(), 6);
+        let previewed = list
+            .sessions
+            .iter()
+            .filter(|summary| !summary.latest_timeline.items.is_empty())
+            .count();
+        // 300 KiB each against 1 MiB: three fit, the fourth spends the rest.
+        assert_eq!(previewed, 4);
+
+        cleanup_db(db_path);
+    }
+
+    #[test]
+    fn a_terminal_snapshot_keeps_only_its_newest_output() {
+        let terminal_id = TerminalId::new();
+        let chunk = |sequence: i64, bytes: usize| vibex_core::TerminalOutputChunk {
+            terminal_id: terminal_id.clone(),
+            sequence,
+            data: "x".repeat(bytes),
+            timestamp_ms: 0,
+        };
+        let mut chunks = (1..=10).map(|sequence| chunk(sequence, 300)).collect();
+        keep_newest_terminal_output(&mut chunks, 1_000);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.sequence)
+                .collect::<Vec<_>>(),
+            vec![8, 9, 10]
+        );
+        // One chunk larger than the budget is still sent.
+        let mut huge = vec![chunk(1, 10), chunk(2, 5_000)];
+        keep_newest_terminal_output(&mut huge, 1_000);
+        assert_eq!(huge.len(), 1);
+        assert_eq!(huge[0].sequence, 2);
+        let mut empty = Vec::new();
+        keep_newest_terminal_output(&mut empty, 1_000);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn a_remote_file_read_is_clamped_to_the_editor_limit() {
+        assert_eq!(remote_file_read_bytes(None), 1024 * 1024);
+        assert_eq!(remote_file_read_bytes(Some(512)), 512);
+        assert_eq!(
+            remote_file_read_bytes(Some(u64::MAX)),
+            REMOTE_FILE_READ_MAX_BYTES
         );
     }
 }

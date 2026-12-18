@@ -746,6 +746,18 @@ impl AgentBackend for NativeBackend {
         Box::pin(async move {
             request.validate()?;
             runtime.ensure_accepting_actions()?;
+            if runtime
+                .bots()
+                .get_bot_session_link(&request.payload.session_id)
+                .map_err(crate::BackendError::from)?
+                .is_some()
+            {
+                return runtime
+                    .bots()
+                    .steer_bot_message(request.payload, "You", "desktop_chat")
+                    .await
+                    .map_err(Into::into);
+            }
             runtime
                 .agent()
                 .manager()
@@ -6534,6 +6546,36 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn request_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .request_direct_context_reset(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_direct_context_reset(
+        &self,
+        bot_id: vibex_core::BotId,
+        session_id: VibexSessionId,
+    ) -> BackendFuture<'_, vibex_core::BotDirectContextResetState> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .cancel_direct_context_reset(&bot_id, &session_id)
+                .map_err(Into::into)
+        })
+    }
+
     fn list_home_sessions(
         &self,
         bot_id: vibex_core::BotId,
@@ -6583,6 +6625,22 @@ impl crate::BotBackend for NativeBackend {
                     "desktop_chat",
                     vibex_core::BotInputAuthority::Owner,
                 )
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn steer_bot_message(
+        &self,
+        request: MutationRequest<SteerAgentMessageRequest>,
+    ) -> BackendFuture<'_, SteerAgentMessageResult> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            request.validate()?;
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .steer_bot_message(request.payload, "You", "desktop_chat")
                 .await
                 .map_err(Into::into)
         })
@@ -6786,6 +6844,21 @@ impl crate::BotBackend for NativeBackend {
             runtime
                 .bots()
                 .accept_offer_with_project(&bot_id, &offer_key, grant_project_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn dismiss_offer(
+        &self,
+        bot_id: vibex_core::BotId,
+        offer_key: String,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .dismiss_offer(&bot_id, &offer_key)
                 .map_err(Into::into)
         })
     }

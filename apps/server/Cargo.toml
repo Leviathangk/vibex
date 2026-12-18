@@ -7,10 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+axum.workspace = true
+base64.workspace = true
 qrcode.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 vibex-agent = { path = "../../crates/agent" }
 vibex-browser = { path = "../../crates/browser" }
@@ -26,6 +29,11 @@ vibex-remote-client = { path = "../../crates/vibex-remote-client" }
 vibex-backend = { path = "../../crates/vibex-backend" }
 vibex-client = { path = "../tui", default-features = false }
 vibex-tui = { path = "../../crates/vibex-tui" }
+vibex-workspace-snapshot = { path = "../../crates/workspace-snapshot" }
+
+[dev-dependencies]
+tempfile = "3"
+tower.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

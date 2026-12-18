@@ -111,6 +111,7 @@ pub struct VibexUseService {
     bots: std::sync::OnceLock<crate::BotHandle>,
     git: std::sync::OnceLock<crate::GitHandle>,
     forge: std::sync::OnceLock<crate::ForgeHandle>,
+    compute: std::sync::OnceLock<Arc<crate::ComputeRuntime>>,
 }
 
 impl VibexUseService {
@@ -137,6 +138,7 @@ impl VibexUseService {
             bots: std::sync::OnceLock::new(),
             git: std::sync::OnceLock::new(),
             forge: std::sync::OnceLock::new(),
+            compute: std::sync::OnceLock::new(),
         })
     }
 
@@ -150,6 +152,10 @@ impl VibexUseService {
 
     pub fn attach_forge(&self, forge: crate::ForgeHandle) {
         let _ = self.forge.set(forge);
+    }
+
+    pub fn attach_compute(&self, compute: Arc<crate::ComputeRuntime>) {
+        let _ = self.compute.set(compute);
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -493,6 +499,18 @@ impl VibexUseService {
             .max_reported_tokens
             .zip(reported_tokens)
             .is_some_and(|(limit, total)| total >= limit);
+        let bot_session_link =
+            vibex_db::BotSessionRepository::get_by_session(conn, &actor.session_id)?;
+        let bot_tools_available = bot_session_link.is_some();
+        let bot_home_tools_available = match &bot_session_link {
+            Some(link) if link.kind == vibex_core::BotSessionKind::Home && link.is_home => {
+                vibex_db::BotRepository::get(conn, &link.bot_id)?.is_some_and(|bot| {
+                    bot.archived_at_ms.is_none()
+                        && bot.home_session_id.as_ref() == Some(&actor.session_id)
+                })
+            }
+            _ => false,
+        };
         let mut capability = VibexUseCapabilitySnapshot {
             delivery: VibexUseDelivery::Mcp,
             delivery_reason: None,
@@ -530,15 +548,19 @@ impl VibexUseService {
             predicted_input_available: self.manager.predicted_input_enabled(),
             intelligent_ui_available: self.manager.intelligent_ui_mode().is_tier1_enabled(),
             intelligent_ui_html_available: self.manager.intelligent_ui_mode().is_tier2_enabled(),
-            bot_tools_available: vibex_db::BotSessionRepository::get_by_session(
-                conn,
-                &actor.session_id,
-            )?
-            .is_some(),
+            bot_tools_available,
+            bot_home_tools_available,
             forge_tools_available: self.forge_tools_available_for_actor(conn, actor),
+            remote_exec_available: false,
+            remote_jobs_available: false,
             presentation,
             available_tools: Vec::new(),
         };
+        if let Some(compute) = self.compute.get() {
+            let (exec, jobs) = compute.availability(&actor.session_id);
+            capability.remote_exec_available = exec && !Self::is_read_only_run(conn, actor)?;
+            capability.remote_jobs_available = jobs;
+        }
         capability.available_tools = vibex_core::vibex_use_tool_definitions(&capability)
             .into_iter()
             .map(|definition| definition.name)
@@ -5056,7 +5078,13 @@ impl VibexUseService {
             Some(coordinator) => Some(coordinator.pause_session_dispatch(&session_id).await?),
             None => None,
         };
-        let selected = (|| -> VibexResult<Option<VibexExecutionId>> {
+        enum InterruptTarget {
+            Execution(VibexExecutionId),
+            ActiveSessionTurn,
+            Noop,
+        }
+
+        let selected = (|| -> VibexResult<InterruptTarget> {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|_| {
@@ -5077,9 +5105,14 @@ impl VibexUseService {
             let selected = if let Some(saved) =
                 current_operation.checkpoint.get("interrupt_execution_id")
             {
-                Some(VibexExecutionId::parse(saved)?)
+                InterruptTarget::Execution(VibexExecutionId::parse(saved)?)
+            } else if current_operation
+                .checkpoint
+                .contains_key("interrupt_session_turn")
+            {
+                InterruptTarget::ActiveSessionTurn
             } else if current_operation.checkpoint.contains_key("interrupt_noop") {
-                None
+                InterruptTarget::Noop
             } else {
                 self.require_writable(&tx, actor, &session_id)?;
                 let expected_revision = optional_u64(arguments, "expectedRevision");
@@ -5162,15 +5195,38 @@ impl VibexUseService {
                         "interrupt_execution_id",
                         execution.id.as_str(),
                     )?;
-                    Some(execution.id)
+                    InterruptTarget::Execution(execution.id)
                 } else {
-                    VibexUseOperationRepository::set_checkpoint_once(
-                        &tx,
-                        &operation.id,
-                        "interrupt_noop",
-                        "true",
-                    )?;
-                    None
+                    let session_active = self.manager.session_turn_in_flight(&session_id)
+                        || SessionRepository::get(&tx, &session_id)?.is_some_and(|session| {
+                            matches!(
+                                session.state,
+                                AgentSessionState::Running | AgentSessionState::NeedsInput
+                            )
+                        });
+                    if session_active {
+                        self.record_operation_resource(
+                            &tx,
+                            &operation,
+                            "session",
+                            session_ref.clone(),
+                        )?;
+                        VibexUseOperationRepository::set_checkpoint_once(
+                            &tx,
+                            &operation.id,
+                            "interrupt_session_turn",
+                            "true",
+                        )?;
+                        InterruptTarget::ActiveSessionTurn
+                    } else {
+                        VibexUseOperationRepository::set_checkpoint_once(
+                            &tx,
+                            &operation.id,
+                            "interrupt_noop",
+                            "true",
+                        )?;
+                        InterruptTarget::Noop
+                    }
                 }
             };
             tx.commit().map_err(|_| {
@@ -5196,24 +5252,38 @@ impl VibexUseService {
                 return Err(error);
             }
         };
-        let result = match selected.as_ref() {
-            Some(id) => self.manager.interrupt_execution(id).await,
-            None => Ok(()),
+        let result = match &selected {
+            InterruptTarget::Execution(id) => self.manager.interrupt_execution(id).await,
+            InterruptTarget::ActiveSessionTurn => {
+                self.manager
+                    .interrupt_active_session_turn(&session_id)
+                    .await
+            }
+            InterruptTarget::Noop => Ok(()),
         };
         match result {
             Ok(()) => {
                 self.settle_operation(&conn, &operation, VibexUseOperationState::Succeeded, None)?;
                 self.notify_progress();
+                let execution_ref = match &selected {
+                    InterruptTarget::Execution(id) => Some(VibexUseRef::execution(id).as_uri()),
+                    InterruptTarget::ActiveSessionTurn | InterruptTarget::Noop => None,
+                };
+                let message = match &selected {
+                    InterruptTarget::Execution(_) => {
+                        "interrupt requested for the selected execution; the task keeps its phase"
+                    }
+                    InterruptTarget::ActiveSessionTurn => {
+                        "interrupt requested for the active session turn"
+                    }
+                    InterruptTarget::Noop => "there is no active execution to interrupt",
+                };
                 Ok(serde_json::json!({
                     "status": "accepted",
                     "sessionRef": session_ref.as_uri(),
-                    "executionRef": selected.as_ref().map(|id| VibexUseRef::execution(id).as_uri()),
+                    "executionRef": execution_ref,
                     "operationRef": operation.operation_ref.as_uri(),
-                    "message": if selected.is_some() {
-                        "interrupt requested for the selected execution; the task keeps its phase"
-                    } else {
-                        "there is no active execution to interrupt"
-                    },
+                    "message": message,
                 }))
             }
             Err(error) => {
@@ -6096,6 +6166,10 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotMessagePeer => self.bot_message_peer(&actor, &arguments).await,
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
                 VibexUseTool::BotUpdateAvatar => self.bot_update_avatar(&actor, &arguments),
+                VibexUseTool::BotTopicList => self.bot_topic_list(&actor, &arguments),
+                VibexUseTool::BotTopicCreate => self.bot_topic_create(&actor, &arguments).await,
+                VibexUseTool::BotTopicRename => self.bot_topic_rename(&actor, &arguments),
+                VibexUseTool::BotTopicArchive => self.bot_topic_archive(&actor, &arguments),
                 VibexUseTool::ForgeGetStatus
                 | VibexUseTool::ForgeListPrs
                 | VibexUseTool::ForgeGetPr
@@ -6125,6 +6199,9 @@ impl VibexUseToolHost for VibexUseService {
                 | VibexUseTool::ForgeCreateReleaseDraft => {
                     self.dispatch_forge_tool(&actor, tool, &arguments).await
                 }
+                VibexUseTool::RemoteExec => self.remote_exec(&actor, &arguments).await,
+                VibexUseTool::RemoteJob => self.remote_job(&actor, &arguments).await,
+                VibexUseTool::RemoteJobCancel => self.remote_job_cancel(&actor, &arguments).await,
             };
             if result.is_ok()
                 && !matches!(tool, VibexUseTool::BotNoop)
@@ -6169,6 +6246,68 @@ impl VibexUseToolHost for VibexUseService {
 }
 
 impl VibexUseService {
+    fn compute_runtime(&self) -> VibexResult<Arc<crate::ComputeRuntime>> {
+        self.compute.get().cloned().ok_or_else(|| {
+            VibexError::capability(
+                use_codes::CAPABILITY_UNAVAILABLE,
+                "compute workers are not available in this runtime",
+            )
+        })
+    }
+
+    /// A Look Around Bot run is read-only: shipping its workspace to another
+    /// machine and running code there is never offered to it.
+    fn is_read_only_run(conn: &DbConnection, actor: &VibexUseActor) -> VibexResult<bool> {
+        Ok(
+            vibex_db::BotSessionRepository::get_by_session(conn, &actor.session_id)?
+                .is_some_and(|link| link.kind == vibex_core::BotSessionKind::LookAroundRun),
+        )
+    }
+
+    /// `vibex_remote_exec`: the job ships the caller session's own checkout.
+    async fn remote_exec(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let compute = self.compute_runtime()?;
+        let conn = self.open()?;
+        if Self::is_read_only_run(&conn, actor)? {
+            return Err(VibexError::capability(
+                use_codes::CAPABILITY_UNAVAILABLE,
+                "a read-only Look Around run cannot run commands on a compute worker",
+            ));
+        }
+        let session = SessionRepository::get(&conn, &actor.session_id)?.ok_or_else(|| {
+            VibexError::new(
+                ErrorCategory::Permission,
+                use_codes::NOT_FOUND_OR_NOT_AUTHORIZED,
+                "session not found",
+            )
+        })?;
+        compute.exec(&session, arguments).await
+    }
+
+    async fn remote_job(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        self.compute_runtime()?
+            .job(&actor.session_id, arguments)
+            .await
+    }
+
+    async fn remote_job_cancel(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        self.compute_runtime()?
+            .cancel_for_session(&actor.session_id, arguments)
+            .await
+    }
+
     fn require_bot_context(
         &self,
         actor: &VibexUseActor,
@@ -6540,6 +6679,9 @@ impl VibexUseService {
             action_label,
             payload,
             accepted,
+            dismissed: false,
+            created_at_ms: 0,
+            session_id: None,
         };
         let is_look_around_session = bots
             .get_bot_session_link(&actor.session_id)?
@@ -7245,6 +7387,216 @@ impl VibexUseService {
             map.insert("geometry".to_string(), geometry);
         }
         Ok(response)
+    }
+
+    fn require_bot_home_context(
+        &self,
+        actor: &VibexUseActor,
+    ) -> VibexResult<(&crate::BotHandle, vibex_core::BotRecord)> {
+        let (bots, bot) = self.require_bot_context(actor)?;
+        if bot.archived_at_ms.is_some() {
+            return Err(VibexError::validation(
+                "bot_archived",
+                "archived bots cannot manage direct topics",
+            ));
+        }
+        let link = bots.get_bot_session_link(&actor.session_id)?;
+        let is_pinned_home = link.is_some_and(|link| {
+            link.bot_id == bot.id && link.kind == vibex_core::BotSessionKind::Home && link.is_home
+        }) && bot.home_session_id.as_ref() == Some(&actor.session_id);
+        if !is_pinned_home {
+            return Err(VibexError::validation(
+                "bot_home_session_required",
+                "direct topic management tools may only be called from the Bot's pinned main session",
+            ));
+        }
+        Ok((bots, bot))
+    }
+
+    fn require_bot_topic_mutation_authority(
+        &self,
+        bots: &crate::BotHandle,
+        actor: &VibexUseActor,
+        action_label: &str,
+    ) -> VibexResult<vibex_core::BotInputAuthority> {
+        let (authority, _) = self.resolve_bot_turn_authority(bots, &actor.session_id);
+        if !vibex_bot::ProvenancePolicy::can_dispatch_code_mutation(authority) {
+            return Err(VibexError::validation(
+                "bot_authority_denied",
+                format!("info_only turns cannot {action_label}; ask the owner first"),
+            ));
+        }
+        Ok(authority)
+    }
+
+    fn parse_bot_topic_session_id(arguments: &serde_json::Value) -> VibexResult<VibexSessionId> {
+        let raw = optional_string(arguments, "sessionId", 256)
+            .or_else(|| optional_string(arguments, "sessionRef", 256))
+            .ok_or_else(|| {
+                VibexError::validation(use_codes::REQUEST_INVALID, "sessionId is required")
+            })?;
+        let trimmed = raw.trim();
+        if trimmed.starts_with("vibex:") {
+            let parsed = VibexUseRef::parse(trimmed).ok_or_else(|| {
+                VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    format!("invalid sessionId reference '{trimmed}'"),
+                )
+            })?;
+            if parsed.kind != VibexUseResourceKind::Session {
+                return Err(VibexError::validation(
+                    use_codes::REQUEST_INVALID,
+                    "sessionId must reference a session",
+                ));
+            }
+            return session_reference(&parsed);
+        }
+        VibexSessionId::parse(trimmed).map_err(|err| {
+            VibexError::validation(
+                use_codes::REQUEST_INVALID,
+                format!("invalid sessionId '{trimmed}': {}", err.message),
+            )
+        })
+    }
+
+    fn bot_topic_list(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_home_context(actor)?;
+        let include_archived = optional_bool(arguments, "includeArchived", false);
+        let mut summaries = bots.list_home_sessions(&bot.id)?;
+        if !include_archived {
+            summaries.retain(|summary| summary.archived_at_ms.is_none());
+        }
+        let home_session_id = bot
+            .home_session_id
+            .as_ref()
+            .unwrap_or(&actor.session_id)
+            .clone();
+        let topics: Vec<serde_json::Value> = summaries
+            .into_iter()
+            .map(|summary| {
+                let mut item = serde_json::json!({
+                    "sessionId": summary.session_id.as_str(),
+                    "sessionRef": VibexUseRef::session(&summary.session_id).as_uri(),
+                    "title": summary.title,
+                    "isHome": summary.is_home,
+                    "state": summary.state,
+                    "unreadCount": summary.unread_count,
+                    "pendingAttentionCount": summary.pending_attention_count,
+                    "messageCount": summary.message_count,
+                    "createdAtMs": summary.created_at_ms,
+                    "updatedAtMs": summary.updated_at_ms,
+                    "archivedAtMs": summary.archived_at_ms,
+                });
+                if let Some(preview) = summary.preview
+                    && let Some(obj) = item.as_object_mut()
+                {
+                    obj.insert("preview".to_string(), serde_json::Value::String(preview));
+                }
+                item
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "botId": bot.id.as_str(),
+            "homeSessionId": home_session_id.as_str(),
+            "homeSessionRef": VibexUseRef::session(&home_session_id).as_uri(),
+            "includeArchived": include_archived,
+            "count": topics.len(),
+            "topics": topics,
+        }))
+    }
+
+    async fn bot_topic_create(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_home_context(actor)?;
+        self.require_bot_topic_mutation_authority(bots, actor, "create parallel direct topics")?;
+        let title = optional_string(arguments, "title", 120);
+        let seed_context = optional_string(arguments, "seedContext", 16 * 1024);
+        let initial_prompt = optional_string(arguments, "initialPrompt", 16 * 1024);
+        let created = bots
+            .create_direct_topic_with_options(&bot.id, title, seed_context, initial_prompt)
+            .await?;
+        let home_session_id = bot
+            .home_session_id
+            .as_ref()
+            .unwrap_or(&actor.session_id)
+            .clone();
+        let mut response = serde_json::json!({
+            "botId": bot.id.as_str(),
+            "homeSessionId": home_session_id.as_str(),
+            "sessionId": created.session.id.as_str(),
+            "sessionRef": VibexUseRef::session(&created.session.id).as_uri(),
+            "title": created.session.title,
+            "isHome": false,
+            "seeded": created.seeded,
+            "started": created.started,
+            "state": created.session.state,
+            "createdAtMs": created.session.created_at_ms,
+            "updatedAtMs": created.session.updated_at_ms,
+        });
+        if let Some(reason) = created.start_skipped_reason
+            && let Some(obj) = response.as_object_mut()
+        {
+            obj.insert(
+                "startSkippedReason".to_string(),
+                serde_json::Value::String(reason),
+            );
+        }
+        Ok(response)
+    }
+
+    fn bot_topic_rename(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_home_context(actor)?;
+        self.require_bot_topic_mutation_authority(bots, actor, "rename direct topics")?;
+        let target_session_id = Self::parse_bot_topic_session_id(arguments)?;
+        let raw_title = required_string(arguments, "title", 120)?;
+        let title = vibex_core::normalize_agent_session_title(&raw_title).ok_or_else(|| {
+            VibexError::validation(use_codes::REQUEST_INVALID, "title must not be empty")
+        })?;
+        let updated = bots.rename_direct_topic(&bot.id, &target_session_id, title)?;
+        let is_home = bot.home_session_id.as_ref() == Some(&updated.id);
+        Ok(serde_json::json!({
+            "botId": bot.id.as_str(),
+            "sessionId": updated.id.as_str(),
+            "sessionRef": VibexUseRef::session(&updated.id).as_uri(),
+            "title": updated.title,
+            "isHome": is_home,
+            "updatedAtMs": updated.updated_at_ms,
+        }))
+    }
+
+    fn bot_topic_archive(
+        &self,
+        actor: &VibexUseActor,
+        arguments: &serde_json::Value,
+    ) -> VibexResult<serde_json::Value> {
+        let (bots, bot) = self.require_bot_home_context(actor)?;
+        self.require_bot_topic_mutation_authority(bots, actor, "archive or restore direct topics")?;
+        let target_session_id = Self::parse_bot_topic_session_id(arguments)?;
+        let archived = optional_bool(arguments, "archived", true);
+        let updated = bots.archive_direct_topic(&bot.id, &target_session_id, archived)?;
+        let is_home = bot.home_session_id.as_ref() == Some(&updated.id);
+        Ok(serde_json::json!({
+            "botId": bot.id.as_str(),
+            "sessionId": updated.id.as_str(),
+            "sessionRef": VibexUseRef::session(&updated.id).as_uri(),
+            "title": updated.title,
+            "isHome": is_home,
+            "archived": updated.archived_at_ms.is_some(),
+            "archivedAtMs": updated.archived_at_ms,
+            "state": updated.state,
+            "updatedAtMs": updated.updated_at_ms,
+        }))
     }
 }
 

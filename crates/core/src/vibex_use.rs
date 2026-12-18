@@ -145,6 +145,10 @@ pub enum VibexUseResourceKind {
     Catalog,
     Resource,
     UiSurface,
+    /// A compute-worker job started by `vibex_remote_exec`.
+    Job,
+    /// A paired compute worker.
+    Worker,
 }
 
 impl VibexUseResourceKind {
@@ -160,6 +164,8 @@ impl VibexUseResourceKind {
             Self::Catalog => "catalog",
             Self::Resource => "resource",
             Self::UiSurface => "ui",
+            Self::Job => "job",
+            Self::Worker => "worker",
         }
     }
 
@@ -175,6 +181,8 @@ impl VibexUseResourceKind {
             "catalog" => Self::Catalog,
             "resource" => Self::Resource,
             "ui" => Self::UiSurface,
+            "job" => Self::Job,
+            "worker" => Self::Worker,
             _ => return None,
         })
     }
@@ -865,10 +873,22 @@ pub struct VibexUseCapabilitySnapshot {
     /// `vibex_bot_*` memory, item, wait, noop, and offer tools.
     #[serde(default)]
     pub bot_tools_available: bool,
+    /// Whether this session is the pinned primary home session of an active
+    /// persistent Bot and may manage parallel direct topics (`vibex_bot_topic_*`).
+    #[serde(default)]
+    pub bot_home_tools_available: bool,
     /// Whether this session has authorized Forge/GitHub repository access and
     /// may invoke `vibex_forge_*` read/draft/write tools.
     #[serde(default)]
     pub forge_tools_available: bool,
+    /// Whether at least one compute worker a human enabled for agents is
+    /// connected and runs jobs. When false `vibex_remote_exec` is omitted.
+    #[serde(default)]
+    pub remote_exec_available: bool,
+    /// Whether `vibex_remote_job`/`vibex_remote_job_cancel` have anything to
+    /// act on: a worker is available or this session already started a job.
+    #[serde(default)]
+    pub remote_jobs_available: bool,
     pub presentation: VibexUsePresentationCapability,
     /// Tools this caller may actually use. A tool that cannot succeed is not
     /// advertised as available.
@@ -953,6 +973,10 @@ pub enum VibexUseTool {
     BotMessagePeer,
     BotRoutineCreate,
     BotUpdateAvatar,
+    BotTopicList,
+    BotTopicCreate,
+    BotTopicRename,
+    BotTopicArchive,
     ForgeGetStatus,
     ForgeListPrs,
     ForgeGetPr,
@@ -980,10 +1004,13 @@ pub enum VibexUseTool {
     ForgeListCheckAnnotations,
     ForgeTriageCiRun,
     ForgeCreateReleaseDraft,
+    RemoteExec,
+    RemoteJob,
+    RemoteJobCancel,
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 69] = [
+    pub const ALL: [Self; 76] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1026,6 +1053,10 @@ impl VibexUseTool {
         Self::BotMessagePeer,
         Self::BotRoutineCreate,
         Self::BotUpdateAvatar,
+        Self::BotTopicList,
+        Self::BotTopicCreate,
+        Self::BotTopicRename,
+        Self::BotTopicArchive,
         Self::ForgeGetStatus,
         Self::ForgeListPrs,
         Self::ForgeGetPr,
@@ -1053,6 +1084,9 @@ impl VibexUseTool {
         Self::ForgeListCheckAnnotations,
         Self::ForgeTriageCiRun,
         Self::ForgeCreateReleaseDraft,
+        Self::RemoteExec,
+        Self::RemoteJob,
+        Self::RemoteJobCancel,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1099,6 +1133,10 @@ impl VibexUseTool {
             Self::BotMessagePeer => "vibex_bot_message_peer",
             Self::BotRoutineCreate => "vibex_bot_routine_create",
             Self::BotUpdateAvatar => "vibex_bot_update_avatar",
+            Self::BotTopicList => "vibex_bot_topic_list",
+            Self::BotTopicCreate => "vibex_bot_topic_create",
+            Self::BotTopicRename => "vibex_bot_topic_rename",
+            Self::BotTopicArchive => "vibex_bot_topic_archive",
             Self::ForgeGetStatus => "vibex_forge_get_status",
             Self::ForgeListPrs => "vibex_forge_list_prs",
             Self::ForgeGetPr => "vibex_forge_get_pr",
@@ -1126,6 +1164,9 @@ impl VibexUseTool {
             Self::ForgeListCheckAnnotations => "vibex_forge_list_check_annotations",
             Self::ForgeTriageCiRun => "vibex_forge_triage_ci_run",
             Self::ForgeCreateReleaseDraft => "vibex_forge_create_release_draft",
+            Self::RemoteExec => "vibex_remote_exec",
+            Self::RemoteJob => "vibex_remote_job",
+            Self::RemoteJobCancel => "vibex_remote_job_cancel",
         }
     }
 
@@ -1148,6 +1189,22 @@ impl VibexUseTool {
                 | Self::BotMessagePeer
                 | Self::BotRoutineCreate
                 | Self::BotUpdateAvatar
+                | Self::BotTopicList
+                | Self::BotTopicCreate
+                | Self::BotTopicRename
+                | Self::BotTopicArchive
+        )
+    }
+
+    /// Whether the tool is restricted to a persistent Bot's pinned primary home
+    /// session (`is_home = true` and `bot.home_session_id == actor.session_id`).
+    pub const fn is_bot_home_only(self) -> bool {
+        matches!(
+            self,
+            Self::BotTopicList
+                | Self::BotTopicCreate
+                | Self::BotTopicRename
+                | Self::BotTopicArchive
         )
     }
 
@@ -1202,6 +1259,7 @@ impl VibexUseTool {
                 | Self::ListGroups
                 | Self::ReadApprovals
                 | Self::BotNoop
+                | Self::BotTopicList
                 | Self::ForgeGetStatus
                 | Self::ForgeListPrs
                 | Self::ForgeGetPr
@@ -1214,6 +1272,7 @@ impl VibexUseTool {
                 | Self::ForgeDraftPrDescription
                 | Self::ForgeListWorkflows
                 | Self::ForgeListCheckAnnotations
+                | Self::RemoteJob
         )
     }
 
@@ -1296,6 +1355,9 @@ pub fn vibex_use_tool_definitions(
     VibexUseTool::ALL
         .into_iter()
         .filter(|tool| {
+            if tool.is_bot_home_only() {
+                return capability.bot_tools_available && capability.bot_home_tools_available;
+            }
             if tool.is_bot_only() {
                 return capability.bot_tools_available;
             }
@@ -1333,6 +1395,15 @@ pub fn vibex_use_tool_definitions(
             }
             if matches!(tool, VibexUseTool::Delegate | VibexUseTool::CreateSession) {
                 return capability.can_delegate;
+            }
+            if matches!(tool, VibexUseTool::RemoteExec) {
+                return capability.remote_exec_available;
+            }
+            if matches!(
+                tool,
+                VibexUseTool::RemoteJob | VibexUseTool::RemoteJobCancel
+            ) {
+                return capability.remote_exec_available || capability.remote_jobs_available;
             }
             true
         })
@@ -1554,6 +1625,28 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              (the renderer infers 3D volume, lighting, blinking, gaze, and live state motion \
              automatically), or changing its palette color."
         }
+        VibexUseTool::BotTopicList => {
+            "List this Bot's parallel direct topics, including the pinned main topic and active \
+             side topics (pass includeArchived=true to include archived side topics). Main home \
+             session only."
+        }
+        VibexUseTool::BotTopicCreate => {
+            "Open a new parallel direct side topic for this Bot without changing its pinned main \
+             home session. Main home session only. Optionally pass seedContext to inject \
+             background context on the new topic's first turn and initialPrompt to start \
+             execution asynchronously."
+        }
+        VibexUseTool::BotTopicRename => {
+            "Rename one of this Bot's direct topics without changing its pinned main home \
+             session. Main home session only. Call vibex_bot_topic_list first to confirm the \
+             target sessionId."
+        }
+        VibexUseTool::BotTopicArchive => {
+            "Archive or restore one of this Bot's parallel direct side topics. Main home session \
+             only. Refuses to archive the pinned main topic (isHome=true), cross-Bot sessions, \
+             or non-direct threads. Call vibex_bot_topic_list first to confirm the target \
+             sessionId."
+        }
         VibexUseTool::ForgeGetStatus => {
             "Inspect authorized Forge/GitHub repositories, effective access levels, steward \
              status, and readiness for a repository or workspace."
@@ -1655,6 +1748,24 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         VibexUseTool::ForgeCreateReleaseDraft => {
             "Create a draft GitHub release (always draft=true for automated bots) with release notes. \
              Subject to Bot repository write policy."
+        }
+        VibexUseTool::RemoteExec => {
+            "Run a command on a paired compute worker. The session's workspace (tracked and \
+             untracked files, no .git, no ignored files) is shipped to a private directory on the \
+             worker, the command runs there with a scrubbed environment, and the directory is \
+             wiped afterwards with a receipt. A human must approve each run unless they allowed \
+             this worker for the session. Returns a jobRef at once; if the job finishes within \
+             waitMs the result is complete, otherwise poll vibex_remote_job."
+        }
+        VibexUseTool::RemoteJob => {
+            "Read the state and output of a job started by vibex_remote_exec in this session. \
+             Pass afterOffset (the previous nextOffset) to page through output; waitMs blocks \
+             until new output or a state change. A finished job includes its exit code and wipe \
+             receipt."
+        }
+        VibexUseTool::RemoteJobCancel => {
+            "Cancel a job started by vibex_remote_exec in this session: the worker kills the \
+             whole process tree, wipes the job directory and returns the wipe receipt."
         }
     }
 }
@@ -2366,6 +2477,42 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 }
             }
         }),
+        VibexUseTool::BotTopicList => json!({
+            "type": "object",
+            "properties": {
+                "includeArchived": {
+                    "type": "boolean",
+                    "description": "Include archived parallel side topics in the response. Defaults to false."
+                }
+            }
+        }),
+        VibexUseTool::BotTopicCreate => json!({
+            "type": "object",
+            "properties": {
+                "title": string("Optional short title for the new parallel direct side topic. Defaults to '<Bot Name> Topic' when omitted or blank."),
+                "seedContext": string("Optional background context carried over from the main conversation and injected into the new topic's first turn without polluting the main timeline."),
+                "initialPrompt": string("Optional first task or instruction to dispatch asynchronously to the new topic immediately after creation.")
+            }
+        }),
+        VibexUseTool::BotTopicRename => json!({
+            "type": "object",
+            "properties": {
+                "sessionId": string("Target direct topic session ID or vibex://session/<id> reference."),
+                "title": string("New non-empty title for the direct topic.")
+            },
+            "required": ["sessionId", "title"]
+        }),
+        VibexUseTool::BotTopicArchive => json!({
+            "type": "object",
+            "properties": {
+                "sessionId": string("Target parallel side topic session ID or vibex://session/<id> reference."),
+                "archived": {
+                    "type": "boolean",
+                    "description": "True to archive the side topic (default), or false to restore a previously archived side topic."
+                }
+            },
+            "required": ["sessionId"]
+        }),
         VibexUseTool::ForgeGetStatus => json!({
             "type": "object",
             "properties": {
@@ -2646,6 +2793,40 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "idempotencyKey": string("Optional deterministic idempotency key.")
             },
             "required": ["repo", "tagName", "title", "notes"]
+        }),
+        VibexUseTool::RemoteExec => json!({
+            "type": "object",
+            "required": ["idempotencyKey"],
+            "properties": {
+                "idempotencyKey": { "type": "string", "maxLength": 160, "description": "Retrying with the same key and arguments returns the same job." },
+                "command": string("Shell command, run with `sh -c` (or `shell`) in cwd. Set exactly one of command and argv."),
+                "argv": { "type": "array", "items": { "type": "string" }, "maxItems": 1024, "description": "Program and arguments, run without a shell." },
+                "shell": { "type": "string", "enum": ["sh", "bash", "zsh"], "description": "Shell for command; default sh." },
+                "workerRef": string("vibex://worker/<deviceId>; default is the first enabled, connected worker."),
+                "cwd": string("Directory relative to the session workspace root; default the root."),
+                "env": { "type": "object", "additionalProperties": { "type": "string" }, "maxProperties": 64, "description": "Extra environment variables; names must be on the worker's allowlist." },
+                "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 14400000, "description": "Wall-clock limit; the process tree is killed when it passes. Default 30 minutes." },
+                "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 67108864, "description": "Output kept on the worker (the most recent bytes). Default 4 MiB." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 25000, "description": "Wait this long for the job to finish before returning." }
+            }
+        }),
+        VibexUseTool::RemoteJob => json!({
+            "type": "object",
+            "required": ["jobRef"],
+            "properties": {
+                "jobRef": string("vibex://job/<id> returned by vibex_remote_exec."),
+                "afterOffset": { "type": "integer", "minimum": 0, "description": "Return output after this byte offset (the previous nextOffset)." },
+                "maxChars": { "type": "integer", "minimum": 1, "maximum": 64000, "description": "Most output characters to return; default 16000." },
+                "waitMs": { "type": "integer", "minimum": 0, "maximum": 25000, "description": "Wait for new output or a state change." }
+            }
+        }),
+        VibexUseTool::RemoteJobCancel => json!({
+            "type": "object",
+            "required": ["jobRef"],
+            "properties": {
+                "jobRef": string("vibex://job/<id> returned by vibex_remote_exec."),
+                "reason": { "type": "string", "maxLength": 200, "description": "Why the job is cancelled; recorded in the audit log." }
+            }
         }),
     }
 }
@@ -4239,7 +4420,10 @@ mod tests {
             intelligent_ui_available: true,
             intelligent_ui_html_available: true,
             bot_tools_available: false,
+            bot_home_tools_available: false,
             forge_tools_available: false,
+            remote_exec_available: false,
+            remote_jobs_available: false,
             presentation: VibexUsePresentationCapability::default(),
             available_tools: Vec::new(),
         };
@@ -4255,11 +4439,58 @@ mod tests {
         assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_bot_memory_save"));
         assert!(!names.contains(&"vibex_bot_update_avatar"));
+        assert!(!names.contains(&"vibex_bot_topic_list"));
+        assert!(!names.contains(&"vibex_bot_topic_create"));
+        assert!(!names.contains(&"vibex_bot_topic_rename"));
+        assert!(!names.contains(&"vibex_bot_topic_archive"));
         assert!(!names.contains(&"vibex_forge_get_status"));
         assert!(!names.contains(&"vibex_forge_post_comment"));
         assert!(!names.contains(&"vibex_create_group"));
         assert!(!names.contains(&"vibex_present_group"));
+        // No enabled compute worker: none of the remote tools is offered.
+        for tool in [
+            "vibex_remote_exec",
+            "vibex_remote_job",
+            "vibex_remote_job_cancel",
+        ] {
+            assert!(!names.contains(&tool), "{tool}");
+        }
+        let names_with = |capability: &VibexUseCapabilitySnapshot| {
+            vibex_use_tool_definitions(capability)
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect::<Vec<_>>()
+        };
+        let mut worker_on = capability.clone();
+        worker_on.remote_exec_available = true;
+        let worker_names = names_with(&worker_on);
+        for tool in [
+            "vibex_remote_exec",
+            "vibex_remote_job",
+            "vibex_remote_job_cancel",
+        ] {
+            assert!(worker_names.iter().any(|name| name == tool), "{tool}");
+        }
+        // A session with jobs keeps reading and cancelling them while its
+        // worker is away, but cannot start a new one.
+        let mut jobs_only = capability.clone();
+        jobs_only.remote_jobs_available = true;
+        let job_names = names_with(&jobs_only);
+        assert!(!job_names.iter().any(|name| name == "vibex_remote_exec"));
+        assert!(job_names.iter().any(|name| name == "vibex_remote_job"));
+        assert!(
+            job_names
+                .iter()
+                .any(|name| name == "vibex_remote_job_cancel")
+        );
+        // Only reading a job is read-only; starting and cancelling one are not.
+        assert!(VibexUseTool::RemoteJob.is_read_only());
+        assert!(!VibexUseTool::RemoteExec.is_read_only());
+        assert!(!VibexUseTool::RemoteJobCancel.is_read_only());
 
+        // Side-topic or group Bot sessions have `bot_tools_available = true`
+        // but `bot_home_tools_available = false`: direct-topic management tools
+        // stay hidden from their catalogue.
         let mut bot_on = capability.clone();
         bot_on.bot_tools_available = true;
         bot_on.forge_tools_available = true;
@@ -4270,8 +4501,42 @@ mod tests {
         assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_update_avatar"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_list"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_create"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_rename"));
+        assert!(!bot_names.iter().any(|n| n == "vibex_bot_topic_archive"));
         assert!(bot_names.iter().any(|n| n == "vibex_forge_get_status"));
         assert!(bot_names.iter().any(|n| n == "vibex_forge_submit_review"));
+
+        // Pinned Bot main home sessions receive direct-topic management tools.
+        let mut bot_home_on = bot_on.clone();
+        bot_home_on.bot_home_tools_available = true;
+        let bot_home_names: Vec<String> = vibex_use_tool_definitions(&bot_home_on)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(bot_home_names.iter().any(|n| n == "vibex_bot_topic_list"));
+        assert!(bot_home_names.iter().any(|n| n == "vibex_bot_topic_create"));
+        assert!(bot_home_names.iter().any(|n| n == "vibex_bot_topic_rename"));
+        assert!(
+            bot_home_names
+                .iter()
+                .any(|n| n == "vibex_bot_topic_archive")
+        );
+
+        // `bot_home_tools_available` alone without `bot_tools_available` never
+        // leaks Bot tools to non-Bot sessions.
+        let mut home_flag_only = capability.clone();
+        home_flag_only.bot_home_tools_available = true;
+        let home_flag_only_names: Vec<String> = vibex_use_tool_definitions(&home_flag_only)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert!(
+            !home_flag_only_names
+                .iter()
+                .any(|n| n == "vibex_bot_topic_list")
+        );
 
         let mut reactions_off = capability.clone();
         reactions_off.reactions_available = false;
@@ -4334,6 +4599,48 @@ mod tests {
         assert!(names.contains(&"vibex_send_message".to_string()));
         assert!(names.contains(&"vibex_archive_session".to_string()));
         assert!(names.contains(&"vibex_unarchive_session".to_string()));
+    }
+
+    #[test]
+    fn bot_direct_topic_tool_schemas_and_classifiers_match_contract() {
+        for tool in [
+            VibexUseTool::BotTopicList,
+            VibexUseTool::BotTopicCreate,
+            VibexUseTool::BotTopicRename,
+            VibexUseTool::BotTopicArchive,
+        ] {
+            assert!(tool.is_bot_only());
+            assert!(tool.is_bot_home_only());
+        }
+        assert!(VibexUseTool::BotTopicList.is_read_only());
+        assert!(!VibexUseTool::BotTopicCreate.is_read_only());
+        assert!(!VibexUseTool::BotTopicRename.is_read_only());
+        assert!(!VibexUseTool::BotTopicArchive.is_read_only());
+        assert!(!VibexUseTool::BotMemorySave.is_bot_home_only());
+
+        let list_schema = tool_input_schema(VibexUseTool::BotTopicList);
+        assert_eq!(
+            list_schema["properties"]["includeArchived"]["type"],
+            "boolean"
+        );
+
+        let create_schema = tool_input_schema(VibexUseTool::BotTopicCreate);
+        assert_eq!(create_schema["properties"]["title"]["type"], "string");
+        assert_eq!(create_schema["properties"]["seedContext"]["type"], "string");
+        assert_eq!(
+            create_schema["properties"]["initialPrompt"]["type"],
+            "string"
+        );
+
+        let rename_schema = tool_input_schema(VibexUseTool::BotTopicRename);
+        assert_eq!(rename_schema["properties"]["sessionId"]["type"], "string");
+        assert_eq!(rename_schema["properties"]["title"]["type"], "string");
+        assert_eq!(rename_schema["required"], json!(["sessionId", "title"]));
+
+        let archive_schema = tool_input_schema(VibexUseTool::BotTopicArchive);
+        assert_eq!(archive_schema["properties"]["sessionId"]["type"], "string");
+        assert_eq!(archive_schema["properties"]["archived"]["type"], "boolean");
+        assert_eq!(archive_schema["required"], json!(["sessionId"]));
     }
 
     #[test]

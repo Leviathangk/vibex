@@ -27,20 +27,182 @@ use vibex_bot_ui::{
     BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
-    AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar, BotAvatarKind,
-    BotExecutionPolicy, BotExpressionState, BotId, BotMemoryScope, BotRecord, BotStatusSnapshot,
-    CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest, MessageAttachment, ProjectId,
-    RuntimeAuthSourceKind, RuntimeOptionAvailability, SaveBotMemoryRequest,
-    ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind, SendBotMessageRequest,
-    SessionRuntimeSelection, TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest,
-    VibexSessionId,
+    AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar,
+    BotAvatarKind, BotExecutionPolicy, BotExpressionState, BotId, BotMemoryScope, BotRecord,
+    BotStatusSnapshot, CreateBotRequest, CreateBotRoomRequest, CreateBotRoutineRequest,
+    MessageAttachment, ProjectId, RuntimeAuthSourceKind, RuntimeOptionAvailability,
+    SaveBotMemoryRequest, ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind,
+    SendBotMessageRequest, SessionRuntimeSelection, SteerAgentMessageRequest, SteerMessageOutcome,
+    TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
 use super::bot_wiring::BotSpaceTarget;
-use super::{VibexWorkbench, unix_timestamp_ms};
+use super::{VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms};
 
 fn current_bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
+}
+
+enum DirectNativeSteerOutcome {
+    Injected,
+    PromptRequired {
+        refreshed_session: Option<Box<AgentSession>>,
+    },
+    FallbackToInterrupt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptRequiredNextAction {
+    DispatchNow,
+    WaitForSettleWithoutInterrupt,
+    InterruptAndDispatch,
+}
+
+fn decide_prompt_required_next_action(
+    refreshed_state: Option<AgentSessionState>,
+    sending_in_flight: bool,
+    fallback_busy: bool,
+) -> PromptRequiredNextAction {
+    match refreshed_state {
+        Some(AgentSessionState::Running | AgentSessionState::Initializing) => {
+            PromptRequiredNextAction::InterruptAndDispatch
+        }
+        Some(_) => {
+            if sending_in_flight {
+                PromptRequiredNextAction::WaitForSettleWithoutInterrupt
+            } else {
+                PromptRequiredNextAction::DispatchNow
+            }
+        }
+        None => {
+            if fallback_busy {
+                PromptRequiredNextAction::InterruptAndDispatch
+            } else {
+                PromptRequiredNextAction::DispatchNow
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RoomInterruptOutcome {
+    updated_sessions: Vec<AgentSession>,
+    first_error: Option<String>,
+}
+
+/// Filters room linked sessions to prefer known active/running/streaming
+/// sessions (plus locally uncached sessions that will be probed before
+/// interrupting) when interrupting a multi-Bot room, avoiding redundant
+/// interrupts against known-idle Bots. Returns `(session_id, known_active)` pairs.
+fn select_room_interrupt_targets(
+    candidates: &[(BotId, VibexSessionId, Option<AgentSessionState>)],
+    streaming_bot_ids: &HashSet<BotId>,
+) -> Vec<(VibexSessionId, bool)> {
+    let mut active = Vec::new();
+    let mut unknown = Vec::new();
+    let mut all = Vec::new();
+    let mut seen_all = HashSet::new();
+    let mut seen_active = HashSet::new();
+    let mut seen_unknown = HashSet::new();
+
+    for (bot_id, sid, state) in candidates {
+        if seen_all.insert(sid.clone()) {
+            all.push((sid.clone(), false));
+        }
+        let is_active = streaming_bot_ids.contains(bot_id)
+            || matches!(
+                state,
+                Some(
+                    AgentSessionState::Running
+                        | AgentSessionState::Initializing
+                        | AgentSessionState::NeedsInput
+                )
+            );
+        if is_active {
+            if seen_active.insert(sid.clone()) {
+                active.push((sid.clone(), true));
+            }
+        } else if state.is_none() && seen_unknown.insert(sid.clone()) {
+            unknown.push((sid.clone(), false));
+        }
+    }
+
+    if !active.is_empty() || !unknown.is_empty() {
+        active.extend(
+            unknown
+                .into_iter()
+                .filter(|(sid, _)| !seen_active.contains(sid)),
+        );
+        active
+    } else {
+        all
+    }
+}
+
+/// Applies the result of interrupting room sessions onto `BotShellState` after
+/// session snapshots have already been upserted. Preserves settled streaming
+/// cleanup even on partial interrupt failure while keeping all queued messages
+/// intact and surfacing `action_error`.
+fn reconcile_room_interrupt_outcome(
+    bot_shell: &mut super::bot_wiring::BotShellState,
+    scope_key: &str,
+    room_id: &str,
+    outcome: &RoomInterruptOutcome,
+    any_registered_session_running: bool,
+) -> Option<BotComposerQueueItem> {
+    let any_updated_running = outcome.updated_sessions.iter().any(|session| {
+        matches!(
+            session.state,
+            AgentSessionState::Running | AgentSessionState::Initializing
+        )
+    });
+    if outcome.first_error.is_none() && !any_updated_running {
+        bot_shell
+            .room_streaming_replies
+            .retain(|(rid, _), _| rid != room_id);
+    } else if !outcome.updated_sessions.is_empty() {
+        let settled_session_ids: HashSet<&VibexSessionId> = outcome
+            .updated_sessions
+            .iter()
+            .filter(|session| {
+                !matches!(
+                    session.state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            })
+            .map(|session| &session.id)
+            .collect();
+        if !settled_session_ids.is_empty() {
+            let room_ref = format!("bot_room:{room_id}");
+            let settled_bot_ids: HashSet<BotId> = bot_shell
+                .linked_sessions
+                .iter()
+                .filter(|link| {
+                    link.external_ref.as_deref() == Some(room_ref.as_str())
+                        && settled_session_ids.contains(&link.session_id)
+                })
+                .map(|link| link.bot_id.clone())
+                .collect();
+            if !settled_bot_ids.is_empty() {
+                bot_shell
+                    .room_streaming_replies
+                    .retain(|(rid, bid), _| rid != room_id || !settled_bot_ids.contains(bid));
+            }
+        }
+    }
+
+    if let Some(err_msg) = outcome.first_error.as_ref() {
+        bot_shell.fail_queue_steer_interrupt(scope_key, err_msg.clone());
+        return None;
+    }
+
+    let still_busy = any_registered_session_running
+        || bot_shell.sending_room_ids.contains(room_id)
+        || bot_shell
+            .room_streaming_replies
+            .keys()
+            .any(|(rid, _)| rid == room_id);
+    bot_shell.complete_queue_steer_interrupt(scope_key, still_busy)
 }
 
 fn text(en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
@@ -82,6 +244,26 @@ pub(super) struct BotNshHostState {
     pub revision: u64,
 }
 
+/// Extracts the latest user-visible preview text and timestamp from a direct
+/// Bot session timeline, skipping system continuation triggers (routines,
+/// scheduled tasks, repo steward events, worker wakes, greetings), non-final
+/// agent messages, and `[[QUIET]]` replies.
+fn latest_visible_bot_timeline_preview(
+    items: &[vibex_core::TimelineItem],
+) -> Option<(String, i64)> {
+    items.iter().rev().find_map(|item| match &item.payload {
+        TimelinePayload::AgentMessage(msg) if msg.is_final => {
+            let preview = vibex_core::sanitize_bot_preview_text(&msg.text)?;
+            Some((preview, item.timestamp_ms))
+        }
+        TimelinePayload::UserMessage(msg) if !vibex_core::is_hidden_system_user_message(msg) => {
+            let preview = vibex_core::sanitize_bot_preview_text(&msg.text)?;
+            Some((preview, item.timestamp_ms))
+        }
+        _ => None,
+    })
+}
+
 impl VibexWorkbench {
     /// Initializes (once) and synchronizes both embedded NSH views (`sidebar_view`
     /// and `main_view`) against the latest workbench state, typography, scale,
@@ -92,37 +274,24 @@ impl VibexWorkbench {
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
             let active_sid = self.bot_shell.active_session_id_for_bot(&bot_id);
             if active_sid.is_some() && self.view_session_id == active_sid {
-                let latest =
-                    self.timeline
-                        .items
-                        .iter()
-                        .rev()
-                        .find_map(|item| match &item.payload {
-                            TimelinePayload::AgentMessage(msg) if !msg.text.trim().is_empty() => {
-                                Some((msg.text.trim().to_string(), item.timestamp_ms))
-                            }
-                            TimelinePayload::UserMessage(msg)
-                                if !msg.text.trim().is_empty()
-                                    && !matches!(
-                                        &msg.provenance,
-                                        vibex_core::MessageProvenance::SystemContinuation {
-                                            policy_id,
-                                            ..
-                                        } if policy_id
-                                            == vibex_core::BOT_FIRST_LOOK_GREETING_POLICY_ID
-                                    ) =>
-                            {
-                                Some((msg.text.trim().to_string(), item.timestamp_ms))
-                            }
-                            _ => None,
-                        });
-                if let Some((preview, ts)) = latest {
+                if let Some((preview, ts)) =
+                    latest_visible_bot_timeline_preview(&self.timeline.items)
+                {
                     self.bot_shell.bot_previews.insert(bot_id.clone(), preview);
                     if ts > 0 {
                         self.bot_shell
                             .bot_last_activity_ms
                             .insert(bot_id.clone(), ts);
                     }
+                } else if self
+                    .bot_shell
+                    .bot_previews
+                    .get(&bot_id)
+                    .is_some_and(|existing| {
+                        vibex_core::sanitize_bot_preview_text(existing).is_none()
+                    })
+                {
+                    self.bot_shell.bot_previews.remove(&bot_id);
                 }
             }
 
@@ -387,6 +556,16 @@ impl VibexWorkbench {
             .overflow_hidden()
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
+                if this.attachment_image_preview.is_some()
+                    && !mods.platform
+                    && !mods.control
+                    && !mods.alt
+                    && event.keystroke.key.eq_ignore_ascii_case("escape")
+                {
+                    this.close_attachment_preview(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 let primary_mod = mods.platform || mods.control;
                 if primary_mod
                     && !mods.alt
@@ -907,6 +1086,10 @@ impl VibexWorkbench {
             dark_mode,
             theme_palette,
             appearance,
+            left_sidebar_visible: resolve_bot_left_sidebar_visible(
+                self.last_visibility.sidebar_docked,
+                self.ui_state.workbench.sidebar_visible,
+            ),
             inspector_width: self.ui_state.bot_sidebar.inspector_width.map(|w| w as f32),
             host_label,
             host_offline,
@@ -967,6 +1150,7 @@ impl VibexWorkbench {
             composer_drafts: self.bot_shell.composer_drafts.clone(),
             composer_queue: self.bot_shell.composer_queue.clone(),
             composer_queue_paused,
+            composer_queue_steering: self.bot_shell.composer_queue_steering_snapshot(),
             suppressed_permission_request_ids: self
                 .bot_shell
                 .active_suppressed_permission_request_ids(),
@@ -1240,6 +1424,16 @@ impl VibexWorkbench {
             BotSpaceCommand::StopDirectBot { bot_id, session_id } => {
                 self.stop_direct_bot_nsh_generation(bot_id, session_id, true, cx);
             }
+            BotSpaceCommand::RequestDirectContextReset { bot_id, session_id } => {
+                self.request_direct_context_reset_from_ui(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::CancelDirectContextReset { bot_id, session_id } => {
+                self.cancel_direct_context_reset_from_ui(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::ShowActionError { message } => {
+                self.bot_shell.action_error = Some(message);
+                cx.notify();
+            }
             BotSpaceCommand::StartFreshChat(bot_id) => {
                 self.start_fresh_bot_chat_from_ui(bot_id, cx);
             }
@@ -1277,6 +1471,9 @@ impl VibexWorkbench {
                     }
                     cx.notify();
                 }
+            }
+            BotSpaceCommand::PreviewAttachment(attachment) => {
+                self.preview_bot_attachment(attachment, cx);
             }
             BotSpaceCommand::PreviewComposerAttachment { scope_key, index } => {
                 self.preview_bot_composer_attachment(&scope_key, index, cx);
@@ -1433,6 +1630,7 @@ impl VibexWorkbench {
                     self.bot_shell.composer_attachments.remove(&scope);
                     self.bot_shell.composer_queue.remove(&scope);
                     self.bot_shell.composer_queue_paused.remove(&scope);
+                    self.bot_shell.clear_queue_steer_for_scope(&scope);
                 }
                 self.bot_shell.purge_deleted_bot(&bot_id);
                 self.bot_shell.nsh_subview = None;
@@ -1454,6 +1652,9 @@ impl VibexWorkbench {
                 grant_project_id,
             } => {
                 self.accept_bot_offer_from_ui(bot_id, offer_id, grant_project_id, cx);
+            }
+            BotSpaceCommand::DismissOffer { bot_id, offer_id } => {
+                self.dismiss_bot_offer_from_ui(bot_id, offer_id, cx);
             }
             BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
                 self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
@@ -1706,7 +1907,34 @@ impl VibexWorkbench {
         desired_runtime: Option<SessionRuntimeSelection>,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text_msg.trim().to_string();
+        self.dispatch_direct_bot_nsh_message(
+            bot_id,
+            session_id,
+            text_msg,
+            attachments,
+            desired_runtime,
+            true,
+            true,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_direct_bot_nsh_message(
+        &mut self,
+        bot_id: BotId,
+        session_id: Option<VibexSessionId>,
+        text_msg: String,
+        mut attachments: Vec<MessageAttachment>,
+        desired_runtime: Option<SessionRuntimeSelection>,
+        clear_composer_state: bool,
+        clear_queue_pause: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            &text_msg,
+            &mut attachments,
+        );
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
@@ -1715,19 +1943,27 @@ impl VibexWorkbench {
         let scope_key = self
             .bot_shell
             .direct_scope_key_for_bot(&bot_id, target_session_id.as_ref());
-        self.bot_shell.composer_attachments.remove(&scope_key);
-        self.bot_shell.composer_queue_paused.remove(&scope_key);
-        self.clear_bot_composer_draft(&scope_key);
+        if clear_composer_state {
+            self.bot_shell.composer_attachments.remove(&scope_key);
+            self.clear_bot_composer_draft(&scope_key);
+        }
+        if clear_queue_pause {
+            self.bot_shell.composer_queue_paused.remove(&scope_key);
+        }
         // Also clear legacy bot-only scope key if a topic session now exists.
         let legacy_scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
         if legacy_scope_key != scope_key {
-            self.bot_shell
-                .composer_attachments
-                .remove(&legacy_scope_key);
-            self.bot_shell
-                .composer_queue_paused
-                .remove(&legacy_scope_key);
-            self.clear_bot_composer_draft(&legacy_scope_key);
+            if clear_composer_state {
+                self.bot_shell
+                    .composer_attachments
+                    .remove(&legacy_scope_key);
+                self.clear_bot_composer_draft(&legacy_scope_key);
+            }
+            if clear_queue_pause {
+                self.bot_shell
+                    .composer_queue_paused
+                    .remove(&legacy_scope_key);
+            }
         }
 
         if attachments.is_empty()
@@ -1862,14 +2098,33 @@ impl VibexWorkbench {
         attachments: Vec<MessageAttachment>,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text_msg.trim().to_string();
+        self.dispatch_room_bot_nsh_message(room_id, text_msg, attachments, true, true, cx);
+    }
+
+    fn dispatch_room_bot_nsh_message(
+        &mut self,
+        room_id: String,
+        text_msg: String,
+        mut attachments: Vec<MessageAttachment>,
+        clear_composer_state: bool,
+        clear_queue_pause: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            &text_msg,
+            &mut attachments,
+        );
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
         let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
-        self.bot_shell.composer_attachments.remove(&scope_key);
-        self.bot_shell.composer_queue_paused.remove(&scope_key);
-        self.clear_bot_composer_draft(&scope_key);
+        if clear_composer_state {
+            self.bot_shell.composer_attachments.remove(&scope_key);
+            self.clear_bot_composer_draft(&scope_key);
+        }
+        if clear_queue_pause {
+            self.bot_shell.composer_queue_paused.remove(&scope_key);
+        }
 
         let outgoing = format_room_message_with_attachments(&trimmed, &attachments);
         if outgoing.trim().is_empty() {
@@ -2054,6 +2309,31 @@ impl VibexWorkbench {
         }));
     }
 
+    fn preview_bot_attachment(&mut self, att: MessageAttachment, cx: &mut Context<Self>) {
+        if vibex_ui::inline_token::attachment_is_image(&att) {
+            self.open_message_attachment_preview_without_window(att, cx);
+            return;
+        }
+        let Some(uri) = att.uri.as_deref() else {
+            return;
+        };
+        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
+        if let Some(bot_id) = self.active_direct_bot_id()
+            && let Some(home_dir) = self
+                .bot_shell
+                .selected_memory
+                .as_ref()
+                .filter(|m| m.bot_id == bot_id)
+                .map(|m| m.home_dir.clone())
+            && let Some(confined) = confine_path_to_home(&home_dir, path_str)
+            && confined.is_file()
+        {
+            self.preview_nsh_workspace_file(bot_id, confined.to_string_lossy().to_string(), cx);
+            return;
+        }
+        self.open_bot_path_external(path_str, cx);
+    }
+
     fn preview_bot_composer_attachment(
         &mut self,
         scope_key: &str,
@@ -2069,11 +2349,7 @@ impl VibexWorkbench {
         else {
             return;
         };
-        let Some(uri) = att.uri.as_deref() else {
-            return;
-        };
-        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
-        self.open_bot_path_external(path_str, cx);
+        self.preview_bot_attachment(att, cx);
     }
 
     fn stop_direct_bot_nsh_generation(
@@ -2093,6 +2369,12 @@ impl VibexWorkbench {
         let scope_key = self
             .bot_shell
             .direct_scope_key_for_bot(&bot_id, target_sid.as_ref());
+        self.bot_shell.clear_queue_steer_for_scope(&scope_key);
+        let legacy_scope_key = BotSpaceSnapshot::bot_scope_key(&bot_id);
+        if legacy_scope_key != scope_key {
+            self.bot_shell
+                .clear_queue_steer_for_scope(&legacy_scope_key);
+        }
         if pause_queue
             && self
                 .bot_shell
@@ -2129,6 +2411,16 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn room_linked_session_ids(&self, room_id: &str) -> Vec<VibexSessionId> {
+        let room_ref = format!("bot_room:{room_id}");
+        self.bot_shell
+            .linked_sessions
+            .iter()
+            .filter(|link| link.external_ref.as_deref() == Some(room_ref.as_str()))
+            .map(|link| link.session_id.clone())
+            .collect()
+    }
+
     fn stop_room_bot_nsh_generation(
         &mut self,
         room_id: String,
@@ -2141,6 +2433,7 @@ impl VibexWorkbench {
             .room_streaming_replies
             .retain(|(rid, _), _| rid != &room_id);
         let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
+        self.bot_shell.clear_queue_steer_for_scope(&scope_key);
         if pause_queue
             && self
                 .bot_shell
@@ -2151,14 +2444,7 @@ impl VibexWorkbench {
             self.bot_shell.composer_queue_paused.insert(scope_key);
         }
 
-        let room_ref = format!("bot_room:{room_id}");
-        let session_ids: Vec<VibexSessionId> = self
-            .bot_shell
-            .linked_sessions
-            .iter()
-            .filter(|link| link.external_ref.as_deref() == Some(room_ref.as_str()))
-            .map(|link| link.session_id.clone())
-            .collect();
+        let session_ids = self.room_linked_session_ids(&room_id);
 
         if let Some(backend) = self.backend.clone()
             && !session_ids.is_empty()
@@ -2188,10 +2474,13 @@ impl VibexWorkbench {
         &mut self,
         scope_key: String,
         text_msg: String,
-        attachments: Vec<MessageAttachment>,
+        mut attachments: Vec<MessageAttachment>,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = text_msg.trim().to_string();
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            &text_msg,
+            &mut attachments,
+        );
         if trimmed.is_empty() && attachments.is_empty() {
             return;
         }
@@ -2219,13 +2508,34 @@ impl VibexWorkbench {
         queue_id: u64,
         cx: &mut Context<Self>,
     ) {
-        if let Some(list) = self.bot_shell.composer_queue.get_mut(scope_key) {
-            list.retain(|item| item.id != queue_id);
-            if list.is_empty() {
-                self.bot_shell.composer_queue.remove(scope_key);
-                self.bot_shell.composer_queue_paused.remove(scope_key);
-            }
+        if self.bot_shell.remove_queued_message(scope_key, queue_id) {
             cx.notify();
+        }
+    }
+
+    fn sync_bot_topic_session_state(&mut self, bot_id: &BotId, session: &AgentSession) {
+        if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(bot_id)
+            && let Some(topic) = topics.iter_mut().find(|t| t.session_id == session.id)
+        {
+            topic.state = session.state;
+            topic.updated_at_ms = session.updated_at_ms;
+        }
+        if let Some(topic) = self
+            .bot_shell
+            .selected_home_sessions
+            .iter_mut()
+            .find(|t| t.session_id == session.id)
+        {
+            topic.state = session.state;
+            topic.updated_at_ms = session.updated_at_ms;
+        }
+        if self.view_session_id.as_ref() == Some(&session.id)
+            && !matches!(
+                session.state,
+                AgentSessionState::Running | AgentSessionState::Initializing
+            )
+        {
+            self.agent_turn_pending = false;
         }
     }
 
@@ -2235,46 +2545,564 @@ impl VibexWorkbench {
         queue_id: u64,
         cx: &mut Context<Self>,
     ) {
-        let item = self
+        let Some(item) = self
             .bot_shell
-            .composer_queue
-            .get_mut(&scope_key)
-            .and_then(|list| {
-                let idx = list.iter().position(|entry| entry.id == queue_id)?;
-                Some(list.remove(idx))
-            });
+            .find_queued_message(&scope_key, queue_id)
+            .cloned()
+        else {
+            return;
+        };
+        if self.bot_shell.is_queue_steer_active(&scope_key) {
+            return;
+        }
+
+        if let Some((bot_id, session_id)) = BotSpaceSnapshot::parse_bot_scope_key(&scope_key) {
+            let target_sid = session_id
+                .clone()
+                .or_else(|| self.bot_shell.active_session_id_for_bot(&bot_id));
+            let is_btw =
+                item.attachments.is_empty() && strip_btw_command(item.text.trim()).is_some();
+            let is_busy = self.is_direct_session_busy_for_queue(&bot_id, target_sid.as_ref());
+            if !is_busy || is_btw {
+                if let Some(popped) = self
+                    .bot_shell
+                    .take_queued_message_preserving_pause(&scope_key, queue_id)
+                {
+                    self.dispatch_direct_bot_nsh_message(
+                        bot_id,
+                        session_id,
+                        popped.text,
+                        popped.attachments,
+                        None,
+                        false,
+                        false,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+
+            if let (Some(backend), Some(sid)) = (self.backend.clone(), target_sid.clone()) {
+                if !self
+                    .bot_shell
+                    .begin_native_queue_steer(&scope_key, queue_id)
+                {
+                    return;
+                }
+                self.bot_shell.action_error = None;
+                cx.notify();
+
+                let authority_generation = self.authority_generation;
+                let request = SteerAgentMessageRequest {
+                    session_id: sid.clone(),
+                    text: item.text.clone(),
+                    attachments: item.attachments.clone(),
+                    correlation_id: None,
+                };
+                let steer_sid = sid.clone();
+                let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                    match backend
+                        .bot()
+                        .steer_bot_message(vibex_backend::MutationRequest::new(request))
+                        .await
+                    {
+                        Ok(steer_result)
+                            if steer_result.outcome == SteerMessageOutcome::Injected =>
+                        {
+                            DirectNativeSteerOutcome::Injected
+                        }
+                        Ok(steer_result)
+                            if steer_result.outcome == SteerMessageOutcome::PromptRequired =>
+                        {
+                            let refreshed_session = backend
+                                .agent()
+                                .open_session(steer_sid)
+                                .await
+                                .ok()
+                                .map(Box::new);
+                            DirectNativeSteerOutcome::PromptRequired { refreshed_session }
+                        }
+                        // Non-owner turn (`bot_steer_requires_owner_turn`), unsupported
+                        // provider/backend steering, or transient steer error falls back to
+                        // serialized interrupt + `send_bot_message`.
+                        Ok(_) | Err(_) => DirectNativeSteerOutcome::FallbackToInterrupt,
+                    }
+                });
+                let task_scope_key = scope_key.clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let result = runner.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.authority_generation != authority_generation {
+                            return;
+                        }
+                        match result {
+                            Ok(DirectNativeSteerOutcome::Injected) => {
+                                let removed = this
+                                    .bot_shell
+                                    .finish_native_queue_steer_injected(&task_scope_key, queue_id);
+                                this.bot_shell.clear_fresh_chat_undo_target(&bot_id);
+                                let preview_src = removed.as_ref().unwrap_or(&item);
+                                let preview_line = if !preview_src.text.trim().is_empty() {
+                                    preview_src.text.trim().to_string()
+                                } else {
+                                    preview_src
+                                        .attachments
+                                        .first()
+                                        .map(|att| format!("[{}]", att.label))
+                                        .unwrap_or_default()
+                                };
+                                if !preview_line.is_empty() {
+                                    this.bot_shell
+                                        .bot_previews
+                                        .insert(bot_id.clone(), preview_line);
+                                }
+                                this.bot_shell
+                                    .bot_last_activity_ms
+                                    .insert(bot_id.clone(), unix_timestamp_ms());
+                                this.refresh_bots_snapshot(cx);
+                                this.refresh_bot_detail(bot_id, cx);
+                                cx.notify();
+                                return;
+                            }
+                            Ok(DirectNativeSteerOutcome::PromptRequired { refreshed_session }) => {
+                                this.bot_shell
+                                    .in_flight_queue_steers
+                                    .remove(&task_scope_key);
+                                this.bot_shell.queue_steer_tasks.remove(&task_scope_key);
+                                let refreshed_state = refreshed_session.as_deref().map(|s| s.state);
+                                if let Some(session) = refreshed_session {
+                                    this.sync_bot_topic_session_state(&bot_id, &session);
+                                    this.upsert_session_snapshot(*session);
+                                }
+                                if this
+                                    .bot_shell
+                                    .find_queued_message(&task_scope_key, queue_id)
+                                    .is_none()
+                                {
+                                    cx.notify();
+                                    return;
+                                }
+                                let sending_in_flight =
+                                    this.bot_shell.sending_session_ids.contains(&sid)
+                                        || this.bot_shell.sending_bot_ids.contains(&bot_id);
+                                let fallback_busy =
+                                    this.is_direct_session_busy_for_queue(&bot_id, Some(&sid));
+                                match decide_prompt_required_next_action(
+                                    refreshed_state,
+                                    sending_in_flight,
+                                    fallback_busy,
+                                ) {
+                                    PromptRequiredNextAction::DispatchNow => {
+                                        if let Some(popped) =
+                                            this.bot_shell.take_queued_message_preserving_pause(
+                                                &task_scope_key,
+                                                queue_id,
+                                            )
+                                        {
+                                            this.dispatch_direct_bot_nsh_message(
+                                                bot_id,
+                                                session_id,
+                                                popped.text,
+                                                popped.attachments,
+                                                None,
+                                                false,
+                                                false,
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                        return;
+                                    }
+                                    PromptRequiredNextAction::WaitForSettleWithoutInterrupt => {
+                                        this.bot_shell.arm_queue_steer_after_interrupt(
+                                            &task_scope_key,
+                                            queue_id,
+                                            false,
+                                        );
+                                        cx.notify();
+                                        return;
+                                    }
+                                    PromptRequiredNextAction::InterruptAndDispatch => {
+                                        this.interrupt_and_dispatch_direct_queued_message(
+                                            task_scope_key,
+                                            queue_id,
+                                            bot_id,
+                                            Some(sid),
+                                            session_id,
+                                            cx,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(DirectNativeSteerOutcome::FallbackToInterrupt) | Err(_) => {
+                                this.bot_shell
+                                    .in_flight_queue_steers
+                                    .remove(&task_scope_key);
+                                this.bot_shell.queue_steer_tasks.remove(&task_scope_key);
+                            }
+                        }
+
+                        if this
+                            .bot_shell
+                            .find_queued_message(&task_scope_key, queue_id)
+                            .is_none()
+                        {
+                            cx.notify();
+                            return;
+                        }
+
+                        if !this.is_direct_session_busy_for_queue(&bot_id, Some(&sid)) {
+                            if let Some(popped) = this
+                                .bot_shell
+                                .take_queued_message_preserving_pause(&task_scope_key, queue_id)
+                            {
+                                this.dispatch_direct_bot_nsh_message(
+                                    bot_id,
+                                    session_id,
+                                    popped.text,
+                                    popped.attachments,
+                                    None,
+                                    false,
+                                    false,
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                            return;
+                        }
+
+                        this.interrupt_and_dispatch_direct_queued_message(
+                            task_scope_key,
+                            queue_id,
+                            bot_id,
+                            Some(sid),
+                            session_id,
+                            cx,
+                        );
+                    });
+                });
+                self.bot_shell.queue_steer_tasks.insert(scope_key, task);
+                return;
+            }
+
+            self.interrupt_and_dispatch_direct_queued_message(
+                scope_key, queue_id, bot_id, target_sid, session_id, cx,
+            );
+        } else if let Some(room_id) = scope_key.strip_prefix("room:") {
+            let room_id = room_id.to_string();
+            if !self.is_room_busy_for_queue(&room_id) {
+                if let Some(popped) = self
+                    .bot_shell
+                    .take_queued_message_preserving_pause(&scope_key, queue_id)
+                {
+                    self.dispatch_room_bot_nsh_message(
+                        room_id,
+                        popped.text,
+                        popped.attachments,
+                        false,
+                        false,
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            self.interrupt_and_dispatch_room_queued_message(scope_key, queue_id, room_id, cx);
+        }
+    }
+
+    fn interrupt_and_dispatch_direct_queued_message(
+        &mut self,
+        scope_key: String,
+        queue_id: u64,
+        bot_id: BotId,
+        target_sid: Option<VibexSessionId>,
+        session_id: Option<VibexSessionId>,
+        cx: &mut Context<Self>,
+    ) {
         if self
             .bot_shell
-            .composer_queue
-            .get(&scope_key)
-            .is_some_and(Vec::is_empty)
+            .find_queued_message(&scope_key, queue_id)
+            .is_none()
         {
-            self.bot_shell.composer_queue.remove(&scope_key);
+            self.bot_shell.clear_queue_steer_for_scope(&scope_key);
+            cx.notify();
+            return;
         }
-        self.bot_shell.composer_queue_paused.remove(&scope_key);
-        let Some(item) = item else {
+        let (Some(backend), Some(sid)) = (self.backend.clone(), target_sid) else {
+            if !self.is_direct_session_busy_for_queue(&bot_id, None) {
+                if let Some(popped) = self
+                    .bot_shell
+                    .take_queued_message_preserving_pause(&scope_key, queue_id)
+                {
+                    self.dispatch_direct_bot_nsh_message(
+                        bot_id,
+                        session_id,
+                        popped.text,
+                        popped.attachments,
+                        None,
+                        false,
+                        false,
+                        cx,
+                    );
+                }
+            } else {
+                self.bot_shell
+                    .arm_queue_steer_after_interrupt(&scope_key, queue_id, false);
+            }
             cx.notify();
             return;
         };
 
-        if let Some((bot_id, session_id)) = BotSpaceSnapshot::parse_bot_scope_key(&scope_key) {
-            if self.is_direct_session_busy_for_queue(&bot_id, session_id.as_ref()) {
-                self.stop_direct_bot_nsh_generation(bot_id.clone(), session_id.clone(), false, cx);
-            }
-            self.send_direct_bot_nsh_message(
-                bot_id,
-                session_id,
-                item.text,
-                item.attachments,
-                None,
-                cx,
-            );
-        } else if let Some(room_id) = scope_key.strip_prefix("room:") {
-            if self.is_room_busy_for_queue(room_id) {
-                self.stop_room_bot_nsh_generation(room_id.to_string(), false, cx);
-            }
-            self.send_room_bot_nsh_message(room_id.to_string(), item.text, item.attachments, cx);
+        if !self
+            .bot_shell
+            .arm_queue_steer_after_interrupt(&scope_key, queue_id, true)
+        {
+            cx.notify();
+            return;
         }
+        self.bot_shell.action_error = None;
+        cx.notify();
+
+        let authority_generation = self.authority_generation;
+        let interrupt_sid = sid.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .agent()
+                .interrupt(vibex_backend::MutationRequest::new(interrupt_sid.clone()))
+                .await?;
+            Ok::<_, vibex_backend::BackendError>(
+                backend.agent().open_session(interrupt_sid).await.ok(),
+            )
+        });
+        let task_scope_key = scope_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.authority_generation != authority_generation {
+                    return;
+                }
+                match result {
+                    Ok(Ok(maybe_session)) => {
+                        if let Some(session) = maybe_session {
+                            this.upsert_session_snapshot(session.clone());
+                            this.sync_bot_topic_session_state(&bot_id, &session);
+                        }
+                        let still_busy = this.is_direct_session_busy_for_queue(&bot_id, Some(&sid));
+                        if let Some(item) = this
+                            .bot_shell
+                            .complete_queue_steer_interrupt(&task_scope_key, still_busy)
+                        {
+                            this.dispatch_direct_bot_nsh_message(
+                                bot_id,
+                                session_id,
+                                item.text,
+                                item.attachments,
+                                None,
+                                false,
+                                false,
+                                cx,
+                            );
+                        } else {
+                            this.refresh_bots_snapshot(cx);
+                            this.refresh_bot_detail(bot_id, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell
+                            .fail_queue_steer_interrupt(&task_scope_key, err.message);
+                    }
+                    Err(err) => {
+                        this.bot_shell.fail_queue_steer_interrupt(
+                            &task_scope_key,
+                            format!("Agent interrupt failed: {err}"),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.bot_shell.queue_steer_tasks.insert(scope_key, task);
+    }
+
+    fn interrupt_and_dispatch_room_queued_message(
+        &mut self,
+        scope_key: String,
+        queue_id: u64,
+        room_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .bot_shell
+            .find_queued_message(&scope_key, queue_id)
+            .is_none()
+        {
+            self.bot_shell.clear_queue_steer_for_scope(&scope_key);
+            cx.notify();
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.bot_shell
+                .arm_queue_steer_after_interrupt(&scope_key, queue_id, false);
+            cx.notify();
+            return;
+        };
+
+        let room_ref = format!("bot_room:{room_id}");
+        let candidates: Vec<(BotId, VibexSessionId, Option<AgentSessionState>)> = self
+            .bot_shell
+            .linked_sessions
+            .iter()
+            .filter(|link| link.external_ref.as_deref() == Some(room_ref.as_str()))
+            .map(|link| {
+                let state = self
+                    .registered_session(link.session_id.as_str())
+                    .map(|session| session.state);
+                (link.bot_id.clone(), link.session_id.clone(), state)
+            })
+            .collect();
+        let streaming_bot_ids: HashSet<BotId> = self
+            .bot_shell
+            .room_streaming_replies
+            .keys()
+            .filter(|(rid, _)| rid == &room_id)
+            .map(|(_, bot_id)| bot_id.clone())
+            .collect();
+        let initial_targets = select_room_interrupt_targets(&candidates, &streaming_bot_ids);
+        let member_bot_ids: Vec<BotId> = self
+            .bot_shell
+            .bot_rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .map(|r| r.member_bot_ids.clone())
+            .unwrap_or_default();
+
+        if !self
+            .bot_shell
+            .arm_queue_steer_after_interrupt(&scope_key, queue_id, true)
+        {
+            cx.notify();
+            return;
+        }
+        self.bot_shell.action_error = None;
+        cx.notify();
+
+        let authority_generation = self.authority_generation;
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let mut targets = initial_targets;
+            if targets.is_empty() {
+                let mut seen = HashSet::new();
+                for bot_id in member_bot_ids {
+                    if let Ok(links) = backend.bot().list_bot_sessions(bot_id).await {
+                        for link in links {
+                            if link.external_ref.as_deref() == Some(room_ref.as_str())
+                                && seen.insert(link.session_id.clone())
+                            {
+                                targets.push((link.session_id, false));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut updated_sessions = Vec::with_capacity(targets.len());
+            let mut first_error: Option<String> = None;
+            for (sid, known_active) in targets {
+                if !known_active
+                    && let Ok(session) = backend.agent().open_session(sid.clone()).await
+                {
+                    let is_active = matches!(
+                        session.state,
+                        AgentSessionState::Running
+                            | AgentSessionState::Initializing
+                            | AgentSessionState::NeedsInput
+                    );
+                    if !is_active {
+                        updated_sessions.push(session);
+                        continue;
+                    }
+                }
+                match backend
+                    .agent()
+                    .interrupt(vibex_backend::MutationRequest::new(sid.clone()))
+                    .await
+                {
+                    Ok(_) => {
+                        if let Ok(session) = backend.agent().open_session(sid).await {
+                            updated_sessions.push(session);
+                        }
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some(err.message);
+                        }
+                    }
+                }
+            }
+
+            RoomInterruptOutcome {
+                updated_sessions,
+                first_error,
+            }
+        });
+        let task_scope_key = scope_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.authority_generation != authority_generation {
+                    return;
+                }
+                match result {
+                    Ok(outcome) => {
+                        for session in &outcome.updated_sessions {
+                            this.upsert_session_snapshot(session.clone());
+                        }
+                        let any_registered_session_running =
+                            this.room_linked_session_ids(&room_id).iter().any(|sid| {
+                                this.registered_session(sid.as_str())
+                                    .is_some_and(|session| {
+                                        matches!(
+                                            session.state,
+                                            AgentSessionState::Running
+                                                | AgentSessionState::Initializing
+                                        )
+                                    })
+                            });
+                        if let Some(item) = reconcile_room_interrupt_outcome(
+                            &mut this.bot_shell,
+                            &task_scope_key,
+                            &room_id,
+                            &outcome,
+                            any_registered_session_running,
+                        ) {
+                            this.dispatch_room_bot_nsh_message(
+                                room_id,
+                                item.text,
+                                item.attachments,
+                                false,
+                                false,
+                                cx,
+                            );
+                        } else if outcome.first_error.is_none()
+                            || !outcome.updated_sessions.is_empty()
+                        {
+                            this.refresh_bots_snapshot(cx);
+                            this.refresh_bot_room_messages(room_id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.bot_shell.fail_queue_steer_interrupt(
+                            &task_scope_key,
+                            format!("Room interrupt failed: {err}"),
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.bot_shell.queue_steer_tasks.insert(scope_key, task);
     }
 
     fn is_direct_session_busy_for_queue(
@@ -2321,12 +3149,24 @@ impl VibexWorkbench {
     }
 
     fn is_room_busy_for_queue(&self, room_id: &str) -> bool {
-        self.bot_shell.sending_room_ids.contains(room_id)
+        if self.bot_shell.sending_room_ids.contains(room_id)
             || self
                 .bot_shell
                 .room_streaming_replies
                 .keys()
                 .any(|(rid, _)| rid == room_id)
+        {
+            return true;
+        }
+        self.room_linked_session_ids(room_id).iter().any(|sid| {
+            self.registered_session(sid.as_str())
+                .is_some_and(|session| {
+                    matches!(
+                        session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                })
+        })
     }
 
     pub(super) fn maybe_drain_bot_composer_queue(&mut self, cx: &mut Context<Self>) {
@@ -2338,71 +3178,50 @@ impl VibexWorkbench {
             .composer_queue
             .iter()
             .filter(|(scope_key, queue)| {
-                !queue.is_empty() && !self.bot_shell.composer_queue_paused.contains(*scope_key)
+                !queue.is_empty()
+                    && !self
+                        .bot_shell
+                        .in_flight_queue_steers
+                        .contains_key(*scope_key)
+                    && (!self.bot_shell.composer_queue_paused.contains(*scope_key)
+                        || self
+                            .bot_shell
+                            .pending_queue_steer_after_interrupt
+                            .contains_key(*scope_key))
             })
             .map(|(k, _)| k.clone())
             .collect();
 
         for scope_key in candidate_keys {
             if let Some((bot_id, session_id)) = BotSpaceSnapshot::parse_bot_scope_key(&scope_key) {
-                if !self.is_direct_session_busy_for_queue(&bot_id, session_id.as_ref()) {
-                    let next_item =
-                        self.bot_shell
-                            .composer_queue
-                            .get_mut(&scope_key)
-                            .and_then(|list| {
-                                if list.is_empty() {
-                                    None
-                                } else {
-                                    Some(list.remove(0))
-                                }
-                            });
-                    if self
-                        .bot_shell
-                        .composer_queue
-                        .get(&scope_key)
-                        .is_some_and(Vec::is_empty)
-                    {
-                        self.bot_shell.composer_queue.remove(&scope_key);
-                    }
-                    if let Some(item) = next_item {
-                        self.send_direct_bot_nsh_message(
-                            bot_id,
-                            session_id,
-                            item.text,
-                            item.attachments,
-                            None,
-                            cx,
-                        );
-                    }
-                }
-            } else if let Some(room_id) = scope_key.strip_prefix("room:")
-                && !self.is_room_busy_for_queue(room_id)
-            {
-                let next_item =
-                    self.bot_shell
-                        .composer_queue
-                        .get_mut(&scope_key)
-                        .and_then(|list| {
-                            if list.is_empty() {
-                                None
-                            } else {
-                                Some(list.remove(0))
-                            }
-                        });
-                if self
+                let is_busy = self.is_direct_session_busy_for_queue(&bot_id, session_id.as_ref());
+                if let Some(item) = self
                     .bot_shell
-                    .composer_queue
-                    .get(&scope_key)
-                    .is_some_and(Vec::is_empty)
+                    .next_drainable_queued_message(&scope_key, is_busy)
                 {
-                    self.bot_shell.composer_queue.remove(&scope_key);
+                    self.dispatch_direct_bot_nsh_message(
+                        bot_id,
+                        session_id,
+                        item.text,
+                        item.attachments,
+                        None,
+                        false,
+                        false,
+                        cx,
+                    );
                 }
-                if let Some(item) = next_item {
-                    self.send_room_bot_nsh_message(
+            } else if let Some(room_id) = scope_key.strip_prefix("room:") {
+                let is_busy = self.is_room_busy_for_queue(room_id);
+                if let Some(item) = self
+                    .bot_shell
+                    .next_drainable_queued_message(&scope_key, is_busy)
+                {
+                    self.dispatch_room_bot_nsh_message(
                         room_id.to_string(),
                         item.text,
                         item.attachments,
+                        false,
+                        false,
                         cx,
                     );
                 }
@@ -2482,6 +3301,24 @@ impl VibexWorkbench {
             let Some(resolved) = resolve_bot_local_path(raw_input, &search_roots) else {
                 return;
             };
+            if kind == "image" || attachment_preview_image_format(&resolved, None).is_some() {
+                let label = resolved
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("Image")
+                    .to_string();
+                let mime_type = attachment_preview_image_format(&resolved, None)
+                    .map(|format| format.mime_type().to_string());
+                let attachment = MessageAttachment {
+                    label,
+                    mime_type,
+                    uri: Some(format!("file://{}", resolved.to_string_lossy())),
+                    inline_text_offset: None,
+                };
+                self.open_message_attachment_preview_without_window(attachment, cx);
+                return;
+            }
             if kind == "file"
                 && let Some(bot_id) = active_bot_id
                 && let Some(home_dir) = self
@@ -4239,27 +5076,7 @@ fn format_room_message_with_attachments(
     trimmed: &str,
     attachments: &[MessageAttachment],
 ) -> String {
-    if attachments.is_empty() {
-        return trimmed.to_string();
-    }
-    let mut parts: Vec<String> = Vec::new();
-    if !trimmed.is_empty() {
-        parts.push(trimmed.to_string());
-    }
-    let mut refs = Vec::new();
-    for att in attachments {
-        let label = att.label.replace(['[', ']'], "");
-        if let Some(uri) = att.uri.as_deref() {
-            let encoded = uri.replace(' ', "%20");
-            refs.push(format!("[{label}]({encoded})"));
-        } else {
-            refs.push(label);
-        }
-    }
-    if !refs.is_empty() {
-        parts.push(refs.join(" "));
-    }
-    parts.join("\n")
+    vibex_bot_ui::inline_token::format_room_message_with_attachments(trimmed, attachments)
 }
 
 /// Returns the active direct Bot target, or `None` when the workspace is
@@ -4274,6 +5091,12 @@ fn resolve_active_direct_bot_id(
         Some(BotSpaceTarget::Room(_) | BotSpaceTarget::NewGroup) => None,
         None => selected_bot_id.cloned(),
     }
+}
+
+/// Returns `true` only when the desktop left sidebar is both eligible to dock
+/// inline in the current viewport and expanded by the user.
+fn resolve_bot_left_sidebar_visible(sidebar_docked: bool, sidebar_visible: bool) -> bool {
+    sidebar_docked && sidebar_visible
 }
 
 #[cfg(test)]
@@ -4575,6 +5398,7 @@ mod tests {
                 unread_count: 0,
                 pending_attention_count: 0,
                 archived_at_ms: None,
+                pending_context_reset_at_ms: None,
             },
             vibex_core::BotHomeSessionSummary {
                 bot_id: bot_a.clone(),
@@ -4589,6 +5413,7 @@ mod tests {
                 unread_count: 0,
                 pending_attention_count: 0,
                 archived_at_ms: None,
+                pending_context_reset_at_ms: None,
             },
             vibex_core::BotHomeSessionSummary {
                 bot_id: bot_b.clone(),
@@ -4603,6 +5428,7 @@ mod tests {
                 unread_count: 0,
                 pending_attention_count: 0,
                 archived_at_ms: None,
+                pending_context_reset_at_ms: None,
             },
         ];
 
@@ -4639,6 +5465,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
                 vibex_core::BotHomeSessionSummary {
                     bot_id: bot_id.clone(),
@@ -4653,6 +5480,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: None,
+                    pending_context_reset_at_ms: None,
                 },
                 vibex_core::BotHomeSessionSummary {
                     bot_id: bot_id.clone(),
@@ -4667,6 +5495,7 @@ mod tests {
                     unread_count: 0,
                     pending_attention_count: 0,
                     archived_at_ms: Some(500),
+                    pending_context_reset_at_ms: None,
                 },
             ],
         );
@@ -4725,5 +5554,666 @@ mod tests {
         );
         assert!(state.selected_btw_by_session.contains_key(&topic_a));
         assert!(!state.selected_btw_by_session.contains_key(&main_sid));
+    }
+
+    fn make_queue_item(id: u64, text: &str) -> BotComposerQueueItem {
+        BotComposerQueueItem {
+            id,
+            text: text.to_string(),
+            attachments: Vec::new(),
+            created_at_ms: id as i64 * 100,
+        }
+    }
+
+    #[test]
+    fn bot_composer_queue_native_steer_keeps_item_until_injected_and_preserves_remaining_pause() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+        let scope = BotSpaceSnapshot::bot_session_scope_key(&bot_id, &sid);
+
+        state.composer_queue.insert(
+            scope.clone(),
+            vec![make_queue_item(1, "first"), make_queue_item(2, "second")],
+        );
+        state.composer_queue_paused.insert(scope.clone());
+
+        assert!(state.begin_native_queue_steer(&scope, 2));
+        // Duplicate click while steer is in flight must be ignored.
+        assert!(!state.begin_native_queue_steer(&scope, 1));
+        assert!(state.is_queue_steer_active(&scope));
+        assert_eq!(
+            state.composer_queue_steering_snapshot().get(&scope),
+            Some(&2)
+        );
+        // Item stays in the queue until the backend confirms `Injected`.
+        assert_eq!(state.composer_queue.get(&scope).map(Vec::len), Some(2));
+        // Auto-drain must not race ahead while native steer is in flight.
+        assert!(state.next_drainable_queued_message(&scope, false).is_none());
+
+        let injected = state.finish_native_queue_steer_injected(&scope, 2);
+        assert_eq!(injected.as_ref().map(|item| item.id), Some(2));
+        assert!(!state.is_queue_steer_active(&scope));
+        assert!(state.composer_queue_steering_snapshot().is_empty());
+        // Remaining item and pause flag are preserved.
+        let remaining = state.composer_queue.get(&scope).expect("remaining queue");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, 1);
+        assert!(state.composer_queue_paused.contains(&scope));
+
+        // Consuming the final entry cleans up both the queue and pause flag.
+        let last = state.take_queued_message_preserving_pause(&scope, 1);
+        assert_eq!(last.as_ref().map(|item| item.id), Some(1));
+        assert!(!state.composer_queue.contains_key(&scope));
+        assert!(!state.composer_queue_paused.contains(&scope));
+    }
+
+    #[test]
+    fn bot_composer_queue_interrupt_fallback_waits_for_settle_and_prioritizes_armed_item() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+        let scope = BotSpaceSnapshot::bot_session_scope_key(&bot_id, &sid);
+
+        state.composer_queue.insert(
+            scope.clone(),
+            vec![
+                make_queue_item(1, "head"),
+                make_queue_item(2, "urgent"),
+                make_queue_item(3, "tail"),
+            ],
+        );
+        state.composer_queue_paused.insert(scope.clone());
+
+        assert!(state.arm_queue_steer_after_interrupt(&scope, 2, true));
+        // While interrupt RPC is in flight, nothing can drain and all items remain queued.
+        assert_eq!(state.composer_queue.get(&scope).map(Vec::len), Some(3));
+        assert!(state.next_drainable_queued_message(&scope, false).is_none());
+
+        // Interrupt returned while turn is still winding down (`is_still_busy = true`).
+        assert!(state.complete_queue_steer_interrupt(&scope, true).is_none());
+        assert!(state.is_queue_steer_active(&scope));
+        assert_eq!(
+            state.composer_queue_steering_snapshot().get(&scope),
+            Some(&2)
+        );
+        assert!(state.next_drainable_queued_message(&scope, true).is_none());
+
+        // Once settled (`is_busy = false`), the armed item drains ahead of the queue head
+        // even though the queue is paused, while keeping remaining entries paused.
+        let drained = state.next_drainable_queued_message(&scope, false);
+        assert_eq!(drained.as_ref().map(|item| item.id), Some(2));
+        assert!(!state.is_queue_steer_active(&scope));
+        let remaining_ids: Vec<u64> = state
+            .composer_queue
+            .get(&scope)
+            .expect("remaining items")
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(remaining_ids, vec![1, 3]);
+        assert!(state.composer_queue_paused.contains(&scope));
+
+        // Remaining paused items must stay paused until user resumes or explicitly sends.
+        assert!(state.next_drainable_queued_message(&scope, false).is_none());
+    }
+
+    #[test]
+    fn bot_composer_queue_interrupt_failure_preserves_messages_and_sets_error() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let bot_id = BotId::new();
+        let sid = VibexSessionId::new();
+        let scope = BotSpaceSnapshot::bot_session_scope_key(&bot_id, &sid);
+
+        state.composer_queue.insert(
+            scope.clone(),
+            vec![
+                make_queue_item(1, "keep me"),
+                make_queue_item(2, "retry me"),
+            ],
+        );
+        state.composer_queue_paused.insert(scope.clone());
+
+        assert!(state.arm_queue_steer_after_interrupt(&scope, 2, true));
+        state.fail_queue_steer_interrupt(&scope, "interrupt rpc failed".to_string());
+
+        assert!(!state.is_queue_steer_active(&scope));
+        assert!(state.composer_queue_steering_snapshot().is_empty());
+        assert_eq!(state.action_error.as_deref(), Some("interrupt rpc failed"));
+        let remaining_ids: Vec<u64> = state
+            .composer_queue
+            .get(&scope)
+            .expect("queued items preserved")
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(remaining_ids, vec![1, 2]);
+        assert!(state.composer_queue_paused.contains(&scope));
+    }
+
+    #[test]
+    fn bot_composer_queue_room_steer_immediate_settle_and_cancellation() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let room_scope = BotSpaceSnapshot::room_scope_key("room-alpha");
+        let other_room_scope = BotSpaceSnapshot::room_scope_key("room-beta");
+
+        state.composer_queue.insert(
+            room_scope.clone(),
+            vec![
+                make_queue_item(10, "queued one"),
+                make_queue_item(11, "steer now"),
+            ],
+        );
+        state.composer_queue_paused.insert(room_scope.clone());
+        state.composer_queue.insert(
+            other_room_scope.clone(),
+            vec![make_queue_item(20, "other room item")],
+        );
+
+        assert!(state.arm_queue_steer_after_interrupt(&room_scope, 11, true));
+        assert!(state.arm_queue_steer_after_interrupt(&other_room_scope, 20, true));
+
+        // Room alpha settles immediately once its linked sessions interrupt completes.
+        let dispatched = state.complete_queue_steer_interrupt(&room_scope, false);
+        assert_eq!(dispatched.as_ref().map(|item| item.id), Some(11));
+        assert!(!state.is_queue_steer_active(&room_scope));
+        assert_eq!(
+            state
+                .composer_queue
+                .get(&room_scope)
+                .map(|items| items.iter().map(|i| i.id).collect::<Vec<_>>()),
+            Some(vec![10])
+        );
+        assert!(state.composer_queue_paused.contains(&room_scope));
+
+        // Unrelated room beta remains armed until explicitly cleared or removed.
+        assert!(state.is_queue_steer_active(&other_room_scope));
+        state.clear_queue_steer_for_scope(&other_room_scope);
+        assert!(!state.is_queue_steer_active(&other_room_scope));
+        assert!(state.remove_queued_message(&other_room_scope, 20));
+        assert!(!state.composer_queue.contains_key(&other_room_scope));
+    }
+
+    fn make_test_agent_session(id: VibexSessionId, state: AgentSessionState) -> AgentSession {
+        AgentSession {
+            id,
+            title: "Room Bot".to_string(),
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/tmp/bot".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: vibex_core::AgentId::parse("claude-code").expect("agent id"),
+            state,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 200,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: vibex_core::SessionToolSettings::default(),
+            transport: vibex_core::SessionTransport::default(),
+            terminal: None,
+        }
+    }
+
+    #[test]
+    fn prompt_required_refreshes_stale_busy_state_before_deciding_interrupt() {
+        // Backend refreshed as Idle while local state was stale-busy -> dispatch directly
+        // without issuing a redundant interrupt RPC.
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Idle), false, true),
+            PromptRequiredNextAction::DispatchNow
+        );
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Error), false, true),
+            PromptRequiredNextAction::DispatchNow
+        );
+
+        // Backend refreshed as Idle while an in-flight desktop send task is still unwinding
+        // -> arm pending steer without sending an interrupt RPC.
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Idle), true, true),
+            PromptRequiredNextAction::WaitForSettleWithoutInterrupt
+        );
+
+        // Backend refreshed as Running / Initializing -> must interrupt before dispatching.
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Running), false, false),
+            PromptRequiredNextAction::InterruptAndDispatch
+        );
+        assert_eq!(
+            decide_prompt_required_next_action(Some(AgentSessionState::Initializing), false, false),
+            PromptRequiredNextAction::InterruptAndDispatch
+        );
+
+        // Refresh RPC failed (`None`) -> fall back to local busy heuristic.
+        assert_eq!(
+            decide_prompt_required_next_action(None, false, true),
+            PromptRequiredNextAction::InterruptAndDispatch
+        );
+        assert_eq!(
+            decide_prompt_required_next_action(None, false, false),
+            PromptRequiredNextAction::DispatchNow
+        );
+    }
+
+    #[test]
+    fn select_room_interrupt_targets_prefers_active_and_probed_sessions_over_idle_bots() {
+        let bot_running = BotId::new();
+        let bot_idle = BotId::new();
+        let bot_unknown = BotId::new();
+        let sid_running = VibexSessionId::new();
+        let sid_idle = VibexSessionId::new();
+        let sid_unknown = VibexSessionId::new();
+
+        // Multi-Bot room with one running and one idle bot interrupts only the active bot.
+        let targets = select_room_interrupt_targets(
+            &[
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Running),
+                ),
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(targets, vec![(sid_running.clone(), true)]);
+
+        // Active + unknown + idle: active is interrupted directly, unknown is kept for
+        // open_session probing (`known_active = false`), and known-idle is skipped.
+        let targets_with_unknown = select_room_interrupt_targets(
+            &[
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+                (bot_unknown.clone(), sid_unknown.clone(), None),
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Running),
+                ),
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(
+            targets_with_unknown,
+            vec![(sid_running.clone(), true), (sid_unknown.clone(), false)]
+        );
+
+        // Streaming bot is treated as active even if its cached session state is Idle.
+        let mut streaming = HashSet::new();
+        streaming.insert(bot_idle.clone());
+        let streaming_targets = select_room_interrupt_targets(
+            &[
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+            ],
+            &streaming,
+        );
+        assert_eq!(streaming_targets, vec![(sid_idle.clone(), true)]);
+
+        // When all bots are cached Idle and none are streaming, fall back to probing all.
+        let all_idle_targets = select_room_interrupt_targets(
+            &[
+                (
+                    bot_idle.clone(),
+                    sid_idle.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+                (
+                    bot_running.clone(),
+                    sid_running.clone(),
+                    Some(AgentSessionState::Idle),
+                ),
+            ],
+            &HashSet::new(),
+        );
+        assert_eq!(
+            all_idle_targets,
+            vec![(sid_idle, false), (sid_running, false)]
+        );
+    }
+
+    #[test]
+    fn reconcile_room_interrupt_outcome_preserves_partial_updates_and_handles_full_settle() {
+        let mut state = super::super::bot_wiring::BotShellState::default();
+        let room_id = "room-multi";
+        let room_scope = BotSpaceSnapshot::room_scope_key(room_id);
+        let room_ref = format!("bot_room:{room_id}");
+
+        let bot_a = BotId::new();
+        let bot_b = BotId::new();
+        let sid_a = VibexSessionId::new();
+        let sid_b = VibexSessionId::new();
+
+        state.linked_sessions = vec![
+            vibex_core::BotSessionLink {
+                bot_id: bot_a.clone(),
+                session_id: sid_a.clone(),
+                kind: vibex_core::BotSessionKind::Thread,
+                external_ref: Some(room_ref.clone()),
+                is_home: false,
+                created_at_ms: 100,
+            },
+            vibex_core::BotSessionLink {
+                bot_id: bot_b.clone(),
+                session_id: sid_b.clone(),
+                kind: vibex_core::BotSessionKind::Thread,
+                external_ref: Some(room_ref),
+                is_home: false,
+                created_at_ms: 100,
+            },
+        ];
+        state.room_streaming_replies.insert(
+            (room_id.to_string(), bot_a.clone()),
+            ("msg-a".to_string(), "bot A streaming".to_string()),
+        );
+        state.room_streaming_replies.insert(
+            (room_id.to_string(), bot_b.clone()),
+            ("msg-b".to_string(), "bot B streaming".to_string()),
+        );
+        state.composer_queue.insert(
+            room_scope.clone(),
+            vec![make_queue_item(1, "queued"), make_queue_item(2, "urgent")],
+        );
+        state.composer_queue_paused.insert(room_scope.clone());
+
+        assert!(state.arm_queue_steer_after_interrupt(&room_scope, 2, true));
+
+        // Partial interrupt failure: Bot A settled to Idle while Bot B's interrupt RPC errored.
+        let partial_outcome = RoomInterruptOutcome {
+            updated_sessions: vec![make_test_agent_session(
+                sid_a.clone(),
+                AgentSessionState::Idle,
+            )],
+            first_error: Some("bot B interrupt failed".to_string()),
+        };
+        let dispatched = reconcile_room_interrupt_outcome(
+            &mut state,
+            &room_scope,
+            room_id,
+            &partial_outcome,
+            true,
+        );
+        assert!(dispatched.is_none());
+        // Settled Bot A's streaming reply is cleared, while Bot B's remains.
+        assert!(
+            !state
+                .room_streaming_replies
+                .contains_key(&(room_id.to_string(), bot_a.clone()))
+        );
+        assert!(
+            state
+                .room_streaming_replies
+                .contains_key(&(room_id.to_string(), bot_b.clone()))
+        );
+        // Steering markers cleared, error recorded, queued items & pause preserved.
+        assert!(!state.is_queue_steer_active(&room_scope));
+        assert_eq!(
+            state.action_error.as_deref(),
+            Some("bot B interrupt failed")
+        );
+        let remaining_ids: Vec<u64> = state
+            .composer_queue
+            .get(&room_scope)
+            .expect("queued items preserved")
+            .iter()
+            .map(|item| item.id)
+            .collect();
+        assert_eq!(remaining_ids, vec![1, 2]);
+        assert!(state.composer_queue_paused.contains(&room_scope));
+
+        // Retrying once Bot B interrupts cleanly settles the room and dispatches item 2.
+        state.action_error = None;
+        assert!(state.arm_queue_steer_after_interrupt(&room_scope, 2, true));
+        let success_outcome = RoomInterruptOutcome {
+            updated_sessions: vec![make_test_agent_session(sid_b, AgentSessionState::Idle)],
+            first_error: None,
+        };
+        let dispatched = reconcile_room_interrupt_outcome(
+            &mut state,
+            &room_scope,
+            room_id,
+            &success_outcome,
+            false,
+        );
+        assert_eq!(dispatched.as_ref().map(|item| item.id), Some(2));
+        assert!(state.room_streaming_replies.is_empty());
+        assert!(!state.is_queue_steer_active(&room_scope));
+        assert_eq!(
+            state
+                .composer_queue
+                .get(&room_scope)
+                .map(|items| items.iter().map(|i| i.id).collect::<Vec<_>>()),
+            Some(vec![1])
+        );
+        assert!(state.composer_queue_paused.contains(&room_scope));
+    }
+
+    #[test]
+    fn latest_visible_bot_timeline_preview_skips_system_and_quiet_messages() {
+        let sid = VibexSessionId::parse("session_preview_filter").expect("session id");
+        let make_user =
+            |seq: i64, ts: i64, text: &str, provenance: vibex_core::MessageProvenance| {
+                vibex_core::TimelineItem {
+                    id: vibex_core::TimelineItemId::parse(format!("timeline_u_{seq}")).unwrap(),
+                    session_id: sid.clone(),
+                    sequence: seq,
+                    timestamp_ms: ts,
+                    source: vibex_core::TimelineSource::User,
+                    kind: vibex_core::TimelineItemKind::UserMessage,
+                    payload: TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: text.to_string(),
+                        attachments: Vec::new(),
+                        delivery: vibex_core::UserMessageDelivery::Prompt,
+                        provenance,
+                        mentions: Vec::new(),
+                    }),
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: vibex_core::TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                }
+            };
+        let make_agent = |seq: i64, ts: i64, text: &str, is_final: bool| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::parse(format!("timeline_a_{seq}")).unwrap(),
+            session_id: sid.clone(),
+            sequence: seq,
+            timestamp_ms: ts,
+            source: vibex_core::TimelineSource::Agent,
+            kind: vibex_core::TimelineItemKind::AgentMessage,
+            payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: text.to_string(),
+                is_final,
+            }),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+        };
+
+        let items = vec![
+            make_user(
+                1,
+                1000,
+                "[From Vibex · routine · authority=owner_routine]\n你刚刚被主人领养",
+                vibex_core::MessageProvenance::SystemContinuation {
+                    policy_id: vibex_core::BOT_FIRST_LOOK_GREETING_POLICY_ID.to_string(),
+                    trigger_event_id: "evt-1".to_string(),
+                },
+            ),
+            make_agent(2, 2000, "你好！[[NEXT]]很高兴认识你", true),
+            make_user(
+                3,
+                3000,
+                "[From GitHub:vibex-ai/vibex (stillmoon) · github_steward_event · authority=info_only]\n[Repo Steward Event]",
+                vibex_core::MessageProvenance::SystemContinuation {
+                    policy_id: "bot:github_steward_event".to_string(),
+                    trigger_event_id: "evt-2".to_string(),
+                },
+            ),
+            make_agent(4, 4000, "[[QUIET]]", true),
+            make_user(
+                5,
+                5000,
+                "[From Routine: Morning Digest · routine · authority=owner_routine]\nRun check",
+                vibex_core::MessageProvenance::LegacyUnknown,
+            ),
+            make_agent(6, 6000, "Partial streaming draft", false),
+        ];
+
+        assert_eq!(
+            latest_visible_bot_timeline_preview(&items),
+            Some(("你好！ 很高兴认识你".to_string(), 2000))
+        );
+
+        let only_system = vec![items[2].clone(), items[3].clone()];
+        assert_eq!(latest_visible_bot_timeline_preview(&only_system), None);
+    }
+
+    #[test]
+    fn resolve_bot_left_sidebar_visible_requires_docked_and_visible() {
+        assert!(resolve_bot_left_sidebar_visible(true, true));
+        assert!(!resolve_bot_left_sidebar_visible(true, false));
+        assert!(!resolve_bot_left_sidebar_visible(false, true));
+        assert!(!resolve_bot_left_sidebar_visible(false, false));
+
+        let expanded = BotSpaceSnapshot {
+            left_sidebar_visible: true,
+            ..Default::default()
+        };
+        let collapsed = BotSpaceSnapshot {
+            left_sidebar_visible: false,
+            ..Default::default()
+        };
+        assert_ne!(
+            expanded, collapsed,
+            "toggling left_sidebar_visible must invalidate last_snapshot comparison"
+        );
+    }
+
+    #[test]
+    fn format_room_message_with_attachments_round_trips_inline_image_offsets() {
+        let att = MessageAttachment {
+            label: "粘贴的图片 #1.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///tmp/my folder/shot #1.png".to_string()),
+            inline_text_offset: Some("请看".encode_utf16().count() as u32),
+        };
+        let encoded =
+            format_room_message_with_attachments("请看 这张截图", std::slice::from_ref(&att));
+        let (decoded_text, extracted) =
+            vibex_bot_ui::inline_token::extract_room_user_message_attachments(&encoded);
+        assert_eq!(decoded_text, "请看 这张截图");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].label, "粘贴的图片 #1.png");
+        assert_eq!(
+            extracted[0].uri.as_deref(),
+            Some("file:///tmp/my folder/shot #1.png")
+        );
+        assert_eq!(extracted[0].inline_text_offset, att.inline_text_offset);
+        assert!(vibex_ui::inline_token::attachment_is_image(&extracted[0]));
+        let segments =
+            vibex_bot_ui::inline_token::user_message_inline_segments(&decoded_text, &extracted);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(
+            segments[0],
+            vibex_bot_ui::inline_token::UserMessageInlineSegment::Text("请看".to_string())
+        );
+        assert!(matches!(
+            segments[1],
+            vibex_bot_ui::inline_token::UserMessageInlineSegment::Attachment(_)
+        ));
+        assert_eq!(
+            segments[2],
+            vibex_bot_ui::inline_token::UserMessageInlineSegment::Text("这张截图".to_string())
+        );
+    }
+
+    #[test]
+    fn bot_queued_message_preserves_inline_image_attachment_metadata_and_offsets() {
+        let mut attachments = vec![MessageAttachment {
+            label: "screen.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///tmp/screen.png".to_string()),
+            inline_text_offset: Some("   看图 ".encode_utf16().count() as u32),
+        }];
+        let trimmed = vibex_bot_ui::inline_token::trim_message_preserving_inline_offsets(
+            "   看图 反馈   ",
+            &mut attachments,
+        );
+        assert_eq!(trimmed, "看图 反馈");
+        assert_eq!(
+            attachments[0].inline_text_offset,
+            Some("看图 ".encode_utf16().count() as u32)
+        );
+
+        let scope = "bot:test-bot".to_string();
+        let mut state = crate::app::bot_wiring::BotShellState::default();
+        state.composer_queue.insert(
+            scope.clone(),
+            vec![BotComposerQueueItem {
+                id: 1,
+                text: trimmed,
+                attachments: attachments.clone(),
+                created_at_ms: 1,
+            }],
+        );
+        let drained = state
+            .next_drainable_queued_message(&scope, false)
+            .expect("queued image message should drain when idle");
+        assert_eq!(drained.text, "看图 反馈");
+        assert_eq!(drained.attachments, attachments);
+    }
+
+    #[test]
+    fn bot_preview_attachment_command_and_image_conversion_preserve_local_path() {
+        let attachment = MessageAttachment {
+            label: "diagram.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///Users/demo/my%20shots/diagram.png".to_string()),
+            inline_text_offset: Some(4),
+        };
+        let command = BotSpaceCommand::PreviewAttachment(attachment.clone());
+        match command {
+            BotSpaceCommand::PreviewAttachment(received) => {
+                assert_eq!(received, attachment);
+                assert!(vibex_ui::inline_token::attachment_is_image(&received));
+                let composer_att = super::super::composer_attachment_from_message(
+                    &received,
+                    "bot-preview".to_string(),
+                );
+                assert!(composer_att.is_image());
+                assert_eq!(
+                    composer_att.path.as_deref(),
+                    Some("/Users/demo/my shots/diagram.png")
+                );
+                assert_eq!(
+                    attachment_preview_image_format(
+                        Path::new(composer_att.path.as_deref().unwrap()),
+                        composer_att.mime_type.as_deref(),
+                    ),
+                    Some(gpui::ImageFormat::Png)
+                );
+            }
+            _ => panic!("expected BotSpaceCommand::PreviewAttachment"),
+        }
     }
 }
