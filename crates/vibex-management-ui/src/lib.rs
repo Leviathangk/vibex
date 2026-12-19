@@ -1,0 +1,1177 @@
+//! Borderless Native Shell (`nsh`) Config Center UI (`vibex-management-ui`).
+//!
+//! # Phase 1 Scope
+//! - Responsive 3-pane borderless tonal shell (`Nav Rail` + `Master List` +
+//!   `Detail Workbench`) backed by `vibex-nsh-ui`.
+//! - Full MCP workspace (sidebar, detail, validation, agent enablement matrix,
+//!   stdio/HTTP/SSE editor, native import, official MCP market & install review).
+//! - Full Skills workspace (sidebar, detail, SKILL.md preview, validation,
+//!   agent enablement matrix, editor, native import, Skill market & install review).
+//! - Full Prompts workspace (sidebar, full-height Markdown editor, `Cmd/Ctrl+S`,
+//!   live dirty-state tracking & section-switch confirmation guard).
+
+pub mod agents;
+pub mod bridge;
+pub mod i18n;
+pub mod mcp;
+pub mod nav;
+pub mod overlays;
+pub mod prompts;
+pub mod providers;
+pub mod shared;
+pub mod skills;
+
+use nsh_core::prelude::*;
+use vibex_desktop_model::ManagementSection;
+use vibex_nsh_ui::{NshTheme, apply_ui_font, begin_page_render, use_bridge_snapshot};
+
+pub use bridge::{
+    AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
+    AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
+    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
+    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, CustomAgentSubmit,
+    GatewayDetailTab, GatewayDetailView, GatewayInflightView, GatewayLiveRequestView,
+    GatewayLiveSlice, GatewayRequestDayOption, GatewayRouteAttemptView, GatewayServedGroupView,
+    GatewaySettingsSubmit, GatewaySettingsView, GatewayTopologyView, GatewayUpstreamKeysView,
+    MARKET_PAGE_SIZE, MAX_ROUTE_GROUP_MEMBERS, MAX_SIDEBAR_AGENT_LOGOS, ManagementBridge,
+    ManagementCommand, ManagementSnapshot, McpEditorDraftInit, McpEditorSubmit, McpSlice,
+    ModelCapabilitySuggestionView, ModelCatalogFooterView, NativeImportCandidateView,
+    NativeImportSourceGroupView, NavSummarySlice, PresetCategoryKind, PromptEditorDraftInit,
+    PromptsSlice, ProviderAgentBindingView, ProviderBehaviourPatch, ProviderCredentialView,
+    ProviderDetailTab, ProviderDetailView, ProviderEndpointProbeView, ProviderExtraBodyRow,
+    ProviderFilterKind, ProviderFormSeed, ProviderFormSubmit, ProviderHealthTone,
+    ProviderModelEditSubmit, ProviderModelImportCandidate, ProviderModelImportModalView,
+    ProviderModelView, ProviderNativeImportModalView, ProviderPresetRegionView, ProviderPresetView,
+    ProviderRouteGroupRefView, ProviderSidebarItem, ProviderSortKind, ProviderWorkspaceSelection,
+    ProvidersSlice, RankedTrafficRowView, RecommendedRouteGroupView, RouteGroupDetailTab,
+    RouteGroupDetailView, RouteGroupFormSeed, RouteGroupFormSubmit, RouteGroupMemberSubmit,
+    RouteGroupMemberView, RouteGroupSidebarItem, RoutePaletteProviderView,
+    RoutePaletteSuggestionView, RouteRequestOutcomeFilter, RouteTemplateKind,
+    SKILL_BUNDLE_VISIBLE_ROWS, SelectedAgentDetailView, SkillEditorDraftInit, SkillEditorSubmit,
+    SkillsSlice, TrafficMetricsView, TrafficRangeKind, agent_matches_search,
+    classify_preset_category, format_compact_tokens, market_page_slice, market_timestamp_date,
+    mcp_market_command_preview, mcp_server_endpoint_summary, nearest_rank_percentile,
+    normalized_prompt_draft, parse_mcp_args_lines, parse_mcp_env_lines, parse_mcp_header_lines,
+    preset_matches_search, prompt_body_preview, prompt_draft_differs_from, provider_matches_filter,
+    provider_matches_search, provider_tls_override_locked, reasoning_effort_label,
+    reorder_ids_by_step, resource_market_icon_url, route_group_matches_search,
+    served_model_safe_label, skill_market_repo_url, skill_market_search_query,
+    sort_provider_sidebar_items, validate_proxy_url, wire_api_short_label,
+};
+
+use crate::{
+    agents::AgentsLocalState,
+    mcp::McpLocalState,
+    nav::{
+        COMPACT_LAYOUT_MAX_WIDTH, NAV_RAIL_WIDE_MIN_WIDTH, render_compact_top_nav, render_nav_rail,
+    },
+    overlays::{
+        ConfirmModalState, NativeImportModalLocalState, render_confirm_modal,
+        render_native_import_modal,
+    },
+    prompts::PromptsLocalState,
+    providers::ProvidersLocalState,
+    skills::SkillsLocalState,
+};
+
+/// Root NSH component for the Vibex Config Center.
+pub struct ManagementRoot;
+
+impl Component for ManagementRoot {
+    type Props = ();
+    type Event = NoEvent;
+
+    fn view(_props: (), _scope: Scope<NoEvent>) -> impl IntoElement {
+        let (bridge, snap_sig) = use_bridge_snapshot::<ManagementSnapshot, ManagementCommand>();
+        let agents_local = AgentsLocalState::init();
+        let providers_local = ProvidersLocalState::init();
+        let mcp_local = McpLocalState::init();
+        let skills_local = SkillsLocalState::init();
+        let prompts_local = PromptsLocalState::init();
+        let native_import_local = NativeImportModalLocalState::init();
+        let confirm_modal: Signal<Option<ConfirmModalState>> = signal(None);
+        let root_width: Signal<f32> = signal(1280.0);
+
+        let b_main = bridge.clone();
+        let b_modal = bridge;
+
+        let shell = dynamic(move || {
+            let snap = snap_sig.get();
+            let width = root_width.get();
+            let section_scope = match snap.active_section {
+                ManagementSection::Agents => 1,
+                ManagementSection::Providers | ManagementSection::Gateway => 2,
+                ManagementSection::Mcp => 3,
+                ManagementSection::Skills => 4,
+                ManagementSection::PromptsHooks => 5,
+                _ => 6,
+            };
+            begin_page_render(section_scope, false);
+            agents_local.sync_from_snapshot(&snap);
+            providers_local.sync_from_snapshot(&snap);
+            mcp_local.sync_from_snapshot(&snap);
+            skills_local.sync_from_snapshot(&snap);
+            prompts_local.sync_from_snapshot(&snap);
+            native_import_local.sync_from_snapshot(&snap);
+
+            let theme = NshTheme::from_palette(snap.theme);
+            let compact_stacked = width < COMPACT_LAYOUT_MAX_WIDTH;
+            let icon_rail_only = !compact_stacked && width < NAV_RAIL_WIDE_MIN_WIDTH;
+            let master_width = if icon_rail_only { 272.0 } else { 296.0 };
+            let workbench_width = compute_workbench_width(width);
+
+            let body = if is_single_canvas_section(snap.active_section) {
+                let canvas_view = match snap.active_section {
+                    ManagementSection::Agents => agents::render_agents_workbench(
+                        snap.clone(),
+                        agents_local,
+                        confirm_modal,
+                        workbench_width,
+                        theme,
+                        b_main.clone(),
+                    ),
+                    ManagementSection::Mcp => mcp::render_mcp_workbench(
+                        snap.clone(),
+                        mcp_local,
+                        confirm_modal,
+                        workbench_width,
+                        theme,
+                        b_main.clone(),
+                    ),
+                    ManagementSection::Skills => skills::render_skills_workbench(
+                        snap.clone(),
+                        skills_local,
+                        confirm_modal,
+                        workbench_width,
+                        theme,
+                        b_main.clone(),
+                    ),
+                    _ => view().size(px(0.0)).into_element(),
+                };
+
+                if compact_stacked {
+                    view()
+                        .size_full()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_compact_top_nav(
+                            &snap,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(canvas_view),
+                        )
+                } else {
+                    view()
+                        .size_full()
+                        .flex_row()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_nav_rail(
+                            &snap,
+                            icon_rail_only,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .flex_1()
+                                .h_full()
+                                .min_w(px(0.0))
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(canvas_view),
+                        )
+                }
+            } else {
+                let (master_view, detail_view) = match snap.active_section {
+                    ManagementSection::Providers | ManagementSection::Gateway => (
+                        providers::render_providers_sidebar(
+                            snap.clone(),
+                            providers_local,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ),
+                        providers::render_providers_detail(
+                            snap.clone(),
+                            providers_local,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ),
+                    ),
+                    ManagementSection::PromptsHooks => (
+                        prompts::render_prompts_sidebar(
+                            snap.clone(),
+                            prompts_local,
+                            theme,
+                            b_main.clone(),
+                        ),
+                        prompts::render_prompts_detail(
+                            snap.clone(),
+                            prompts_local,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ),
+                    ),
+                    _ => (
+                        view().size(px(0.0)).into_element(),
+                        view().size(px(0.0)).into_element(),
+                    ),
+                };
+
+                if compact_stacked {
+                    view()
+                        .size_full()
+                        .flex_col()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_compact_top_nav(
+                            &snap,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .w_full()
+                                .h(px(230.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(master_view),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(detail_view),
+                        )
+                } else {
+                    view()
+                        .size_full()
+                        .flex_row()
+                        .min_h(px(0.0))
+                        .min_w(px(0.0))
+                        .child(render_nav_rail(
+                            &snap,
+                            icon_rail_only,
+                            prompts_local.dirty,
+                            confirm_modal,
+                            theme,
+                            b_main.clone(),
+                        ))
+                        .child(
+                            view()
+                                .w(px(master_width))
+                                .h_full()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(master_view),
+                        )
+                        .child(
+                            view()
+                                .flex_1()
+                                .h_full()
+                                .min_w(px(0.0))
+                                .bg(theme.canvas_bg)
+                                .overflow_hidden()
+                                .child(detail_view),
+                        )
+                }
+            };
+
+            let container = apply_ui_font(
+                view()
+                    .size_full()
+                    .bg(theme.canvas_bg)
+                    .text_color(theme.fg)
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        let w = bounds.size.width.0;
+                        if w.is_finite() && w > 0.0 && (root_width.get_untracked() - w).abs() >= 2.0
+                        {
+                            root_width.set(w);
+                        }
+                    })
+                    .child(body),
+                &snap.appearance,
+            );
+
+            container.into_element()
+        });
+
+        let modal_layer = dynamic(move || {
+            let snap = snap_sig.get();
+            let theme = NshTheme::from_palette(snap.theme);
+            let confirm = render_confirm_modal(confirm_modal, snap.locale, theme, b_modal.clone());
+            let native_import_overlay = render_native_import_modal(
+                snap.clone(),
+                native_import_local,
+                theme,
+                b_modal.clone(),
+            );
+            let provider_overlay =
+                providers::render_providers_overlays(snap, providers_local, theme, b_modal.clone());
+            view()
+                .absolute()
+                .inset(px(0.0))
+                .pointer_events(PointerEvents::BoxNone)
+                .child(provider_overlay)
+                .child(native_import_overlay)
+                .child(confirm)
+                .into_element()
+        });
+
+        view()
+            .size_full()
+            .relative()
+            .child(shell)
+            .child(modal_layer)
+    }
+}
+
+/// Returns true for Config Center sections that use a centered single-canvas
+/// workbench directly adjacent to the primary navigation rail (no permanent
+/// secondary sidebar).
+pub fn is_single_canvas_section(section: ManagementSection) -> bool {
+    matches!(
+        section,
+        ManagementSection::Agents | ManagementSection::Mcp | ManagementSection::Skills
+    )
+}
+
+/// Computes the available horizontal width for a single-canvas workbench pane
+/// after subtracting the active primary navigation rail.
+pub fn compute_workbench_width(root_width: f32) -> f32 {
+    if root_width < COMPACT_LAYOUT_MAX_WIDTH {
+        root_width.max(0.0)
+    } else if root_width < NAV_RAIL_WIDE_MIN_WIDTH {
+        (root_width - 56.0).max(0.0)
+    } else {
+        (root_width - 184.0).max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{
+        McpMarketEntry, McpMarketTransportFilter, McpServer, McpServerId, McpServerScopeKind,
+        McpServerStatus, McpServerTransportKind, Prompt, PromptId, PromptKind, PromptScopeKind,
+        PromptStatus, SkillMarketEntry,
+    };
+    use vibex_nsh_ui::{NshLocale, card_grid_columns};
+
+    #[test]
+    fn single_canvas_sections_skip_secondary_sidebar_and_cap_grid_columns() {
+        assert!(is_single_canvas_section(ManagementSection::Agents));
+        assert!(is_single_canvas_section(ManagementSection::Mcp));
+        assert!(is_single_canvas_section(ManagementSection::Skills));
+        assert!(!is_single_canvas_section(ManagementSection::Providers));
+        assert!(!is_single_canvas_section(ManagementSection::PromptsHooks));
+
+        // Compact stacked: full width available to workbench
+        assert_eq!(compute_workbench_width(700.0), 700.0);
+        // Icon-only rail (56px)
+        assert_eq!(compute_workbench_width(960.0), 904.0);
+        // Wide rail (184px)
+        assert_eq!(compute_workbench_width(1440.0), 1256.0);
+        // Ultra-wide 4K viewport still clamps inside 1120px stage → strictly 3 columns max
+        let ultrawide_stage = (compute_workbench_width(3840.0)
+            .min(shared::WORKBENCH_STAGE_MAX_WIDTH)
+            - shared::STAGE_HORIZONTAL_PADDING * 2.0)
+            .max(0.0);
+        assert_eq!(card_grid_columns(ultrawide_stage), 3);
+    }
+
+    #[test]
+    fn mcp_installed_transport_filter_distinguishes_local_and_remote() {
+        let mk = |name: &str, transport: McpServerTransportKind| McpServer {
+            id: McpServerId::new(),
+            display_name: name.into(),
+            transport_kind: transport,
+            scope_kind: McpServerScopeKind::User,
+            project_id: None,
+            workspace_id: None,
+            status: McpServerStatus::Enabled,
+            command: (transport == McpServerTransportKind::Stdio).then(|| "npx".into()),
+            args: vec![],
+            url: (transport != McpServerTransportKind::Stdio)
+                .then(|| "https://mcp.example.com/sse".into()),
+            env: vec![],
+            headers: vec![],
+            description: None,
+            tags: vec![],
+            agent_matrix: vec![],
+            provider_matrix: vec![],
+            secret_references: vec![],
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+        let servers = vec![
+            mk("Local FS", McpServerTransportKind::Stdio),
+            mk("Remote HTTP", McpServerTransportKind::Http),
+            mk("Remote SSE", McpServerTransportKind::Sse),
+        ];
+
+        assert_eq!(
+            mcp::filter_mcp_servers_with_transport(&servers, "", None).len(),
+            3
+        );
+        let local = mcp::filter_mcp_servers_with_transport(
+            &servers,
+            "",
+            Some(McpMarketTransportFilter::Local),
+        );
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].display_name, "Local FS");
+
+        let remote = mcp::filter_mcp_servers_with_transport(
+            &servers,
+            "",
+            Some(McpMarketTransportFilter::Remote),
+        );
+        assert_eq!(remote.len(), 2);
+    }
+
+    #[test]
+    fn mcp_catalog_card_origin_footnote_prefers_host_then_author_then_package() {
+        let mut entry = McpMarketEntry {
+            id: "test".into(),
+            name: "Test".into(),
+            description: None,
+            homepage: None,
+            transport: McpServerTransportKind::Http,
+            command: None,
+            args: vec![],
+            url: Some("https://ac.compare/mcp/v1?foo=bar".into()),
+            env: vec![],
+            version: Some("1.0.0".into()),
+            author: Some("acme".into()),
+            repository: None,
+            package_kind: Some("npm".into()),
+            status: None,
+            updated_at: None,
+            icon_url: None,
+        };
+        assert_eq!(
+            mcp::market::mcp_card_origin_footnote(&entry),
+            "HTTP · ac.compare"
+        );
+
+        entry.url = None;
+        entry.transport = McpServerTransportKind::Stdio;
+        assert_eq!(
+            mcp::market::mcp_card_origin_footnote(&entry),
+            "stdio · acme"
+        );
+
+        entry.author = None;
+        assert_eq!(mcp::market::mcp_card_origin_footnote(&entry), "stdio · npm");
+
+        entry.package_kind = None;
+        assert_eq!(mcp::market::mcp_card_origin_footnote(&entry), "stdio");
+    }
+
+    #[test]
+    fn agents_search_and_reorder_helpers_behave_consistently() {
+        let item = AgentSidebarItem {
+            id: "claude-code".into(),
+            label: "Claude Code".into(),
+            description: Some("Anthropic coding CLI".into()),
+            added: true,
+            enabled: true,
+            installed: true,
+            managed: true,
+            is_custom: false,
+            install_status: vibex_core::AgentInstallStatus::Installed,
+            managed_status: vibex_core::AgentManagedInstallStatus::Installed,
+            status_label: "Enabled".into(),
+            supports_model_providers: true,
+            provider_profile_count: 2,
+            show_install_prompt: false,
+            pending: false,
+            tools: vec![],
+        };
+        assert!(agent_matches_search(&item, ""));
+        assert!(agent_matches_search(&item, "claude"));
+        assert!(agent_matches_search(&item, "anthropic"));
+        assert!(!agent_matches_search(&item, "codex"));
+
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        assert_eq!(reorder_ids_by_step(&ids, 0, true), None);
+        assert_eq!(reorder_ids_by_step(&ids, 2, false), None);
+        assert_eq!(
+            reorder_ids_by_step(&ids, 1, true),
+            Some(vec!["b".to_string(), "a".to_string(), "c".to_string()])
+        );
+        assert_eq!(
+            reorder_ids_by_step(&ids, 1, false),
+            Some(vec!["a".to_string(), "c".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn agents_overview_partitions_enabled_first_and_filters_tabs_and_updates() {
+        let mk = |id: &str,
+                  label: &str,
+                  added: bool,
+                  enabled: bool,
+                  is_custom: bool,
+                  managed_status: vibex_core::AgentManagedInstallStatus| {
+            AgentSidebarItem {
+                id: id.into(),
+                label: label.into(),
+                description: None,
+                added,
+                enabled,
+                installed: added,
+                managed: !is_custom,
+                is_custom,
+                install_status: vibex_core::AgentInstallStatus::Installed,
+                managed_status,
+                status_label: if enabled { "Enabled" } else { "Available" }.into(),
+                supports_model_providers: true,
+                provider_profile_count: 1,
+                show_install_prompt: false,
+                pending: false,
+                tools: vec![],
+            }
+        };
+
+        let items = vec![
+            mk(
+                "claude",
+                "Claude Code",
+                true,
+                true,
+                false,
+                vibex_core::AgentManagedInstallStatus::UpdateAvailable,
+            ),
+            mk(
+                "codex",
+                "Codex CLI",
+                true,
+                false,
+                false,
+                vibex_core::AgentManagedInstallStatus::Installed,
+            ),
+            mk(
+                "custom-acp",
+                "Custom ACP",
+                true,
+                true,
+                true,
+                vibex_core::AgentManagedInstallStatus::External,
+            ),
+            mk(
+                "gemini",
+                "Gemini CLI",
+                false,
+                false,
+                false,
+                vibex_core::AgentManagedInstallStatus::NotInstalled,
+            ),
+        ];
+
+        // "All" tab partitions enabled agents into top group and remaining into available group
+        let all = agents::filter_agent_items(&items, "", false, false);
+        let (enabled, available) = agents::partition_agent_groups(&all);
+        assert_eq!(
+            enabled.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["claude", "custom-acp"]
+        );
+        assert_eq!(
+            available.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["codex", "gemini"]
+        );
+
+        // "Enabled" tab excludes disabled and unadded agents
+        let only_enabled = agents::filter_agent_items(&items, "", true, false);
+        assert_eq!(only_enabled.len(), 2);
+
+        // Updates filter narrows to agents with UpdateAvailable
+        let updates = agents::filter_agent_items(&items, "", false, true);
+        assert_eq!(
+            updates.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            vec!["claude"]
+        );
+
+        // Fallback summary covers custom, managed, and local CLI cleanly
+        assert!(
+            agents::agent_card_summary(&items[2], NshLocale::En).contains("Custom ACP"),
+            "custom agents should render a clear local ACP summary"
+        );
+        assert!(
+            agents::agent_card_summary(&items[0], NshLocale::En).contains("Vibex-managed"),
+            "managed agents without description should render a managed summary"
+        );
+    }
+
+    #[test]
+    fn mcp_editor_parsers_handle_args_env_and_headers() {
+        assert_eq!(
+            parse_mcp_args_lines(" -y \n\n@org/server\n--port=3000\n"),
+            vec!["-y", "@org/server", "--port=3000"]
+        );
+
+        let envs = parse_mcp_env_lines("# comment\nAPI_KEY=abc=123\nEMPTY=\nINVALID\n");
+        assert_eq!(envs.len(), 2);
+        assert_eq!(envs[0].name, "API_KEY");
+        assert_eq!(envs[0].value, "abc=123");
+        assert_eq!(envs[1].name, "EMPTY");
+        assert_eq!(envs[1].value, "");
+
+        let headers =
+            parse_mcp_header_lines("# comment\nAuthorization: Bearer tok\nX-Custom = value\n\n")
+                .expect("valid headers");
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].name, "Authorization");
+        assert_eq!(headers[0].value, "Bearer tok");
+        assert_eq!(headers[1].name, "X-Custom");
+        assert_eq!(headers[1].value, "value");
+
+        assert_eq!(parse_mcp_header_lines("Good: ok\nBadLine\n"), Err(2));
+    }
+
+    #[test]
+    fn prompt_dirty_and_normalization_match_desktop_contract() {
+        let saved = Prompt {
+            id: PromptId::new(),
+            display_name: "Review".into(),
+            kind: PromptKind::ReusablePrompt,
+            status: PromptStatus::Enabled,
+            scope_kind: PromptScopeKind::User,
+            project_id: None,
+            workspace_id: None,
+            body: "Check diff".into(),
+            description: None,
+            tags: vec![],
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+
+        assert!(!prompt_draft_differs_from(None, "   ", "", NshLocale::En));
+        assert!(prompt_draft_differs_from(None, "Draft", "", NshLocale::En));
+        assert!(!prompt_draft_differs_from(
+            Some(&saved),
+            "Review",
+            "Check diff",
+            NshLocale::En
+        ));
+        assert!(prompt_draft_differs_from(
+            Some(&saved),
+            "Review",
+            "Check diff carefully",
+            NshLocale::En
+        ));
+
+        let (name, body) = normalized_prompt_draft("  ", " ", NshLocale::ZhCn);
+        assert_eq!(name, "可复用提示词");
+        assert_eq!(body, "请检查当前工作区。");
+    }
+
+    #[test]
+    fn market_helpers_handle_paging_queries_dates_and_command_preview() {
+        assert_eq!(skill_market_search_query(""), None);
+        assert_eq!(skill_market_search_query("a"), None);
+        assert_eq!(skill_market_search_query("ab"), Some("ab".to_string()));
+
+        let items: Vec<usize> = (1..=45).collect();
+        assert_eq!(market_page_slice(&items, 1, 20).len(), 20);
+        assert_eq!(market_page_slice(&items, 2, 20)[0], 21);
+        assert_eq!(market_page_slice(&items, 3, 20), &[41, 42, 43, 44, 45]);
+        assert!(market_page_slice(&items, 4, 20).is_empty());
+
+        assert_eq!(
+            market_timestamp_date("2026-12-18T14:22:00Z"),
+            Some("2026-12-18")
+        );
+        assert_eq!(market_timestamp_date("invalid"), None);
+
+        let entry = McpMarketEntry {
+            id: "test".into(),
+            name: "Test".into(),
+            description: None,
+            homepage: None,
+            transport: McpServerTransportKind::Stdio,
+            command: Some("npx".into()),
+            args: vec!["-y".into(), "my server".into()],
+            url: None,
+            env: vec![],
+            version: None,
+            author: None,
+            repository: None,
+            package_kind: None,
+            status: None,
+            updated_at: None,
+            icon_url: None,
+        };
+        assert_eq!(mcp_market_command_preview(&entry), "npx -y \"my server\"");
+
+        let skill = SkillMarketEntry {
+            id: "owner/repo/skill".into(),
+            source: "owner/repo".into(),
+            slug: "skill".into(),
+            name: "Skill".into(),
+            summary: None,
+            installs: 1200,
+            official: true,
+            icon_url: None,
+        };
+        assert_eq!(
+            skill_market_repo_url(&skill).as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+    }
+
+    #[test]
+    fn resource_icon_tag_extraction_handles_market_icon_prefix() {
+        let tags = vec![
+            "other".to_string(),
+            "market-icon:https://example.com/icon.png".to_string(),
+        ];
+        assert_eq!(
+            resource_market_icon_url(&tags),
+            Some("https://example.com/icon.png")
+        );
+        assert_eq!(resource_market_icon_url(&["market-icon: ".into()]), None);
+    }
+
+    #[test]
+    fn provider_sorting_keeps_favorites_first_across_all_modes() {
+        let mk = |id: &str,
+                  name: &str,
+                  updated: i64,
+                  agents: usize,
+                  health: ProviderHealthTone,
+                  fav: bool| ProviderSidebarItem {
+            id: id.into(),
+            display_name: name.into(),
+            brand_identity: id.into(),
+            enabled: true,
+            favorite: fav,
+            needs_key: false,
+            has_enabled_model: true,
+            route_groups_only: false,
+            updated_at_ms: updated,
+            health_tone: health,
+            health_label: "OK".into(),
+            endpoint_url: "https://api.example.com/v1".into(),
+            model_ids: vec!["m1".into()],
+            key_names: vec!["k1".into()],
+            bound_agent_ids: (0..agents).map(|i| format!("a{i}")).collect(),
+        };
+        let items = vec![
+            mk("a", "Alpha", 100, 1, ProviderHealthTone::Pass, false),
+            mk("z", "Zeta", 50, 0, ProviderHealthTone::Unknown, true),
+            mk("m", "Mid", 200, 3, ProviderHealthTone::Fail, false),
+        ];
+
+        for sort in [
+            ProviderSortKind::Name,
+            ProviderSortKind::RecentlyUpdated,
+            ProviderSortKind::MostAgents,
+            ProviderSortKind::Health,
+        ] {
+            let mut copy = items.clone();
+            sort_provider_sidebar_items(&mut copy, sort);
+            assert_eq!(copy[0].id, "z", "favorite must lead for sort {sort:?}");
+        }
+
+        let mut by_agents = items.clone();
+        sort_provider_sidebar_items(&mut by_agents, ProviderSortKind::MostAgents);
+        assert_eq!(by_agents[1].id, "m");
+        assert_eq!(by_agents[2].id, "a");
+
+        let mut by_health = items;
+        sort_provider_sidebar_items(&mut by_health, ProviderSortKind::Health);
+        assert_eq!(by_health[1].id, "m");
+        assert_eq!(by_health[2].id, "a");
+    }
+
+    #[test]
+    fn provider_domain_helpers_enforce_preset_proxy_tls_and_percentiles() {
+        assert_eq!(
+            classify_preset_category("custom", true, false, "https://api.example.com"),
+            PresetCategoryKind::UserDefined
+        );
+        assert_eq!(
+            classify_preset_category("ollama", false, true, "http://127.0.0.1:11434/v1"),
+            PresetCategoryKind::Local
+        );
+        assert_eq!(
+            classify_preset_category("openrouter", false, false, "https://openrouter.ai/api/v1"),
+            PresetCategoryKind::Relay
+        );
+        assert_eq!(
+            classify_preset_category("openai", false, false, "https://api.openai.com/v1"),
+            PresetCategoryKind::Vendor
+        );
+
+        assert!(validate_proxy_url("").is_ok());
+        assert!(validate_proxy_url("http://127.0.0.1:7890").is_ok());
+        assert!(validate_proxy_url("https://proxy.corp:443").is_ok());
+        assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
+        assert!(validate_proxy_url("socks5h://localhost:1080").is_ok());
+        assert!(validate_proxy_url("ftp://example.com").is_err());
+        assert!(validate_proxy_url("http://").is_err());
+        assert!(validate_proxy_url("http://has space").is_err());
+
+        assert!(provider_tls_override_locked(
+            Some("openai"),
+            Some("official")
+        ));
+        assert!(provider_tls_override_locked(Some("openrouter"), None));
+        assert!(!provider_tls_override_locked(Some("ollama"), Some("local")));
+        assert!(!provider_tls_override_locked(None, None));
+
+        assert_eq!(nearest_rank_percentile(vec![], 0.5), None);
+        assert_eq!(nearest_rank_percentile(vec![42], 0.5), Some(42));
+        assert_eq!(
+            nearest_rank_percentile(vec![10, 20, 30, 40, 50], 0.5),
+            Some(30)
+        );
+        assert_eq!(
+            nearest_rank_percentile(vec![10, 20, 30, 40, 50], 0.95),
+            Some(50)
+        );
+    }
+
+    #[test]
+    fn route_stage_canvas_math_and_replay_support_reduced_motion() {
+        use crate::providers::route_stage_canvas::{
+            ReplayDotState, StagePoint, build_replay_schedule, ease_in_out_sine, eval_replay_dot,
+            sample_cubic_bezier, shake_offset_px,
+        };
+
+        assert!((ease_in_out_sine(0.0) - 0.0).abs() < 1e-6);
+        assert!((ease_in_out_sine(0.5) - 0.5).abs() < 1e-6);
+        assert!((ease_in_out_sine(1.0) - 1.0).abs() < 1e-6);
+
+        let mid = sample_cubic_bezier(
+            StagePoint { x: 0.0, y: 0.0 },
+            StagePoint { x: 0.0, y: 100.0 },
+            StagePoint { x: 100.0, y: 100.0 },
+            StagePoint { x: 100.0, y: 0.0 },
+            0.5,
+        );
+        assert!((mid.x - 50.0).abs() < 1e-4);
+        assert!((mid.y - 75.0).abs() < 1e-4);
+
+        assert_eq!(shake_offset_px(0.0), 0.0);
+        assert_eq!(shake_offset_px(450.0), 0.0);
+        assert!(shake_offset_px(40.0).abs() > 0.0);
+
+        let schedule = build_replay_schedule(&[0, 1], true, false);
+        assert!(schedule.legs.len() >= 4);
+        assert_eq!(schedule.reveals_ms.len(), 2);
+        assert!(schedule.legs[1].start_ms >= schedule.legs[0].end_ms);
+
+        // Normal motion: travelling dot during first outbound leg.
+        let moving = eval_replay_dot(&schedule, schedule.legs[0].start_ms + 100.0);
+        assert!(matches!(moving, ReplayDotState::Moving { .. }));
+
+        // Reduced motion (`still = true`): immediately settled with all attempts revealed.
+        let still_schedule = build_replay_schedule(&[0, 1], true, true);
+        assert!(still_schedule.legs.is_empty());
+        assert_eq!(still_schedule.reveals_ms, vec![0.0, 0.0]);
+        assert_eq!(
+            eval_replay_dot(&still_schedule, 0.0),
+            ReplayDotState::Settled
+        );
+    }
+
+    #[test]
+    fn provider_workbench_forbids_price_cost_and_quota_displays() {
+        let sources: &[(&str, &str)] = &[
+            ("providers/mod.rs", include_str!("providers/mod.rs")),
+            ("providers/sidebar.rs", include_str!("providers/sidebar.rs")),
+            ("providers/create.rs", include_str!("providers/create.rs")),
+            (
+                "providers/provider_form.rs",
+                include_str!("providers/provider_form.rs"),
+            ),
+            (
+                "providers/model_editor.rs",
+                include_str!("providers/model_editor.rs"),
+            ),
+            (
+                "providers/provider_detail.rs",
+                include_str!("providers/provider_detail.rs"),
+            ),
+            (
+                "providers/route_group.rs",
+                include_str!("providers/route_group.rs"),
+            ),
+            (
+                "providers/route_stage_canvas.rs",
+                include_str!("providers/route_stage_canvas.rs"),
+            ),
+            (
+                "providers/routes_table.rs",
+                include_str!("providers/routes_table.rs"),
+            ),
+            ("providers/gateway.rs", include_str!("providers/gateway.rs")),
+        ];
+        let forbidden = [
+            "USD",
+            "$/1M",
+            "input_price",
+            "output_price",
+            "remaining_quota",
+            "remaining %",
+            "credit balance",
+        ];
+        for (name, src) in sources {
+            for token in forbidden {
+                assert!(
+                    !src.contains(token),
+                    "{name} must not display pricing/quota/balance marker `{token}` per provider-workbench.md"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_json_and_model_editor_helpers_enforce_contracts() {
+        use crate::providers::model_editor::{parse_efforts_csv, parse_optional_positive_u64};
+        use crate::providers::provider_detail::{
+            merge_scope_proxy_url, validate_overrides_json, validate_scope_proxy_json,
+        };
+        use vibex_core::ProviderReasoningEffortLevel;
+        use vibex_nsh_ui::NshLocale;
+
+        // Scope proxy URL merge preserves `models` and uses camelCase `proxyUrl`.
+        let merged = merge_scope_proxy_url(
+            r#"{"models":{"gpt-4o":{"proxyUrl":"http://old:8080"}}}"#,
+            Some("http://127.0.0.1:7890"),
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(parsed["proxyUrl"], "http://127.0.0.1:7890");
+        assert_eq!(parsed["models"]["gpt-4o"]["proxyUrl"], "http://old:8080");
+
+        let cleared = merge_scope_proxy_url(&merged, None);
+        let cleared_val: serde_json::Value = serde_json::from_str(&cleared).expect("valid json");
+        assert!(cleared_val.get("proxyUrl").is_none());
+        assert!(cleared_val.get("models").is_some());
+
+        assert!(validate_scope_proxy_json("", NshLocale::En).is_ok());
+        assert!(validate_scope_proxy_json(&merged, NshLocale::En).is_ok());
+        assert!(validate_scope_proxy_json("not-json", NshLocale::En).is_err());
+        assert!(validate_scope_proxy_json("[]", NshLocale::En).is_err());
+
+        assert!(validate_overrides_json("", NshLocale::En).is_ok());
+        assert!(
+            validate_overrides_json(r#"{"modelAliases":{"fast":"gpt-4o-mini"}}"#, NshLocale::En)
+                .is_ok()
+        );
+        assert!(validate_overrides_json("[]", NshLocale::En).is_err());
+
+        // Positive integer validation for context window / max output.
+        assert_eq!(parse_optional_positive_u64(""), Ok(None));
+        assert_eq!(parse_optional_positive_u64(" 128000 "), Ok(Some(128000)));
+        assert_eq!(parse_optional_positive_u64("0"), Err(()));
+        assert_eq!(parse_optional_positive_u64("abc"), Err(()));
+
+        // Reasoning efforts parser handles both `level` and `level=wire` tokens.
+        assert_eq!(
+            parse_efforts_csv("low, high=high_thinking, xhigh=extra_high"),
+            vec![
+                ProviderReasoningEffortLevel::Low,
+                ProviderReasoningEffortLevel::High,
+                ProviderReasoningEffortLevel::Xhigh,
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_and_skill_filters_match_id_transport_scope_and_tags() {
+        use crate::mcp::filter_mcp_servers;
+        use crate::skills::filter_skills;
+        use vibex_core::{
+            McpServer, McpServerId, McpServerScopeKind, McpServerStatus, McpServerTransportKind,
+            Skill, SkillId, SkillScopeKind, SkillSourceKind, SkillStatus,
+        };
+
+        let mcp = McpServer {
+            id: McpServerId::parse("mcp_custom_1").expect("valid mcp id"),
+            display_name: "Filesystem".into(),
+            transport_kind: McpServerTransportKind::Http,
+            status: McpServerStatus::Enabled,
+            scope_kind: McpServerScopeKind::Workspace,
+            project_id: None,
+            workspace_id: None,
+            command: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            url: None,
+            headers: Vec::new(),
+            description: None,
+            tags: vec!["docs".into(), "market:fs".into()],
+            secret_references: Vec::new(),
+            provider_matrix: Vec::new(),
+            agent_matrix: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+        let mcps = vec![mcp];
+        assert_eq!(filter_mcp_servers(&mcps, "mcp_custom_1").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "http").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "workspace").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "docs").len(), 1);
+        assert_eq!(filter_mcp_servers(&mcps, "nonexistent").len(), 0);
+
+        let skill = Skill {
+            id: SkillId::parse("skill_git_1").expect("valid skill id"),
+            display_name: "Commit Helper".into(),
+            source_kind: SkillSourceKind::Manual,
+            status: SkillStatus::Enabled,
+            scope_kind: SkillScopeKind::Global,
+            project_id: None,
+            workspace_id: None,
+            source_uri: None,
+            description: None,
+            tags: vec!["vcs".into()],
+            content_preview: None,
+            body: None,
+            provider_matrix: Vec::new(),
+            agent_matrix: Vec::new(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            deleted_at_ms: None,
+        };
+        let skills = vec![skill];
+        assert_eq!(filter_skills(&skills, "skill_git_1").len(), 1);
+        assert_eq!(filter_skills(&skills, "manual").len(), 1);
+        assert_eq!(filter_skills(&skills, "global").len(), 1);
+        assert_eq!(filter_skills(&skills, "vcs").len(), 1);
+        assert_eq!(filter_skills(&skills, "missing").len(), 0);
+    }
+
+    #[test]
+    fn config_center_stage_widths_preserve_reading_and_workbench_hierarchy() {
+        assert_eq!(shared::WORKBENCH_STAGE_MAX_WIDTH, 1120.0);
+        assert_eq!(shared::PROVIDERS_STAGE_MAX_WIDTH, 1160.0);
+        assert_eq!(shared::DETAIL_STAGE_MAX_WIDTH, 920.0);
+        assert_eq!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH, 880.0);
+        // Writing canvas stays narrower than detail pages, which stay narrower than multi-column workbenches
+        const {
+            assert!(shared::PROMPT_WRITING_STAGE_MAX_WIDTH < shared::DETAIL_STAGE_MAX_WIDTH);
+            assert!(shared::DETAIL_STAGE_MAX_WIDTH < shared::WORKBENCH_STAGE_MAX_WIDTH);
+            assert!(shared::WORKBENCH_STAGE_MAX_WIDTH < shared::PROVIDERS_STAGE_MAX_WIDTH);
+        }
+    }
+
+    #[test]
+    fn route_stage_geometry_protects_aspect_ratio_and_wire_span_across_viewports() {
+        use crate::providers::route_stage_canvas::{
+            ROUTE_STAGE_MAX_WIDTH, ROUTE_STAGE_MIN_HEIGHT, compute_route_stage_geometry,
+        };
+
+        // Narrow viewport: no column overlap, positive wire span, minimum height floor respected
+        let narrow = compute_route_stage_geometry(360.0, 1, 1);
+        assert_eq!(narrow.stage_w, 360.0);
+        assert_eq!(narrow.origin_x, 0.0);
+        assert!(narrow.wire_span >= 24.0, "wire span: {}", narrow.wire_span);
+        assert!(narrow.agent_x + narrow.side_w < narrow.hub_x);
+        assert!(narrow.hub_x + narrow.hub_w < narrow.lane_x);
+        assert!(narrow.canvas_h >= ROUTE_STAGE_MIN_HEIGHT);
+
+        // Standard desktop inside 1160px stage
+        let desktop = compute_route_stage_geometry(1100.0, 2, 2);
+        assert_eq!(desktop.stage_w, ROUTE_STAGE_MAX_WIDTH);
+        assert!((desktop.origin_x - 70.0).abs() < 0.01);
+        assert!(desktop.wire_span >= 64.0 && desktop.wire_span <= 160.0);
+        let desktop_ratio = desktop.stage_w / desktop.canvas_h;
+        assert!(
+            desktop_ratio <= 4.5,
+            "sparse route stage should keep readable aspect ratio, got {desktop_ratio}"
+        );
+
+        // Ultra-wide 2K/4K viewport: active graph remains clamped and centered, identical wire span
+        let ultrawide = compute_route_stage_geometry(2560.0, 1, 1);
+        assert_eq!(ultrawide.stage_w, ROUTE_STAGE_MAX_WIDTH);
+        assert!((ultrawide.origin_x - (2560.0 - ROUTE_STAGE_MAX_WIDTH) * 0.5).abs() < 0.01);
+        assert!((ultrawide.wire_span - desktop.wire_span).abs() < 0.01);
+
+        // Dense lanes grow vertically up to the 360px cap
+        let dense = compute_route_stage_geometry(1100.0, 2, 8);
+        assert_eq!(dense.canvas_h, 360.0);
+    }
+
+    #[test]
+    fn prompts_writing_canvas_and_unified_toolbar_contract_holds() {
+        let prompts_src = include_str!("prompts/mod.rs");
+        assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
+        assert!(prompts_src.contains("centered_full_height_stage("));
+        assert!(prompts_src.contains("border_r_1()"));
+        assert!(prompts_src.contains("border_b_1()"));
+        assert!(prompts_src.contains("let toolbar = view()"));
+        assert!(
+            !prompts_src.contains("let footer = view()"),
+            "Prompts actions must be unified in the top toolbar rather than a detached bottom footer"
+        );
+    }
+
+    #[test]
+    fn all_five_config_center_modules_share_three_tier_hairline_chrome() {
+        let nav_src = include_str!("nav.rs");
+        let agents_src = include_str!("agents/mod.rs");
+        let mcp_src = include_str!("mcp/mod.rs");
+        let skills_src = include_str!("skills/mod.rs");
+        let providers_sidebar = include_str!("providers/sidebar.rs");
+        let providers_detail = include_str!("providers/provider_detail.rs");
+        let providers_gateway = include_str!("providers/gateway.rs");
+        let providers_route_group = include_str!("providers/route_group.rs");
+        let providers_create = include_str!("providers/create.rs");
+        let prompts_src = include_str!("prompts/mod.rs");
+
+        // Primary nav rail has consistent 1px hairline separation
+        assert!(nav_src.contains("border_r_1()"));
+        assert!(nav_src.contains("border_b_1()"));
+
+        // Single-canvas workbenches (Agents, MCP, Skills) use 1120px centered grids
+        for src in [agents_src, mcp_src, skills_src] {
+            assert!(src.contains("WORKBENCH_STAGE_MAX_WIDTH"));
+            assert!(src.contains("workbench_card(theme)"));
+        }
+
+        // Providers & Gateway master-detail uses 1px hairline sidebar + 1160px centered stages
+        assert!(providers_sidebar.contains("border_r_1()"));
+        assert!(providers_sidebar.contains("card_border"));
+        for src in [
+            providers_detail,
+            providers_gateway,
+            providers_route_group,
+            providers_create,
+        ] {
+            assert!(src.contains("PROVIDERS_STAGE_MAX_WIDTH"));
+            assert!(src.contains("centered_stage("));
+        }
+
+        // Prompts master-detail uses 1px hairline sidebar + 880px centered writing canvas
+        assert!(prompts_src.contains("border_r_1()"));
+        assert!(prompts_src.contains("PROMPT_WRITING_STAGE_MAX_WIDTH"));
+    }
+}

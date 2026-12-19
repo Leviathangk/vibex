@@ -1306,7 +1306,17 @@ impl BotController {
         detach(async move {
             let result = crate::runtime::handle()
                 .spawn(async move {
-                    if let Some(request_id) = entry
+                    if entry.source_instance_id.is_some()
+                        && let Some(local_approval_id) = entry.approval_request_id.clone()
+                    {
+                        bot_backend
+                            .resolve_remote_approval(
+                                local_approval_id,
+                                PermissionResponseKind::Approve,
+                                None,
+                            )
+                            .await?;
+                    } else if let Some(request_id) = entry
                         .approval_request_id
                         .as_deref()
                         .and_then(|raw| RequestId::parse(raw).ok())
@@ -1410,7 +1420,17 @@ impl BotController {
         detach(async move {
             let result = crate::runtime::handle()
                 .spawn(async move {
-                    if let Some(item_id) = entry.item_id.clone() {
+                    if entry.source_instance_id.is_some()
+                        && let Some(local_approval_id) = entry.approval_request_id.clone()
+                    {
+                        bot_backend
+                            .resolve_remote_approval(
+                                local_approval_id,
+                                PermissionResponseKind::Deny,
+                                None,
+                            )
+                            .await?;
+                    } else if let Some(item_id) = entry.item_id.clone() {
                         bot_backend.dismiss_item(item_id).await?;
                     } else {
                         bot_backend
@@ -2299,11 +2319,15 @@ fn project_rooms_for_bot(
     };
     rooms
         .iter()
-        .filter(|room| room.member_bot_ids.iter().any(|member| member == bot_id))
+        .filter(|room| {
+            room.effective_member_refs()
+                .iter()
+                .any(|member| member.is_local() && &member.bot_id == bot_id)
+        })
         .map(|room| BotRoomRowView {
             id: room.id.clone(),
             title: room.title.clone(),
-            member_count: room.member_bot_ids.len(),
+            member_count: room.effective_member_refs().len(),
             lead_name: name_for(&room.lead_bot_id),
             last_addressed_name: room.last_addressed_bot_id.as_ref().map(name_for),
         })
@@ -2328,12 +2352,20 @@ fn project_needs_you_cards(
                 .unwrap_or(&entry.session_id)
                 .as_str()
                 .to_owned();
+            let title = match entry
+                .source_instance_label
+                .as_deref()
+                .or(entry.source_instance_id.as_deref())
+            {
+                Some(label) => format!("@{label} · {}", entry.title),
+                None => entry.title.clone(),
+            };
             NeedsYouCardView {
                 id: entry.id.clone(),
                 bot_id: entry.bot_id.as_str().to_owned(),
                 bot_name: entry.bot_name.clone(),
                 avatar_svg,
-                title: entry.title.clone(),
+                title,
                 detail: entry.detail.clone(),
                 target_session_id,
                 can_approve: entry.approval_request_id.is_some(),

@@ -267,16 +267,20 @@ impl AgentInstallService {
                 if !program.is_file() {
                     return None;
                 }
-                // Antigravity's managed ACP package ships `agy_acp_server`
-                // (a headless stdio ACP server), not the interactive `agy`
-                // CLI. Only launch the managed binary when it is `agy` itself;
-                // otherwise fall back to `agy` on `PATH`.
+                // Legacy Antigravity managed ACP packages (`<= 1.5.2`) shipped
+                // `agy_acp_server` (a headless stdio ACP server), not an
+                // interactive CLI. Unified `1.5.x` releases ship the full CLI
+                // binary named `antigravity` (or `agy`), which supports both
+                // interactive terminal sessions and `antigravity acp`.
                 if agent_id.as_str() == "antigravity"
                     && !program
                         .file_name()
                         .and_then(|name| name.to_str())
                         .is_some_and(|name| {
-                            name.eq_ignore_ascii_case("agy") || name.eq_ignore_ascii_case("agy.exe")
+                            name.eq_ignore_ascii_case("agy")
+                                || name.eq_ignore_ascii_case("agy.exe")
+                                || name.eq_ignore_ascii_case("antigravity")
+                                || name.eq_ignore_ascii_case("antigravity.exe")
                         })
                 {
                     return None;
@@ -3642,6 +3646,15 @@ async fn run_node_probe(
     .await
 }
 
+fn spawn_agent_install_command(mut command: Command) -> std::io::Result<tokio::process::Child> {
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+        command.spawn()
+    })
+}
+
 async fn run_process_probe(
     mut command: Command,
     probe_timeout: Duration,
@@ -3649,8 +3662,16 @@ async fn run_process_probe(
     failure_code: &str,
     message: &str,
 ) -> VibexResult<Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     sanitize_inherited_appimage_environment(command.as_std_mut());
-    let output = timeout(probe_timeout, command.output())
+    vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
+    let child = spawn_agent_install_command(command)
+        .map_err(|error| process_error(failure_code, message, error))?;
+    let output = timeout(probe_timeout, child.wait_with_output())
         .await
         .map_err(|_| VibexError::process(timeout_code, message))?
         .map_err(|error| process_error(failure_code, message, error))?;
@@ -3668,8 +3689,12 @@ async fn run_install_command(
     failure_code: &str,
     message: &str,
 ) -> VibexResult<()> {
+    command.kill_on_drop(true);
     sanitize_inherited_appimage_environment(command.as_std_mut());
-    let status = timeout(INSTALL_TIMEOUT, command.status())
+    vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
+    let mut child = spawn_agent_install_command(command)
+        .map_err(|error| process_error(spawn_code, message, error))?;
+    let status = timeout(INSTALL_TIMEOUT, child.wait())
         .await
         .map_err(|_| VibexError::process(timeout_code, message))?
         .map_err(|error| process_error(spawn_code, message, error))?;
@@ -4032,7 +4057,8 @@ async fn run_trusted_npm_setup(
     }
     prepend_node_to_path(&mut command, &node.node);
     sanitize_inherited_appimage_environment(command.as_std_mut());
-    let mut child = command.spawn().map_err(|error| {
+    vibex_core::process_environment::apply_windows_no_window(command.as_std_mut());
+    let mut child = spawn_agent_install_command(command).map_err(|error| {
         process_error(
             "agent_npm_setup_spawn_failed",
             "managed npm Agent setup failed",
@@ -7674,20 +7700,6 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             command: command_path.to_string_lossy().into_owned(),
             args: Vec::new(),
         };
-        config_service
-            .update_agent_config(AgentUpdateConfigRequest {
-                agent_id: agent_id.clone(),
-                added: Some(true),
-                enabled: Some(true),
-                label_override: None,
-                description_override: None,
-                order_index: None,
-                command: Some(command.clone()),
-                env: None,
-                params: None,
-                program_preference: None,
-            })
-            .unwrap();
         service
             .write_record(&AgentManagedInstallationRecord {
                 agent_id: agent_id.clone(),
@@ -7702,9 +7714,23 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
                     last_error_message: None,
                     updated_at_ms: Some(1),
                 },
-                command: Some(command),
+                command: Some(command.clone()),
                 install_root: Some(install_root.to_string_lossy().into_owned()),
                 updated_at_ms: 1,
+            })
+            .unwrap();
+        config_service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: agent_id.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: Some(command),
+                env: None,
+                params: None,
+                program_preference: None,
             })
             .unwrap();
         let mut conn = open_database(&db_path).unwrap();
@@ -8253,6 +8279,30 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             .expect("a managed agy binary should launch directly");
         assert_eq!(launch.program, cli_binary.to_string_lossy());
         assert!(launch.arguments.is_empty());
+
+        let unified_binary = install_root.join("antigravity");
+        fs::write(&unified_binary, b"fixture").unwrap();
+        write_json_private(
+            &install_root.join("vibex-install.json"),
+            &InstallManifest {
+                registry_agent_id: "antigravity-acp".to_string(),
+                version: "1.5.32".to_string(),
+                fingerprint: "fixture".to_string(),
+                runtime_version: None,
+                runtime_dependencies: BTreeMap::new(),
+                distribution_kind: AgentManagedDistributionKind::Binary,
+                launch: ManifestLaunch::Binary {
+                    command: "antigravity".to_string(),
+                    args: vec!["acp".to_string()],
+                },
+            },
+        )
+        .unwrap();
+        let launch = service
+            .native_cli_launch(&antigravity)
+            .expect("a managed antigravity 1.5.32 unified CLI binary should launch directly");
+        assert_eq!(launch.program, unified_binary.to_string_lossy());
+        assert!(launch.arguments.is_empty());
     }
 
     #[test]
@@ -8359,5 +8409,31 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
         assert_eq!(launch.program, sibling_cli.to_string_lossy());
         assert!(launch.arguments.is_empty());
         assert_eq!(service.managed_acp_command(&claude), Some(acp_cmd));
+    }
+
+    #[test]
+    fn agent_install_subprocesses_apply_windows_no_window_and_linux_pdeathsig() {
+        let source = include_str!("agent_install.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("agent_install.rs test module boundary");
+        assert!(production.contains("fn spawn_agent_install_command("));
+        assert!(production.contains("apply_windows_no_window"));
+        assert!(production.contains("spawn_on_parent_death_signal_thread"));
+        assert!(production.contains("attach_parent_death_signal"));
+        assert_eq!(
+            production.matches("command.spawn()").count(),
+            1,
+            "every production subprocess in agent_install.rs must spawn through spawn_agent_install_command"
+        );
+        assert!(
+            !production.contains("command.output()"),
+            "production probes must not bypass spawn_agent_install_command via command.output()"
+        );
+        assert!(
+            !production.contains("command.status()"),
+            "production installers must not bypass spawn_agent_install_command via command.status()"
+        );
     }
 }

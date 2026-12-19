@@ -172,11 +172,16 @@ impl ManagedRemoteRuntime {
 pub struct RuntimeConnectionPool {
     remotes: BTreeMap<String, ManagedRemoteRuntime>,
     allocated_loopback_ports: BTreeMap<u16, String>,
+    peer_pool: Arc<crate::peer_pool_adapter::DesktopPeerPool>,
 }
 
 impl RuntimeConnectionPool {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn peer_pool(&self) -> Arc<crate::peer_pool_adapter::DesktopPeerPool> {
+        Arc::clone(&self.peer_pool)
     }
 
     pub fn slot(&self, runtime_id: &str) -> Option<&ManagedRemoteRuntime> {
@@ -454,6 +459,8 @@ impl RuntimeConnectionPool {
         client: DesktopRemoteClient,
         now_ms: i64,
     ) {
+        self.peer_pool
+            .mark_online(runtime_id, kind, route, &client, now_ms);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.client = Some(client);
         slot.state = RuntimeConnectionState::Online { route };
@@ -484,6 +491,7 @@ impl RuntimeConnectionPool {
         kind: RemoteRuntimeKind,
         last_error: Option<String>,
     ) {
+        self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
@@ -499,6 +507,7 @@ impl RuntimeConnectionPool {
         now_ms: i64,
         last_error: Option<String>,
     ) -> (u32, Duration) {
+        self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
@@ -516,8 +525,32 @@ impl RuntimeConnectionPool {
     }
 
     pub fn mark_paused(&mut self, runtime_id: &str, kind: RemoteRuntimeKind) {
+        self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.state = RuntimeConnectionState::Paused;
+    }
+
+    /// Stops an in-flight background connect or reconnect timer without
+    /// disturbing an online connection or an externally adopted tunnel.
+    pub fn cancel_in_flight_connect(&mut self, runtime_id: &str) -> bool {
+        let Some(slot) = self.remotes.get_mut(runtime_id) else {
+            return false;
+        };
+        if !slot.state.is_connecting_or_reconnecting()
+            && slot.connect_task.is_none()
+            && slot.reconnect_task.is_none()
+        {
+            return false;
+        }
+        slot.generation = slot.generation.wrapping_add(1);
+        slot.connect_task = None;
+        slot.reconnect_task = None;
+        if slot.state.is_connecting_or_reconnecting() {
+            slot.state = RuntimeConnectionState::Offline {
+                last_error: slot.last_error.clone(),
+            };
+        }
+        true
     }
 
     /// Explicitly pauses and disconnects a runtime (user clicked Disconnect or
@@ -526,6 +559,7 @@ impl RuntimeConnectionPool {
     pub fn pause_runtime(&mut self, runtime_id: &str) -> Option<DesktopRemoteClient> {
         self.release_loopback_port(runtime_id);
         let slot = self.remotes.get_mut(runtime_id)?;
+        let kind = slot.kind;
         slot.generation = slot.generation.wrapping_add(1);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
@@ -535,7 +569,9 @@ impl RuntimeConnectionPool {
         slot.wsl_watchdog_task = None;
         slot.reconnect_attempt = 0;
         slot.state = RuntimeConnectionState::Paused;
-        slot.client.take()
+        let client = slot.client.take();
+        self.peer_pool.mark_offline(runtime_id, kind);
+        client
     }
 
     /// Removes a runtime from the pool completely, tearing down its tunnel,
@@ -543,6 +579,7 @@ impl RuntimeConnectionPool {
     /// WebSocket disconnect.
     pub fn remove_runtime(&mut self, runtime_id: &str) -> Option<DesktopRemoteClient> {
         self.release_loopback_port(runtime_id);
+        self.peer_pool.remove(runtime_id);
         self.remotes
             .remove(runtime_id)
             .and_then(|mut slot| slot.client.take())
@@ -551,6 +588,7 @@ impl RuntimeConnectionPool {
     /// Tears down every pooled connection, tunnel, keepalive, and task.
     pub fn shutdown_all(&mut self) -> Vec<DesktopRemoteClient> {
         self.allocated_loopback_ports.clear();
+        self.peer_pool.clear();
         let slots = std::mem::take(&mut self.remotes);
         slots
             .into_values()
@@ -799,5 +837,54 @@ mod tests {
             pool.state("ssh-conflict"),
             Some(&RuntimeConnectionState::Paused)
         );
+    }
+
+    #[test]
+    fn pause_runtime_cancels_connecting_and_reconnecting_slots() {
+        let mut pool = RuntimeConnectionPool::new();
+        let gen1 = pool.mark_connecting("ssh-mac", RemoteRuntimeKind::Ssh, "connecting");
+        pool.reserve_external_port("ssh-mac", 49876);
+        assert_eq!(pool.allocated_port_for("ssh-mac"), Some(49876));
+
+        assert!(pool.pause_runtime("ssh-mac").is_none());
+        assert_ne!(pool.generation("ssh-mac"), gen1);
+        assert_eq!(pool.allocated_port_for("ssh-mac"), None);
+        assert_eq!(pool.state("ssh-mac"), Some(&RuntimeConnectionState::Paused));
+
+        let (attempt, _) = pool.mark_reconnecting(
+            "ssh-mac",
+            RemoteRuntimeKind::Ssh,
+            1_000,
+            Some("timeout".to_string()),
+        );
+        assert_eq!(attempt, 1);
+        assert!(
+            pool.state("ssh-mac")
+                .is_some_and(RuntimeConnectionState::is_connecting_or_reconnecting)
+        );
+
+        let gen_before_pause = pool.generation("ssh-mac");
+        assert!(pool.pause_runtime("ssh-mac").is_none());
+        assert_ne!(pool.generation("ssh-mac"), gen_before_pause);
+        assert_eq!(pool.state("ssh-mac"), Some(&RuntimeConnectionState::Paused));
+        assert_eq!(pool.slot("ssh-mac").map(|s| s.reconnect_attempt), Some(0));
+    }
+
+    #[test]
+    fn cancel_in_flight_connect_stops_connecting_without_disturbing_paused() {
+        let mut pool = RuntimeConnectionPool::new();
+        let gen_connecting = pool.mark_connecting("ssh-mac", RemoteRuntimeKind::Ssh, "connecting");
+        assert!(pool.cancel_in_flight_connect("ssh-mac"));
+        assert_ne!(pool.generation("ssh-mac"), gen_connecting);
+        assert!(matches!(
+            pool.state("ssh-mac"),
+            Some(RuntimeConnectionState::Offline { .. })
+        ));
+
+        pool.mark_paused("ssh-mac", RemoteRuntimeKind::Ssh);
+        let gen_paused = pool.generation("ssh-mac");
+        assert!(!pool.cancel_in_flight_connect("ssh-mac"));
+        assert_eq!(pool.generation("ssh-mac"), gen_paused);
+        assert_eq!(pool.state("ssh-mac"), Some(&RuntimeConnectionState::Paused));
     }
 }

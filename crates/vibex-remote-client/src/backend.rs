@@ -210,6 +210,9 @@ pub struct WebRemoteBackend {
     /// The connection's catalogue mirror, shared like the gate (see
     /// `RemoteTransport::session_catalog`).
     session_catalog: Arc<crate::SessionCatalogMirror>,
+    /// Offers dismissed via the legacy `MarkInboxState` fallback against older
+    /// remote runtimes that do not yet recognize `RemoteBotAction::DismissOffer`.
+    fallback_dismissed_offers: Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>,
     auth: RemoteAuthProof,
 }
 
@@ -376,6 +379,7 @@ impl Clone for WebRemoteBackend {
             #[cfg(not(target_family = "wasm"))]
             rpc_gate: self.rpc_gate.clone(),
             session_catalog: self.session_catalog.clone(),
+            fallback_dismissed_offers: self.fallback_dismissed_offers.clone(),
             auth: self.auth.clone(),
         }
     }
@@ -391,8 +395,30 @@ impl WebRemoteBackend {
             capabilities: Arc::new(Mutex::new(remote_capabilities(None))),
             unknown_mutation_queries: Arc::new(Mutex::new(BTreeMap::new())),
             disconnect_drain: Arc::new(Mutex::new(DisconnectDrainState::default())),
+            fallback_dismissed_offers: Arc::new(Mutex::new(BTreeMap::new())),
             auth,
         }
+    }
+
+    fn record_fallback_dismissed_offer(&self, bot_id: &vibex_core::BotId, offer_key: &str) {
+        if let Ok(mut dismissed) = self.fallback_dismissed_offers.lock() {
+            dismissed
+                .entry(bot_id.as_str().to_string())
+                .or_default()
+                .insert(offer_key.to_string());
+        }
+    }
+
+    fn filter_fallback_dismissed_offers(&self, status: &mut vibex_core::BotStatusSnapshot) {
+        let Ok(dismissed) = self.fallback_dismissed_offers.lock() else {
+            return;
+        };
+        let Some(offer_ids) = dismissed.get(status.bot.id.as_str()) else {
+            return;
+        };
+        status
+            .pending_offers
+            .retain(|card| !offer_ids.contains(&card.offer_id));
     }
 
     /// Whether the connected runtime answers `ListSessionsSince`.
@@ -411,6 +437,14 @@ impl WebRemoteBackend {
                 .iter()
                 .any(|capability| capability == vibex_core::REMOTE_CAPABILITY_EVENT_REPLAY_V1)
         })
+    }
+
+    /// Capabilities advertised by the connected remote runtime during hello.
+    pub fn server_capabilities(&self) -> Vec<String> {
+        self.transport
+            .server_info()
+            .map(|info| info.capabilities)
+            .unwrap_or_default()
     }
 
     pub fn from_direct(transport: DirectWebSocketTransport) -> Self {
@@ -969,14 +1003,14 @@ impl WebRemoteBackend {
         Ok(submission)
     }
 
-    async fn rpc<T: Serialize>(
+    async fn rpc_response<T: Serialize>(
         &self,
         operation: RemoteOperationKind,
         payload: T,
         request_id: Option<vibex_core::RequestId>,
         mutation: Option<(&str, Option<&str>, Option<u64>)>,
         timeout_class: vibex_core::RemoteTimeoutClass,
-    ) -> BackendResult<serde_json::Value> {
+    ) -> BackendResult<vibex_core::RemoteRpcResponseV2> {
         let payload = serde_json::to_value(payload).map_err(|_| {
             BackendError::failed(
                 "remote_payload_encode_failed",
@@ -1029,6 +1063,23 @@ impl WebRemoteBackend {
         };
         #[cfg(target_family = "wasm")]
         let response = self.transport.request(request).await?;
+        if let Some(error) = response.error {
+            return Err(BackendError::from(error.error));
+        }
+        Ok(response)
+    }
+
+    async fn rpc<T: Serialize>(
+        &self,
+        operation: RemoteOperationKind,
+        payload: T,
+        request_id: Option<vibex_core::RequestId>,
+        mutation: Option<(&str, Option<&str>, Option<u64>)>,
+        timeout_class: vibex_core::RemoteTimeoutClass,
+    ) -> BackendResult<serde_json::Value> {
+        let response = self
+            .rpc_response(operation, payload, request_id, mutation, timeout_class)
+            .await?;
         response.payload.ok_or_else(|| {
             BackendError::failed(
                 "remote_payload_missing",
@@ -9839,18 +9890,18 @@ fn unavailable() -> DomainCapabilities {
 }
 
 impl WebRemoteBackend {
-    fn bot_rpc<T: DeserializeOwned + Send + 'static>(
+    pub fn execute_bot_action_raw(
         &self,
         action: vibex_core::RemoteBotAction,
-    ) -> BackendFuture<'_, T> {
+    ) -> BackendFuture<'_, serde_json::Value> {
         let this = self.clone();
         Box::pin(async move {
             let payload = RemoteAgentRequest::BotRpc(vibex_core::RemoteBotRpcRequest {
                 auth: this.auth(),
                 request: action,
             });
-            let value = this
-                .rpc(
+            let response = this
+                .rpc_response(
                     RemoteOperationKind::AgentSession,
                     payload,
                     None,
@@ -9858,17 +9909,63 @@ impl WebRemoteBackend {
                     vibex_core::RemoteTimeoutClass::LongRunning,
                 )
                 .await?;
+            // Actions returning `()` (e.g. DeleteBotRoom) or `Option::None` serialize
+            // to JSON `null`, which serde decodes back into `RemoteRpcResponseV2::payload = None`.
+            Ok(response.payload.unwrap_or(serde_json::Value::Null))
+        })
+    }
+
+    fn bot_rpc<T: DeserializeOwned + Send + 'static>(
+        &self,
+        action: vibex_core::RemoteBotAction,
+    ) -> BackendFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let value = this.execute_bot_action_raw(action).await?;
             decode::<T>(value)
+        })
+    }
+}
+
+struct RemoteBotEventSubscription {
+    transport: Arc<dyn RemoteTransport>,
+}
+
+impl vibex_backend::BotEventSubscription for RemoteBotEventSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::BotEvent>> {
+        let transport = Arc::clone(&self.transport);
+        Box::pin(async move {
+            loop {
+                match transport.next_bot_event().await? {
+                    None | Some(RemoteTransportEvent::Closed) => return Ok(None),
+                    Some(RemoteTransportEvent::Control(
+                        vibex_core::RemoteControlMessageV2::Close(_),
+                    )) => {
+                        return Ok(None);
+                    }
+                    Some(RemoteTransportEvent::Event(inbound))
+                        if inbound.event.channel == "bot" =>
+                    {
+                        let Some(payload) = inbound.event.payload else {
+                            continue;
+                        };
+                        match serde_json::from_value::<vibex_core::BotEvent>(payload) {
+                            Ok(bot_event) => return Ok(Some(bot_event)),
+                            Err(_) => continue,
+                        }
+                    }
+                    Some(_) => continue,
+                }
+            }
         })
     }
 }
 
 impl vibex_backend::BotBackend for WebRemoteBackend {
     fn subscribe_bot_events(&self) -> BackendResult<Box<dyn vibex_backend::BotEventSubscription>> {
-        Err(BackendError::unsupported(
-            "bot_event_stream_unsupported_remote",
-            "remote clients refresh bot state through authoritative status queries",
-        ))
+        Ok(Box::new(RemoteBotEventSubscription {
+            transport: Arc::clone(&self.transport),
+        }))
     }
 
     fn list_bots(&self, include_archived: bool) -> BackendFuture<'_, Vec<vibex_core::BotRecord>> {
@@ -10021,11 +10118,31 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         &self,
         bot_id: vibex_core::BotId,
     ) -> BackendFuture<'_, vibex_core::BotStatusSnapshot> {
-        self.bot_rpc(vibex_core::RemoteBotAction::GetBotStatus { bot_id })
+        let this = self.clone();
+        Box::pin(async move {
+            let mut status = this
+                .bot_rpc::<vibex_core::BotStatusSnapshot>(
+                    vibex_core::RemoteBotAction::GetBotStatus { bot_id },
+                )
+                .await?;
+            this.filter_fallback_dismissed_offers(&mut status);
+            Ok(status)
+        })
     }
 
     fn list_bot_statuses(&self) -> BackendFuture<'_, Vec<vibex_core::BotStatusSnapshot>> {
-        self.bot_rpc(vibex_core::RemoteBotAction::ListBotStatuses)
+        let this = self.clone();
+        Box::pin(async move {
+            let mut statuses = this
+                .bot_rpc::<Vec<vibex_core::BotStatusSnapshot>>(
+                    vibex_core::RemoteBotAction::ListBotStatuses,
+                )
+                .await?;
+            for status in &mut statuses {
+                this.filter_fallback_dismissed_offers(status);
+            }
+            Ok(statuses)
+        })
     }
 
     fn list_needs_you(
@@ -10129,7 +10246,42 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         bot_id: vibex_core::BotId,
         offer_key: String,
     ) -> BackendFuture<'_, vibex_core::BotRecord> {
-        self.bot_rpc(vibex_core::RemoteBotAction::DismissOffer { bot_id, offer_key })
+        let this = self.clone();
+        Box::pin(async move {
+            match this
+                .bot_rpc::<vibex_core::BotRecord>(vibex_core::RemoteBotAction::DismissOffer {
+                    bot_id: bot_id.clone(),
+                    offer_key: offer_key.clone(),
+                })
+                .await
+            {
+                Ok(bot) => Ok(bot),
+                Err(err) if err.code == "remote_agent_payload_invalid" => {
+                    // Older remote runtimes do not know `RemoteBotAction::DismissOffer` and
+                    // reject it during `RemoteAgentRequest` deserialization. Fall back to
+                    // clearing the legacy `offer:<id>` inbox mark (supported since Bot phase 1
+                    // and honored by `pending_offers` filtering) and record it locally so
+                    // even older runtimes do not resurrect the card on subsequent polls.
+                    let trimmed = offer_key.trim();
+                    if !trimmed.is_empty() {
+                        this.bot_rpc::<vibex_core::BotInboxMark>(
+                            vibex_core::RemoteBotAction::MarkInboxState {
+                                bot_id: bot_id.clone(),
+                                item_key: format!("offer:{trimmed}"),
+                                state: vibex_core::BotInboxMarkState::Cleared,
+                            },
+                        )
+                        .await?;
+                        this.record_fallback_dismissed_offer(&bot_id, trimmed);
+                    }
+                    this.bot_rpc::<vibex_core::BotRecord>(vibex_core::RemoteBotAction::GetBot {
+                        bot_id,
+                    })
+                    .await
+                }
+                Err(err) => Err(err),
+            }
+        })
     }
 
     fn list_waits(&self, bot_id: vibex_core::BotId) -> BackendFuture<'_, Vec<vibex_core::BotWait>> {
@@ -10357,6 +10509,90 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
             apply_immediately,
         })
     }
+
+    fn list_peer_instances(&self) -> BackendFuture<'_, Vec<vibex_core::PeerInstanceSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListPeerInstances)
+    }
+
+    fn upsert_peer_instance(
+        &self,
+        request: vibex_core::UpsertPeerInstanceRequest,
+    ) -> BackendFuture<'_, vibex_core::PeerInstanceRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpsertPeerInstance(request))
+    }
+
+    fn remove_peer_instance(&self, instance_id: String) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RemovePeerInstance { instance_id })
+    }
+
+    fn list_remote_grants(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteGrant>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListRemoteGrants { bot_id })
+    }
+
+    fn set_remote_grant(
+        &self,
+        request: vibex_core::SetBotRemoteGrantRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteGrant> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SetRemoteGrant(request))
+    }
+
+    fn remove_remote_grant(&self, grant_id: String) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RemoveRemoteGrant { grant_id })
+    }
+
+    fn list_remote_delegations(
+        &self,
+        bot_id: Option<vibex_core::BotId>,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRemoteDelegationRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListRemoteDelegations {
+            bot_id,
+            include_terminal,
+        })
+    }
+
+    fn resolve_remote_approval(
+        &self,
+        local_approval_id: String,
+        response: vibex_core::PermissionResponseKind,
+        note: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteApprovalRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ResolveRemoteApproval {
+            local_approval_id,
+            response,
+            note,
+        })
+    }
+
+    fn read_remote_delegation_timeline(
+        &self,
+        delegation_id: String,
+        after_sequence: Option<i64>,
+        limit: Option<u32>,
+    ) -> BackendFuture<'_, vibex_core::TimelinePage> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ReadRemoteDelegationTimeline {
+            delegation_id,
+            after_sequence,
+            limit,
+        })
+    }
+
+    fn list_remote_discoverable_peer_bots(
+        &self,
+        _instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::DiscoverablePeerBotSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListDiscoverablePeerBots)
+    }
+
+    fn list_peer_workspaces(
+        &self,
+        instance_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListPeerWorkspaces { instance_id })
+    }
 }
 
 impl WebRemoteBackend {
@@ -10370,8 +10606,8 @@ impl WebRemoteBackend {
                 auth: this.auth(),
                 request: action,
             });
-            let value = this
-                .rpc(
+            let response = this
+                .rpc_response(
                     RemoteOperationKind::AgentSession,
                     payload,
                     None,
@@ -10379,7 +10615,9 @@ impl WebRemoteBackend {
                     vibex_core::RemoteTimeoutClass::LongRunning,
                 )
                 .await?;
-            decode::<T>(value)
+            // Actions returning `()` (e.g. SetFileViewed, TeardownPrPreview) or `Option::None`
+            // serialize to JSON `null`, which serde decodes into `RemoteRpcResponseV2::payload = None`.
+            decode::<T>(response.payload.unwrap_or(serde_json::Value::Null))
         })
     }
 }
@@ -13088,5 +13326,262 @@ mod tests {
         assert_eq!(concurrency_retry_delay(2, 0), Duration::from_millis(500));
         assert_eq!(concurrency_retry_delay(10, 0), Duration::from_millis(4_000));
         assert!(concurrency_retry_delay(10, u32::MAX) < Duration::from_millis(12_000));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn bot_and_forge_rpcs_decode_json_roundtripped_null_payloads() {
+        use vibex_backend::{BotBackend as _, ForgeBackend as _};
+
+        fn roundtrip_null_response() -> vibex_core::RemoteRpcResponseV2 {
+            let wire = serde_json::to_string(&rpc_ok(serde_json::Value::Null)).unwrap();
+            let decoded: vibex_core::RemoteRpcResponseV2 = serde_json::from_str(&wire).unwrap();
+            assert_eq!(
+                decoded.payload, None,
+                "JSON null payload decodes into Option::None on RemoteRpcResponseV2"
+            );
+            decoded
+        }
+
+        let error_response = vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::validation("bot_room_delete_denied", "cannot delete room"),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+
+        let transport = Arc::new(MockTransport::with_responses([
+            roundtrip_null_response(),
+            roundtrip_null_response(),
+            roundtrip_null_response(),
+            roundtrip_null_response(),
+            error_response,
+        ]));
+        let backend = WebRemoteBackend::new(
+            transport,
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        backend
+            .delete_bot_room("room-1".to_string())
+            .await
+            .expect("delete_bot_room should succeed with a wire-null payload");
+
+        let released = backend
+            .release_managed_session(vibex_core::BotId::new(), vibex_core::VibexSessionId::new())
+            .await
+            .expect("release_managed_session should decode a wire-null payload as None");
+        assert!(released.is_none());
+
+        backend
+            .set_file_viewed(
+                "owner/repo".to_string(),
+                1,
+                "abc123".to_string(),
+                "src/lib.rs".to_string(),
+                true,
+            )
+            .await
+            .expect("set_file_viewed should succeed with a wire-null payload");
+
+        let decode_err = backend
+            .list_bot_rooms()
+            .await
+            .expect_err("non-nullable bot_rpc return types must still fail on null payloads");
+        assert_eq!(decode_err.code, "remote_payload_decode_failed");
+
+        let protocol_err = backend
+            .delete_bot_room("room-2".to_string())
+            .await
+            .expect_err("protocol errors must not be treated as a null success payload");
+        assert_eq!(protocol_err.code, "bot_room_delete_denied");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn dismiss_offer_falls_back_to_mark_inbox_state_on_older_remote_runtimes() {
+        use vibex_backend::BotBackend as _;
+
+        let bot_id = vibex_core::BotId::new();
+        let dismissed_offer_id = "forge_default_branch_ci_fix:org/repo:run:50233263461".to_string();
+        let remaining_offer_id = "forge_default_branch_ci_fix:org/repo:run:50430218180".to_string();
+        let bot_record = vibex_core::BotRecord {
+            id: bot_id.clone(),
+            slug: "fangfang".to_string(),
+            name: "方方".to_string(),
+            description: String::new(),
+            template_id: None,
+            avatar: vibex_core::BotAvatar::default(),
+            reply_style: vibex_core::BotReplyStyle::Concise,
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: vibex_core::BotAutonomyPreset::Cautious,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            execution_policy: vibex_core::BotExecutionPolicy::DelegateCodeWork,
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: vibex_core::WorkspaceId::new(),
+            home_session_id: Some(vibex_core::VibexSessionId::new()),
+            accepted_offers: Vec::new(),
+            memory_config: vibex_core::BotMemoryConfig::default(),
+            look_around: vibex_core::BotLookAroundConfig::default(),
+            created_at_ms: 1_700_000_000_000,
+            updated_at_ms: 1_700_000_000_000,
+            archived_at_ms: None,
+        };
+        let make_offer = |offer_id: &str| vibex_core::BotOfferCard {
+            offer_id: offer_id.to_string(),
+            kind: "forge_default_branch_ci_fix".to_string(),
+            title: format!("Investigate CI failure ({offer_id})"),
+            description: "Staged Bug Detective offer card for owner confirmation.".to_string(),
+            action_label: "Investigate & Open Fix PR".to_string(),
+            payload: serde_json::json!({}),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: 1_700_000_000_000,
+            session_id: None,
+        };
+        let status_with_both = vibex_core::BotStatusSnapshot {
+            bot: bot_record.clone(),
+            expression: vibex_core::BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "remote-host".to_string(),
+            is_headless_server: true,
+            quota_resume_at_ms: None,
+            pending_offers: vec![
+                make_offer(&dismissed_offer_id),
+                make_offer(&remaining_offer_id),
+            ],
+        };
+        let mark_reply = vibex_core::BotInboxMark {
+            target_kind: "needs_you".to_string(),
+            target_id: format!("offer:{dismissed_offer_id}"),
+            state: vibex_core::BotInboxMarkState::Cleared,
+            updated_at_ms: unix_timestamp_ms(),
+        };
+
+        let legacy_invalid_payload = vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::validation(
+                    "remote_agent_payload_invalid",
+                    "remote Agent operation payload is invalid",
+                ),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+        let non_fallback_error = vibex_core::RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: None,
+            error: Some(vibex_core::RemoteProtocolError::from_error(
+                vibex_core::VibexError::validation("bot_not_found", "Bot was not found"),
+            )),
+            metadata: Default::default(),
+            completed_at_ms: unix_timestamp_ms(),
+        };
+
+        let transport = Arc::new(MockTransport::with_responses([
+            // 1. Older server rejects `DismissOffer` with `remote_agent_payload_invalid`.
+            legacy_invalid_payload,
+            // 2. Fallback clears `offer:<id>` via `MarkInboxState`.
+            rpc_ok(serde_json::to_value(&mark_reply).unwrap()),
+            // 3. Fallback returns the bot record via `GetBot`.
+            rpc_ok(serde_json::to_value(&bot_record).unwrap()),
+            // 4. Subsequent `get_bot_status` from a pre-filter server still includes both cards.
+            rpc_ok(serde_json::to_value(&status_with_both).unwrap()),
+            // 5. Subsequent `list_bot_statuses` from a pre-filter server still includes both cards.
+            rpc_ok(serde_json::to_value(vec![status_with_both.clone()]).unwrap()),
+            // 6. Unrelated errors must not fall back.
+            non_fallback_error,
+        ]));
+        let backend = WebRemoteBackend::new(
+            transport.clone(),
+            RemoteAuthProof {
+                device_id: vibex_core::DeviceId::new(),
+                auth_token: "test-token".to_string(),
+            },
+        );
+
+        let returned = backend
+            .dismiss_offer(bot_id.clone(), dismissed_offer_id.clone())
+            .await
+            .expect("dismiss_offer should succeed via MarkInboxState fallback");
+        assert_eq!(returned.id, bot_id);
+
+        let status = backend
+            .get_bot_status(bot_id.clone())
+            .await
+            .expect("get_bot_status should succeed");
+        assert_eq!(status.pending_offers.len(), 1);
+        assert_eq!(status.pending_offers[0].offer_id, remaining_offer_id);
+
+        let statuses = backend
+            .list_bot_statuses()
+            .await
+            .expect("list_bot_statuses should succeed");
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].pending_offers.len(), 1);
+        assert_eq!(statuses[0].pending_offers[0].offer_id, remaining_offer_id);
+
+        let err = backend
+            .dismiss_offer(bot_id.clone(), remaining_offer_id.clone())
+            .await
+            .expect_err("non-payload errors must propagate without fallback");
+        assert_eq!(err.code, "bot_not_found");
+
+        // Verify the exact wire requests issued during the fallback sequence.
+        let sent_requests = transport.requests();
+        assert_eq!(sent_requests.len(), 6);
+        let decode_bot_action =
+            |req: &vibex_core::RemoteRpcRequestV2| -> vibex_core::RemoteBotAction {
+                let parsed: RemoteAgentRequest =
+                    serde_json::from_value(req.payload.clone().unwrap()).unwrap();
+                match parsed {
+                    RemoteAgentRequest::BotRpc(rpc) => rpc.request,
+                    other => panic!("expected BotRpc, got {other:?}"),
+                }
+            };
+        assert_eq!(
+            decode_bot_action(&sent_requests[0]),
+            vibex_core::RemoteBotAction::DismissOffer {
+                bot_id: bot_id.clone(),
+                offer_key: dismissed_offer_id.clone(),
+            }
+        );
+        assert_eq!(
+            decode_bot_action(&sent_requests[1]),
+            vibex_core::RemoteBotAction::MarkInboxState {
+                bot_id: bot_id.clone(),
+                item_key: format!("offer:{dismissed_offer_id}"),
+                state: vibex_core::BotInboxMarkState::Cleared,
+            }
+        );
+        assert_eq!(
+            decode_bot_action(&sent_requests[2]),
+            vibex_core::RemoteBotAction::GetBot {
+                bot_id: bot_id.clone(),
+            }
+        );
     }
 }

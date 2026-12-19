@@ -8,13 +8,16 @@
 //! All legacy GPUI Kit Usage Statistics views, tables, dropdowns, and plot
 //! renderers have been removed.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
-use futures_util::{StreamExt as _, future::join_all};
+use futures_channel::mpsc::unbounded;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use gpui::{
-    AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Task, Window, div,
+    Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+    Task, Window, div,
 };
 use gpui_component::ActiveTheme as _;
 use vibex_backend::BackendFacade;
@@ -29,28 +32,28 @@ use vibex_core::{
     VibexSessionId, unix_timestamp_ms,
 };
 use vibex_usage_ui::{
-    ThemeRgba, UsageAppearance, UsageBridge, UsageCommand, UsageDashboardRoot, UsageFilterKind,
-    UsageLocale, UsageSnapshot, UsageThemePalette,
+    UsageAppearance, UsageBridge, UsageCommand, UsageDashboardRoot, UsageFilterKind, UsageLocale,
+    UsageSnapshot, UsageThemePalette,
 };
 
 use crate::locale;
+use crate::nsh_host::{
+    NshHostEnv, build_nsh_theme_palette, current_nsh_appearance, hsla_to_theme_rgba, mount_nsh_view,
+};
 
 /// Re-exported for the Composer's compact GPUI hover popover (`usage_hover.rs`).
 pub(crate) use vibex_usage_ui::format::visible_output_tokens_without_thought_double_count;
 
+/// Trailing debounce applied to background `UsageInvalidated` telemetry bursts
+/// so live agent turns coalesce instead of starving interactive range/filter
+/// switches.
+const USAGE_INVALIDATION_DEBOUNCE: Duration = Duration::from_secs(2);
+
 struct UsageNshHostState {
     nsh_view: Entity<nsh_platform_gpui::AppView>,
     bridge: Arc<UsageBridge>,
+    env: NshHostEnv,
     _command_task: Task<()>,
-    last_dark: bool,
-    last_theme_overrides: Option<String>,
-    last_ui_scale: f32,
-    last_font_scale: f32,
-    last_nsh_locale: Option<nsh_core::platform::Locale>,
-    last_locale: UsageLocale,
-    last_appearance: UsageAppearance,
-    text_system_font_count: usize,
-    revision: u64,
 }
 
 pub struct UsageView {
@@ -70,6 +73,8 @@ pub struct UsageView {
     quota_task: Option<Task<()>>,
     generation: u64,
     refresh_task: Option<Task<()>>,
+    pending_invalidation_refresh: bool,
+    invalidation_debounce_task: Option<Task<()>>,
     nsh_host: Option<UsageNshHostState>,
 }
 
@@ -98,6 +103,8 @@ impl UsageView {
             quota_task: None,
             generation: 0,
             refresh_task: None,
+            pending_invalidation_refresh: false,
+            invalidation_debounce_task: None,
             nsh_host: None,
         }
     }
@@ -134,7 +141,10 @@ impl UsageView {
         self.quota_task = None;
         self.generation = self.generation.saturating_add(1);
         self.refresh_task = None;
+        self.pending_invalidation_refresh = false;
+        self.invalidation_debounce_task = None;
         self.mark_dirty();
+        self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
 
@@ -148,6 +158,7 @@ impl UsageView {
         if filter_changed || self.statistics.is_none() || self.stale {
             self.refresh(cx);
         } else {
+            self.push_snapshot_if_mounted(cx);
             cx.notify();
         }
         if !self.quotas_loaded && !self.quotas_loading {
@@ -158,11 +169,45 @@ impl UsageView {
     pub fn invalidate(&mut self, visible: bool, cx: &mut Context<Self>) {
         self.stale = true;
         self.mark_dirty();
-        if visible {
-            self.refresh(cx);
-        } else {
+        if !visible {
+            self.pending_invalidation_refresh = false;
+            self.invalidation_debounce_task = None;
+            self.push_snapshot_if_mounted(cx);
             cx.notify();
+            return;
         }
+        // Never cancel an in-flight refresh (such as an interactive time-range
+        // or filter switch) when live agent usage telemetry arrives. Queue one
+        // debounced follow-up refresh instead so interactive switches finish
+        // immediately without starvation.
+        self.pending_invalidation_refresh = true;
+        if self.loading {
+            self.push_snapshot_if_mounted(cx);
+            cx.notify();
+            return;
+        }
+        self.schedule_invalidation_refresh(cx);
+        self.push_snapshot_if_mounted(cx);
+        cx.notify();
+    }
+
+    fn schedule_invalidation_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.invalidation_debounce_task.is_some() || self.backends.is_empty() {
+            return;
+        }
+        let entity = cx.weak_entity();
+        self.invalidation_debounce_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(USAGE_INVALIDATION_DEBOUNCE)
+                .await;
+            let _ = entity.update(cx, |this, cx| {
+                this.invalidation_debounce_task = None;
+                if this.pending_invalidation_refresh && !this.loading {
+                    this.pending_invalidation_refresh = false;
+                    this.refresh(cx);
+                }
+            });
+        }));
     }
 
     pub fn is_loading(&self) -> bool {
@@ -220,16 +265,21 @@ impl UsageView {
                     }
                 }
                 this.mark_dirty();
+                this.push_snapshot_if_mounted(cx);
                 cx.notify();
             });
         }));
+        self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.pending_invalidation_refresh = false;
+        self.invalidation_debounce_task = None;
         self.mark_dirty();
-        cx.notify();
         if self.backends.is_empty() {
+            self.push_snapshot_if_mounted(cx);
+            cx.notify();
             return;
         }
         let backends = self.backends.clone();
@@ -239,81 +289,172 @@ impl UsageView {
         self.stale = self.statistics.is_some();
         self.error = None;
         let request = self.request.clone();
+        let sort_metric = request.sort_metric;
+        let sort_direction = request.sort_direction;
         let entity = cx.weak_entity();
-        let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            if backends.len() == 1 {
-                return backends[0].agent().usage_statistics(request).await;
-            }
-            let futures = backends
-                .into_iter()
-                .map(|backend| {
+        if backends.len() == 1 {
+            let backend = backends.into_iter().next().expect("single backend");
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend.agent().usage_statistics(request).await
+            });
+            self.refresh_task = Some(cx.spawn(async move |_, cx| {
+                let outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    this.loading = false;
+                    match outcome {
+                        Ok(Ok(statistics)) => {
+                            this.statistics = Some(Arc::new(statistics));
+                            this.stale = false;
+                            this.error = None;
+                        }
+                        Ok(Err(error)) => {
+                            this.error = Some((error.code, error.message));
+                            this.stale = this.statistics.is_some();
+                        }
+                        Err(error) => {
+                            this.error = Some((
+                                "agent_usage_refresh_task_failed".to_string(),
+                                error.to_string(),
+                            ));
+                            this.stale = this.statistics.is_some();
+                        }
+                    }
+                    if this.pending_invalidation_refresh {
+                        this.schedule_invalidation_refresh(cx);
+                    }
+                    this.mark_dirty();
+                    this.push_snapshot_if_mounted(cx);
+                    cx.notify();
+                });
+            }));
+        } else {
+            // Stream multi-instance results progressively so fast backends
+            // (typically the local runtime) update the dashboard immediately
+            // instead of blocking behind slow or stalled remote runtimes.
+            let (tx, mut rx) = unbounded();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                let mut pending = FuturesUnordered::new();
+                for backend in backends {
                     let req = request.clone();
-                    async move { backend.agent().usage_statistics(req).await }
-                })
-                .collect::<Vec<_>>();
-            let results = join_all(futures).await;
-            let mut merged_inputs = Vec::new();
-            let mut first_error = None;
-            for result in results {
-                match result {
-                    Ok(stats) => merged_inputs.push(stats),
-                    Err(err) => {
-                        if first_error.is_none() {
-                            first_error = Some(err);
+                    pending.push(async move { backend.agent().usage_statistics(req).await });
+                }
+                while let Some(result) = pending.next().await {
+                    if tx.unbounded_send(result).is_err() {
+                        break;
+                    }
+                }
+            });
+            self.refresh_task = Some(cx.spawn(async move |_, cx| {
+                let mut merged_inputs = Vec::new();
+                let mut first_error: Option<vibex_backend::BackendError> = None;
+
+                while let Some(result) = rx.next().await {
+                    match result {
+                        Ok(stats) => {
+                            merged_inputs.push(stats);
+                            let Some(merged) = merge_usage_statistics_sorted(
+                                merged_inputs.clone(),
+                                sort_metric,
+                                sort_direction,
+                            ) else {
+                                continue;
+                            };
+                            let updated = entity.update(cx, |this, cx| {
+                                if this.generation != generation {
+                                    return false;
+                                }
+                                this.statistics = Some(Arc::new(merged));
+                                this.stale = false;
+                                this.error = None;
+                                this.mark_dirty();
+                                this.push_snapshot_if_mounted(cx);
+                                cx.notify();
+                                true
+                            });
+                            if !matches!(updated, Ok(true)) {
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(merged) = merge_usage_statistics(merged_inputs) {
-                Ok(merged)
-            } else if let Some(err) = first_error {
-                Err(err)
-            } else {
-                Err(vibex_backend::BackendError::offline(
-                    "usage_no_online_backend",
-                    locale::text(
-                        "No online backend available for usage statistics",
-                        "暂无可用于统计用量的在线后端",
-                        "暫無可用於統計用量的線上後端",
-                    ),
-                ))
-            }
-        });
-        self.refresh_task = Some(cx.spawn(async move |_, cx| {
-            let outcome = runner.await;
-            let _ = entity.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                this.loading = false;
-                match outcome {
-                    Ok(Ok(statistics)) => {
-                        this.statistics = Some(Arc::new(statistics));
-                        this.stale = false;
-                        this.error = None;
+
+                let runner_outcome = runner.await;
+                let _ = entity.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
                     }
-                    Ok(Err(error)) => {
-                        this.error = Some((error.code, error.message));
-                        this.stale = this.statistics.is_some();
+                    this.loading = false;
+                    if merged_inputs.is_empty() {
+                        match (first_error, runner_outcome) {
+                            (Some(error), _) => {
+                                this.error = Some((error.code, error.message));
+                                this.stale = this.statistics.is_some();
+                            }
+                            (None, Err(error)) => {
+                                this.error = Some((
+                                    "agent_usage_refresh_task_failed".to_string(),
+                                    error.to_string(),
+                                ));
+                                this.stale = this.statistics.is_some();
+                            }
+                            (None, Ok(())) => {
+                                this.error = Some((
+                                    "usage_no_online_backend".to_string(),
+                                    locale::text(
+                                        "No online backend available for usage statistics",
+                                        "暂无可用于统计用量的在线后端",
+                                        "暫無可用於統計用量的線上後端",
+                                    )
+                                    .to_string(),
+                                ));
+                                this.stale = this.statistics.is_some();
+                            }
+                        }
                     }
-                    Err(error) => {
-                        this.error = Some((
-                            "agent_usage_refresh_task_failed".to_string(),
-                            error.to_string(),
-                        ));
-                        this.stale = this.statistics.is_some();
+                    if this.pending_invalidation_refresh {
+                        this.schedule_invalidation_refresh(cx);
                     }
-                }
-                this.mark_dirty();
-                cx.notify();
-            });
-        }));
+                    this.mark_dirty();
+                    this.push_snapshot_if_mounted(cx);
+                    cx.notify();
+                });
+            }));
+        }
+        self.push_snapshot_if_mounted(cx);
         cx.notify();
     }
 
     fn mark_dirty(&mut self) {
         self.snapshot_dirty = true;
         self.snapshot_now_ms = unix_timestamp_ms();
+    }
+
+    fn push_snapshot_if_mounted(&mut self, cx: &mut Context<Self>) {
+        if self.nsh_host.is_none() {
+            return;
+        }
+        let reduced_motion = crate::motion::reduced_motion(cx);
+        let usage_locale = UsageLocale::from_shared(locale::shared_locale());
+        let appearance = self.current_appearance(reduced_motion, cx);
+        let next_rev = self
+            .nsh_host
+            .as_mut()
+            .map(|h| h.env.next_revision())
+            .unwrap_or(1);
+        let next_snapshot = self.build_snapshot(next_rev, usage_locale, appearance, cx);
+        if let Some(host) = self.nsh_host.as_mut() {
+            host.bridge.set_reduced_motion(reduced_motion);
+            host.bridge.push_snapshot(next_snapshot);
+        }
+        self.snapshot_dirty = false;
     }
 
     fn choose_range(&mut self, range: AgentUsageRange, cx: &mut Context<Self>) {
@@ -469,6 +610,7 @@ impl UsageView {
             UsageCommand::DismissError => {
                 if self.error.take().is_some() {
                     self.mark_dirty();
+                    self.push_snapshot_if_mounted(cx);
                     cx.notify();
                 }
             }
@@ -476,36 +618,7 @@ impl UsageView {
     }
 
     fn current_appearance(&self, reduced_motion: bool, cx: &Context<Self>) -> UsageAppearance {
-        let t = cx.theme();
-        let fallback_iface_px = f32::from(t.font_size).round().clamp(11.0, 22.0) as u16;
-        let fallback_mono_px = f32::from(t.mono_font_size).round().clamp(10.0, 22.0) as u16;
-        let iface_px = crate::theme::active_interface_font_size_px(fallback_iface_px);
-        let mono_px = crate::theme::active_code_font_size_px(fallback_mono_px);
-        let window_scale_percent = crate::theme::active_window_scale_percent();
-        let ui_font_family = {
-            let trimmed = t.font_family.as_ref().trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(".SystemUIFont") {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        };
-        let code_font_family = {
-            let trimmed = t.mono_font_family.as_ref().trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(".SystemUIFont") {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        };
-        UsageAppearance {
-            interface_font_size_px: iface_px,
-            code_font_size_px: mono_px,
-            window_scale_percent,
-            ui_font_family,
-            code_font_family,
-            reduced_motion,
-        }
+        current_nsh_appearance(reduced_motion, cx)
     }
 
     fn build_snapshot(
@@ -539,58 +652,32 @@ impl UsageView {
     fn ensure_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // On Linux, loading a new system font updates GPUI's TextSystem.
         // Recreating the embedded NSH host refreshes its cached font table.
-        let text_system_font_count = cx.text_system().all_font_names().len();
         if self
             .nsh_host
             .as_ref()
-            .is_some_and(|host| host.text_system_font_count != text_system_font_count)
+            .is_some_and(|host| host.env.needs_font_table_reset(cx))
             && let Some(old_host) = self.nsh_host.take()
         {
             old_host.nsh_view.read(cx).stop();
         }
 
-        let is_dark = cx.theme().is_dark();
         let reduced_motion = crate::motion::reduced_motion(cx);
         let usage_locale = UsageLocale::from_shared(locale::shared_locale());
         let appearance = self.current_appearance(reduced_motion, cx);
-        let ui_scale = appearance.ui_scale();
-        let font_scale = appearance.font_scale();
-        let nsh_locale = usage_locale_to_nsh_locale(usage_locale);
-        let theme_overrides_json = build_usage_nsh_theme_overrides_json(&appearance, cx);
 
         if self.nsh_host.is_none() {
-            let initial = self.build_snapshot(1, usage_locale, appearance.clone(), cx);
+            let initial = self.build_snapshot(1, usage_locale, appearance, cx);
             let (bridge, mut command_rx) = UsageBridge::new(initial);
             bridge.set_reduced_motion(reduced_motion);
 
-            let nsh_appearance = if is_dark {
-                nsh_platform_gpui::Appearance::Dark
-            } else {
-                nsh_platform_gpui::Appearance::Light
-            };
-
-            let options = nsh_platform_gpui::AppOptions {
-                inline_root: true,
-                app_id: "ai.vibex.usage".to_owned(),
-                appearance: nsh_appearance,
-                context: nsh_core::element::EngineContext::default().with(bridge.clone()),
-                ..Default::default()
-            };
-            let overrides_init = theme_overrides_json.clone();
-            let nsh_view = cx.new(|cx| {
-                let view = nsh_platform_gpui::AppView::new(options, window, cx);
-                let mut root =
-                    nsh_platform_gpui::Root::of::<UsageDashboardRoot>().app_id("ai.vibex.usage");
-                if let Ok(tokens) = nsh_base::tokens_of(None) {
-                    root = root.tokens(tokens);
-                }
-                view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
-                view
-            });
+            let (nsh_view, env) = mount_nsh_view::<UsageDashboardRoot, _, _>(
+                "ai.vibex.usage",
+                bridge.clone(),
+                reduced_motion,
+                false,
+                window,
+                cx,
+            );
 
             let command_task = cx.spawn(async move |this, cx| {
                 while let Some(cmd) = command_rx.next().await {
@@ -607,87 +694,24 @@ impl UsageView {
             self.nsh_host = Some(UsageNshHostState {
                 nsh_view,
                 bridge,
+                env,
                 _command_task: command_task,
-                last_dark: is_dark,
-                last_theme_overrides: Some(theme_overrides_json),
-                last_ui_scale: ui_scale,
-                last_font_scale: font_scale,
-                last_nsh_locale: nsh_locale,
-                last_locale: usage_locale,
-                last_appearance: appearance,
-                text_system_font_count,
-                revision: 1,
             });
         } else {
             let mut env_changed = false;
             if let Some(host) = self.nsh_host.as_mut() {
                 host.bridge.set_reduced_motion(reduced_motion);
-
-                if host.last_dark != is_dark {
-                    host.last_dark = is_dark;
-                    env_changed = true;
-                    let nsh_appearance = if is_dark {
-                        nsh_platform_gpui::Appearance::Dark
-                    } else {
-                        nsh_platform_gpui::Appearance::Light
-                    };
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_appearance(nsh_appearance, cx);
-                    });
-                }
-
-                if host.last_theme_overrides.as_deref() != Some(theme_overrides_json.as_str()) {
-                    host.last_theme_overrides = Some(theme_overrides_json.clone());
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        let _ = v.set_theme_overrides(Some(&theme_overrides_json), cx);
-                    });
-                }
-
-                if (host.last_ui_scale - ui_scale).abs() > 1e-4 {
-                    host.last_ui_scale = ui_scale;
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_ui_scale(ui_scale, cx);
-                    });
-                }
-
-                if (host.last_font_scale - font_scale).abs() > 1e-4 {
-                    host.last_font_scale = font_scale;
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_font_scale(Some(font_scale), cx);
-                    });
-                }
-
-                if host.last_nsh_locale != nsh_locale {
-                    host.last_nsh_locale = nsh_locale;
-                    env_changed = true;
-                    host.nsh_view.update(cx, |v, cx| {
-                        v.set_locale(nsh_locale, cx);
-                    });
-                }
-
-                if host.last_locale != usage_locale {
-                    host.last_locale = usage_locale;
-                    env_changed = true;
-                }
-
-                if host.last_appearance != appearance {
-                    host.last_appearance = appearance.clone();
-                    env_changed = true;
-                }
+                env_changed = host.env.sync(&host.nsh_view, reduced_motion, cx);
             }
 
             if self.snapshot_dirty || env_changed {
                 let next_rev = self
                     .nsh_host
-                    .as_ref()
-                    .map(|h| h.revision.saturating_add(1))
+                    .as_mut()
+                    .map(|h| h.env.next_revision())
                     .unwrap_or(1);
                 let next_snapshot = self.build_snapshot(next_rev, usage_locale, appearance, cx);
                 if let Some(host) = self.nsh_host.as_mut() {
-                    host.revision = next_rev;
                     host.bridge.push_snapshot(next_snapshot);
                 }
                 self.snapshot_dirty = false;
@@ -712,6 +736,7 @@ impl Render for UsageView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .bg(cx.theme().background)
             .child(nsh_view)
     }
 }
@@ -728,65 +753,12 @@ fn toggle_typed<T: PartialEq>(items: &mut Vec<T>, value: T) {
     }
 }
 
-fn usage_locale_to_nsh_locale(locale: UsageLocale) -> Option<nsh_core::platform::Locale> {
-    let tag = match locale {
-        UsageLocale::En => "en-US",
-        UsageLocale::ZhCn => "zh-CN",
-        UsageLocale::ZhTw => "zh-TW",
-        UsageLocale::Ja => "ja-JP",
-        UsageLocale::Ko => "ko-KR",
-        UsageLocale::De => "de-DE",
-        UsageLocale::Fr => "fr-FR",
-        UsageLocale::Es => "es-ES",
-        UsageLocale::PtBr => "pt-BR",
-        UsageLocale::Ru => "ru-RU",
-    };
-    nsh_core::platform::Locale::parse(tag)
-}
-
-fn hsla_to_theme_rgba(color: Hsla) -> ThemeRgba {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
-}
-
-fn hsla_to_css_hex(color: Hsla) -> String {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if a >= 254 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
-}
-
 fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
     let t = cx.theme();
     let is_dark = t.is_dark();
-    let composer_surface = crate::theme::semantic_color("composer-surface", is_dark);
-    let input_bg = if is_dark {
-        crate::motion::mix(
-            composer_surface,
-            crate::theme::semantic_color("foreground", is_dark),
-            0.055,
-        )
-    } else {
-        composer_surface
-    };
+    let p = build_nsh_theme_palette(cx);
 
-    let chart_series = [
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-1", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-2", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-3", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-4", is_dark)),
-        hsla_to_theme_rgba(crate::theme::semantic_color("chart-5", is_dark)),
-    ];
+    let chart_series = [p.chart_1, p.chart_2, p.chart_3, p.chart_4, p.chart_5];
 
     let chart_categories = [
         hsla_to_theme_rgba(crate::theme::semantic_color("chart-category-1", is_dark)),
@@ -802,150 +774,50 @@ fn build_usage_theme_palette<T>(cx: &Context<T>) -> UsageThemePalette {
     ];
 
     UsageThemePalette {
-        dark: is_dark,
-        canvas_bg: hsla_to_theme_rgba(t.background),
-        surface_card: hsla_to_theme_rgba(crate::theme::module_surface(is_dark)),
-        surface_tile: hsla_to_theme_rgba(crate::theme::module_tile_surface(is_dark)),
-        surface_elevated: hsla_to_theme_rgba(t.popover),
-        surface_subtle: hsla_to_theme_rgba(t.foreground.opacity(if is_dark {
-            0.06
-        } else {
-            0.055
-        })),
-        surface_hover: hsla_to_theme_rgba(crate::theme::hover_wash(is_dark)),
-        surface_active: hsla_to_theme_rgba(crate::theme::active_wash(is_dark)),
-        pill_track: hsla_to_theme_rgba(crate::theme::tab_strip_plate(t)),
-        input_bg: hsla_to_theme_rgba(input_bg),
+        dark: p.dark,
+        canvas_bg: p.canvas_bg,
+        surface_card: p.surface_card,
+        surface_tile: p.surface_tile,
+        surface_elevated: p.surface_elevated,
+        surface_subtle: p.surface_subtle,
+        surface_hover: p.surface_hover,
+        surface_active: p.surface_active,
+        pill_track: p.pill_track,
+        input_bg: p.input_bg,
         border: hsla_to_theme_rgba(t.border),
         border_subtle: hsla_to_theme_rgba(t.border.opacity(0.60)),
         border_strong: hsla_to_theme_rgba(t.foreground.opacity(if is_dark { 0.24 } else { 0.22 })),
-        fg: hsla_to_theme_rgba(t.foreground),
-        fg_secondary: hsla_to_theme_rgba(t.secondary_foreground),
-        fg_muted: hsla_to_theme_rgba(t.muted_foreground),
-        primary: hsla_to_theme_rgba(t.primary),
-        primary_fg: hsla_to_theme_rgba(t.primary_foreground),
-        info: hsla_to_theme_rgba(t.info),
-        success: hsla_to_theme_rgba(t.success),
-        warning: hsla_to_theme_rgba(t.warning),
-        danger: hsla_to_theme_rgba(t.danger),
+        fg: p.fg,
+        fg_secondary: p.fg_secondary,
+        fg_muted: p.fg_muted,
+        primary: p.primary,
+        primary_fg: p.primary_fg,
+        info: p.info,
+        success: p.success,
+        warning: p.warning,
+        danger: p.danger,
         chart_grid: hsla_to_theme_rgba(t.chart_grid),
         chart_series,
         chart_categories,
     }
 }
 
-fn build_usage_nsh_theme_overrides_json<T>(
-    appearance: &UsageAppearance,
-    cx: &Context<T>,
-) -> String {
-    let t = cx.theme();
-    let is_dark = t.is_dark();
-    let mut theme = serde_json::Map::new();
-    theme.insert(
-        "background".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.background)),
-    );
-    theme.insert(
-        "foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
-    );
-    theme.insert(
-        "card".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(crate::theme::module_surface(is_dark))),
-    );
-    theme.insert(
-        "card-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.foreground)),
-    );
-    theme.insert(
-        "popover".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover)),
-    );
-    theme.insert(
-        "popover-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.popover_foreground)),
-    );
-    theme.insert(
-        "primary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary)),
-    );
-    theme.insert(
-        "primary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.primary_foreground)),
-    );
-    theme.insert(
-        "secondary".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary)),
-    );
-    theme.insert(
-        "secondary-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.secondary_foreground)),
-    );
-    theme.insert(
-        "muted".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted)),
-    );
-    theme.insert(
-        "muted-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.muted_foreground)),
-    );
-    theme.insert(
-        "accent".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent)),
-    );
-    theme.insert(
-        "accent-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.accent_foreground)),
-    );
-    theme.insert(
-        "destructive".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger)),
-    );
-    theme.insert(
-        "destructive-foreground".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.danger_foreground)),
-    );
-    theme.insert(
-        "border".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.border)),
-    );
-    theme.insert(
-        "input".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.input)),
-    );
-    theme.insert(
-        "ring".to_string(),
-        serde_json::Value::String(hsla_to_css_hex(t.ring)),
-    );
-
-    let sans = t.font_family.as_ref().trim();
-    if !sans.is_empty() && !sans.eq_ignore_ascii_case(".SystemUIFont") {
-        theme.insert(
-            "font-sans".to_string(),
-            serde_json::Value::String(sans.to_string()),
-        );
-    }
-    if let Some(mono) = appearance.code_font_family.as_deref()
-        && !mono.trim().is_empty()
-    {
-        theme.insert(
-            "font-mono".to_string(),
-            serde_json::Value::String(mono.trim().to_string()),
-        );
-    }
-
-    serde_json::json!({
-        "cssVars": {
-            "theme": theme,
-        }
-    })
-    .to_string()
-}
-
 /// Losslessly merges per-instance [`AgentUsageStatistics`] payloads into one
 /// combined cross-instance view when the Usage dashboard is in `All instances`
 /// mode.
 pub fn merge_usage_statistics(items: Vec<AgentUsageStatistics>) -> Option<AgentUsageStatistics> {
+    merge_usage_statistics_sorted(
+        items,
+        AgentUsageSortMetric::TotalTokens,
+        AgentUsageSortDirection::Descending,
+    )
+}
+
+fn merge_usage_statistics_sorted(
+    items: Vec<AgentUsageStatistics>,
+    sort_metric: AgentUsageSortMetric,
+    sort_direction: AgentUsageSortDirection,
+) -> Option<AgentUsageStatistics> {
     let mut iter = items.into_iter();
     let first = iter.next()?;
     let mut generated_at_ms = first.generated_at_ms;
@@ -1013,16 +885,7 @@ pub fn merge_usage_statistics(items: Vec<AgentUsageStatistics>) -> Option<AgentU
     trend_buckets.sort_by_key(|bucket| (bucket.start_at_ms, bucket.id.clone()));
 
     let mut dimension_rows = rows_by_id.into_values().collect::<Vec<_>>();
-    dimension_rows.sort_by(|left, right| {
-        right
-            .aggregate
-            .total_tokens
-            .value
-            .unwrap_or(0)
-            .cmp(&left.aggregate.total_tokens.value.unwrap_or(0))
-            .then_with(|| right.aggregate.requests.cmp(&left.aggregate.requests))
-            .then_with(|| left.label.cmp(&right.label))
-    });
+    sort_dimension_rows(&mut dimension_rows, sort_metric, sort_direction);
 
     Some(AgentUsageStatistics {
         generated_at_ms,
@@ -1034,6 +897,51 @@ pub fn merge_usage_statistics(items: Vec<AgentUsageStatistics>) -> Option<AgentU
         annual,
         breakdowns,
     })
+}
+
+fn sort_dimension_rows(
+    rows: &mut [AgentUsageDimensionRow],
+    metric: AgentUsageSortMetric,
+    direction: AgentUsageSortDirection,
+) {
+    rows.sort_by(|left, right| {
+        let left_value = dimension_sort_value(&left.aggregate, metric);
+        let right_value = dimension_sort_value(&right.aggregate, metric);
+        let value_order = match (left_value, right_value) {
+            (Some(left), Some(right)) => {
+                let order = left.cmp(&right);
+                if direction == AgentUsageSortDirection::Descending {
+                    order.reverse()
+                } else {
+                    order
+                }
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        value_order
+            .then_with(|| right.aggregate.requests.cmp(&left.aggregate.requests))
+            .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+fn dimension_sort_value(
+    aggregate: &AgentUsageAggregate,
+    metric: AgentUsageSortMetric,
+) -> Option<u128> {
+    match metric {
+        AgentUsageSortMetric::Requests => Some(u128::from(aggregate.requests)),
+        AgentUsageSortMetric::TotalTokens => aggregate.total_tokens.value.map(u128::from),
+        AgentUsageSortMetric::InputTokens => aggregate.input_tokens.value.map(u128::from),
+        AgentUsageSortMetric::OutputTokens => aggregate.output_tokens.value.map(u128::from),
+        AgentUsageSortMetric::CachedTokens => aggregate.cached_tokens.value.map(u128::from),
+        AgentUsageSortMetric::CacheHitRate => aggregate.cache_hit_rate.basis_points.map(u128::from),
+        AgentUsageSortMetric::LastActivity => aggregate
+            .last_activity_at_ms
+            .and_then(|value| u128::try_from(value).ok()),
+    }
 }
 
 fn merge_metric(
@@ -1352,14 +1260,14 @@ mod tests {
                 "NSH host should initialize on first render"
             );
             assert!(!v.snapshot_dirty, "dirty flag should clear after push");
-            v.nsh_host.as_ref().unwrap().revision
+            v.nsh_host.as_ref().unwrap().env.revision
         });
         assert_eq!(rev_after_first_draw, 1);
 
         // Redrawing with no state or theme changes must not bump snapshot revision.
         draw_window(cx);
         let rev_after_second_draw =
-            view.read_with(cx, |v, _| v.nsh_host.as_ref().unwrap().revision);
+            view.read_with(cx, |v, _| v.nsh_host.as_ref().unwrap().env.revision);
         assert_eq!(
             rev_after_second_draw, 1,
             "unchanged GPUI repaints must not push redundant NSH snapshots"
@@ -1377,7 +1285,7 @@ mod tests {
 
         view.read_with(cx, |this, _| {
             let host = this.nsh_host.as_ref().unwrap();
-            assert_eq!(host.revision, 2);
+            assert_eq!(host.env.revision, 2);
             let snap = host.bridge.latest_snapshot();
             assert!(snap.statistics.is_some());
             assert_eq!(snap.error, Some(("err".to_string(), "boom".to_string())));
@@ -1390,7 +1298,7 @@ mod tests {
 
         view.read_with(cx, |this, _| {
             let host = this.nsh_host.as_ref().unwrap();
-            assert_eq!(host.revision, 3);
+            assert_eq!(host.env.revision, 3);
             assert!(host.bridge.latest_snapshot().error.is_none());
         });
 
@@ -1458,6 +1366,38 @@ mod tests {
                 this.request.sort_direction,
                 AgentUsageSortDirection::Ascending
             );
+            let snap = this.nsh_host.as_ref().unwrap().bridge.latest_snapshot();
+            assert_eq!(snap.request.range, AgentUsageRange::Last7Days);
+            assert_eq!(snap.request.sort_metric, AgentUsageSortMetric::Requests);
+            assert_eq!(
+                snap.request.sort_direction,
+                AgentUsageSortDirection::Ascending
+            );
+
+            // Background invalidation while a refresh is in flight must never
+            // cancel/bump generation; it queues a follow-up refresh instead.
+            this.loading = true;
+            this.stale = false;
+            this.generation = 7;
+            this.invalidate(true, cx);
+            assert_eq!(this.generation, 7);
+            assert!(this.stale);
+            assert!(this.pending_invalidation_refresh);
+            assert!(
+                this.nsh_host
+                    .as_ref()
+                    .unwrap()
+                    .bridge
+                    .latest_snapshot()
+                    .stale
+            );
+
+            // Hidden invalidation clears queued follow-up refreshes.
+            this.invalidate(false, cx);
+            assert!(this.stale);
+            assert!(!this.pending_invalidation_refresh);
+            assert!(this.invalidation_debounce_task.is_none());
+            this.loading = false;
         });
     }
 
@@ -1608,5 +1548,64 @@ mod tests {
         let bd = merged.breakdowns.expect("breakdowns");
         assert_eq!(bd.agents[0].total_tokens, 3_000);
         assert_eq!(bd.weekday_hours[0].requests, 5);
+    }
+
+    #[test]
+    fn merge_usage_statistics_sorted_respects_requested_metric_and_direction() {
+        let make_row = |id: &str, label: &str, requests: u64, total_tokens: u64| {
+            let mut aggregate = empty_statistics().totals;
+            aggregate.requests = requests;
+            aggregate.total_tokens = AgentUsageMetricValue {
+                value: Some(total_tokens),
+                coverage: AgentUsageMetricCoverage::Complete,
+                known_requests: requests,
+                derived_requests: 0,
+                total_requests: requests,
+            };
+            AgentUsageDimensionRow {
+                id: id.to_string(),
+                label: label.to_string(),
+                aggregate,
+            }
+        };
+
+        let mut local = empty_statistics();
+        local.dimension_rows = vec![
+            make_row("codex", "Codex", 2, 10_000),
+            make_row("claude", "Claude", 8, 2_000),
+        ];
+
+        let mut remote = empty_statistics();
+        remote.dimension_rows = vec![make_row("claude", "Claude", 4, 1_000)];
+
+        let by_requests_asc = merge_usage_statistics_sorted(
+            vec![local.clone(), remote.clone()],
+            AgentUsageSortMetric::Requests,
+            AgentUsageSortDirection::Ascending,
+        )
+        .expect("merged stats");
+        assert_eq!(
+            by_requests_asc
+                .dimension_rows
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["codex", "claude"]
+        );
+
+        let by_requests_desc = merge_usage_statistics_sorted(
+            vec![local, remote],
+            AgentUsageSortMetric::Requests,
+            AgentUsageSortDirection::Descending,
+        )
+        .expect("merged stats");
+        assert_eq!(
+            by_requests_desc
+                .dimension_rows
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["claude", "codex"]
+        );
     }
 }

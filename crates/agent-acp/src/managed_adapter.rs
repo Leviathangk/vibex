@@ -508,13 +508,14 @@ async fn probe_initialize(
     for (key, value) in PROBE_ENV {
         command.env(key, value);
     }
-    let mut child = command.spawn().map_err(|error| {
-        VibexError::process(
-            "acp_health_probe_spawn_failed",
-            "Managed ACP adapter health probe could not be started",
-        )
-        .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
-    })?;
+    let mut child =
+        crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+            VibexError::process(
+                "acp_health_probe_spawn_failed",
+                "Managed ACP adapter health probe could not be started",
+            )
+            .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
+        })?;
     let Some(mut stdin) = child.stdin.take() else {
         terminate_child(&mut child).await;
         return Err(probe_stdio_unavailable());
@@ -713,7 +714,14 @@ async fn run_bounded_output(
     for key in PARENT_SESSION_ENV_KEYS {
         command.env_remove(key);
     }
-    let output = timeout(command_timeout, command.output())
+    let child = crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+        VibexError::process(
+            "acp_health_probe_command_failed",
+            "Managed ACP adapter health command could not be started",
+        )
+        .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
+    })?;
+    let output = timeout(command_timeout, child.wait_with_output())
         .await
         .map_err(|_| {
             VibexError::process(
@@ -1090,15 +1098,29 @@ fn validate_relative_package_path(path: &Path) -> VibexResult<()> {
     Ok(())
 }
 
+const HASH_FILE_BUFFER_BYTES: usize = 64 * 1024;
+
 fn hash_file(path: &Path) -> VibexResult<String> {
-    let bytes = fs::read(path).map_err(|error| {
+    use std::io::Read as _;
+
+    let map_read_err = |error| {
         managed_storage_error(
             "acp_managed_adapter_bin_read_failed",
             "Managed ACP adapter bin could not be read",
             error,
         )
-    })?;
-    let digest = Sha256::digest(bytes);
+    };
+    let mut file = fs::File::open(path).map_err(map_read_err)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; HASH_FILE_BUFFER_BYTES];
+    loop {
+        let read = file.read(&mut buffer).map_err(map_read_err)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
     Ok(format!("sha256:{digest:x}"))
 }
 
@@ -1244,7 +1266,16 @@ impl NpmInstallExecutor for SystemNpmInstallExecutor {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         sanitize_inherited_appimage_environment(command.as_std_mut());
-        let output = timeout(self.timeout, command.output())
+        let child =
+            crate::process_environment::spawn_acp_tokio_command(command).map_err(|error| {
+                VibexError::process(
+                    "acp_managed_install_spawn_failed",
+                    "Managed ACP adapter npm install could not be started",
+                )
+                .with_diagnostic("adapterId", descriptor.adapter_id.to_string())
+                .with_diagnostic("error", bounded_diagnostic(&error.to_string()))
+            })?;
+        let output = timeout(self.timeout, child.wait_with_output())
             .await
             .map_err(|_| {
                 VibexError::process(
@@ -1775,5 +1806,36 @@ rl.once('line', (line) => {{
         assert_eq!(err.code, "acp_managed_adapter_id_path_invalid");
         assert_eq!(installer.calls.load(Ordering::Relaxed), 0);
         assert!(!temp.path().join("outside").exists());
+    }
+
+    #[test]
+    fn hash_file_streams_multi_chunk_files_accurately() {
+        let temp = TempDir::new().unwrap();
+        let file_path = temp.path().join("adapter-bin");
+        let payload: Vec<u8> = (0..(HASH_FILE_BUFFER_BYTES * 3 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        fs::write(&file_path, &payload).unwrap();
+
+        let expected = format!("sha256:{:x}", Sha256::digest(&payload));
+        assert_eq!(hash_file(&file_path).unwrap(), expected);
+    }
+
+    #[test]
+    fn managed_adapter_subprocesses_use_shared_acp_tokio_spawner() {
+        let source = include_str!("managed_adapter.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("managed_adapter.rs test module boundary");
+        assert_eq!(
+            production
+                .matches("crate::process_environment::spawn_acp_tokio_command(")
+                .count(),
+            3,
+            "probe_initialize, run_bounded_output, and SystemNpmInstallExecutor::install must all use spawn_acp_tokio_command"
+        );
+        assert!(!production.contains("command.output()"));
+        assert!(!production.contains("command.spawn()"));
     }
 }

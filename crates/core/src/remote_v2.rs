@@ -159,6 +159,10 @@ pub enum RemoteClientType {
     /// recognised by its hello but never trusted for it: the role that grants
     /// it anything is the one stored with its device row.
     ComputeWorker,
+    /// Another Vibex runtime (`apps/desktop` or `apps/server`) connecting as a
+    /// federated peer instance for cross-instance Bot collaboration and worker
+    /// orchestration.
+    PeerRuntime,
     Unknown,
 }
 
@@ -169,6 +173,7 @@ impl_unknown_safe_enum!(
     "browser" => RemoteClientType::Browser,
     "native" => RemoteClientType::Native,
     "compute_worker" => RemoteClientType::ComputeWorker,
+    "peer_runtime" => RemoteClientType::PeerRuntime,
     "unknown" => RemoteClientType::Unknown,
 );
 
@@ -191,6 +196,10 @@ pub enum RemoteDeviceRole {
     /// permission level and is the only role whose `compute_exec.*`
     /// capabilities are honoured.
     ComputeWorker,
+    /// Another Vibex runtime participating in peer-to-peer Bot federation and
+    /// cross-instance worker orchestration. Holds scoped peer actions only and
+    /// never receives device-management or provider-settings admin powers.
+    PeerInstance,
     Unknown,
 }
 
@@ -198,6 +207,7 @@ impl_unknown_safe_enum!(
     RemoteDeviceRole,
     "client" => RemoteDeviceRole::Client,
     "compute_worker" => RemoteDeviceRole::ComputeWorker,
+    "peer_instance" => RemoteDeviceRole::PeerInstance,
     "unknown" => RemoteDeviceRole::Unknown,
 );
 
@@ -206,6 +216,7 @@ impl RemoteDeviceRole {
         match self {
             Self::Client => "client",
             Self::ComputeWorker => "compute_worker",
+            Self::PeerInstance => "peer_instance",
             Self::Unknown => "unknown",
         }
     }
@@ -214,19 +225,29 @@ impl RemoteDeviceRole {
         matches!(self, Self::Client)
     }
 
-    /// Whether this role may hold any `RemoteActionClass`. Only clients do; a
-    /// compute worker and a role this build does not know get nothing.
+    pub const fn is_peer_instance(&self) -> bool {
+        matches!(self, Self::PeerInstance)
+    }
+
+    /// Whether this role may hold general `RemoteActionClass` permissions.
+    /// `Client` holds full level-based actions; `PeerInstance` holds a scoped
+    /// peer subset enforced by [`remote_device_action_allowed`]; `ComputeWorker`
+    /// and `Unknown` hold none.
     pub const fn grants_business_actions(self) -> bool {
-        self.is_client()
+        matches!(self, Self::Client | Self::PeerInstance)
     }
 
     /// Whether a connection announcing `client_type` may speak for a device
-    /// with this role. A compute worker must say it is one, and nothing else
-    /// may claim to be one.
+    /// with this role. A compute worker must say it is one, a peer runtime must
+    /// say it is `PeerRuntime`, and nothing else may impersonate either.
     pub fn accepts_client_type(self, client_type: RemoteClientType) -> bool {
         match self {
-            Self::Client => client_type != RemoteClientType::ComputeWorker,
+            Self::Client => !matches!(
+                client_type,
+                RemoteClientType::ComputeWorker | RemoteClientType::PeerRuntime
+            ),
             Self::ComputeWorker => client_type == RemoteClientType::ComputeWorker,
+            Self::PeerInstance => client_type == RemoteClientType::PeerRuntime,
             Self::Unknown => false,
         }
     }
@@ -890,6 +911,117 @@ impl RemoteRpcRequestV2 {
             _ => false,
         }
     }
+
+    /// The operation this request names, or `None` for one this build does
+    /// not know.
+    pub fn operation_kind(&self) -> Option<RemoteOperationKind> {
+        match self.operation.as_str() {
+            "agent_session" => Some(RemoteOperationKind::AgentSession),
+            "workspace_file" => Some(RemoteOperationKind::WorkspaceFile),
+            "git" => Some(RemoteOperationKind::Git),
+            "terminal" => Some(RemoteOperationKind::Terminal),
+            "provider_settings" => Some(RemoteOperationKind::ProviderSettings),
+            "device_management" => Some(RemoteOperationKind::DeviceManagement),
+            "scheduled_tasks" => Some(RemoteOperationKind::ScheduledTasks),
+            "automation" => Some(RemoteOperationKind::Automation),
+            _ => None,
+        }
+    }
+
+    /// Whether the operation is provably read-only: decided from the typed
+    /// request itself (`is_read_only`, an exhaustive match per request type).
+    /// A mutation contract on the request can only make this stricter. A
+    /// payload that does not decode (including one without its `auth`), an
+    /// unknown operation, and the Bot and Forge passthroughs are not.
+    pub fn is_read_only(&self) -> bool {
+        fn read_only<T: serde::de::DeserializeOwned>(
+            payload: Option<&JsonValue>,
+            is_read_only: impl FnOnce(&T) -> bool,
+        ) -> bool {
+            // Deserializes from the borrowed tree; the payload is not cloned.
+            payload
+                .and_then(|payload| T::deserialize(payload).ok())
+                .is_some_and(|request| is_read_only(&request))
+        }
+
+        if self.mutation.is_some() {
+            return false;
+        }
+        let Some(operation) = self.operation_kind() else {
+            return false;
+        };
+        let payload = self.payload.as_ref();
+        match operation {
+            RemoteOperationKind::AgentSession => {
+                read_only(payload, crate::RemoteAgentRequest::is_read_only)
+            }
+            RemoteOperationKind::WorkspaceFile
+            | RemoteOperationKind::Git
+            | RemoteOperationKind::Terminal => {
+                read_only(payload, crate::RemoteWorkbenchRequest::is_read_only)
+            }
+            RemoteOperationKind::ProviderSettings => {
+                read_only(payload, crate::RemoteProviderRequest::is_read_only)
+            }
+            RemoteOperationKind::DeviceManagement => {
+                read_only(payload, RemoteDeviceRequest::is_read_only)
+            }
+            RemoteOperationKind::ScheduledTasks => {
+                read_only(payload, crate::RemoteScheduledRequest::is_read_only)
+            }
+            RemoteOperationKind::Automation => {
+                read_only(payload, crate::RemoteAutomationRequest::is_read_only)
+            }
+            RemoteOperationKind::Handshake
+            | RemoteOperationKind::Health
+            | RemoteOperationKind::Info
+            | RemoteOperationKind::CatchUp
+            | RemoteOperationKind::Unsupported => false,
+        }
+    }
+
+    /// Whether this request carries nothing secret once its `auth` is left
+    /// out ([`REMOTE_CAPABILITY_CONNECTION_AUTH_V1`]), so a frame holding it
+    /// may be compressed.
+    ///
+    /// Credentials travel in requests that change something (a provider
+    /// credential or profile secret, an auth environment or callback, a
+    /// pairing claim, a bot or Forge passthrough); none is read-only. So only
+    /// read-only requests ([`Self::is_read_only`]) qualify, and device
+    /// management is excluded outright, as it is for answers. Decide this
+    /// before the `auth` is taken out: a request without it does not decode.
+    pub fn compressible_without_auth(&self) -> bool {
+        self.operation_kind() != Some(RemoteOperationKind::DeviceManagement) && self.is_read_only()
+    }
+
+    /// Removes the per-request proof (`data.auth`) from the payload, for a
+    /// server that authenticates from the connection
+    /// ([`REMOTE_CAPABILITY_CONNECTION_AUTH_V1`]). Returns whether there was
+    /// one.
+    pub fn strip_auth(&mut self) -> bool {
+        self.payload
+            .as_mut()
+            .and_then(|payload| payload.get_mut("data"))
+            .and_then(JsonValue::as_object_mut)
+            .is_some_and(|data| data.remove("auth").is_some())
+    }
+
+    /// Puts the connection's proof in the payload's `data.auth`, replacing
+    /// whatever the client sent there. A payload without a `data` object is
+    /// left as it is (the request is refused later as invalid).
+    pub fn fill_auth(&mut self, proof: &RemoteAuthProof) {
+        let Some(data) = self
+            .payload
+            .as_mut()
+            .and_then(|payload| payload.get_mut("data"))
+            .and_then(JsonValue::as_object_mut)
+        else {
+            return;
+        };
+        if let Ok(auth) = serde_json::to_value(proof) {
+            data.insert("auth".to_string(), auth);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1005,6 +1137,77 @@ pub const REMOTE_REPLAY_MAX_SESSIONS: usize = 16;
 /// The `ResyncRequired` reason for a replay the server cannot answer.
 pub const REMOTE_REPLAY_OUT_OF_RANGE: &str = "replay_out_of_range";
 
+/// The connection wants live `BotEvent` payloads over the `bot` domain event
+/// channel. Advertised by both client and gateway in hello capabilities so
+/// older builds never receive unexpected `bot` channel events.
+pub const REMOTE_CAPABILITY_BOT_EVENTS_V1: &str = "bot_events.v1";
+
+/// Direct (LAN / Tailscale WebSocket) frame compression. A side that
+/// advertises it inflates binary WebSocket frames that start with the deflate
+/// frame marker (`0x01`, then raw deflate of one JSON frame; the codec of the
+/// Relay's `plaintext_deflate_v1`). The client advertises it in its Direct
+/// hello, the gateway in its Direct `ServerInfo`; each side compresses only
+/// toward a peer that advertised it, and only frames that carry no
+/// credential. Uncompressed text frames stay valid in both directions.
+pub const REMOTE_CAPABILITY_FRAME_DEFLATE_V1: &str = "frame_deflate_v1";
+
+/// Smallest JSON frame a `frame_deflate_v1` sender compresses. A frame is
+/// sent compressed only when that makes it smaller.
+pub const REMOTE_FRAME_DEFLATE_MIN_BYTES: usize = 1024;
+
+/// Most bytes one `frame_deflate_v1` frame may inflate to: the WebSocket
+/// message limit both ends already apply to an uncompressed frame (the
+/// tungstenite and axum default of 64 MiB). A frame that inflates past it
+/// closes the connection as a protocol error.
+pub const REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Live event batching. A client that advertises it in its hello (Direct and
+/// Relay) reads `event_batch` frames ([`RemoteEventBatchV2`]): several live
+/// events in one frame, applied in order as if each had arrived alone. The
+/// server sends batches only to a client that advertised it, coalesces only
+/// events that are next to each other on the connection's outbound queue,
+/// and never holds back a control frame or an RPC answer for a batch.
+pub const REMOTE_CAPABILITY_EVENT_BATCH_V1: &str = "event_batch_v1";
+
+/// Most events one `event_batch` frame carries.
+pub const REMOTE_EVENT_BATCH_MAX_EVENTS: usize = 64;
+
+/// Most bytes of event JSON one `event_batch` frame carries. An event alone
+/// at least this large goes in a frame of its own.
+pub const REMOTE_EVENT_BATCH_MAX_BYTES: usize = 256 * 1024;
+
+/// How long a sender may hold a live event, waiting for the next one, before
+/// it sends what it holds. Any other frame ends the wait at once.
+pub const REMOTE_EVENT_BATCH_WINDOW_MS: u64 = 25;
+
+/// Chunked RPC answers. A client that advertises it in its hello reassembles
+/// `rpc_response_chunk` frames ([`RemoteRpcResponseChunkV2`]); the server
+/// then splits an answer whose JSON is longer than
+/// [`REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES`] into chunks of at most that size,
+/// sent in order. Every other client gets the answer whole, as before.
+pub const REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1: &str = "chunked_response_v1";
+
+/// Most bytes of answer JSON one chunk carries; an answer longer than this is
+/// chunked. Escaped inside the chunk's JSON string, a chunk is at most twice
+/// this, well under the Relay's 3 MiB frame limit once sealed.
+pub const REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Longest answer, in bytes of JSON, a chunked answer may reassemble to: the
+/// WebSocket message limit an unchunked answer already has on Direct. The
+/// server answers a longer one with `remote_response_too_large` instead.
+pub const REMOTE_CHUNKED_RESPONSE_MAX_BYTES: usize = REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES;
+
+/// Most chunks one answer may have.
+pub const REMOTE_CHUNKED_RESPONSE_MAX_CHUNKS: u32 =
+    REMOTE_CHUNKED_RESPONSE_MAX_BYTES.div_ceil(REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES) as u32;
+
+/// The server authenticates every RPC from its connection (the WS ticket and
+/// hello, or the Relay hello) and fills each request's `auth` from it. A
+/// client may then leave the per-request `RemoteAuthProof` (`data.auth`) out
+/// of its RPC requests, so they carry no credential. Without it, a client
+/// keeps sending the proof, which every server accepts.
+pub const REMOTE_CAPABILITY_CONNECTION_AUTH_V1: &str = "connection_auth_v1";
+
 /// Most session ids one `sidebar` event names in each of its lists. A
 /// coalescing window that saw more sets `overflow` instead.
 pub const REMOTE_SIDEBAR_EVENT_MAX_IDS: usize = 32;
@@ -1040,10 +1243,23 @@ pub const REMOTE_CAPABILITY_COMPUTE_EXEC_V1: &str = "compute_exec.v1";
 /// gateway check.
 pub const REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX: &str = "compute_exec.";
 
+/// Cross-instance Bot-to-Bot collaboration and federated room capability.
+/// Advertised by gateways supporting Phase 2 peer federation and honoured for
+/// `PeerInstance` and `Client` connections (never `ComputeWorker`).
+pub const REMOTE_CAPABILITY_PEER_FEDERATION_V1: &str = "peer_federation.v1";
+
+/// Prefix shared by peer federation capabilities.
+pub const REMOTE_CAPABILITY_PEER_FEDERATION_PREFIX: &str = "peer_federation.";
+
 /// Where a compute worker claims the pairing code a runtime minted for it.
 /// Phones, desktops and terminals claim at `/api/v2/pairing/code/claim`; the
 /// entry point, not the claim body, says which kind of device is claiming.
 pub const REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH: &str = "/api/v2/pairing/worker/claim";
+
+/// Where a federated peer Vibex runtime claims a pairing code minted for
+/// `RemoteDeviceRole::PeerInstance`. Keeping a distinct entry point ensures
+/// client or compute-worker codes can never be claimed as peer runtimes.
+pub const REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH: &str = "/api/v2/pairing/peer/claim";
 
 /// Reverse device RPC namespace served by a phone with virtual-screen control.
 pub const REMOTE_DEVICE_RPC_PHONE_PREFIX: &str = "device.phone.";
@@ -1114,15 +1330,19 @@ pub fn remote_device_rpc_target_role(method: &str) -> RemoteDeviceRole {
 
 /// Whether a device with `role` may advertise `capability`.
 ///
-/// The two roles hold disjoint capability sets: compute capabilities belong to
-/// compute workers only, and a compute worker holds nothing else, so it cannot
-/// present itself as a phone (`android_vscreen.*`, `phone_frame_ack.v1`) or
-/// any other kind of client. A role this build does not know holds nothing.
+/// - `Client` holds all non-compute capabilities.
+/// - `ComputeWorker` holds `compute_exec.*` capabilities only.
+/// - `PeerInstance` holds transport, bot-event, and `peer_federation.*`
+///   capabilities, never `compute_exec.*` or phone virtual-screen capabilities.
+/// - `Unknown` holds nothing.
 pub fn remote_capability_allowed_for_role(role: RemoteDeviceRole, capability: &str) -> bool {
     let compute = capability.starts_with(REMOTE_CAPABILITY_COMPUTE_EXEC_PREFIX);
+    let phone_vscreen = capability.starts_with("android_vscreen.")
+        || capability == REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1;
     match role {
         RemoteDeviceRole::Client => !compute,
         RemoteDeviceRole::ComputeWorker => compute,
+        RemoteDeviceRole::PeerInstance => !compute && !phone_vscreen,
         RemoteDeviceRole::Unknown => false,
     }
 }
@@ -1267,7 +1487,78 @@ pub enum RemoteJsonMessageV2 {
     DeviceRpcRequest(RemoteDeviceRpcRequestV2),
     DeviceRpcResponse(RemoteDeviceRpcResponseV2),
     DeviceEvent(RemoteDeviceEventV2),
+    /// Sent only to a client that advertised
+    /// [`REMOTE_CAPABILITY_EVENT_BATCH_V1`].
+    EventBatch(RemoteEventBatchV2),
+    /// Sent only to a client that advertised
+    /// [`REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1`].
+    RpcResponseChunk(RemoteRpcResponseChunkV2),
     Unknown,
+}
+
+/// Several live events in one frame (`event_batch_v1`), in the order they
+/// were emitted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteEventBatchV2 {
+    pub events: Vec<RemoteEventV2>,
+}
+
+/// One piece of an RPC answer (`chunked_response_v1`).
+///
+/// `data` is the next stretch of the answer's JSON text (the
+/// `RemoteJsonMessageV2::RpcResponse` frame the answer would otherwise have
+/// been), cut on character boundaries. Chunks arrive in order, `index` from 0
+/// to `count - 1`; every chunk of one answer names the same `count` and
+/// `total_bytes`, the length of the whole text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRpcResponseChunkV2 {
+    pub request_id: RequestId,
+    pub index: u32,
+    pub count: u32,
+    pub total_bytes: u64,
+    pub data: String,
+}
+
+/// Splits the JSON text of an RPC answer frame into `chunked_response_v1`
+/// chunks of at most `chunk_bytes` bytes each, cut on character boundaries.
+/// `None` when the text is empty, `chunk_bytes` is too small to hold a
+/// character, or there would be more chunks than a `u32` counts.
+pub fn split_rpc_response_chunks(
+    request_id: &RequestId,
+    text: &str,
+    chunk_bytes: usize,
+) -> Option<Vec<RemoteRpcResponseChunkV2>> {
+    if text.is_empty() || chunk_bytes < 4 {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(text.len().div_ceil(chunk_bytes));
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = chunk_bytes.min(rest.len());
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (piece, tail) = rest.split_at(end);
+        pieces.push(piece);
+        rest = tail;
+    }
+    let count = u32::try_from(pieces.len()).ok()?;
+    let total_bytes = text.len() as u64;
+    Some(
+        pieces
+            .into_iter()
+            .enumerate()
+            .map(|(index, piece)| RemoteRpcResponseChunkV2 {
+                request_id: request_id.clone(),
+                index: index as u32,
+                count,
+                total_bytes,
+                data: piece.to_string(),
+            })
+            .collect(),
+    )
 }
 
 impl<'de> Deserialize<'de> for RemoteJsonMessageV2 {
@@ -1299,6 +1590,8 @@ impl<'de> Deserialize<'de> for RemoteJsonMessageV2 {
             "device_rpc_request" => decode!(RemoteDeviceRpcRequestV2, DeviceRpcRequest),
             "device_rpc_response" => decode!(RemoteDeviceRpcResponseV2, DeviceRpcResponse),
             "device_event" => decode!(RemoteDeviceEventV2, DeviceEvent),
+            "event_batch" => decode!(RemoteEventBatchV2, EventBatch),
+            "rpc_response_chunk" => decode!(RemoteRpcResponseChunkV2, RpcResponseChunk),
             _ => Ok(Self::Unknown),
         }
     }
@@ -2695,22 +2988,105 @@ pub fn remote_permissions_for_level(
             RemoteActionClass::MutateProviderSettings,
             RemoteActionClass::ReadDeviceManagement,
             RemoteActionClass::MutateDeviceManagement,
+            RemoteActionClass::PeerBotCollaborate,
+            RemoteActionClass::PeerDelegation,
         ]);
     }
     permissions
 }
 
+/// Returns whether a device with `(role, permission_level)` is permitted to
+/// invoke `action`.
+///
+/// - `Client`: follows `permission_level` (`FullControl` grants all actions).
+/// - `PeerInstance`: strictly scoped to workspace/session read, approval
+///   resolution (when `ApproveOnly`+), session mutation / worker delegation
+///   (when `FullControl`), and `PeerBotCollaborate`. Never grants provider
+///   settings, device management, agent auth, or direct file/git/terminal
+///   mutations.
+/// - `ComputeWorker` and `Unknown`: hold no business actions at any level.
+pub fn remote_device_action_allowed(
+    role: RemoteDeviceRole,
+    permission_level: RemoteDevicePermissionLevel,
+    action: RemoteActionClass,
+) -> bool {
+    match role {
+        RemoteDeviceRole::Client => match permission_level {
+            RemoteDevicePermissionLevel::ReadOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ReadProviderSettings
+            ),
+            RemoteDevicePermissionLevel::ApproveOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ResolvePermission
+                    | RemoteActionClass::ResolveElicitation
+                    | RemoteActionClass::ReadProviderSettings
+            ),
+            RemoteDevicePermissionLevel::FullControl => true,
+        },
+        RemoteDeviceRole::PeerInstance => match permission_level {
+            RemoteDevicePermissionLevel::ReadOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::PeerBotCollaborate
+            ),
+            RemoteDevicePermissionLevel::ApproveOnly => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ResolvePermission
+                    | RemoteActionClass::ResolveElicitation
+                    | RemoteActionClass::PeerBotCollaborate
+            ),
+            RemoteDevicePermissionLevel::FullControl => matches!(
+                action,
+                RemoteActionClass::ReadProject
+                    | RemoteActionClass::ReadAgentSession
+                    | RemoteActionClass::ResolvePermission
+                    | RemoteActionClass::ResolveElicitation
+                    | RemoteActionClass::MutateAgentSession
+                    | RemoteActionClass::PeerBotCollaborate
+                    | RemoteActionClass::PeerDelegation
+            ),
+        },
+        RemoteDeviceRole::ComputeWorker | RemoteDeviceRole::Unknown => false,
+    }
+}
+
 /// The action classes a device holds, given both its permission level and its
-/// role. A compute worker holds none at any level: even `read_only` grants
-/// project and session reads, which an exec-only device must never have.
+/// role. A compute worker holds none at any level, and a `PeerInstance` holds
+/// only its scoped peer-federation subset (never admin or provider mutations).
 pub fn remote_permissions_for_device(
     permission_level: RemoteDevicePermissionLevel,
     role: RemoteDeviceRole,
 ) -> Vec<RemoteActionClass> {
-    if role.grants_business_actions() {
-        remote_permissions_for_level(permission_level)
-    } else {
-        Vec::new()
+    match role {
+        RemoteDeviceRole::Client => remote_permissions_for_level(permission_level),
+        RemoteDeviceRole::PeerInstance => {
+            let mut permissions = vec![
+                RemoteActionClass::ReadProject,
+                RemoteActionClass::ReadAgentSession,
+                RemoteActionClass::PeerBotCollaborate,
+            ];
+            if matches!(
+                permission_level,
+                RemoteDevicePermissionLevel::ApproveOnly | RemoteDevicePermissionLevel::FullControl
+            ) {
+                permissions.push(RemoteActionClass::ResolvePermission);
+                permissions.push(RemoteActionClass::ResolveElicitation);
+            }
+            if permission_level == RemoteDevicePermissionLevel::FullControl {
+                permissions.push(RemoteActionClass::MutateAgentSession);
+                permissions.push(RemoteActionClass::PeerDelegation);
+            }
+            permissions
+        }
+        RemoteDeviceRole::ComputeWorker | RemoteDeviceRole::Unknown => Vec::new(),
     }
 }
 
@@ -3901,5 +4277,216 @@ mod tests {
             remote_device_rpc_capability_requirement("device.execute"),
             None
         );
+    }
+
+    #[test]
+    fn peer_instance_role_scopes_permissions_capabilities_and_client_type() {
+        assert!(RemoteDeviceRole::PeerInstance.accepts_client_type(RemoteClientType::PeerRuntime));
+        assert!(!RemoteDeviceRole::PeerInstance.accepts_client_type(RemoteClientType::Native));
+        assert!(!RemoteDeviceRole::Client.accepts_client_type(RemoteClientType::PeerRuntime));
+        assert!(
+            !RemoteDeviceRole::ComputeWorker.accepts_client_type(RemoteClientType::PeerRuntime)
+        );
+
+        let full_peer_perms = remote_permissions_for_device(
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteDeviceRole::PeerInstance,
+        );
+        assert!(full_peer_perms.contains(&RemoteActionClass::PeerBotCollaborate));
+        assert!(full_peer_perms.contains(&RemoteActionClass::PeerDelegation));
+        assert!(full_peer_perms.contains(&RemoteActionClass::MutateAgentSession));
+        assert!(!full_peer_perms.contains(&RemoteActionClass::MutateDeviceManagement));
+        assert!(!full_peer_perms.contains(&RemoteActionClass::MutateProviderSettings));
+        assert!(!full_peer_perms.contains(&RemoteActionClass::MutateAgentAuthentication));
+
+        assert!(remote_device_action_allowed(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::ReadOnly,
+            RemoteActionClass::PeerBotCollaborate
+        ));
+        assert!(!remote_device_action_allowed(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::ReadOnly,
+            RemoteActionClass::PeerDelegation
+        ));
+        assert!(!remote_device_action_allowed(
+            RemoteDeviceRole::PeerInstance,
+            RemoteDevicePermissionLevel::FullControl,
+            RemoteActionClass::MutateDeviceManagement
+        ));
+
+        let peer_caps = remote_device_capabilities_for_role(
+            RemoteDeviceRole::PeerInstance,
+            vec![
+                REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
+                REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
+                REMOTE_CAPABILITY_COMPUTE_EXEC_V1.to_string(),
+                REMOTE_CAPABILITY_ANDROID_VSCREEN_V1.to_string(),
+                REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1.to_string(),
+            ],
+        );
+        assert_eq!(
+            peer_caps,
+            vec![
+                REMOTE_CAPABILITY_PEER_FEDERATION_V1.to_string(),
+                REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn event_batches_and_answer_chunks_have_their_own_frame_kinds() {
+        let event = |sequence| RemoteEventV2 {
+            event_id: EventId::new(),
+            channel: "agent_session".to_string(),
+            generation: 1,
+            sequence,
+            correlation_id: None,
+            payload: Some(serde_json::json!({ "text": "delta" })),
+            emitted_at_ms: 0,
+        };
+        let batch = RemoteJsonMessageV2::EventBatch(RemoteEventBatchV2 {
+            events: vec![event(1), event(2)],
+        });
+        let text = serde_json::to_string(&batch).unwrap();
+        assert!(text.starts_with(r#"{"kind":"event_batch","body":{"events":["#));
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(&text).unwrap(),
+            batch
+        );
+        // The Direct writer builds `event` frames by hand; this is the shape.
+        let single = serde_json::to_string(&RemoteJsonMessageV2::Event(event(3))).unwrap();
+        assert!(single.starts_with(r#"{"kind":"event","body":{"#));
+
+        let request_id = RequestId::new();
+        let chunk = RemoteJsonMessageV2::RpcResponseChunk(RemoteRpcResponseChunkV2 {
+            request_id,
+            index: 0,
+            count: 2,
+            total_bytes: 10,
+            data: "{\"kind\":".to_string(),
+        });
+        let text = serde_json::to_string(&chunk).unwrap();
+        assert!(text.starts_with(r#"{"kind":"rpc_response_chunk","body":{"#));
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(&text).unwrap(),
+            chunk
+        );
+        // A kind this build does not know stays `Unknown`, as these two are
+        // for a client before them (which is never sent one).
+        assert_eq!(
+            serde_json::from_str::<RemoteJsonMessageV2>(r#"{"kind":"later_kind","body":{}}"#)
+                .unwrap(),
+            RemoteJsonMessageV2::Unknown
+        );
+    }
+
+    #[test]
+    fn answers_split_into_bounded_chunks_on_character_boundaries() {
+        let request_id = RequestId::new();
+        let text = format!("{{\"text\":\"{}\"}}", "é✓x".repeat(1000));
+        let chunks = split_rpc_response_chunks(&request_id, &text, 100).unwrap();
+        assert!(chunks.len() > 60);
+        let mut joined = String::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.index as usize, index);
+            assert_eq!(chunk.count as usize, chunks.len());
+            assert_eq!(chunk.total_bytes as usize, text.len());
+            assert_eq!(chunk.request_id, request_id);
+            assert!(!chunk.data.is_empty() && chunk.data.len() <= 100);
+            joined.push_str(&chunk.data);
+        }
+        assert_eq!(joined, text);
+        assert_eq!(
+            split_rpc_response_chunks(&request_id, &text, text.len())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(split_rpc_response_chunks(&request_id, "", 100).is_none());
+        assert!(split_rpc_response_chunks(&request_id, "abc", 3).is_none());
+        assert_eq!(
+            REMOTE_CHUNKED_RESPONSE_MAX_CHUNKS as usize * REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES,
+            REMOTE_CHUNKED_RESPONSE_MAX_BYTES
+        );
+    }
+
+    /// A request may leave its proof out only where the server fills it in
+    /// from the connection; whether it may then be compressed is decided
+    /// while the proof is still there.
+    #[test]
+    fn request_proofs_come_out_and_go_back_in() {
+        let proof = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "device-token".to_string(),
+        };
+        let list = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(crate::RemoteAgentRequest::GetSidebarOrganization(
+                    crate::RemoteSidebarOrganizationRequest {
+                        auth: proof.clone(),
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(list.is_read_only());
+        assert!(list.compressible_without_auth());
+
+        let mut stripped = list.clone();
+        assert!(stripped.strip_auth());
+        assert!(!stripped.strip_auth(), "nothing left to strip");
+        let wire = serde_json::to_string(&stripped).unwrap();
+        assert!(!wire.contains("device-token") && !wire.contains("\"auth\""));
+        // Without its proof the typed request does not decode, so nothing
+        // classifies it until the server fills the connection's back in.
+        assert!(!stripped.is_read_only());
+        stripped.fill_auth(&proof);
+        assert_eq!(stripped, list);
+        assert!(stripped.is_read_only());
+        // The server's proof replaces whatever a client sent.
+        let other = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "other".to_string(),
+        };
+        let mut replaced = list.clone();
+        replaced.fill_auth(&other);
+        assert_eq!(
+            replaced.payload.as_ref().unwrap()["data"]["auth"]["authToken"],
+            "other"
+        );
+        // A payload without a typed body is left alone.
+        let mut untyped = RemoteRpcRequestV2::new(RemoteOperationKind::AgentSession, None);
+        untyped.fill_auth(&proof);
+        assert!(untyped.payload.is_none());
+
+        // Device management and mutations stay uncompressed.
+        let devices = RemoteRpcRequestV2::new(
+            RemoteOperationKind::DeviceManagement,
+            Some(
+                serde_json::to_value(RemoteDeviceRequest::ListDevices(
+                    crate::RemoteDeviceListRequest {
+                        auth: proof.clone(),
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(devices.is_read_only());
+        assert!(!devices.compressible_without_auth());
+        let delete = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(crate::RemoteAgentRequest::DeleteSession(
+                    crate::RemoteAgentSessionActionRequest {
+                        auth: proof,
+                        session_id: VibexSessionId::new(),
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(!delete.compressible_without_auth());
     }
 }

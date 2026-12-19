@@ -1381,24 +1381,26 @@ impl ForgeHubView {
 
             let options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
+                transparent: true,
                 app_id: "ai.vibex.forge-hub".to_owned(),
-                appearance,
+                appearance: nsh_platform_gpui::Appearance::System,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
             let overrides_init = theme_overrides_json.clone();
             let nsh_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(options, window, cx);
+                view.set_appearance(appearance, cx);
+                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+                view.set_ui_scale(ui_scale, cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<ForgeHubRoot>().app_id("ai.vibex.forge-hub");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
                 view
             });
 
@@ -5155,6 +5157,7 @@ impl Render for ForgeHubView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .bg(cx.theme().background)
             .child(nsh_view)
     }
 }
@@ -5206,25 +5209,11 @@ fn forge_locale_to_nsh_locale(locale: ForgeHubLocale) -> Option<nsh_core::platfo
 }
 
 fn hsla_to_theme_rgba(color: gpui::Hsla) -> ThemeRgba {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u32;
-    ThemeRgba((r << 24) | (g << 16) | (b << 8) | a)
+    ThemeRgba(crate::nsh_host::hsla_to_theme_rgba(color).0)
 }
 
 fn hsla_to_css_hex(color: gpui::Hsla) -> String {
-    let rgba: gpui::Rgba = color.into();
-    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (rgba.a.clamp(0.0, 1.0) * 255.0).round() as u8;
-    if a >= 254 {
-        format!("#{r:02x}{g:02x}{b:02x}")
-    } else {
-        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
-    }
+    crate::nsh_host::hsla_to_css_hex(color)
 }
 
 fn build_forge_theme_palette<T>(cx: &Context<T>) -> ForgeHubThemePalette {

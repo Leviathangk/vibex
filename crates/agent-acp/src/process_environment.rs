@@ -231,8 +231,77 @@ pub fn detach_from_controlling_terminal(command: &mut Command) {
 #[cfg(not(unix))]
 pub fn detach_from_controlling_terminal(_command: &mut Command) {}
 
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+const LINUX_PARENT_DEATH_SIGNAL: libc::c_int =
+    vibex_core::process_environment::LINUX_PARENT_DEATH_SIGNAL;
+
+/// Spawn an ACP child inside its own process group (`kill_on_drop(true)`).
+///
+/// - On Windows, preserves [`WINDOWS_CREATE_NO_WINDOW`] on the
+///   [`command_group::AsyncCommandGroup`] builder because `command-group`
+///   overwrites `Command::creation_flags` when adding `CREATE_SUSPENDED`.
+///   Windows also binds the child to a `KILL_ON_JOB_CLOSE` Job Object via
+///   `kill_on_drop(true)`.
+/// - On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` (with a post-fork
+///   `getppid()` race check) and executes the spawn on the shared
+///   process-lifetime spawner thread in [`vibex_core::process_environment`] so
+///   short-lived caller threads exiting never trigger spurious parent-death
+///   signals.
+pub(crate) fn spawn_acp_command_group(
+    mut command: tokio::process::Command,
+) -> std::io::Result<command_group::AsyncGroupChild> {
+    use command_group::AsyncCommandGroup as _;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
+
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+        let mut process_group = command.group();
+        #[cfg(windows)]
+        process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        process_group.kill_on_drop(true).spawn()
+    })
+}
+
+/// Spawn a non-grouped async ACP helper child (for example a managed adapter
+/// health probe or bridge contract probe).
+///
+/// On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` on the shared
+/// process-lifetime spawner thread. On Windows, the caller's
+/// [`sanitize_inherited_appimage_environment`] has already applied
+/// [`WINDOWS_CREATE_NO_WINDOW`] to `command`, and `command.spawn()` preserves
+/// those creation flags untouched.
+pub(crate) fn spawn_acp_tokio_command(
+    mut command: tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tokio_handle = tokio::runtime::Handle::try_current().ok();
+
+    vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let _enter = tokio_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(command.as_std_mut());
+        command.spawn()
+    })
+}
+
+/// Spawn a blocking `std::process::Command` ACP child.
+///
+/// On Linux/Android, attaches `PR_SET_PDEATHSIG(SIGTERM)` on the shared
+/// process-lifetime spawner thread. On Windows, the caller's
+/// [`sanitize_inherited_appimage_environment`] has already applied
+/// [`WINDOWS_CREATE_NO_WINDOW`] to `command`, and `command.spawn()` preserves
+/// those creation flags untouched.
+pub(crate) fn spawn_acp_std_command(command: Command) -> std::io::Result<std::process::Child> {
+    vibex_core::process_environment::spawn_std_command_with_parent_death_signal(command)
+}
+
 #[cfg(windows)]
-pub(crate) const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const WINDOWS_CREATE_NO_WINDOW: u32 =
+    vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW;
 
 /// Configure ACP child processes without leaking AppImage paths or opening
 /// standalone Windows console windows.
@@ -583,5 +652,394 @@ Promise.all([p1, p2]).then(([r1, r2]) => {
                 String::from_utf8_lossy(&run.stderr)
             );
         }
+    }
+
+    #[test]
+    fn windows_no_window_and_acp_spawn_wrappers_contract() {
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let process_env_src =
+            std::fs::read_to_string(crate_root.join("src/process_environment.rs")).unwrap();
+        let runtime_src = std::fs::read_to_string(crate_root.join("src/runtime.rs")).unwrap();
+        let managed_adapter_src =
+            std::fs::read_to_string(crate_root.join("src/managed_adapter.rs")).unwrap();
+        let bridge_contract_src =
+            std::fs::read_to_string(crate_root.join("src/bridge_contract.rs")).unwrap();
+        let lib_src = std::fs::read_to_string(crate_root.join("src/lib.rs")).unwrap();
+
+        // Windows must keep CREATE_NO_WINDOW on both standard commands and
+        // command-group builders (since `command-group` overwrites inner
+        // creation flags with `CREATE_SUSPENDED`).
+        assert!(
+            process_env_src.contains("command.creation_flags(WINDOWS_CREATE_NO_WINDOW);"),
+            "sanitize_inherited_appimage_environment must keep WINDOWS_CREATE_NO_WINDOW"
+        );
+        assert!(
+            process_env_src.contains("process_group.creation_flags(WINDOWS_CREATE_NO_WINDOW);"),
+            "spawn_acp_command_group must keep WINDOWS_CREATE_NO_WINDOW on Windows"
+        );
+
+        // Every ACP child process spawn site must go through the shared
+        // cross-platform spawn helpers instead of raw `command.group()`.
+        assert!(runtime_src.contains("crate::process_environment::spawn_acp_command_group("));
+        assert!(
+            !runtime_src.contains("command.group()"),
+            "runtime.rs should not bypass spawn_acp_command_group with raw command.group()"
+        );
+        assert!(
+            managed_adapter_src.contains("crate::process_environment::spawn_acp_tokio_command(")
+        );
+        assert!(
+            bridge_contract_src.contains("crate::process_environment::spawn_acp_tokio_command(")
+        );
+        assert!(lib_src.contains("process_environment::spawn_acp_std_command("));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as a child process by PR_SET_PDEATHSIG tests"]
+    fn pdeathsig_test_helper() {
+        let Ok(role) = std::env::var("VIBEX_PDEATHSIG_TEST_ROLE") else {
+            return;
+        };
+        match role.as_str() {
+            "wait_for_stdin_eof" => {
+                println!("\nREADY=1");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+            }
+            "middleman_parent" => {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let sleep_cmd = || {
+                        let mut cmd = Command::new(std::env::current_exe().unwrap());
+                        cmd.arg("--exact")
+                            .arg("process_environment::tests::pdeathsig_test_helper")
+                            .arg("--ignored")
+                            .arg("--nocapture")
+                            .arg("--test-threads=1")
+                            .env("VIBEX_PDEATHSIG_TEST_ROLE", "sleep_until_killed")
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
+                        detach_from_controlling_terminal(&mut cmd);
+                        cmd
+                    };
+
+                    let _group_child =
+                        spawn_acp_command_group(tokio::process::Command::from(sleep_cmd()))
+                            .unwrap();
+                    let _tokio_child =
+                        spawn_acp_tokio_command(tokio::process::Command::from(sleep_cmd()))
+                            .unwrap();
+                    let mut std_child = spawn_acp_std_command(sleep_cmd()).unwrap();
+
+                    let pids = [
+                        _group_child.id().unwrap(),
+                        _tokio_child.id().unwrap(),
+                        std_child.id(),
+                    ];
+                    println!("\nGRANDCHILD_PIDS={},{},{}", pids[0], pids[1], pids[2]);
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    // Hold all child handles alive so Drop never runs when this
+                    // middleman receives SIGKILL; only kernel PR_SET_PDEATHSIG
+                    // can terminate the grandchildren.
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let _ = std_child.wait();
+                });
+            }
+            "sleep_until_killed" => {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+            other => panic!("unexpected VIBEX_PDEATHSIG_TEST_ROLE: {other}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn helper_std_command(role: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--exact")
+            .arg("process_environment::tests::pdeathsig_test_helper")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .arg("--test-threads=1")
+            .env("VIBEX_PDEATHSIG_TEST_ROLE", role)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        cmd
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_prefixed_value(buf_reader: &mut impl std::io::BufRead, prefix: &str) -> String {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = buf_reader.read_line(&mut line).unwrap();
+            assert!(
+                read > 0,
+                "helper stdout ended before emitting `{prefix}` line"
+            );
+            if let Some(value) = line.trim().strip_prefix(prefix) {
+                return value.to_string();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_pid_is_gone_or_zombie(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks process existence without delivering a signal.
+        if unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(stat) => stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .is_some_and(|state| matches!(state, 'Z' | 'X')),
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn acp_child_sets_pdeathsig_and_survives_caller_thread_exit() {
+        // Part 1: blocking std::process::Command spawned from a short-lived thread.
+        let mut std_child = std::thread::spawn(|| {
+            let mut cmd = helper_std_command("wait_for_stdin_eof");
+            detach_from_controlling_terminal(&mut cmd);
+            spawn_acp_std_command(cmd).unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let mut std_stdout = std::io::BufReader::new(std_child.stdout.take().unwrap());
+        assert_eq!(read_prefixed_value(&mut std_stdout, "READY="), "1");
+
+        // Give the kernel time to deliver any spurious PDEATHSIG if the child
+        // had been forked on the now-exited caller thread instead of the
+        // dedicated process-lifetime spawner thread.
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(
+            std_child.try_wait().unwrap().is_none(),
+            "ACP child exited prematurely after short-lived caller thread exited"
+        );
+        drop(std_child.stdin.take());
+        let status = std_child.wait().unwrap();
+        drop(std_stdout);
+        assert!(status.success(), "std child exited with {status:?}");
+
+        // Part 2 & 3: grouped and non-grouped tokio::process::Command spawned
+        // from short-lived threads entering a Tokio runtime handle.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        let mut grouped_child = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let mut cmd = tokio::process::Command::from(helper_std_command("wait_for_stdin_eof"));
+            detach_from_controlling_terminal(cmd.as_std_mut());
+            spawn_acp_command_group(cmd).unwrap()
+        })
+        .join()
+        .unwrap();
+
+        let handle = runtime.handle().clone();
+        let mut tokio_child = std::thread::spawn(move || {
+            let _enter = handle.enter();
+            let mut cmd = tokio::process::Command::from(helper_std_command("wait_for_stdin_eof"));
+            detach_from_controlling_terminal(cmd.as_std_mut());
+            spawn_acp_tokio_command(cmd).unwrap()
+        })
+        .join()
+        .unwrap();
+
+        runtime.block_on(async {
+            use tokio::io::AsyncBufReadExt as _;
+
+            let stdout = grouped_child.inner().stdout.take().unwrap();
+            let mut reader = tokio::io::BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let read = reader.read_line(&mut line).await.unwrap();
+                assert!(read > 0, "grouped helper stdout ended before READY");
+                if line.trim() == "READY=1" {
+                    break;
+                }
+            }
+
+            let tokio_stdout = tokio_child.stdout.take().unwrap();
+            let mut tokio_reader = tokio::io::BufReader::new(tokio_stdout);
+            loop {
+                line.clear();
+                let read = tokio_reader.read_line(&mut line).await.unwrap();
+                assert!(read > 0, "tokio helper stdout ended before READY");
+                if line.trim() == "READY=1" {
+                    break;
+                }
+            }
+
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            assert!(
+                grouped_child.try_wait().unwrap().is_none(),
+                "grouped ACP child exited prematurely after short-lived caller thread exited"
+            );
+            assert!(
+                tokio_child.try_wait().unwrap().is_none(),
+                "tokio ACP child exited prematurely after short-lived caller thread exited"
+            );
+            drop(grouped_child.inner().stdin.take());
+            drop(tokio_child.stdin.take());
+            assert!(grouped_child.wait().await.unwrap().success());
+            assert!(tokio_child.wait().await.unwrap().success());
+            drop(reader);
+            drop(tokio_reader);
+        });
+
+        // Direct kernel PR_GET_PDEATHSIG inspection on the child's main thread
+        // (Rust's libtest executes `#[test]` on a worker thread, and Linux
+        // clears `pdeath_signal` on `clone()`, so a single-threaded child is
+        // needed to read `PR_GET_PDEATHSIG` directly).
+        if Command::new("python3")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let probe_script = "import ctypes; libc = ctypes.CDLL(None); sig = ctypes.c_int(-1); assert libc.prctl(2, ctypes.byref(sig), 0, 0, 0) == 0; print(f'PDEATHSIG={sig.value}', flush=True)";
+            let make_probe_cmd = || {
+                let mut cmd = Command::new("python3");
+                cmd.arg("-c")
+                    .arg(probe_script)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                detach_from_controlling_terminal(&mut cmd);
+                cmd
+            };
+
+            let mut std_probe = spawn_acp_std_command(make_probe_cmd()).unwrap();
+            let mut std_probe_stdout = std::io::BufReader::new(std_probe.stdout.take().unwrap());
+            let std_sig: libc::c_int = read_prefixed_value(&mut std_probe_stdout, "PDEATHSIG=")
+                .parse()
+                .unwrap();
+            assert!(std_probe.wait().unwrap().success());
+            drop(std_probe_stdout);
+            assert_eq!(std_sig, LINUX_PARENT_DEATH_SIGNAL);
+
+            runtime.block_on(async {
+                use tokio::io::AsyncReadExt as _;
+
+                let mut grouped_probe =
+                    spawn_acp_command_group(tokio::process::Command::from(make_probe_cmd()))
+                        .unwrap();
+                let mut grouped_out = String::new();
+                grouped_probe
+                    .inner()
+                    .stdout
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut grouped_out)
+                    .await
+                    .unwrap();
+                assert!(grouped_probe.wait().await.unwrap().success());
+                assert_eq!(
+                    grouped_out
+                        .trim()
+                        .strip_prefix("PDEATHSIG=")
+                        .unwrap()
+                        .parse::<libc::c_int>()
+                        .unwrap(),
+                    LINUX_PARENT_DEATH_SIGNAL
+                );
+
+                let mut tokio_probe =
+                    spawn_acp_tokio_command(tokio::process::Command::from(make_probe_cmd()))
+                        .unwrap();
+                let mut tokio_out = String::new();
+                tokio_probe
+                    .stdout
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut tokio_out)
+                    .await
+                    .unwrap();
+                assert!(tokio_probe.wait().await.unwrap().success());
+                assert_eq!(
+                    tokio_out
+                        .trim()
+                        .strip_prefix("PDEATHSIG=")
+                        .unwrap()
+                        .parse::<libc::c_int>()
+                        .unwrap(),
+                    LINUX_PARENT_DEATH_SIGNAL
+                );
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn acp_children_exit_when_parent_process_is_sigkilled() {
+        let mut middleman = helper_std_command("middleman_parent")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut middleman_stdout = std::io::BufReader::new(middleman.stdout.take().unwrap());
+        let grandchild_pids: Vec<libc::pid_t> =
+            read_prefixed_value(&mut middleman_stdout, "GRANDCHILD_PIDS=")
+                .split(',')
+                .map(|raw| raw.parse::<libc::pid_t>().unwrap())
+                .collect();
+        assert_eq!(grandchild_pids.len(), 3);
+
+        for &pid in &grandchild_pids {
+            assert!(
+                !linux_pid_is_gone_or_zombie(pid),
+                "grandchild {pid} should be running before parent SIGKILL"
+            );
+        }
+
+        // Hard-kill the middleman with SIGKILL so Rust Drop cannot run; only
+        // the kernel's PR_SET_PDEATHSIG(SIGTERM) can clean up all 3 children.
+        middleman.kill().unwrap();
+        let _ = middleman.wait();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut all_exited = false;
+        while std::time::Instant::now() < deadline {
+            if grandchild_pids
+                .iter()
+                .all(|&pid| linux_pid_is_gone_or_zombie(pid))
+            {
+                all_exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        if !all_exited {
+            // Best-effort cleanup so a failing test never leaks a sleep helper.
+            for &pid in &grandchild_pids {
+                // SAFETY: terminating our own test grandchildren on timeout.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
+        assert!(
+            all_exited,
+            "ACP grandchildren {grandchild_pids:?} survived SIGKILL of their parent process"
+        );
     }
 }

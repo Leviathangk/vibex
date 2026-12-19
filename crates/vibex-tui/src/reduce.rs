@@ -7770,6 +7770,7 @@ impl App {
             entry_id: entry_id.to_string(),
             item_id: entry.item_id,
             approval_request_id: entry.approval_request_id,
+            source_instance_id: entry.source_instance_id,
             session_id: target_session,
         }])
     }
@@ -7806,6 +7807,7 @@ impl App {
             entry_id: entry_id.to_string(),
             item_id: entry.item_id,
             approval_request_id: entry.approval_request_id,
+            source_instance_id: entry.source_instance_id,
             session_id: target_session,
         }])
     }
@@ -9893,7 +9895,17 @@ mod tests {
         assert!(app.runtime_picker_pending);
         assert!(matches!(
             requested.effects.as_slice(),
-            [Effect::ListRuntimeOptions]
+            [
+                Effect::ListRuntimeOptions,
+                Effect::ListAgents,
+                Effect::ListAgentAuth {
+                    agent_id: None,
+                    open: false,
+                },
+                Effect::ListAgentQuotas {
+                    force_refresh: false,
+                },
+            ]
         ));
 
         // When it lands, the picker opens on the session's own entry.
@@ -10072,8 +10084,11 @@ mod tests {
 
         let outcome = app.perform(Intent::SwitchAgentRuntime);
         assert!(
-            outcome.effects.is_empty(),
-            "the catalogue was already loaded"
+            !outcome
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListRuntimeOptions)),
+            "the catalogue was already loaded: {outcome:?}"
         );
         assert_eq!(
             app.overlay,
@@ -10940,7 +10955,10 @@ mod tests {
 
         let outcome = app.open_runtime_picker();
         assert!(
-            outcome.effects.is_empty(),
+            !outcome
+                .effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ListRuntimeOptions)),
             "the picker asked for a second catalogue: {outcome:?}"
         );
         assert!(app.runtime_picker_pending);
@@ -13834,6 +13852,8 @@ mod tests {
                 title: "Run deploy.yml on main".to_string(),
                 detail: "[Run Workflow] Workflow dispatch requires owner approval".to_string(),
                 approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
                 unread: true,
                 created_at_ms: 200,
             },
@@ -13848,6 +13868,8 @@ mod tests {
                 title: "Create release draft v0.2.0".to_string(),
                 detail: "[Approve GitHub Action] Vibex v0.2.0".to_string(),
                 approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
                 unread: true,
                 created_at_ms: 100,
             },

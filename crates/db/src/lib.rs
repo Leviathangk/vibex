@@ -99,6 +99,8 @@ mod forge;
 pub use forge::*;
 mod forge_steward;
 pub use forge_steward::*;
+mod peer;
+pub use peer::*;
 mod compute_jobs;
 pub use compute_jobs::{ComputeJobLedgerRecord, ComputeJobRepository};
 
@@ -115,7 +117,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 105;
+pub const CURRENT_SCHEMA_VERSION: i64 = 106;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -13438,9 +13440,8 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_forge_repo_steward(conn, &mut applied)?;
     apply_zero_config_bootstrap_and_auth_metadata(conn, &mut applied)?;
     apply_forge_steward_workflows_and_review_cache(conn, &mut applied)?;
-    // Recorded last; it only creates the compute job ledger, which nothing
-    // earlier in this list reads.
     compute_jobs::apply_compute_jobs(conn, &mut applied)?;
+    apply_bot_cross_instance_orchestration(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -18607,6 +18608,7 @@ pub(crate) fn device_role_from_db(value: Option<String>) -> RemoteDeviceRole {
     match value.as_deref() {
         Some("client") => RemoteDeviceRole::Client,
         Some("compute_worker") => RemoteDeviceRole::ComputeWorker,
+        Some("peer_instance") => RemoteDeviceRole::PeerInstance,
         _ => RemoteDeviceRole::Unknown,
     }
 }
@@ -20766,14 +20768,23 @@ mod tests {
             terminal: None,
         };
         SessionRepository::insert(&conn, &session).unwrap();
-        let auth_context = AgentAuthContextRepository::ensure_default(&conn, &agent_id).unwrap();
+        let auth_context_id = vibex_core::AgentAuthContextId::new();
+        conn.execute(
+            "INSERT INTO agent_auth_contexts (
+                auth_context_id, agent_id, status, account_hint_redacted,
+                authenticated_via_method, revision, last_verified_at_ms,
+                created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, 'unverified', NULL, NULL, 1, NULL, ?3, ?3)",
+            params![auth_context_id.as_str(), agent_id.as_str(), now],
+        )
+        .unwrap();
 
         for (stream_id, binding_id, source_kind, source_id, profile_id, model_id) in [
             (
                 "stream_v47_agent",
                 "binding_v47_agent",
                 "agent_account",
-                auth_context.id.as_str(),
+                auth_context_id.as_str(),
                 None,
                 "agent_default",
             ),
@@ -20813,7 +20824,7 @@ mod tests {
                 "execution_v47_agent",
                 "binding_v47_agent",
                 "agent_account",
-                auth_context.id.as_str(),
+                auth_context_id.as_str(),
                 None,
                 "agent_default",
             ),

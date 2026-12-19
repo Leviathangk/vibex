@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -32,9 +32,16 @@ use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 use vibex_core::{
     CorrelationId, DeviceId, ErrorCategory, EventId, REMOTE_CAPABILITY_ANDROID_VSCREEN_V1,
-    REMOTE_CAPABILITY_CATALOG_DELTA_V1, REMOTE_CAPABILITY_EVENT_REPLAY_V1,
+    REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_CATALOG_DELTA_V1,
+    REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1, REMOTE_CAPABILITY_CONNECTION_AUTH_V1,
+    REMOTE_CAPABILITY_EVENT_BATCH_V1, REMOTE_CAPABILITY_EVENT_REPLAY_V1,
+    REMOTE_CAPABILITY_FRAME_DEFLATE_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1,
     REMOTE_CAPABILITY_PHONE_FRAME_ACK_V1, REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
-    REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_LOCAL_LAN_TLS_HOSTNAME,
+    REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES, REMOTE_CHUNKED_RESPONSE_MAX_BYTES,
+    REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH, REMOTE_EVENT_BATCH_MAX_BYTES,
+    REMOTE_EVENT_BATCH_MAX_EVENTS, REMOTE_EVENT_BATCH_WINDOW_MS,
+    REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES, REMOTE_FRAME_DEFLATE_MIN_BYTES,
+    REMOTE_LOCAL_LAN_TLS_HOSTNAME, REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
     REMOTE_PHONE_STREAM_ID_PREFIX, REMOTE_V2_MAX_BINARY_PAYLOAD_BYTES, RelayEncryptedFrame,
     RelayRemoteHandshakeContext, RelaySessionId, RemoteActionClass, RemoteAttachmentAcceptedV2,
     RemoteAttachmentKind, RemoteAuthContext, RemoteAuthProof, RemoteBinaryFrame,
@@ -50,13 +57,13 @@ use vibex_core::{
     RemoteMutationContract, RemoteOperationKind, RemotePairingCandidate, RemotePairingOfferSummary,
     RemotePairingTransport, RemotePhoneFrameAckV2, RemotePing, RemoteProtocolError,
     RemoteProtocolVersion, RemoteProtocolVersionRange, RemoteResyncRequired, RemoteRetryClass,
-    RemoteRpcRequestV2, RemoteRpcResponseV2, RemoteRpcResultMetadata, RemoteServerInfoV2,
-    RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
+    RemoteRpcRequestV2, RemoteRpcResponseChunkV2, RemoteRpcResponseV2, RemoteRpcResultMetadata,
+    RemoteServerInfoV2, RemoteSubscribeRequestV2, RemoteSubscriptionAcceptedV2, RemoteTimeoutClass,
     RemoteWsTicketRequest, RemoteWsTicketResponse, RemoteZeroConfigLanPairingHello, RequestId,
     TerminalId, TimelineLiveEvent, VibexError, VibexResult, VibexSessionId, WorkspaceId,
     remote_device_capabilities_for_role, remote_device_rpc_capability_requirement,
     remote_device_rpc_target_role, remote_permissions_for_device, remote_permissions_for_level,
-    unix_timestamp_ms,
+    split_rpc_response_chunks, unix_timestamp_ms,
 };
 use vibex_db::RemotePairingOfferRepository;
 use vibex_terminal::TerminalManager;
@@ -112,11 +119,12 @@ const DEFAULT_PEER_AUTH_FAILURES_PER_WINDOW: u32 = 10;
 const DEFAULT_PEER_LIMIT_WINDOW_MS: u64 = 60_000;
 const DEFAULT_PEER_LIMIT_TRACKED_PEERS: usize = 4_096;
 const MAX_PEER_LIMIT_WINDOW_MS: u64 = 60 * 60 * 1000;
-const PEER_LIMITED_PATHS: [&str; 8] = [
+const PEER_LIMITED_PATHS: [&str; 9] = [
     "/api/v2/info",
     "/api/v2/pairing/claim",
     "/api/v2/pairing/code/claim",
     REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
+    REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
     "/api/v2/ws-ticket",
     "/api/v2/pairing/lan",
     "/api/v2/pairing/lan/request",
@@ -905,6 +913,24 @@ impl RemoteGateway {
         })?;
         self.inner.domain_events.publish_with_payload(
             "agent_quota_notice",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+            Some(payload),
+        )
+    }
+
+    /// Publishes a live [`vibex_core::BotEvent`] to connected remote clients
+    /// that negotiated [`REMOTE_CAPABILITY_BOT_EVENTS_V1`] and subscribed to
+    /// the `"bot"` topic.
+    pub fn publish_bot_event(&self, event: &vibex_core::BotEvent) -> VibexResult<()> {
+        let payload = serde_json::to_value(event).map_err(|error| {
+            VibexError::process(
+                "remote_bot_event_encode_failed",
+                format!("failed to encode BotEvent for remote delivery: {error}"),
+            )
+        })?;
+        self.inner.domain_events.publish_with_payload(
+            "bot",
             self.inner.session_epoch.load(Ordering::Acquire),
             None,
             Some(payload),
@@ -1889,8 +1915,11 @@ impl RemoteGateway {
                     RemoteControlMessageV2::ServerInfo(server_info),
                 )])
             }
-            RemoteJsonMessageV2::RpcRequest(request) => {
+            RemoteJsonMessageV2::RpcRequest(mut request) => {
                 let proof = self.relay_authenticated_proof(context, authenticated_proof)?;
+                // See the Direct socket: the session's proof answers for a
+                // request that left its own out (`connection_auth_v1`).
+                request.fill_auth(proof);
                 if let Some(outbound) = session_outbound {
                     let connection_auth =
                         attachment_tasks.connection_auth(&self.inner.db_path, proof)?;
@@ -1910,6 +1939,11 @@ impl RemoteGateway {
                     let state = state.clone();
                     let proof = proof.clone();
                     let device_role = ticket.auth.device_role;
+                    let compressible = rpc_response_compressible(&request);
+                    let chunked = subscriptions
+                        .lock()
+                        .map(|subscriptions| subscriptions.chunked_responses)
+                        .unwrap_or(false);
                     rpcs.spawn(async move {
                         let response = run_rpc_isolated(
                             state,
@@ -1922,14 +1956,19 @@ impl RemoteGateway {
                         // The slot covers execution only: a session whose
                         // outbound queue is full must not keep refusing new
                         // RPCs while finished responses wait for room. The
-                        // pending permit stays until the response is queued,
-                        // which bounds how many can wait.
+                        // pending permit stays until the response (every
+                        // chunk of it) is queued, which bounds how many can
+                        // wait.
                         let _pending = permit.finish_execution();
-                        let _ = outbound
-                            .send(RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(
-                                response,
-                            )))
-                            .await;
+                        for message in rpc_response_messages(response, chunked) {
+                            let frame = RelayRemoteOutbound::Json {
+                                message,
+                                compressible,
+                            };
+                            if outbound.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
                     });
                     Ok(Vec::new())
                 } else {
@@ -1981,7 +2020,7 @@ impl RemoteGateway {
                     RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribed(accepted));
                 match (replay, session_outbound) {
                     (Some(replay), Some(outbound)) => {
-                        let queued = outbound.send(RelayRemoteOutbound::Json(answer)).await;
+                        let queued = outbound.send(RelayRemoteOutbound::reply(answer)).await;
                         replay.release();
                         queued.map_err(|_| gateway_state_error())?;
                         Ok(Vec::new())
@@ -2108,7 +2147,9 @@ impl RemoteGateway {
             }
             RemoteJsonMessageV2::Control(_)
             | RemoteJsonMessageV2::RpcResponse(_)
+            | RemoteJsonMessageV2::RpcResponseChunk(_)
             | RemoteJsonMessageV2::Event(_)
+            | RemoteJsonMessageV2::EventBatch(_)
             | RemoteJsonMessageV2::DeviceRpcRequest(_)
             | RemoteJsonMessageV2::Unknown => Err(VibexError::validation(
                 "remote_relay_frame_direction_invalid",
@@ -2158,21 +2199,8 @@ impl RemoteGateway {
         drop(outbound);
         let mut messages = Vec::new();
         while let Some(frame) = receiver.recv().await {
-            match frame {
-                OutboundFrame::Text(text) => {
-                    if let Ok(message) = serde_json::from_str(&text) {
-                        messages.push(RelayRemoteOutbound::Json(message));
-                    }
-                }
-                OutboundFrame::Binary(bytes) => {
-                    messages.push(RelayRemoteOutbound::Binary(bytes));
-                }
-                OutboundFrame::Ping(_) => {}
-                OutboundFrame::Close(reason) => {
-                    messages.push(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                        RemoteControlMessageV2::Close(reason),
-                    )));
-                }
+            if let Some(message) = relay_outbound_frame(frame) {
+                messages.push(message);
             }
         }
         Ok(messages)
@@ -2247,20 +2275,20 @@ impl RemoteGateway {
                                 "remote_relay_session_closed",
                                 "Relay Remote v2 session closed",
                             ));
-                        Some(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                        Some(RelayRemoteOutbound::reply(RemoteJsonMessageV2::Control(
                             RemoteControlMessageV2::Close(reason),
                         )))
                     }
                     _ = validation.tick() => match gateway.relay_active_state(&context) {
                         Ok(_) => None,
-                        Err(error) => Some(RelayRemoteOutbound::Json(
+                        Err(error) => Some(RelayRemoteOutbound::reply(
                             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(
                                 relay_close_reason(&error.code, &error.message),
                             )),
                         )),
                     },
                     _ = keepalive.tick() => match registry.connection_idle(&connection_id) {
-                        Some(idle) if idle >= idle_timeout => Some(RelayRemoteOutbound::Json(
+                        Some(idle) if idle >= idle_timeout => Some(RelayRemoteOutbound::reply(
                             RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(
                                 relay_close_reason(
                                     "remote_relay_idle_timeout",
@@ -2275,7 +2303,7 @@ impl RemoteGateway {
                         {
                             last_ping_sent = Some(tokio::time::Instant::now());
                             let now_ms = unix_timestamp_ms();
-                            Some(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+                            Some(RelayRemoteOutbound::reply(RemoteJsonMessageV2::Control(
                                 RemoteControlMessageV2::Ping(RemotePing {
                                     nonce: now_ms.max(0) as u64,
                                     sent_at_ms: now_ms,
@@ -2285,25 +2313,16 @@ impl RemoteGateway {
                         _ => None,
                     },
                     frame = frame_receiver.recv() => match frame {
-                        Some(OutboundFrame::Text(text)) => serde_json::from_str(&text)
-                            .ok()
-                            .map(RelayRemoteOutbound::Json),
-                        Some(OutboundFrame::Binary(bytes)) => {
-                            Some(RelayRemoteOutbound::Binary(bytes))
-                        }
-                        Some(OutboundFrame::Ping(_)) => None,
-                        Some(OutboundFrame::Close(reason)) => Some(RelayRemoteOutbound::Json(
-                            RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)),
-                        )),
+                        Some(frame) => relay_outbound_frame(frame),
                         None => break,
                     },
                 };
                 if let Some(message) = message {
                     let closes = matches!(
-                        message,
-                        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                            RemoteControlMessageV2::Close(_)
-                        ))
+                        message.json_message(),
+                        Some(RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(
+                            _
+                        )))
                     );
                     if outbound.send(message).await.is_err() || closes {
                         break;
@@ -2736,8 +2755,84 @@ impl RemoteGateway {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 pub enum RelayRemoteOutbound {
-    Json(RemoteJsonMessageV2),
+    /// A JSON frame. `compressible`: it carries no credential, so the
+    /// desktop may deflate it inside its encryption (`plaintext_deflate_v1`).
+    /// The same rule as a Direct socket's `frame_deflate_v1`: events, control
+    /// answers other than `ServerInfo`, and the answers to read-only RPCs
+    /// outside device management ([`rpc_response_compressible`]). Everything
+    /// else, every secret-bearing answer included, is sealed uncompressed.
+    Json {
+        message: RemoteJsonMessageV2,
+        compressible: bool,
+    },
     Binary(Vec<u8>),
+}
+
+impl RelayRemoteOutbound {
+    /// A JSON frame that is never compressed.
+    pub fn json(message: RemoteJsonMessageV2) -> Self {
+        Self::Json {
+            message,
+            compressible: false,
+        }
+    }
+
+    /// A JSON frame that carries no credential.
+    pub fn compressible(message: RemoteJsonMessageV2) -> Self {
+        Self::Json {
+            message,
+            compressible: true,
+        }
+    }
+
+    /// A frame the gateway sends on its own or as a control answer (what
+    /// `relay_process_json` returns): compressible when it is an event or a
+    /// control answer other than `ServerInfo`. An RPC answer returned there
+    /// (a refusal, or the legacy bridge's answer) is never compressed.
+    pub fn reply(message: RemoteJsonMessageV2) -> Self {
+        let compressible = json_message_compressible(&message);
+        Self::Json {
+            message,
+            compressible,
+        }
+    }
+
+    /// The JSON message, for a JSON frame.
+    pub fn json_message(&self) -> Option<&RemoteJsonMessageV2> {
+        match self {
+            Self::Json { message, .. } => Some(message),
+            Self::Binary(_) => None,
+        }
+    }
+
+    /// Whether this frame may be compressed: a JSON frame marked so. Binary
+    /// frames (terminal output, file chunks) carry no credential either.
+    pub fn is_compressible(&self) -> bool {
+        match self {
+            Self::Json { compressible, .. } => *compressible,
+            Self::Binary(_) => true,
+        }
+    }
+}
+
+/// A Relay session's frame for one frame the gateway queued for it, keeping
+/// its compressibility. `None` for a WebSocket ping, which the Relay session
+/// replaces with its own keepalive, or a frame that no longer parses.
+fn relay_outbound_frame(frame: OutboundFrame) -> Option<RelayRemoteOutbound> {
+    match frame {
+        OutboundFrame::Text(text) => serde_json::from_str(&text)
+            .ok()
+            .map(RelayRemoteOutbound::json),
+        OutboundFrame::Compressible(text) => serde_json::from_str(&text)
+            .ok()
+            .map(RelayRemoteOutbound::compressible),
+        OutboundFrame::Event(body) => event_message(&body).map(RelayRemoteOutbound::compressible),
+        OutboundFrame::Binary(bytes) => Some(RelayRemoteOutbound::Binary(bytes)),
+        OutboundFrame::Ping(_) => None,
+        OutboundFrame::Close(reason) => Some(RelayRemoteOutbound::reply(
+            RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)),
+        )),
+    }
 }
 
 /// Per-session state the desktop keeps for one Relay peer: live attachment
@@ -3877,6 +3972,10 @@ fn build_gateway_router(state: GatewayState) -> Router {
             REMOTE_COMPUTE_WORKER_PAIRING_CLAIM_PATH,
             post(claim_compute_worker_pairing_code),
         )
+        .route(
+            REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH,
+            post(claim_peer_instance_pairing_code),
+        )
         .route("/api/v2/ws-ticket", post(issue_ws_ticket))
         .route("/ws/v2", get(ws_v2))
         .with_state(state.clone())
@@ -4314,6 +4413,38 @@ async fn claim_compute_worker_pairing_code(
     }
 }
 
+/// Claim a peer-instance pairing code. A peer Vibex runtime posts here instead
+/// of to `/api/v2/pairing/code/claim`, so which device role is claiming is
+/// decided by the endpoint rather than a client-supplied body field.
+async fn claim_peer_instance_pairing_code(
+    State(state): State<GatewayState>,
+    peer: Option<axum::Extension<PeerKey>>,
+    Json(request): Json<RemoteClaimPairingCodeRequest>,
+) -> Response {
+    let peer = peer_from_extensions(peer);
+    let now_ms = unix_timestamp_ms();
+    if let PeerLimitDecision::Limited { retry_after_ms } =
+        state
+            .peer_limiter
+            .check_auth_attempt(&peer, &state.config.peer_limits, now_ms)
+    {
+        return rate_limited_response(retry_after_ms);
+    }
+    let connection = match open_migrated_database(&state.db_path) {
+        Ok(connection) => connection,
+        Err(error) => return protocol_error_response(StatusCode::INTERNAL_SERVER_ERROR, error),
+    };
+    match RemoteTrustService::claim_peer_instance_pairing_code(&connection, request) {
+        Ok(response) => Json::<RemoteClaimPairingCodeResponse>(response).into_response(),
+        Err(error) => {
+            state
+                .peer_limiter
+                .record_auth_failure(&peer, &state.config.peer_limits, now_ms);
+            protocol_error_response(status_for_error(&error), error)
+        }
+    }
+}
+
 async fn issue_ws_ticket(
     State(state): State<GatewayState>,
     peer: Option<axum::Extension<PeerKey>>,
@@ -4453,20 +4584,194 @@ async fn consume_ws_ticket(state: &GatewayState, ticket: &str) -> VibexResult<Ws
 
 #[derive(Debug)]
 enum OutboundFrame {
+    /// A JSON frame that is never compressed.
     Text(String),
+    /// A JSON frame that carries no credential (a control answer, or the
+    /// answer to a read-only RPC), which a Direct socket that negotiated
+    /// `frame_deflate_v1` may send deflated. Everything else on the outbound
+    /// treats it as [`OutboundFrame::Text`].
+    Compressible(String),
+    /// A live event: the JSON of one [`RemoteEventV2`], the body of its
+    /// `event` frame. It carries no credential, so it may be compressed, and
+    /// a Direct socket whose client advertised `event_batch_v1` may send it
+    /// with the events queued right behind it in one `event_batch` frame.
+    Event(String),
     Binary(Vec<u8>),
     Ping(Vec<u8>),
     Close(RemoteCloseReason),
+}
+
+#[cfg(test)]
+impl OutboundFrame {
+    /// The JSON text of a [`Self::Text`], [`Self::Compressible`] or
+    /// [`Self::Event`] frame.
+    fn into_json_text(self) -> Result<String, Self> {
+        match self {
+            Self::Text(text) | Self::Compressible(text) => Ok(text),
+            Self::Event(body) => Ok(event_frame_text(&body)),
+            other => Err(other),
+        }
+    }
+}
+
+/// The `event` frame for one event's JSON. `RemoteJsonMessageV2` is
+/// adjacently tagged, so this is exactly what serializing
+/// `RemoteJsonMessageV2::Event` gives.
+fn event_frame_text(body: &str) -> String {
+    let mut text = String::with_capacity(body.len() + 26);
+    text.push_str(r#"{"kind":"event","body":"#);
+    text.push_str(body);
+    text.push('}');
+    text
+}
+
+/// The parsed message of an [`OutboundFrame::Event`] body.
+fn event_message(body: &str) -> Option<RemoteJsonMessageV2> {
+    serde_json::from_str::<RemoteEventV2>(body)
+        .ok()
+        .map(RemoteJsonMessageV2::Event)
+}
+
+/// Live events a Direct writer gathers into one `event_batch` frame
+/// (`event_batch_v1`): consecutive on the outbound queue, at most
+/// [`REMOTE_EVENT_BATCH_MAX_EVENTS`] of them and
+/// [`REMOTE_EVENT_BATCH_MAX_BYTES`] of JSON.
+struct EventBatch {
+    bodies: Vec<String>,
+    bytes: usize,
+}
+
+impl EventBatch {
+    fn new(body: String) -> Self {
+        Self {
+            bytes: body.len(),
+            bodies: vec![body],
+        }
+    }
+
+    /// Adds the next event, or hands it back when it would take the batch
+    /// past its byte limit.
+    fn push(&mut self, body: String) -> Result<(), String> {
+        if self.bytes.saturating_add(body.len()) > REMOTE_EVENT_BATCH_MAX_BYTES {
+            return Err(body);
+        }
+        self.bytes += body.len();
+        self.bodies.push(body);
+        Ok(())
+    }
+
+    fn is_full(&self) -> bool {
+        self.bodies.len() >= REMOTE_EVENT_BATCH_MAX_EVENTS
+            || self.bytes >= REMOTE_EVENT_BATCH_MAX_BYTES
+    }
+
+    /// The frame: a plain `event` frame for a single event, an
+    /// `event_batch` frame (the serialized `RemoteEventBatchV2`) otherwise.
+    fn into_text(self) -> String {
+        if self.bodies.len() == 1 {
+            return event_frame_text(&self.bodies[0]);
+        }
+        let mut text = String::with_capacity(self.bytes + self.bodies.len() + 48);
+        text.push_str(r#"{"kind":"event_batch","body":{"events":["#);
+        for (index, body) in self.bodies.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(body);
+        }
+        text.push_str("]}}");
+        text
+    }
+}
+
+/// Gathers the events queued right behind `first` into one batch: it waits
+/// at most [`REMOTE_EVENT_BATCH_WINDOW_MS`] from now for the next one, and
+/// stops at the first frame that is not an event, which it returns to be
+/// sent right after the batch. Nothing is reordered, and a control frame or
+/// an RPC answer that arrives ends the wait at once.
+async fn gather_event_batch(
+    first: String,
+    receiver: &mut mpsc::Receiver<OutboundFrame>,
+) -> (EventBatch, Option<OutboundFrame>) {
+    let mut batch = EventBatch::new(first);
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_millis(REMOTE_EVENT_BATCH_WINDOW_MS);
+    while !batch.is_full() {
+        match tokio::time::timeout_at(deadline, receiver.recv()).await {
+            Ok(Some(OutboundFrame::Event(body))) => {
+                if let Err(body) = batch.push(body) {
+                    return (batch, Some(OutboundFrame::Event(body)));
+                }
+            }
+            Ok(Some(other)) => return (batch, Some(other)),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    (batch, None)
+}
+
+/// The WebSocket message a Direct socket sends for one JSON frame: deflated
+/// into a binary frame when the client negotiated `frame_deflate_v1`, the
+/// frame may be compressed, and compression makes it smaller.
+fn direct_json_message(text: String, compressible: bool, deflate: bool) -> Message {
+    if compressible
+        && deflate
+        && let Some(frame) =
+            vibex_relay::deflate_frame(text.as_bytes(), REMOTE_FRAME_DEFLATE_MIN_BYTES)
+    {
+        return Message::Binary(frame.into());
+    }
+    Message::Text(text.into())
+}
+
+/// What the Direct writer may do with what the client's hello advertised.
+/// Set once the hello is read, before `ServerInfo` (which is never
+/// compressed) is queued.
+#[derive(Default)]
+struct DirectWriterOptions {
+    /// `frame_deflate_v1`.
+    deflate: AtomicBool,
+    /// `event_batch_v1`.
+    event_batch: AtomicBool,
 }
 
 async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketRecord) {
     let (mut writer, mut reader) = socket.split();
     let (outbound_tx, mut outbound_rx) =
         mpsc::channel::<OutboundFrame>(state.config.outbound_queue_capacity);
+    let options = Arc::new(DirectWriterOptions::default());
+    let writer_options = options.clone();
     let writer_task = tokio::spawn(async move {
-        while let Some(frame) = outbound_rx.recv().await {
+        // A frame read while gathering a batch, sent right after it.
+        let mut next: Option<OutboundFrame> = None;
+        loop {
+            let frame = match next.take() {
+                Some(frame) => frame,
+                None => match outbound_rx.recv().await {
+                    Some(frame) => frame,
+                    None => break,
+                },
+            };
+            let deflate = writer_options.deflate.load(Ordering::Acquire);
             let result = match frame {
                 OutboundFrame::Text(text) => writer.send(Message::Text(text.into())).await,
+                OutboundFrame::Compressible(text) => {
+                    writer.send(direct_json_message(text, true, deflate)).await
+                }
+                OutboundFrame::Event(body)
+                    if writer_options.event_batch.load(Ordering::Acquire) =>
+                {
+                    let (batch, after) = gather_event_batch(body, &mut outbound_rx).await;
+                    next = after;
+                    writer
+                        .send(direct_json_message(batch.into_text(), true, deflate))
+                        .await
+                }
+                OutboundFrame::Event(body) => {
+                    writer
+                        .send(direct_json_message(event_frame_text(&body), true, deflate))
+                        .await
+                }
                 OutboundFrame::Binary(bytes) => writer.send(Message::Binary(bytes.into())).await,
                 OutboundFrame::Ping(payload) => writer.send(Message::Ping(payload.into())).await,
                 OutboundFrame::Close(reason) => {
@@ -4590,6 +4895,20 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     let mut connection_subscriptions = GatewaySubscriptions::default();
     connection_subscriptions.apply_hello_capabilities(&hello.capabilities);
     let subscriptions = Arc::new(Mutex::new(connection_subscriptions));
+    let advertised = |wanted: &str| {
+        hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == wanted)
+    };
+    options.deflate.store(
+        advertised(REMOTE_CAPABILITY_FRAME_DEFLATE_V1),
+        Ordering::Release,
+    );
+    options.event_batch.store(
+        advertised(REMOTE_CAPABILITY_EVENT_BATCH_V1),
+        Ordering::Release,
+    );
     // The runtime's published name is read at handshake time, so a rename made
     // while this socket was connecting is what the client renders.
     let server_display_name = run_blocking_gateway({
@@ -4609,7 +4928,7 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
         selected_protocol,
         server_ephemeral_public_key: session_crypto.server_ephemeral_public_key,
         session_key_confirmation: session_crypto.session_key_confirmation,
-        capabilities: gateway_capabilities(),
+        capabilities: direct_gateway_capabilities(),
         enabled_features: gateway_features(&state),
         device_permissions: remote_permissions_for_device(
             ticket.auth.permission_level,
@@ -4727,6 +5046,37 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
                             break;
                         }
                     }
+                    Message::Binary(bytes) if vibex_relay::is_deflate_frame(&bytes) => {
+                        last_activity = tokio::time::Instant::now();
+                        last_ping_sent = None;
+                        state.registry.touch_connection(&connection_id);
+                        // `frame_deflate_v1`: one JSON frame, compressed. One
+                        // that is corrupt or inflates past the message limit
+                        // ends the connection, like an oversized text frame.
+                        let Some(text) = inflate_direct_frame(&bytes) else {
+                            close_with_reason(
+                                &outbound_tx,
+                                RemoteCloseReason {
+                                    code: RemoteCloseCode::ProtocolError,
+                                    message: "compressed remote frame is invalid".to_string(),
+                                    retry: RemoteRetryClass::Never,
+                                },
+                            )
+                            .await;
+                            break;
+                        };
+                        if !handle_active_text(
+                            &state,
+                            &ticket,
+                            &text,
+                            &outbound_tx,
+                            &subscriptions,
+                            &mut attachment_tasks,
+                            &mut rpcs,
+                        ).await {
+                            break;
+                        }
+                    }
                     Message::Binary(bytes) => {
                         last_activity = tokio::time::Instant::now();
                         last_ping_sent = None;
@@ -4769,6 +5119,14 @@ async fn run_v2_socket(socket: WebSocket, state: GatewayState, ticket: WsTicketR
     // the minute, together with its last activity.
     let _ = run_blocking_gateway(move || connection_auth.flush()).await;
     finish_writer(outbound_tx, writer_task).await;
+}
+
+/// The JSON text of a `frame_deflate_v1` frame, or `None` when it is corrupt,
+/// inflates past [`REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES`], or is not UTF-8.
+fn inflate_direct_frame(bytes: &[u8]) -> Option<String> {
+    let inflated =
+        vibex_relay::inflate_frame(bytes, REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES).ok()?;
+    String::from_utf8(inflated).ok()
 }
 
 /// Confirms a socket's grant against the store. A grant that no longer holds
@@ -5062,11 +5420,15 @@ async fn handle_active_text(
             )
             .await
         }
-        RemoteJsonMessageV2::RpcRequest(request) => {
+        RemoteJsonMessageV2::RpcRequest(mut request) => {
+            // The connection authenticated the device; a request that left
+            // its own proof out (`connection_auth_v1`) is read as if it had
+            // sent this one, which is what it is answered with anyway.
+            request.fill_auth(&ticket.proof);
             let permit = match rpcs.acquire(&request) {
                 Ok(permit) => permit,
                 Err(response) => {
-                    let _ = send_json(outbound, RemoteJsonMessageV2::RpcResponse(response)).await;
+                    let _ = send_rpc_response(outbound, response, false, false).await;
                     return true;
                 }
             };
@@ -5075,16 +5437,21 @@ async fn handle_active_text(
             let device_role = ticket.auth.device_role;
             let connection_auth = ticket.connection_auth.clone();
             let outbound = outbound.clone();
+            let compressible = rpc_response_compressible(&request);
+            let chunked = subscriptions
+                .lock()
+                .map(|subscriptions| subscriptions.chunked_responses)
+                .unwrap_or(false);
             rpcs.spawn(async move {
                 let response =
                     run_rpc_isolated(state, proof, device_role, request, connection_auth).await;
                 // The slot covers execution only. Waiting for room in a full
                 // outbound queue while holding it would let one slow reader
                 // turn every new RPC into `remote_rpc_concurrency_limit`. The
-                // pending permit stays until the response is queued, which
-                // bounds how many responses can wait.
+                // pending permit stays until the response (every chunk of
+                // it) is queued, which bounds how many responses can wait.
                 let _pending = permit.finish_execution();
-                let _ = send_json(&outbound, RemoteJsonMessageV2::RpcResponse(response)).await;
+                let _ = send_rpc_response(&outbound, response, compressible, chunked).await;
             });
             true
         }
@@ -5127,7 +5494,9 @@ async fn handle_active_text(
             false
         }
         RemoteJsonMessageV2::RpcResponse(_)
+        | RemoteJsonMessageV2::RpcResponseChunk(_)
         | RemoteJsonMessageV2::Event(_)
+        | RemoteJsonMessageV2::EventBatch(_)
         | RemoteJsonMessageV2::DeviceRpcRequest(_) => {
             close_with_reason(
                 outbound,
@@ -5501,6 +5870,15 @@ pub struct GatewaySubscriptions {
     /// The client's hello advertised `sidebar_event_payload_v1`. Every other
     /// connection gets `sidebar` events without a payload, as it always did.
     sidebar_event_payload: bool,
+    /// The client's hello advertised `bot_events.v1`. Only clients that opt in
+    /// receive `"bot"` domain events carrying serialized `BotEvent` payloads.
+    bot_events: bool,
+    /// The client's hello advertised `chunked_response_v1`: a long RPC
+    /// answer goes to it in chunks.
+    chunked_responses: bool,
+    /// The client's hello advertised `event_batch_v1`: live events may reach
+    /// it several to a frame.
+    event_batches: bool,
     /// Hands replayed timeline items to this connection's timeline pump, so
     /// they are numbered in the same `agent_session` sequence as live events.
     /// `None` while no pump runs (no agent sessions, or no read grant).
@@ -5549,9 +5927,23 @@ impl PendingReplay {
 impl GatewaySubscriptions {
     /// Applies what a hello says this connection understands.
     pub(crate) fn apply_hello_capabilities(&mut self, capabilities: &[String]) {
-        self.sidebar_event_payload = capabilities
-            .iter()
-            .any(|capability| capability == REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1);
+        let advertised = |wanted: &str| capabilities.iter().any(|capability| capability == wanted);
+        self.sidebar_event_payload = advertised(REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1);
+        self.bot_events = advertised(REMOTE_CAPABILITY_BOT_EVENTS_V1);
+        self.chunked_responses = advertised(REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1);
+        self.event_batches = advertised(REMOTE_CAPABILITY_EVENT_BATCH_V1);
+    }
+
+    /// Whether the client reads `event_batch` frames (`event_batch_v1`). The
+    /// desktop's Relay writer batches only for such a device.
+    pub fn event_batches(&self) -> bool {
+        self.event_batches
+    }
+
+    /// Whether the client reassembles chunked answers
+    /// (`chunked_response_v1`).
+    pub fn chunked_responses(&self) -> bool {
+        self.chunked_responses
     }
 
     /// The event as this connection receives it.
@@ -5560,6 +5952,13 @@ impl GatewaySubscriptions {
             event.payload = None;
         }
         event
+    }
+
+    fn wants_domain_event(&self, channel: &str) -> bool {
+        if channel == "bot" && !self.bot_events {
+            return false;
+        }
+        self.contains(channel)
     }
 
     fn contains(&self, topic: &str) -> bool {
@@ -6108,7 +6507,7 @@ fn spawn_domain_events(
                 Ok(event) => {
                     let event = subscriptions.lock().ok().and_then(|subscriptions| {
                         subscriptions
-                            .contains(&event.channel)
+                            .wants_domain_event(&event.channel)
                             .then(|| subscriptions.shape_event(event))
                     });
                     if let Some(event) = event
@@ -6124,10 +6523,10 @@ fn spawn_domain_events(
                     let active = subscriptions
                         .lock()
                         .map(|subscriptions| {
-                            ["file", "git", "sidebar", "provider", "device"]
+                            ["file", "git", "sidebar", "provider", "device", "bot"]
                                 .into_iter()
                                 .filter(|topic| {
-                                    subscriptions.contains(topic)
+                                    subscriptions.wants_domain_event(topic)
                                         && domain_event_permitted(permission_level, topic)
                                 })
                                 .collect::<Vec<_>>()
@@ -6170,7 +6569,7 @@ fn subscription_topic_permitted(
     topic: &str,
 ) -> bool {
     let action = match topic {
-        "agent_session" | "agent_notification" | "runtime" | "sidebar" => {
+        "agent_session" | "agent_notification" | "runtime" | "sidebar" | "bot" => {
             RemoteActionClass::ReadAgentSession
         }
         "terminal" | "file" | "git" => RemoteActionClass::ReadProject,
@@ -6184,7 +6583,7 @@ fn subscription_topic_permitted(
 fn domain_event_permitted(permission_level: RemoteDevicePermissionLevel, channel: &str) -> bool {
     let action = match channel {
         "file" | "git" => RemoteActionClass::ReadProject,
-        "sidebar" => RemoteActionClass::ReadAgentSession,
+        "sidebar" | "bot" => RemoteActionClass::ReadAgentSession,
         "provider" | "scheduled" | "automation" => RemoteActionClass::ReadProviderSettings,
         "device" => RemoteActionClass::ReadDeviceManagement,
         _ => return false,
@@ -6731,51 +7130,30 @@ async fn run_rpc_isolated(
 /// make this stricter, so a mutating operation is never cancelled even when an
 /// older client leaves `mutation` out. A payload that does not decode, an
 /// unknown operation, and the Bot and Forge passthroughs are not cancellable.
+/// The classification lives in `vibex-core`
+/// ([`RemoteRpcRequestV2::is_read_only`]), so a client decides with the same
+/// rule what it may compress; it runs after the connection's proof was
+/// filled in, so a request that left its own out is classified the same.
 fn rpc_is_cancellable(request: &RemoteRpcRequestV2) -> bool {
-    fn read_only<T: serde::de::DeserializeOwned>(
-        payload: Option<&serde_json::Value>,
-        is_read_only: impl FnOnce(&T) -> bool,
-    ) -> bool {
-        // Deserializes from the borrowed tree; the payload is not cloned.
-        payload
-            .and_then(|payload| T::deserialize(payload).ok())
-            .is_some_and(|request| is_read_only(&request))
-    }
+    request.is_read_only()
+}
 
-    if request.mutation.is_some() {
-        return false;
-    }
-    let Some(operation) = operation_from_wire(&request.operation) else {
-        return false;
-    };
-    let payload = request.payload.as_ref();
-    match operation {
-        RemoteOperationKind::AgentSession => {
-            read_only(payload, vibex_core::RemoteAgentRequest::is_read_only)
-        }
-        RemoteOperationKind::WorkspaceFile
-        | RemoteOperationKind::Git
-        | RemoteOperationKind::Terminal => {
-            read_only(payload, vibex_core::RemoteWorkbenchRequest::is_read_only)
-        }
-        RemoteOperationKind::ProviderSettings => {
-            read_only(payload, vibex_core::RemoteProviderRequest::is_read_only)
-        }
-        RemoteOperationKind::DeviceManagement => {
-            read_only(payload, RemoteDeviceRequest::is_read_only)
-        }
-        RemoteOperationKind::ScheduledTasks => {
-            read_only(payload, vibex_core::RemoteScheduledRequest::is_read_only)
-        }
-        RemoteOperationKind::Automation => {
-            read_only(payload, vibex_core::RemoteAutomationRequest::is_read_only)
-        }
-        RemoteOperationKind::Handshake
-        | RemoteOperationKind::Health
-        | RemoteOperationKind::Info
-        | RemoteOperationKind::CatchUp
-        | RemoteOperationKind::Unsupported => false,
-    }
+/// Whether the answer to `request` may be sent compressed
+/// (`frame_deflate_v1`).
+///
+/// Compression must never mix a secret with text an attacker can influence
+/// in one frame, because the frame's size would then leak the secret. Every
+/// answer that carries one comes from a request that is not read-only: the
+/// provider credential and profile secret reads, operator token issue,
+/// rotate and reveal, pairing offers and claims. So only read-only requests
+/// (the exhaustive classification of [`rpc_is_cancellable`]) qualify, and
+/// device management, whose read-only answers include pairing offers and
+/// verification codes, is excluded outright. A request that does not decode
+/// is answered uncompressed.
+fn rpc_response_compressible(request: &RemoteRpcRequestV2) -> bool {
+    operation_from_wire(&request.operation)
+        .is_some_and(|operation| operation != RemoteOperationKind::DeviceManagement)
+        && rpc_is_cancellable(request)
 }
 
 fn rpc_timeout(class: RemoteTimeoutClass) -> Duration {
@@ -7832,15 +8210,207 @@ fn spawn_relay_file_download_stream(
     })
 }
 
+/// Whether a frame the gateway sends on its own, rather than as the answer
+/// to an RPC, may be compressed: events, and control answers other than
+/// `ServerInfo` (which precedes negotiation), carry no credential. An RPC
+/// answer is compressed only through [`rpc_response_compressible`] of the
+/// request it answers, and a device RPC request never.
+fn json_message_compressible(message: &RemoteJsonMessageV2) -> bool {
+    match message {
+        RemoteJsonMessageV2::Event(_) | RemoteJsonMessageV2::EventBatch(_) => true,
+        RemoteJsonMessageV2::Control(control) => !matches!(
+            control,
+            RemoteControlMessageV2::Hello(_) | RemoteControlMessageV2::ServerInfo(_)
+        ),
+        RemoteJsonMessageV2::RpcRequest(_)
+        | RemoteJsonMessageV2::RpcResponse(_)
+        | RemoteJsonMessageV2::RpcResponseChunk(_)
+        | RemoteJsonMessageV2::DeviceRpcRequest(_)
+        | RemoteJsonMessageV2::DeviceRpcResponse(_)
+        | RemoteJsonMessageV2::DeviceEvent(_)
+        | RemoteJsonMessageV2::Unknown => false,
+    }
+}
+
+/// Queues one JSON frame the gateway sends on its own; see
+/// [`json_message_compressible`]. An event goes as [`OutboundFrame::Event`],
+/// which the Direct writer may batch.
 async fn send_json(
     outbound: &mpsc::Sender<OutboundFrame>,
     message: RemoteJsonMessageV2,
 ) -> Result<(), ()> {
-    let encoded = serde_json::to_string(&message).map_err(|_| ())?;
-    outbound
-        .send(OutboundFrame::Text(encoded))
-        .await
-        .map_err(|_| ())
+    if let RemoteJsonMessageV2::Event(event) = &message {
+        let body = serde_json::to_string(event).map_err(|_| ())?;
+        return outbound
+            .send(OutboundFrame::Event(body))
+            .await
+            .map_err(|_| ());
+    }
+    let compressible = json_message_compressible(&message);
+    send_encoded_json(outbound, &message, compressible).await
+}
+
+/// Queues an RPC response. `compressible` is [`rpc_response_compressible`]
+/// of the request it answers; `chunked`: the client reassembles chunked
+/// answers (`chunked_response_v1`), so a long one goes in chunks (see
+/// [`rpc_response_frames`]).
+///
+/// The caller has already released the RPC's execution slot: each chunk
+/// waits for room on the outbound queue like any other frame, holding only
+/// the RPC's pending permit.
+async fn send_rpc_response(
+    outbound: &mpsc::Sender<OutboundFrame>,
+    response: RemoteRpcResponseV2,
+    compressible: bool,
+    chunked: bool,
+) -> Result<(), ()> {
+    let texts = match rpc_response_frames(response, chunked)? {
+        RpcResponseFrames::Whole(text) => vec![text],
+        RpcResponseFrames::Chunks(chunks) => chunks
+            .into_iter()
+            .map(|chunk| {
+                serde_json::to_string(&RemoteJsonMessageV2::RpcResponseChunk(chunk)).map_err(|_| ())
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    for text in texts {
+        let frame = if compressible {
+            OutboundFrame::Compressible(text)
+        } else {
+            OutboundFrame::Text(text)
+        };
+        outbound.send(frame).await.map_err(|_| ())?;
+    }
+    Ok(())
+}
+
+/// How one RPC answer goes out.
+#[derive(Debug)]
+enum RpcResponseFrames {
+    /// One `rpc_response` frame: its JSON text.
+    Whole(String),
+    /// `rpc_response_chunk` frames, in order.
+    Chunks(Vec<RemoteRpcResponseChunkV2>),
+}
+
+/// Whole, unless the client reassembles chunked answers and the answer's
+/// JSON is longer than [`REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES`]: then in
+/// chunks of at most that. An answer longer than
+/// [`REMOTE_CHUNKED_RESPONSE_MAX_BYTES`], which such a client would refuse
+/// to reassemble, is replaced by a `remote_response_too_large` error.
+fn rpc_response_frames(
+    response: RemoteRpcResponseV2,
+    chunked: bool,
+) -> Result<RpcResponseFrames, ()> {
+    if !chunked {
+        return serde_json::to_string(&RemoteJsonMessageV2::RpcResponse(response))
+            .map(RpcResponseFrames::Whole)
+            .map_err(|_| ());
+    }
+    chunk_rpc_response(
+        response,
+        REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES,
+        REMOTE_CHUNKED_RESPONSE_MAX_BYTES,
+    )
+}
+
+/// [`rpc_response_frames`] for a client that reassembles chunked answers,
+/// with its limits as parameters.
+fn chunk_rpc_response(
+    response: RemoteRpcResponseV2,
+    chunk_bytes: usize,
+    max_bytes: usize,
+) -> Result<RpcResponseFrames, ()> {
+    let request_id = response.request_id.clone();
+    let correlation_id = response.correlation_id.clone();
+    let text =
+        serde_json::to_string(&RemoteJsonMessageV2::RpcResponse(response)).map_err(|_| ())?;
+    if text.len() <= chunk_bytes {
+        return Ok(RpcResponseFrames::Whole(text));
+    }
+    if text.len() > max_bytes {
+        let error = response_too_large(request_id, correlation_id, text.len());
+        return serde_json::to_string(&RemoteJsonMessageV2::RpcResponse(error))
+            .map(RpcResponseFrames::Whole)
+            .map_err(|_| ());
+    }
+    split_rpc_response_chunks(&request_id, &text, chunk_bytes)
+        .map(RpcResponseFrames::Chunks)
+        .ok_or(())
+}
+
+/// [`rpc_response_frames`] for a Relay session, whose writer seals messages
+/// rather than text. An answer that goes whole is measured, not written out.
+fn rpc_response_messages(response: RemoteRpcResponseV2, chunked: bool) -> Vec<RemoteJsonMessageV2> {
+    if !chunked || json_len(&response) <= REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES {
+        return vec![RemoteJsonMessageV2::RpcResponse(response)];
+    }
+    let request_id = response.request_id.clone();
+    let correlation_id = response.correlation_id.clone();
+    match rpc_response_frames(response, true) {
+        Ok(RpcResponseFrames::Chunks(chunks)) => chunks
+            .into_iter()
+            .map(RemoteJsonMessageV2::RpcResponseChunk)
+            .collect(),
+        Ok(RpcResponseFrames::Whole(text)) => serde_json::from_str(&text).into_iter().collect(),
+        Err(()) => vec![RemoteJsonMessageV2::RpcResponse(rpc_error_response(
+            request_id,
+            correlation_id,
+            VibexError::new(
+                ErrorCategory::Remote,
+                "remote_response_encode_failed",
+                "remote RPC answer could not be encoded",
+            ),
+        ))],
+    }
+}
+
+/// The length of `value` serialized as JSON, without writing it out.
+fn json_len<T: serde::Serialize>(value: &T) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+fn response_too_large(
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    bytes: usize,
+) -> RemoteRpcResponseV2 {
+    rpc_error_response(
+        request_id,
+        correlation_id,
+        VibexError::new(
+            ErrorCategory::Remote,
+            "remote_response_too_large",
+            "remote RPC answer is larger than a chunked answer may be",
+        )
+        .with_diagnostic("bytes", bytes.to_string()),
+    )
+}
+
+async fn send_encoded_json(
+    outbound: &mpsc::Sender<OutboundFrame>,
+    message: &RemoteJsonMessageV2,
+    compressible: bool,
+) -> Result<(), ()> {
+    let encoded = serde_json::to_string(message).map_err(|_| ())?;
+    let frame = if compressible {
+        OutboundFrame::Compressible(encoded)
+    } else {
+        OutboundFrame::Text(encoded)
+    };
+    outbound.send(frame).await.map_err(|_| ())
 }
 
 /// The error a connection gets for a frame its device's role may not send.
@@ -8259,19 +8829,39 @@ fn gateway_capabilities() -> Vec<String> {
         REMOTE_CAPABILITY_CATALOG_DELTA_V1,
         REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1,
         REMOTE_CAPABILITY_EVENT_REPLAY_V1,
+        REMOTE_CAPABILITY_BOT_EVENTS_V1,
+        REMOTE_CAPABILITY_PEER_FEDERATION_V1,
         vibex_core::project_port::REMOTE_CAPABILITY_PROJECT_PORT_V1,
+        // Requests may leave their per-request proof out: every RPC is
+        // answered under the connection's authentication.
+        REMOTE_CAPABILITY_CONNECTION_AUTH_V1,
+        // Informational: what this gateway sends a client that advertised
+        // them (the client decides by its own hello).
+        REMOTE_CAPABILITY_EVENT_BATCH_V1,
+        REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1,
     ]
     .into_iter()
     .map(str::to_string)
     .collect()
 }
 
-/// What a Relay session's `ServerInfo` advertises: everything a Direct
-/// connection gets, plus `flow_ack_v1`, which only the desktop's Relay writer
-/// implements.
+/// What a Direct socket's `ServerInfo` advertises: the shared set, plus
+/// `frame_deflate_v1`, which only the Direct socket implements (the Relay
+/// compresses inside its encryption, `plaintext_deflate_v1`).
+fn direct_gateway_capabilities() -> Vec<String> {
+    let mut capabilities = gateway_capabilities();
+    capabilities.push(REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string());
+    capabilities
+}
+
+/// What a Relay session's `ServerInfo` advertises: the shared set, plus
+/// `flow_ack_v1` and `relay_binary_v1`, which only the desktop's Relay host
+/// implements (its writer windows on acknowledgements; its reader opens
+/// binary plaintexts).
 fn relay_gateway_capabilities() -> Vec<String> {
     let mut capabilities = gateway_capabilities();
     capabilities.push(vibex_core::REMOTE_CAPABILITY_FLOW_ACK_V1.to_string());
+    capabilities.push(vibex_relay::RELAY_CAPABILITY_BINARY_V1.to_string());
     capabilities
 }
 
@@ -8388,7 +8978,7 @@ fn gateway_features(state: &GatewayState) -> Vec<String> {
     features
 }
 
-fn gateway_topics() -> [&'static str; 11] {
+fn gateway_topics() -> [&'static str; 12] {
     [
         "agent_session",
         "agent_notification",
@@ -8401,6 +8991,7 @@ fn gateway_topics() -> [&'static str; 11] {
         "runtime",
         "scheduled",
         "automation",
+        "bot",
     ]
 }
 
@@ -9624,7 +10215,7 @@ mod tests {
         )
         .await;
         assert!(!keep_open);
-        let Some(OutboundFrame::Text(text)) = outbound_rx.recv().await else {
+        let Some(Ok(text)) = outbound_rx.recv().await.map(OutboundFrame::into_json_text) else {
             panic!("expected a close frame");
         };
         let RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) =
@@ -9666,6 +10257,71 @@ mod tests {
         assert_eq!(statuses[2], StatusCode::TOO_MANY_REQUESTS);
     }
 
+    #[tokio::test]
+    async fn peer_instance_pairing_claim_is_peer_rate_limited() {
+        assert!(PEER_LIMITED_PATHS.contains(&REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH));
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:1428");
+        config.peer_limits.unauthenticated_requests_per_window = 2;
+        let router = test_gateway(&directory, config).router().unwrap();
+        let mut statuses = Vec::new();
+        for _ in 0..3 {
+            let response = router
+                .clone()
+                .oneshot(
+                    HttpRequest::post(REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH)
+                        .header(HOST, "127.0.0.1")
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from("{not json"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            statuses.push(response.status());
+        }
+        assert!(statuses[0].is_client_error() && statuses[0] != StatusCode::TOO_MANY_REQUESTS);
+        assert!(statuses[1].is_client_error() && statuses[1] != StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(statuses[2], StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn peer_instance_pairing_claim_route_claims_peer_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:1428");
+        let gateway = test_gateway(&directory, config);
+        let connection = open_migrated_database(&directory.path().join("gateway.db")).unwrap();
+        let created = RemoteTrustService::create_peer_instance_pairing_code(
+            &connection,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(60_000),
+        )
+        .unwrap();
+        let router = gateway.router().unwrap();
+        let claim_body = serde_json::to_vec(&RemoteClaimPairingCodeRequest {
+            pairing_code: created.pairing_code.clone(),
+            display_name: "peer-host-b".to_string(),
+            public_key: Some("peer-test-pub-key".to_string()),
+        })
+        .unwrap();
+        let response = router
+            .oneshot(
+                HttpRequest::post(REMOTE_PEER_INSTANCE_PAIRING_CLAIM_PATH)
+                    .header(HOST, "127.0.0.1")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(claim_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let claimed: RemoteClaimPairingCodeResponse = serde_json::from_slice(&bytes).unwrap();
+        assert!(!claimed.device.device_id.as_str().is_empty());
+        assert!(!claimed.auth_token.is_empty());
+    }
+
     /// A role mismatch at hello is not something a refreshed grant fixes, so
     /// the close tells the device not to retry.
     #[tokio::test]
@@ -9680,8 +10336,8 @@ mod tests {
             ),
         )
         .await;
-        match receiver.recv().await {
-            Some(OutboundFrame::Text(text)) => {
+        match receiver.recv().await.map(OutboundFrame::into_json_text) {
+            Some(Ok(text)) => {
                 let message: RemoteJsonMessageV2 = serde_json::from_str(&text).unwrap();
                 match message {
                     RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) => {
@@ -9700,7 +10356,7 @@ mod tests {
             VibexError::new(ErrorCategory::Permission, "remote_auth_invalid", "denied"),
         )
         .await;
-        let Some(OutboundFrame::Text(text)) = receiver.recv().await else {
+        let Some(Ok(text)) = receiver.recv().await.map(OutboundFrame::into_json_text) else {
             panic!("expected a close frame");
         };
         let RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) =
@@ -10508,6 +11164,19 @@ mod tests {
         capabilities: Vec<String>,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
     {
+        topic_subscriber(gateway, database_path, address, capabilities, "sidebar").await
+    }
+
+    /// A Direct client subscribed to one topic, with `capabilities` in its
+    /// hello.
+    async fn topic_subscriber(
+        gateway: &RemoteGateway,
+        database_path: &FsPath,
+        address: SocketAddr,
+        capabilities: Vec<String>,
+        topic: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
         let origin = format!("http://{address}");
         let device_identity = StaticSecret::random_from_rng(OsRng);
         let device_public = PublicKey::from(&device_identity);
@@ -10582,8 +11251,8 @@ mod tests {
         socket
             .send(send(RemoteJsonMessageV2::Control(
                 RemoteControlMessageV2::Subscribe(RemoteSubscribeRequestV2 {
-                    subscription_id: "sidebar".to_string(),
-                    topics: vec!["sidebar".to_string()],
+                    subscription_id: topic.to_string(),
+                    topics: vec![topic.to_string()],
                     session_ids: Some(Vec::new()),
                     cursors: Vec::new(),
                     replay: None,
@@ -10651,6 +11320,136 @@ mod tests {
         assert_eq!(payload.revision, 1);
         assert_eq!(payload.changed_session_ids, vec![session]);
         assert_eq!(old_event.sequence, new_event.sequence);
+        gateway.stop().await.unwrap();
+    }
+
+    /// Over a real socket: the same sidebar event reaches a client that
+    /// advertised `frame_deflate_v1` as a deflated binary frame and an older
+    /// client as the text frame it always got. The newer client may send
+    /// deflated frames too; one that inflates past the limit closes it.
+    #[tokio::test]
+    async fn direct_frames_are_deflated_only_for_clients_that_negotiate_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let address = gateway.start().await.unwrap().unwrap();
+        let payload_cap = REMOTE_CAPABILITY_SIDEBAR_EVENT_PAYLOAD_V1.to_string();
+        let mut old_client =
+            sidebar_subscriber(&gateway, &database_path, address, vec![payload_cap.clone()]).await;
+        let mut new_client = sidebar_subscriber(
+            &gateway,
+            &database_path,
+            address,
+            vec![payload_cap, REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string()],
+        )
+        .await;
+
+        // A change that names many sessions makes an event over the threshold.
+        let sessions: Vec<VibexSessionId> = (0..vibex_core::REMOTE_SIDEBAR_EVENT_MAX_IDS)
+            .map(|_| VibexSessionId::new())
+            .collect();
+        gateway
+            .publish_session_catalog_changes(sessions.clone(), std::iter::empty())
+            .unwrap();
+        /// The next sidebar event, its wire size, and whether it came deflated.
+        async fn next_sidebar_frame<S>(
+            socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        ) -> (RemoteEventV2, usize, bool)
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let (text, wire, deflated) = match message {
+                    ClientMessage::Text(text) => (text.to_string(), text.len(), false),
+                    ClientMessage::Binary(bytes) => (
+                        inflate_direct_frame(&bytes).expect("a deflated JSON frame"),
+                        bytes.len(),
+                        true,
+                    ),
+                    _ => continue,
+                };
+                if let RemoteJsonMessageV2::Event(event) = serde_json::from_str(&text).unwrap()
+                    && event.channel == "sidebar"
+                {
+                    return (event, wire, deflated);
+                }
+            }
+        }
+        let (old_event, old_wire, old_deflated) = next_sidebar_frame(&mut old_client).await;
+        let (new_event, new_wire, new_deflated) = next_sidebar_frame(&mut new_client).await;
+        assert!(!old_deflated, "a client without frame_deflate_v1 gets text");
+        assert!(
+            new_deflated,
+            "a client with frame_deflate_v1 gets a deflated frame"
+        );
+        assert!(old_wire >= REMOTE_FRAME_DEFLATE_MIN_BYTES);
+        assert!(new_wire < old_wire, "deflated={new_wire} text={old_wire}");
+        assert_eq!(old_event.sequence, new_event.sequence);
+        assert_eq!(old_event.payload, new_event.payload);
+        let payload: vibex_core::RemoteSidebarEventPayload =
+            serde_json::from_value(new_event.payload.unwrap()).unwrap();
+        assert_eq!(payload.changed_session_ids.len(), sessions.len());
+
+        // The gateway inflates what the client deflates.
+        let request_id = RequestId::new();
+        let request = serde_json::to_vec(&RemoteJsonMessageV2::RpcRequest(RemoteRpcRequestV2 {
+            request_id: request_id.clone(),
+            correlation_id: None,
+            operation: "unsupported_future_operation".to_string(),
+            timeout_class: RemoteTimeoutClass::Interactive,
+            mutation: None,
+            payload: Some(serde_json::json!({
+                "type": "future_operation",
+                "data": { "padding": "compressible ".repeat(256) }
+            })),
+            created_at_ms: unix_timestamp_ms(),
+        }))
+        .unwrap();
+        new_client
+            .send(ClientMessage::Binary(
+                vibex_relay::deflate_frame(&request, REMOTE_FRAME_DEFLATE_MIN_BYTES)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            if let RemoteJsonMessageV2::RpcResponse(response) =
+                next_json_message(&mut new_client).await
+            {
+                assert_eq!(response.request_id, request_id);
+                assert_eq!(
+                    response.error.unwrap().error.code,
+                    "remote_unsupported_operation"
+                );
+                break;
+            }
+        }
+
+        // A frame that inflates past the message limit is a protocol error.
+        let bomb =
+            vibex_relay::deflate_frame(&vec![b' '; REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES + 1], 0)
+                .unwrap();
+        new_client
+            .send(ClientMessage::Binary(bomb.into()))
+            .await
+            .unwrap();
+        loop {
+            if let RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)) =
+                next_json_message(&mut new_client).await
+            {
+                assert_eq!(reason.code, RemoteCloseCode::ProtocolError);
+                break;
+            }
+        }
         gateway.stop().await.unwrap();
     }
 
@@ -12356,7 +13155,7 @@ mod tests {
         let ack_frame = outbound_rx
             .try_recv()
             .expect("capable client must receive FrameAck");
-        let OutboundFrame::Text(ack_text) = ack_frame else {
+        let Ok(ack_text) = ack_frame.into_json_text() else {
             panic!("expected text FrameAck");
         };
         assert_eq!(
@@ -12552,9 +13351,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let nonce = match probe {
-            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                RemoteControlMessageV2::Ping(ping),
-            )) => ping.nonce,
+            RelayRemoteOutbound::Json {
+                message: RemoteJsonMessageV2::Control(RemoteControlMessageV2::Ping(ping)),
+                ..
+            } => ping.nonce,
             other => panic!("expected server Control::Ping probe, got {other:?}"),
         };
 
@@ -12580,9 +13380,10 @@ mod tests {
         // Going completely silent afterwards closes and unregisters the Relay session.
         let closed = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(frame) = receiver.recv().await {
-                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                    RemoteControlMessageV2::Close(reason),
-                )) = frame
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)),
+                    ..
+                } = frame
                 {
                     return Some(reason);
                 }
@@ -12766,7 +13567,10 @@ mod tests {
             .expect("RPC must arrive on the live Relay session without timing out")
             .expect("live Relay outbound receiver must remain open");
         match delivered {
-            RelayRemoteOutbound::Json(RemoteJsonMessageV2::DeviceRpcRequest(req)) => {
+            RelayRemoteOutbound::Json {
+                message: RemoteJsonMessageV2::DeviceRpcRequest(req),
+                ..
+            } => {
                 assert_eq!(req.request_id, req_id);
                 assert_eq!(req.method, "device.phone.status");
             }
@@ -12946,9 +13750,10 @@ mod tests {
 
         let silent_closed = tokio::time::timeout(Duration::from_secs(2), async {
             while let Some(frame) = rx_silent.recv().await {
-                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                    RemoteControlMessageV2::Close(reason),
-                )) = frame
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Control(RemoteControlMessageV2::Close(reason)),
+                    ..
+                } = frame
                 {
                     return Some(reason);
                 }
@@ -13468,7 +14273,10 @@ mod tests {
 
         let device_req = tokio::time::timeout(Duration::from_secs(1), async {
             while let Some(frame) = outbound_rx.recv().await {
-                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::DeviceRpcRequest(req)) = frame
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::DeviceRpcRequest(req),
+                    ..
+                } = frame
                 {
                     return req;
                 }
@@ -13509,7 +14317,11 @@ mod tests {
         release.notify_one();
         let first_resp = tokio::time::timeout(Duration::from_secs(1), async {
             while let Some(frame) = outbound_rx.recv().await {
-                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(resp)) = frame {
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::RpcResponse(resp),
+                    ..
+                } = frame
+                {
                     return resp;
                 }
             }
@@ -13571,7 +14383,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             background,
-            RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(ref resp))
+            RelayRemoteOutbound::Json { message: RemoteJsonMessageV2::RpcResponse(ref resp), .. }
                 if resp.request_id == background_id
         ));
         release.notify_one();
@@ -13593,7 +14405,11 @@ mod tests {
             .unwrap();
         let interactive_resp = tokio::time::timeout(Duration::from_secs(1), async {
             while let Some(frame) = outbound_rx.recv().await {
-                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(resp)) = frame {
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::RpcResponse(resp),
+                    ..
+                } = frame
+                {
                     return resp;
                 }
             }
@@ -13788,8 +14604,10 @@ mod tests {
             // test reaches without waiting.
             tokio::time::timeout(Duration::from_secs(15), async {
                 while let Some(frame) = self.outbound_rx.recv().await {
-                    if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(response)) =
-                        frame
+                    if let RelayRemoteOutbound::Json {
+                        message: RemoteJsonMessageV2::RpcResponse(response),
+                        ..
+                    } = frame
                     {
                         return response;
                     }
@@ -14253,6 +15071,711 @@ mod tests {
         let mut unknown = prompts;
         unknown.operation = "not_an_operation".to_string();
         assert!(!rpc_is_cancellable(&unknown));
+    }
+
+    /// Only answers to read-only requests outside device management may be
+    /// deflated: every answer that carries a secret is excluded.
+    #[test]
+    fn only_read_only_answers_without_secrets_are_compressible() {
+        let auth = RemoteAuthProof {
+            device_id: DeviceId::new(),
+            auth_token: "token".to_string(),
+        };
+        let rpc = |operation, payload: serde_json::Value| {
+            RemoteRpcRequestV2::new(operation, Some(payload))
+        };
+        let agent = |payload: vibex_core::RemoteAgentRequest| {
+            rpc(
+                RemoteOperationKind::AgentSession,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+        let provider = |payload: vibex_core::RemoteProviderRequest| {
+            rpc(
+                RemoteOperationKind::ProviderSettings,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+        let device = |payload: RemoteDeviceRequest| {
+            rpc(
+                RemoteOperationKind::DeviceManagement,
+                serde_json::to_value(payload).unwrap(),
+            )
+        };
+
+        // Catalogue and timeline reads: the bulk of the bytes.
+        let sidebar = agent(vibex_core::RemoteAgentRequest::GetSidebarOrganization(
+            vibex_core::RemoteSidebarOrganizationRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_response_compressible(&sidebar));
+        let prompts = provider(vibex_core::RemoteProviderRequest::PromptList(
+            vibex_core::RemoteProviderPromptListRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_response_compressible(&prompts));
+
+        // Answers that carry a secret.
+        let credential = provider(
+            vibex_core::RemoteProviderRequest::GetProviderCredentialSecret(
+                vibex_core::RemoteProviderCredentialSecretGetRequest {
+                    auth: auth.clone(),
+                    request: vibex_core::ModelProviderCredentialSecretRequest {
+                        model_provider_profile_id: vibex_core::ModelProviderProfileId::new(),
+                        credential_id: RequestId::new(),
+                    },
+                },
+            ),
+        );
+        assert!(!rpc_response_compressible(&credential));
+        let token = provider(
+            vibex_core::RemoteProviderRequest::RevealOperatorTokenSecret(
+                vibex_core::RemoteOperatorRevealTokenSecretRequest {
+                    auth: auth.clone(),
+                    principal_id: vibex_core::OperatorPrincipalId::new(),
+                },
+            ),
+        );
+        assert!(!rpc_response_compressible(&token));
+        // Device management, read-only or not: pairing offers and codes.
+        let lan_status = device(RemoteDeviceRequest::LanPairingStatus(
+            vibex_core::RemoteDeviceLanPairingStatusRequest { auth: auth.clone() },
+        ));
+        assert!(rpc_is_cancellable(&lan_status));
+        assert!(!rpc_response_compressible(&lan_status));
+        let devices = device(RemoteDeviceRequest::ListDevices(
+            vibex_core::RemoteDeviceListRequest { auth: auth.clone() },
+        ));
+        assert!(!rpc_response_compressible(&devices));
+
+        // Mutations and anything the server cannot classify.
+        let delete_session = agent(vibex_core::RemoteAgentRequest::DeleteSession(
+            vibex_core::RemoteAgentSessionActionRequest {
+                auth,
+                session_id: VibexSessionId::new(),
+            },
+        ));
+        assert!(!rpc_response_compressible(&delete_session));
+        let mut unknown = sidebar;
+        unknown.operation = "not_an_operation".to_string();
+        assert!(!rpc_response_compressible(&unknown));
+    }
+
+    /// The Direct writer deflates only frames marked compressible, only once
+    /// the client negotiated `frame_deflate_v1`, and only when that is
+    /// smaller.
+    #[test]
+    fn direct_frames_deflate_only_when_negotiated_and_smaller() {
+        let large = serde_json::to_string(&serde_json::json!({
+            "kind": "event",
+            "body": { "items": vec!["the same timeline text again"; 64] },
+        }))
+        .unwrap();
+        let Message::Binary(frame) = direct_json_message(large.clone(), true, true) else {
+            panic!("a large compressible frame is deflated");
+        };
+        assert!(frame.len() * 4 < large.len());
+        assert_eq!(
+            inflate_direct_frame(&frame).as_deref(),
+            Some(large.as_str())
+        );
+        // Not negotiated, or not compressible (a credential may be inside).
+        assert!(matches!(
+            direct_json_message(large.clone(), true, false),
+            Message::Text(_)
+        ));
+        assert!(matches!(
+            direct_json_message(large, false, true),
+            Message::Text(_)
+        ));
+        // Under the threshold.
+        let small = "x".repeat(REMOTE_FRAME_DEFLATE_MIN_BYTES - 1);
+        assert!(matches!(
+            direct_json_message(small, true, true),
+            Message::Text(_)
+        ));
+
+        // Inflation is bounded by the WebSocket message limit.
+        let bomb =
+            vibex_relay::deflate_frame(&vec![b' '; REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES + 1], 0)
+                .unwrap();
+        assert!(bomb.len() * 64 < REMOTE_FRAME_DEFLATE_MAX_INFLATED_BYTES);
+        assert_eq!(inflate_direct_frame(&bomb), None);
+        assert_eq!(
+            inflate_direct_frame(&[vibex_relay::DEFLATE_FRAME_MAGIC, 0xff]),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_deflate_is_a_direct_capability_and_binary_a_relay_one() {
+        let frame_deflate = REMOTE_CAPABILITY_FRAME_DEFLATE_V1.to_string();
+        let relay_binary = vibex_relay::RELAY_CAPABILITY_BINARY_V1.to_string();
+        assert!(direct_gateway_capabilities().contains(&frame_deflate));
+        assert!(!direct_gateway_capabilities().contains(&relay_binary));
+        assert!(relay_gateway_capabilities().contains(&relay_binary));
+        assert!(!relay_gateway_capabilities().contains(&frame_deflate));
+    }
+
+    #[test]
+    fn p4b_capabilities_are_advertised_on_both_routes() {
+        for capabilities in [direct_gateway_capabilities(), relay_gateway_capabilities()] {
+            for capability in [
+                REMOTE_CAPABILITY_CONNECTION_AUTH_V1,
+                REMOTE_CAPABILITY_EVENT_BATCH_V1,
+                REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1,
+            ] {
+                assert!(
+                    capabilities.contains(&capability.to_string()),
+                    "{capability}"
+                );
+            }
+        }
+        let mut subscriptions = GatewaySubscriptions::default();
+        assert!(!subscriptions.event_batches() && !subscriptions.chunked_responses());
+        subscriptions.apply_hello_capabilities(&[
+            REMOTE_CAPABILITY_EVENT_BATCH_V1.to_string(),
+            REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1.to_string(),
+        ]);
+        assert!(subscriptions.event_batches() && subscriptions.chunked_responses());
+    }
+
+    fn outbound_event(sequence: u64) -> String {
+        serde_json::to_string(&RemoteEventV2 {
+            event_id: EventId::new(),
+            channel: "agent_session".to_string(),
+            generation: 1,
+            sequence,
+            correlation_id: None,
+            payload: Some(serde_json::json!({ "text": "a streamed delta" })),
+            emitted_at_ms: 0,
+        })
+        .unwrap()
+    }
+
+    fn batch_sequences(text: &str) -> Vec<u64> {
+        match serde_json::from_str::<RemoteJsonMessageV2>(text).unwrap() {
+            RemoteJsonMessageV2::Event(event) => vec![event.sequence],
+            RemoteJsonMessageV2::EventBatch(batch) => {
+                batch.events.iter().map(|event| event.sequence).collect()
+            }
+            other => panic!("expected events, got {other:?}"),
+        }
+    }
+
+    /// The Direct writer's batching: what is queued right behind an event
+    /// joins it, in order; the first frame that is not an event ends the
+    /// batch at once and goes next; the window bounds how long a lone event
+    /// waits; the count and byte limits bound a batch.
+    #[tokio::test(start_paused = true)]
+    async fn direct_event_batches_keep_order_and_never_hold_other_frames() {
+        let (sender, mut receiver) = mpsc::channel(256);
+        for sequence in 2..=4 {
+            sender
+                .send(OutboundFrame::Event(outbound_event(sequence)))
+                .await
+                .unwrap();
+        }
+        sender
+            .send(OutboundFrame::Compressible(
+                "{\"control\":true}".to_string(),
+            ))
+            .await
+            .unwrap();
+        sender
+            .send(OutboundFrame::Event(outbound_event(5)))
+            .await
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let (batch, next) = gather_event_batch(outbound_event(1), &mut receiver).await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "a control frame ends the wait"
+        );
+        assert_eq!(batch_sequences(&batch.into_text()), vec![1, 2, 3, 4]);
+        assert!(matches!(next, Some(OutboundFrame::Compressible(_))));
+        // The event behind the control frame starts the next batch.
+        let Some(OutboundFrame::Event(after)) = receiver.recv().await else {
+            panic!("the event after the control frame is still queued");
+        };
+        assert_eq!(batch_sequences(&event_frame_text(&after)), vec![5]);
+
+        // A lone event waits out the window, then goes as a plain `event`.
+        let (_idle_sender, mut idle) = mpsc::channel::<OutboundFrame>(1);
+        let started = tokio::time::Instant::now();
+        let (batch, next) = gather_event_batch(outbound_event(6), &mut idle).await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(REMOTE_EVENT_BATCH_WINDOW_MS)
+        );
+        assert!(next.is_none());
+        let text = batch.into_text();
+        assert!(text.starts_with(r#"{"kind":"event","body":"#));
+        assert_eq!(batch_sequences(&text), vec![6]);
+
+        // At most `REMOTE_EVENT_BATCH_MAX_EVENTS` events in one batch.
+        for sequence in 0..REMOTE_EVENT_BATCH_MAX_EVENTS as u64 + 5 {
+            sender
+                .send(OutboundFrame::Event(outbound_event(100 + sequence)))
+                .await
+                .unwrap();
+        }
+        let Some(OutboundFrame::Event(first)) = receiver.recv().await else {
+            panic!("an event");
+        };
+        let (batch, next) = gather_event_batch(first, &mut receiver).await;
+        assert!(next.is_none());
+        assert_eq!(
+            batch_sequences(&batch.into_text()),
+            (100..100 + REMOTE_EVENT_BATCH_MAX_EVENTS as u64).collect::<Vec<_>>()
+        );
+
+        // An event that would take a batch past its byte limit is handed back
+        // to go first in the next frame.
+        let mut batch = EventBatch::new("x".repeat(REMOTE_EVENT_BATCH_MAX_BYTES - 10));
+        assert_eq!(batch.push("y".repeat(11)), Err("y".repeat(11)));
+        assert!(batch.push("z".repeat(10)).is_ok());
+        assert!(batch.is_full());
+    }
+
+    /// Over a real socket: a burst of events reaches a client that advertised
+    /// `event_batch_v1` in fewer frames, and one without it event by event;
+    /// both see the same events in the same order.
+    #[tokio::test]
+    async fn direct_events_are_batched_only_for_clients_that_negotiate_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let address = gateway.start().await.unwrap().unwrap();
+        let mut old_client =
+            topic_subscriber(&gateway, &database_path, address, Vec::new(), "provider").await;
+        let mut new_client = topic_subscriber(
+            &gateway,
+            &database_path,
+            address,
+            vec![REMOTE_CAPABILITY_EVENT_BATCH_V1.to_string()],
+            "provider",
+        )
+        .await;
+        const EVENTS: usize = 40;
+        for _ in 0..EVENTS {
+            gateway.publish_provider_invalidation().unwrap();
+        }
+        /// The sequences of the next `EVENTS` provider events, and how many
+        /// frames carried them.
+        async fn provider_events<S>(
+            socket: &mut tokio_tungstenite::WebSocketStream<S>,
+        ) -> (Vec<u64>, usize)
+        where
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+        {
+            let mut sequences = Vec::new();
+            let mut frames = 0;
+            while sequences.len() < EVENTS {
+                let events = match next_json_message(socket).await {
+                    RemoteJsonMessageV2::Event(event) => vec![event],
+                    RemoteJsonMessageV2::EventBatch(batch) => batch.events,
+                    _ => continue,
+                };
+                frames += 1;
+                for event in events {
+                    assert_eq!(event.channel, "provider");
+                    sequences.push(event.sequence);
+                }
+            }
+            (sequences, frames)
+        }
+        let (old_sequences, old_frames) = provider_events(&mut old_client).await;
+        let (new_sequences, new_frames) = provider_events(&mut new_client).await;
+        assert_eq!(old_frames, EVENTS, "no batches without event_batch_v1");
+        assert!(new_frames < EVENTS, "batched into {new_frames} frames");
+        assert_eq!(old_sequences, new_sequences);
+        assert!(old_sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        gateway.stop().await.unwrap();
+    }
+
+    fn long_answer(request_id: RequestId, bytes: usize) -> RemoteRpcResponseV2 {
+        // Varied text, so the chunks are not trivially compressible.
+        let text: String = (0..bytes / 8)
+            .map(|index| format!("{:07x}\"", index * 7919))
+            .collect();
+        RemoteRpcResponseV2 {
+            request_id,
+            correlation_id: None,
+            payload: Some(serde_json::json!({ "changes": text })),
+            error: None,
+            metadata: RemoteRpcResultMetadata::default(),
+            completed_at_ms: 0,
+        }
+    }
+
+    fn reassemble(chunks: &[RemoteRpcResponseChunkV2]) -> RemoteRpcResponseV2 {
+        let mut text = String::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.index as usize, index);
+            assert_eq!(chunk.count as usize, chunks.len());
+            assert!(chunk.data.len() <= REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES);
+            text.push_str(&chunk.data);
+        }
+        assert_eq!(text.len() as u64, chunks[0].total_bytes);
+        match serde_json::from_str(&text).unwrap() {
+            RemoteJsonMessageV2::RpcResponse(response) => response,
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
+    /// A long answer goes in chunks of at most
+    /// `REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES`, keeping the answer's
+    /// compressibility, only to a client that reassembles them; one past the
+    /// reassembly limit becomes an error; a short one always goes whole.
+    #[tokio::test]
+    async fn long_answers_go_in_chunks_only_to_clients_that_reassemble_them() {
+        let request_id = RequestId::new();
+        let answer = long_answer(request_id.clone(), 3 * REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES);
+        let whole =
+            serde_json::to_string(&RemoteJsonMessageV2::RpcResponse(answer.clone())).unwrap();
+
+        for compressible in [true, false] {
+            let (sender, mut receiver) = mpsc::channel(64);
+            send_rpc_response(&sender, answer.clone(), compressible, true)
+                .await
+                .unwrap();
+            drop(sender);
+            let mut chunks = Vec::new();
+            while let Some(frame) = receiver.recv().await {
+                let text = match frame {
+                    OutboundFrame::Compressible(text) if compressible => text,
+                    OutboundFrame::Text(text) if !compressible => text,
+                    other => panic!("unexpected frame {other:?}"),
+                };
+                let RemoteJsonMessageV2::RpcResponseChunk(chunk) =
+                    serde_json::from_str(&text).unwrap()
+                else {
+                    panic!("expected a chunk");
+                };
+                assert_eq!(chunk.request_id, request_id);
+                chunks.push(chunk);
+            }
+            assert_eq!(
+                chunks.len(),
+                whole.len().div_ceil(REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES)
+            );
+            assert_eq!(reassemble(&chunks), answer);
+        }
+
+        // A client that does not reassemble gets it whole, as before.
+        let (sender, mut receiver) = mpsc::channel(4);
+        send_rpc_response(&sender, answer.clone(), true, false)
+            .await
+            .unwrap();
+        drop(sender);
+        let Some(OutboundFrame::Compressible(text)) = receiver.recv().await else {
+            panic!("one whole answer");
+        };
+        assert_eq!(text, whole);
+        assert!(receiver.recv().await.is_none());
+
+        // A short answer is never chunked.
+        let short = long_answer(RequestId::new(), 1024);
+        let RpcResponseFrames::Whole(_) = rpc_response_frames(short.clone(), true).unwrap() else {
+            panic!("a short answer goes whole");
+        };
+        assert_eq!(rpc_response_messages(short.clone(), true).len(), 1);
+
+        // Past the reassembly limit (small limits stand in for the real ones).
+        let RpcResponseFrames::Whole(text) =
+            chunk_rpc_response(answer.clone(), 64 * 1024, 1024 * 1024).unwrap()
+        else {
+            panic!("an answer past the limit is not chunked");
+        };
+        let RemoteJsonMessageV2::RpcResponse(error) = serde_json::from_str(&text).unwrap() else {
+            panic!("an answer");
+        };
+        assert_eq!(error.request_id, request_id);
+        assert_eq!(error.error.unwrap().error.code, "remote_response_too_large");
+
+        // The Relay form: the same chunks, as messages.
+        let messages = rpc_response_messages(answer.clone(), true);
+        let chunks: Vec<RemoteRpcResponseChunkV2> = messages
+            .into_iter()
+            .map(|message| match message {
+                RemoteJsonMessageV2::RpcResponseChunk(chunk) => chunk,
+                other => panic!("expected a chunk, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(reassemble(&chunks), answer);
+        assert!(matches!(
+            rpc_response_messages(answer, false).as_slice(),
+            [RemoteJsonMessageV2::RpcResponse(_)]
+        ));
+    }
+
+    /// What a Relay session's writer is told it may compress: the same rule
+    /// as a Direct socket's.
+    #[test]
+    fn relay_frames_carry_the_direct_compression_rule() {
+        let event = RemoteEventV2 {
+            event_id: EventId::new(),
+            channel: "provider".to_string(),
+            generation: 1,
+            sequence: 1,
+            correlation_id: None,
+            payload: None,
+            emitted_at_ms: 0,
+        };
+        let body = serde_json::to_string(&event).unwrap();
+        let frame = relay_outbound_frame(OutboundFrame::Event(body)).unwrap();
+        assert!(frame.is_compressible());
+        assert!(matches!(
+            frame.json_message(),
+            Some(RemoteJsonMessageV2::Event(relayed)) if relayed == &event
+        ));
+        let text = serde_json::to_string(&RemoteJsonMessageV2::Event(event)).unwrap();
+        assert!(
+            !relay_outbound_frame(OutboundFrame::Text(text.clone()))
+                .unwrap()
+                .is_compressible()
+        );
+        assert!(
+            relay_outbound_frame(OutboundFrame::Compressible(text))
+                .unwrap()
+                .is_compressible()
+        );
+        assert!(relay_outbound_frame(OutboundFrame::Ping(Vec::new())).is_none());
+        let close =
+            relay_outbound_frame(OutboundFrame::Close(relay_close_reason("a", "b"))).unwrap();
+        assert!(close.is_compressible());
+
+        // Control answers compress, except `ServerInfo`; RPC answers that
+        // `relay_process_json` returns (refusals, the legacy bridge) do not.
+        let pong = RemoteJsonMessageV2::Control(RemoteControlMessageV2::Pong(RemotePing {
+            nonce: 1,
+            sent_at_ms: 0,
+        }));
+        assert!(RelayRemoteOutbound::reply(pong).is_compressible());
+        let refusal = RemoteJsonMessageV2::RpcResponse(long_answer(RequestId::new(), 8));
+        assert!(!RelayRemoteOutbound::reply(refusal).is_compressible());
+        assert!(!RelayRemoteOutbound::json(RemoteJsonMessageV2::Unknown).is_compressible());
+    }
+
+    /// A Relay session whose RPCs answer with `diagnostics` of `bytes`, and
+    /// whose device advertised `capabilities`.
+    struct LongAnswerSource {
+        bytes: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::RemoteAgentCommandDiscoverySource for LongAnswerSource {
+        async fn discover_commands(
+            &self,
+            _request: vibex_core::AgentCommandDiscoverRequest,
+        ) -> VibexResult<vibex_core::AgentCommandDiscovery> {
+            let diagnostics = (0..self.bytes / 64)
+                .map(|index| vibex_core::ProviderBindingMetadata {
+                    key: format!("diagnostic-{index}"),
+                    value: format!("{:040x}", index * 104_729),
+                })
+                .collect();
+            Ok(vibex_core::AgentCommandDiscovery {
+                response: vibex_core::AgentCommandDiscoverResponse {
+                    entries: Vec::new(),
+                    diagnostics,
+                },
+                slash_commands: true,
+                skills: false,
+                quick_phrases: Vec::new(),
+                delegation_entries: Vec::new(),
+                session_entries: Vec::new(),
+            })
+        }
+    }
+
+    /// Over a Relay session: a request without its own proof is answered
+    /// under the session's (`connection_auth_v1`); a long read-only answer
+    /// reaches a device that reassembles chunks in compressible chunks; the
+    /// answer to a mutation is marked never to be compressed.
+    #[tokio::test]
+    async fn relay_answers_keep_their_compressibility_and_chunk_when_long() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("gateway.db");
+        let mut connection = open_migrated_database(&db_path).unwrap();
+        apply_migrations(&mut connection).unwrap();
+        drop(connection);
+        let manager = Arc::new(vibex_agent::AgentManager::new(&db_path).unwrap());
+        let mut config = RemoteGatewayConfig::loopback_enabled("127.0.0.1:0");
+        config.service.enabled = true;
+        let dispatcher = RemoteDispatcher::with_agent_manager(config.service.clone(), manager)
+            .with_composer_command_source(Arc::new(LongAnswerSource {
+                bytes: 3 * REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES,
+            }));
+        let gateway = RemoteGateway::new(
+            config,
+            dispatcher,
+            &db_path,
+            directory.path().join("identity.json"),
+        );
+        let device_identity = StaticSecret::random_from_rng(OsRng);
+        let device_public_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(PublicKey::from(&device_identity).as_bytes());
+        let auth = pair_test_device(
+            &db_path,
+            RemoteDevicePermissionLevel::FullControl,
+            Some(device_public_b64.clone()),
+        );
+        let subs = Arc::new(Mutex::new(GatewaySubscriptions::default()));
+        let ctx = gateway
+            .relay_handshake_context(&auth.device_id, &device_public_b64, "https://relay.example")
+            .unwrap();
+        let (outbound_tx, mut outbound_rx, _event_tasks) =
+            gateway.relay_outbound(&ctx, subs.clone()).unwrap();
+        let mut attachments = RelayAttachmentTasks::default();
+        let hello = signed_relay_hello(
+            &gateway,
+            &ctx,
+            &auth,
+            &device_identity,
+            vec![REMOTE_CAPABILITY_CHUNKED_RESPONSE_V1.to_string()],
+        );
+        let answers = gateway
+            .relay_process_json(
+                &ctx,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Hello(hello)),
+                &subs,
+                None,
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+        let [RemoteJsonMessageV2::Control(RemoteControlMessageV2::ServerInfo(info))] =
+            answers.as_slice()
+        else {
+            panic!("expected ServerInfo");
+        };
+        assert!(
+            info.capabilities
+                .contains(&REMOTE_CAPABILITY_CONNECTION_AUTH_V1.to_string())
+        );
+
+        // A read without its proof, as a `connection_auth_v1` client sends it.
+        let mut read = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(vibex_core::RemoteAgentRequest::DiscoverCommands(
+                    vibex_core::RemoteAgentDiscoverCommandsRequest {
+                        auth: auth.clone(),
+                        request: vibex_core::AgentCommandDiscoverRequest {
+                            agent_id: None,
+                            provider_profile_id: None,
+                            session_id: None,
+                            workspace_id: None,
+                            trigger: Some(vibex_core::AgentCommandTrigger::Slash),
+                            query: Some("/".to_string()),
+                            limit: Some(5),
+                        },
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        assert!(read.strip_auth());
+        let read_id = read.request_id.clone();
+        assert!(
+            gateway
+                .relay_process_json(
+                    &ctx,
+                    RemoteJsonMessageV2::RpcRequest(read),
+                    &subs,
+                    Some(&auth),
+                    Some(&outbound_tx),
+                    &mut attachments,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let chunks = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut chunks = Vec::new();
+            while let Some(frame) = outbound_rx.recv().await {
+                match frame {
+                    RelayRemoteOutbound::Json {
+                        message: RemoteJsonMessageV2::RpcResponseChunk(chunk),
+                        compressible,
+                    } => {
+                        assert!(compressible, "a read-only answer is compressible");
+                        assert_eq!(chunk.request_id, read_id);
+                        let last = chunk.index + 1 == chunk.count;
+                        chunks.push(chunk);
+                        if last {
+                            return chunks;
+                        }
+                    }
+                    RelayRemoteOutbound::Json {
+                        message: RemoteJsonMessageV2::RpcResponse(response),
+                        ..
+                    } => panic!("expected chunks, got a whole answer: {:?}", response.error),
+                    _ => {}
+                }
+            }
+            panic!("the session closed before the answer arrived");
+        })
+        .await
+        .expect("the chunked answer arrives");
+        assert!(chunks.len() >= 3, "{} chunks", chunks.len());
+        let answer = reassemble(&chunks);
+        assert!(answer.error.is_none(), "{:?}", answer.error);
+        let payload = answer.payload.unwrap().to_string();
+        assert!(payload.len() > 2 * REMOTE_CHUNKED_RESPONSE_CHUNK_BYTES);
+        assert!(payload.contains("diagnostic-1000"));
+
+        // The answer to a mutation is never marked compressible.
+        let mut delete = RemoteRpcRequestV2::new(
+            RemoteOperationKind::AgentSession,
+            Some(
+                serde_json::to_value(vibex_core::RemoteAgentRequest::DeleteSession(
+                    vibex_core::RemoteAgentSessionActionRequest {
+                        auth: auth.clone(),
+                        session_id: VibexSessionId::new(),
+                    },
+                ))
+                .unwrap(),
+            ),
+        );
+        delete.mutation = Some(vibex_core::RemoteMutationContract {
+            idempotency_key: "delete-once".to_string(),
+            expected_revision: None,
+            expected_generation: None,
+        });
+        let delete_id = delete.request_id.clone();
+        gateway
+            .relay_process_json(
+                &ctx,
+                RemoteJsonMessageV2::RpcRequest(delete),
+                &subs,
+                Some(&auth),
+                Some(&outbound_tx),
+                &mut attachments,
+            )
+            .await
+            .unwrap();
+        let compressible = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(frame) = outbound_rx.recv().await {
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::RpcResponse(response),
+                    compressible,
+                } = frame
+                    && response.request_id == delete_id
+                {
+                    return compressible;
+                }
+            }
+            panic!("the session closed before the answer arrived");
+        })
+        .await
+        .unwrap();
+        assert!(!compressible);
     }
 
     #[test]
@@ -14754,7 +16277,11 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::RpcResponse(response)) = frame {
+            if let RelayRemoteOutbound::Json {
+                message: RemoteJsonMessageV2::RpcResponse(response),
+                ..
+            } = frame
+            {
                 assert!(read_ids.contains(&response.request_id));
                 assert!(response.error.is_none(), "{:?}", response.error);
                 answered += 1;
@@ -14909,10 +16436,17 @@ mod tests {
                         .expect("the subscription answer is queued")
                         .unwrap();
                     match frame {
-                        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
-                            RemoteControlMessageV2::Subscribed(accepted),
-                        )) => break accepted,
-                        RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) => {
+                        RelayRemoteOutbound::Json {
+                            message:
+                                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribed(
+                                    accepted,
+                                )),
+                            ..
+                        } => break accepted,
+                        RelayRemoteOutbound::Json {
+                            message: RemoteJsonMessageV2::Event(event),
+                            ..
+                        } => {
                             assert_ne!(event.channel, "agent_session", "replay before the answer");
                         }
                         _ => {}
@@ -14951,7 +16485,10 @@ mod tests {
             while let Ok(Some(frame)) =
                 tokio::time::timeout(Duration::from_millis(300), self.frames.recv()).await
             {
-                if let RelayRemoteOutbound::Json(RemoteJsonMessageV2::Event(event)) = frame
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Event(event),
+                    ..
+                } = frame
                     && event.channel == "agent_session"
                 {
                     let live: TimelineLiveEvent =
@@ -15244,10 +16781,93 @@ mod tests {
             .unwrap();
         assert!(matches!(
             answer,
-            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+            RelayRemoteOutbound::Json { message: RemoteJsonMessageV2::Control(
                 RemoteControlMessageV2::Subscribed(accepted)
-            )) if accepted.resync_required.is_empty()
+            ), .. } if accepted.resync_required.is_empty()
         ));
         assert!(fixture.replayed().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bot_events_channel_delivers_only_when_bot_events_v1_capability_negotiated() {
+        let mut fixture = ReplayFixture::new(0, 0).await;
+
+        // Subscribe to the "bot" topic without advertising bot_events.v1 in hello.
+        let answer = fixture
+            .gateway
+            .relay_process_json(
+                &fixture.ctx,
+                RemoteJsonMessageV2::Control(RemoteControlMessageV2::Subscribe(
+                    RemoteSubscribeRequestV2 {
+                        subscription_id: "bot-sub".to_string(),
+                        topics: vec!["bot".to_string()],
+                        session_ids: None,
+                        cursors: Vec::new(),
+                        replay: None,
+                    },
+                )),
+                &fixture.subs,
+                Some(&fixture.client),
+                Some(&fixture.outbound),
+                &mut RelayAttachmentTasks::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            answer.as_slice(),
+            [RemoteJsonMessageV2::Control(
+                RemoteControlMessageV2::Subscribed(accepted)
+            )] if accepted.topics.iter().any(|t| t == "bot")
+        ));
+
+        let sample_event = vibex_core::BotEvent::NeedsYouUpdated {
+            bot_id: vibex_core::BotId::parse("bot_test_1").unwrap(),
+            pending_count: 2,
+        };
+        fixture.gateway.publish_bot_event(&sample_event).unwrap();
+
+        // Without bot_events.v1 capability, no "bot" channel frame should arrive.
+        let unexpected =
+            tokio::time::timeout(Duration::from_millis(120), fixture.frames.recv()).await;
+        assert!(
+            unexpected.is_err(),
+            "connection without bot_events.v1 must not receive bot events"
+        );
+
+        // Now advertise bot_events.v1 and publish again -> event must arrive and decode cleanly.
+        fixture
+            .subs
+            .lock()
+            .unwrap()
+            .apply_hello_capabilities(&[REMOTE_CAPABILITY_BOT_EVENTS_V1.to_string()]);
+        fixture.gateway.publish_bot_event(&sample_event).unwrap();
+
+        let delivered = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = fixture.frames.recv().await.expect("outbound open");
+                if let RelayRemoteOutbound::Json {
+                    message: RemoteJsonMessageV2::Event(event),
+                    ..
+                } = frame
+                    && event.channel == "bot"
+                {
+                    break event;
+                }
+            }
+        })
+        .await
+        .expect("bot event should be delivered once bot_events.v1 is negotiated");
+
+        let decoded: vibex_core::BotEvent = serde_json::from_value(
+            delivered
+                .payload
+                .expect("bot event must carry serialized BotEvent payload"),
+        )
+        .expect("decode BotEvent");
+        assert!(matches!(
+            decoded,
+            vibex_core::BotEvent::NeedsYouUpdated { ref bot_id, pending_count: 2 }
+                if bot_id.as_str() == "bot_test_1"
+        ));
     }
 }

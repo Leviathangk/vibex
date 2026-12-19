@@ -14,10 +14,12 @@ use vibex_core::{
     AgentId, AgentSessionRuntimeSelectionState, AgentSessionState, BotAutonomyPreset, BotAvatar,
     BotAvatarColor, BotBtwResponse, BotDreamReport, BotExpressionState, BotHomeSessionSummary,
     BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotMemoryScope, BotMemorySnapshot,
-    BotOfferCard, BotPeerMessageKind, BotReplyStyle, BotRoomMessage, BotRoomRecord,
-    BotRoomReplyMode, BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot,
-    BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWaitId, DismissUiSurfaceRequest,
-    MessageAttachment, PermissionResponseKind, ProjectId, ResolveElicitationRequest,
+    BotOfferCard, BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant,
+    BotRemoteGrantKind, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+    BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
+    BotTodayDigest, BotUpNextSuggestion, BotWaitId, DiscoverablePeerBotSummary,
+    DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PeerWorkspaceSummary,
+    PermissionResponseKind, ProjectId, QualifiedBotRef, ResolveElicitationRequest,
     RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
     ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
     SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
@@ -602,6 +604,28 @@ pub struct BotSpaceSnapshot {
     /// awaiting the backend timeline resolution item so the chat avatar leaves
     /// `Blocked` immediately on click.
     pub suppressed_permission_request_ids: Vec<String>,
+    /// Peer Vibex instances visible for cross-instance worker orchestration.
+    pub peer_instances: Vec<PeerInstanceSummary>,
+    /// Explicit cross-instance grants configured for the active Bot.
+    pub remote_grants: Vec<BotRemoteGrant>,
+    /// Active cross-instance remote worker delegations for the active Bot.
+    pub remote_delegations: Vec<BotRemoteDelegationRecord>,
+    /// Discoverable peer Bots keyed by remote `instance_id`.
+    pub remote_peer_bots: HashMap<String, Vec<DiscoverablePeerBotSummary>>,
+    /// Remote peer workspaces/projects keyed by remote `instance_id`.
+    pub remote_peer_workspaces: HashMap<String, Vec<PeerWorkspaceSummary>>,
+    /// Remote federated room members that were unreachable on the latest send,
+    /// keyed by `room_id`.
+    pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
+}
+
+/// Remote instance grant drafted during Bot creation before a `BotId` exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotCreateRemoteGrantDraft {
+    pub instance_id: String,
+    pub grant_kind: BotRemoteGrantKind,
+    pub target_id: Option<String>,
+    pub allow_code_mutation: bool,
 }
 
 impl BotSpaceSnapshot {
@@ -856,6 +880,12 @@ impl BotSpaceSnapshot {
             runtime_model_icons: self.runtime_model_icons.clone(),
             runtime_source_icons: self.runtime_source_icons.clone(),
             favorite_runtime_models: self.favorite_runtime_models.clone(),
+            peer_instances: self.peer_instances.clone(),
+            remote_grants: self.remote_grants.clone(),
+            remote_delegations: self.remote_delegations.clone(),
+            remote_peer_bots: self.remote_peer_bots.clone(),
+            remote_peer_workspaces: self.remote_peer_workspaces.clone(),
+            room_unreachable_members: self.room_unreachable_members.clone(),
             ..Self::default()
         }
     }
@@ -1020,6 +1050,7 @@ pub enum BotSpaceCommand {
         autonomy_preset: BotAutonomyPreset,
         delegate_code_work: bool,
         allowed_project_ids: Vec<ProjectId>,
+        remote_grants: Vec<BotCreateRemoteGrantDraft>,
         default_runtime: Option<SessionRuntimeSelection>,
     },
     SetBotRuntime {
@@ -1176,6 +1207,24 @@ pub enum BotSpaceCommand {
         project_id: ProjectId,
         grant: bool,
     },
+    ToggleRemoteInstanceGrant {
+        bot_id: BotId,
+        instance_id: String,
+        grant_kind: BotRemoteGrantKind,
+        target_id: Option<String>,
+        grant_id: Option<String>,
+        allow_code_mutation: bool,
+        grant: bool,
+    },
+    OpenRemoteDelegation {
+        instance_id: String,
+        remote_session_id: VibexSessionId,
+    },
+    ResolveRemoteApproval {
+        bot_id: BotId,
+        local_approval_id: String,
+        response: PermissionResponseKind,
+    },
     HandOverWorkspace {
         bot_id: BotId,
         workspace_id: WorkspaceId,
@@ -1194,6 +1243,7 @@ pub enum BotSpaceCommand {
     CreateRoom {
         title: String,
         member_bot_ids: Vec<BotId>,
+        member_refs: Option<Vec<QualifiedBotRef>>,
         lead_bot_id: Option<BotId>,
         reply_mode: Option<BotRoomReplyMode>,
     },
@@ -1203,6 +1253,7 @@ pub enum BotSpaceCommand {
         lead_bot_id: Option<BotId>,
         sticky_bot_id: Option<Option<BotId>>,
         member_bot_ids: Option<Vec<BotId>>,
+        member_refs: Option<Vec<QualifiedBotRef>>,
         reply_mode: Option<BotRoomReplyMode>,
     },
     DeleteRoom(String),
@@ -1230,6 +1281,7 @@ pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
+    animation_pause_subs: Mutex<Vec<UnboundedSender<bool>>>,
     active_bubble_selection: Mutex<Option<(String, String)>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
     animations_paused: AtomicBool,
@@ -1245,6 +1297,7 @@ impl BotSpaceBridge {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
             dismiss_subs: Mutex::new(Vec::new()),
+            animation_pause_subs: Mutex::new(Vec::new()),
             active_bubble_selection: Mutex::new(None),
             command_tx,
             animations_paused: AtomicBool::new(false),
@@ -1253,10 +1306,19 @@ impl BotSpaceBridge {
         (bridge, command_rx)
     }
 
+    fn notify_animation_pause_subs(&self) {
+        let paused = self.animations_paused() || self.reduced_motion();
+        if let Ok(mut subs) = self.animation_pause_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(paused).is_ok());
+        }
+    }
+
     /// Signals whether NSH avatar animation timers should pause (e.g. when the
-    /// host window is inactive or Bot mode is torn down).
+    /// host window is inactive or Bot mode is hidden).
     pub fn set_animations_paused(&self, paused: bool) {
-        self.animations_paused.store(paused, Ordering::Relaxed);
+        if self.animations_paused.swap(paused, Ordering::Relaxed) != paused {
+            self.notify_animation_pause_subs();
+        }
     }
 
     /// Returns whether NSH avatar animation timers are currently paused.
@@ -1266,7 +1328,9 @@ impl BotSpaceBridge {
 
     /// Signals whether the user enabled Reduced Motion in Vibex Appearance settings.
     pub fn set_reduced_motion(&self, reduced: bool) {
-        self.reduced_motion.store(reduced, Ordering::Relaxed);
+        if self.reduced_motion.swap(reduced, Ordering::Relaxed) != reduced {
+            self.notify_animation_pause_subs();
+        }
     }
 
     /// Returns whether Vibex Reduced Motion is currently enabled.
@@ -1274,10 +1338,19 @@ impl BotSpaceBridge {
         self.reduced_motion.load(Ordering::Relaxed)
     }
 
+    /// Subscribes an NSH animation ticker to pause/resume transitions so paused
+    /// Bot views can sleep with zero polling timers until resumed.
+    pub fn subscribe_animation_pause(&self) -> UnboundedReceiver<bool> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.animation_pause_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
     /// Called by the GPUI host whenever Bot Space state changes.
     pub fn push_snapshot(&self, snapshot: BotSpaceSnapshot) {
-        self.reduced_motion
-            .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
+        self.set_reduced_motion(snapshot.appearance.reduced_motion);
         if let Ok(mut guard) = self.latest.lock() {
             *guard = snapshot.clone();
         }
@@ -1642,6 +1715,30 @@ mod tests {
         // NeedsInput must also block /reset even when not actively streaming.
         snap.bot_topics.get_mut(&bot_id).unwrap()[1].state = AgentSessionState::NeedsInput;
         assert!(snap.is_direct_session_busy_for_reset(&bot_id, Some(&topic_sid), &dummy_status));
+    }
+
+    #[test]
+    fn animation_pause_subscription_notifies_on_state_changes() {
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let mut pause_rx = bridge.subscribe_animation_pause();
+
+        bridge.set_animations_paused(false);
+        assert!(pause_rx.try_recv().is_err());
+
+        bridge.set_animations_paused(true);
+        assert_eq!(pause_rx.try_recv().ok(), Some(true));
+
+        bridge.set_animations_paused(true);
+        assert!(pause_rx.try_recv().is_err());
+
+        bridge.set_reduced_motion(true);
+        assert_eq!(pause_rx.try_recv().ok(), Some(true));
+
+        bridge.set_animations_paused(false);
+        assert_eq!(pause_rx.try_recv().ok(), Some(true));
+
+        bridge.set_reduced_motion(false);
+        assert_eq!(pause_rx.try_recv().ok(), Some(false));
     }
 
     #[test]

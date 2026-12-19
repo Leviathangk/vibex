@@ -38,6 +38,7 @@ pub mod mcp_app_bridge;
 mod native_config_watch;
 pub mod network_proxy;
 mod operator;
+pub mod peer_pool;
 mod phone;
 mod rc_import;
 mod relay;
@@ -122,6 +123,10 @@ pub use forge_watcher::{
 pub use forge_webhook::{
     ForgeWebhookOutcome, ForgeWebhookProvider, ForgeWebhookRequest, ForgeWebhookSecrets,
     ForgeWebhookStatus, handle_forge_webhook, hmac_sha256_hex,
+};
+pub use peer_pool::{
+    NoopPeerRuntimePool, PeerBotEventSubscription, PeerEventSubscription, PeerFuture,
+    PeerLiveEvent, PeerPoolHandle, PeerPumpCallbacks, PeerRuntimeClient, PeerRuntimePool,
 };
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
@@ -621,6 +626,10 @@ impl DesktopRuntimeConfig {
             delegation_sidecar_command: None,
             computer_use_enabled: false,
         }
+    }
+
+    pub(crate) fn is_isolated_test(&self) -> bool {
+        self.application_id == "dev.vibex.desktop.test"
     }
 
     pub fn validate(&self) -> VibexResult<()> {
@@ -3251,6 +3260,7 @@ pub struct DesktopRuntime {
     agent: AgentHandle,
     bots: BotHandle,
     forge: ForgeHandle,
+    peer_pool: PeerPoolHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
     /// The helper owns the OS grants, so this runtime is the only thing that
     /// may start it.
@@ -3408,7 +3418,9 @@ impl DesktopRuntime {
             Ok(None) => {}
             Err(error) => eprintln!("vibex-network-proxy: ignored forwarded route: {error}"),
         }
-        shell_env::ensure_host_shell_search_paths_captured_async(false);
+        if !config.is_isolated_test() {
+            shell_env::ensure_host_shell_search_paths_captured_async(false);
+        }
         vibex_config_switch::secrets::configure_provider_secret_store(
             provider_secret_store_config(&config),
         );
@@ -3625,10 +3637,13 @@ impl DesktopRuntime {
             config.mode == DesktopRuntimeMode::Headless,
         );
         let forge = ForgeHandle::new(db_path.clone());
+        let peer_pool = PeerPoolHandle::new(db_path.clone());
         bots.attach_forge(forge.clone());
+        bots.attach_peer_pool(peer_pool.clone());
         vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
         vibex_use.attach_forge(forge.clone());
+        vibex_use.attach_peer_pool(peer_pool.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let remote_dispatcher = remote_dispatcher
@@ -3900,6 +3915,7 @@ impl DesktopRuntime {
             agent,
             bots,
             forge,
+            peer_pool,
             providers,
             workspace: workspace_handle,
             files,
@@ -3951,7 +3967,20 @@ impl DesktopRuntime {
             .agent_quota
             .attach_event_publishers(runtime.events.clone(), runtime.remote.gateway.clone());
         {
-            let bot_tasks = runtime.bots.start_background_tasks();
+            let mut bot_tasks = runtime.bots.start_background_tasks();
+            let mut bot_events_rx = runtime.bots.subscribe_events();
+            let remote_gateway = runtime.remote.gateway.clone();
+            bot_tasks.push(tokio::spawn(async move {
+                loop {
+                    match bot_events_rx.recv().await {
+                        Ok(event) => {
+                            let _ = remote_gateway.publish_bot_event(&event);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
             if let Ok(mut guard) = runtime.tasks.lock() {
                 guard.extend(bot_tasks);
             }
@@ -4224,7 +4253,7 @@ impl DesktopRuntime {
             runtime.spawn_native_config_watch()
         })?;
         startup_stage("prepared_sessions_sweep", || {
-            if !cfg!(test) {
+            if !cfg!(test) && !runtime.config.is_isolated_test() {
                 let ledger =
                     vibex_agent_acp::prepared_sessions::PreparedSessionLedger::beside_database(
                         runtime.providers.service().database_path(),
@@ -4354,7 +4383,7 @@ impl DesktopRuntime {
     }
 
     fn spawn_native_config_watch(self: &Arc<Self>) -> VibexResult<()> {
-        if cfg!(test) {
+        if cfg!(test) || self.config.is_isolated_test() {
             return Ok(());
         }
         let mut tasks = self.tasks.lock().map_err(|_| {
@@ -4373,7 +4402,7 @@ impl DesktopRuntime {
     /// sessions (or whose tightest quota window just crossed its reset boundary).
     /// Performs zero network or subprocess work when no sessions are active.
     fn spawn_agent_quota_refresh_loop(self: &Arc<Self>) -> VibexResult<()> {
-        if cfg!(test) {
+        if cfg!(test) || self.config.is_isolated_test() {
             return Ok(());
         }
         let mut tasks = self.tasks.lock().map_err(|_| {
@@ -4811,8 +4840,9 @@ impl DesktopRuntime {
         let runtime_option_events = self.events.clone();
         let runtime_option_gateway = self.remote.gateway.clone();
         let agent_quota = self.agent_quota.clone();
+        let skip_host_discovery = cfg!(test) || self.config.is_isolated_test();
         tasks.push(tokio::spawn(async move {
-            if !cfg!(test)
+            if !skip_host_discovery
                 && let Err(error) = first_start::run_first_start_agent_discovery(
                     db_path,
                     ui_state_path,
@@ -4907,7 +4937,7 @@ impl DesktopRuntime {
                                 continue;
                             }
                         };
-                        let context = if !cfg!(test) {
+                        let context = if !skip_host_discovery {
                             auth_contexts
                                 .apply_tier0_local_discovery(&agent.id, &host_env)
                                 .ok()
@@ -5014,7 +5044,7 @@ impl DesktopRuntime {
                     );
                 }
             }
-            if !cfg!(test) {
+            if !skip_host_discovery {
                 tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
                 let eligible = collect_eligible_background_quota_agents(
                     &provider_config,
@@ -5638,16 +5668,26 @@ impl DesktopRuntime {
         let events = self.events.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(event) = receiver.recv().await {
-                match service.apply_telemetry_event(event) {
-                    Ok(true) => {
+                let svc = service.clone();
+                let outcome =
+                    tokio::task::spawn_blocking(move || svc.apply_telemetry_event(event)).await;
+                match outcome {
+                    Ok(Ok(true)) => {
                         let _ = events.send(DesktopEvent::UsageInvalidated);
                     }
-                    Ok(false) => {}
-                    Err(error) => {
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => {
                         tracing::warn!(
                             target: "vibex_desktop",
                             error_code = %error.code,
                             "Agent usage telemetry persistence failed"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error = %error,
+                            "Agent usage telemetry persistence task failed"
                         );
                     }
                 }
@@ -5826,6 +5866,19 @@ impl DesktopRuntime {
     /// idempotent write ledger, two-tier session links, and Bot handoff).
     pub fn forge(&self) -> ForgeHandle {
         self.forge.clone()
+    }
+
+    /// Runtime-level handle to connected remote Vibex peer instances used by
+    /// Bot cross-instance worker orchestration.
+    pub fn peer_pool(&self) -> PeerPoolHandle {
+        self.peer_pool.clone()
+    }
+
+    /// Attaches a host-provided [`PeerRuntimePool`] (such as the desktop
+    /// shell's `RuntimePool` adapter or a headless server's peer manager) and
+    /// immediately resumes background event pumps for active remote delegations.
+    pub fn attach_peer_pool(&self, pool: Arc<dyn PeerRuntimePool>) {
+        self.peer_pool.attach_pool(pool);
     }
 
     /// Verifies and ingests one real-time inbound Forge webhook (GitHub, GitLab,
@@ -6083,29 +6136,36 @@ impl DesktopRuntime {
 
         if !cfg!(test) && !self.shutting_down.load(Ordering::Acquire) {
             let auth_contexts = self.agent.auth_contexts();
-            let events = self.events.clone();
-            let gateway = self.remote.gateway();
-            tokio::spawn(async move {
-                match auth_contexts.refresh_incomplete_model_catalogs().await {
-                    Ok(refreshed) if refreshed > 0 => {
-                        let _ = events.send(DesktopEvent::ProviderConfigChanged(
-                            ProviderConfigChangedEvent {
-                                provider_profile_ids: Vec::new(),
-                                phase: ProviderConfigChangePhase::RuntimeOptionsChanged,
-                            },
-                        ));
-                        let _ = gateway.publish_provider_invalidation();
+            if let Some(mut lease) = auth_contexts.try_begin_background_catalog_refresh() {
+                let events = self.events.clone();
+                let gateway = self.remote.gateway();
+                tokio::spawn(async move {
+                    loop {
+                        match auth_contexts.refresh_incomplete_model_catalogs().await {
+                            Ok(refreshed) if refreshed > 0 => {
+                                let _ = events.send(DesktopEvent::ProviderConfigChanged(
+                                    ProviderConfigChangedEvent {
+                                        provider_profile_ids: Vec::new(),
+                                        phase: ProviderConfigChangePhase::RuntimeOptionsChanged,
+                                    },
+                                ));
+                                let _ = gateway.publish_provider_invalidation();
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                tracing::debug!(
+                                    target: "vibex_desktop",
+                                    error_code = %error.code,
+                                    "Agent account model catalog refresh after readiness check failed"
+                                );
+                            }
+                        }
+                        if !lease.finish_or_take_rerun() {
+                            break;
+                        }
                     }
-                    Ok(_) => {}
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "vibex_desktop",
-                            error_code = %error.code,
-                            "Agent account model catalog refresh after readiness check failed"
-                        );
-                    }
-                }
-            });
+                });
+            }
         }
 
         Ok(report)
@@ -6676,6 +6736,7 @@ impl DesktopRuntime {
             return Ok(());
         }
         let mut first_error = None;
+        self.peer_pool.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;
         if let Err(error) = self.relay.stop().await {

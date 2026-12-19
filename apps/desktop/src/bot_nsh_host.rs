@@ -242,6 +242,7 @@ pub(super) struct BotNshHostState {
     pub text_system_font_count: usize,
     pub last_snapshot: Option<BotSpaceSnapshot>,
     pub revision: u64,
+    pub paused: bool,
 }
 
 /// Extracts the latest user-visible preview text and timestamp from a direct
@@ -353,47 +354,51 @@ impl VibexWorkbench {
 
             let sidebar_options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
+                transparent: true,
                 app_id: "ai.vibex.bot-sidebar".to_owned(),
-                appearance,
+                appearance: nsh_platform_gpui::Appearance::System,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
             let sidebar_overrides = theme_overrides_json.clone();
             let sidebar_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(sidebar_options, window, cx);
+                view.set_appearance(appearance, cx);
+                let _ = view.set_theme_overrides(Some(&sidebar_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<BotSidebarRoot>().app_id("ai.vibex.bot-sidebar");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&sidebar_overrides), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
                 view
             });
 
             let main_options = nsh_platform_gpui::AppOptions {
                 inline_root: true,
+                transparent: true,
                 app_id: "ai.vibex.bot-main".to_owned(),
-                appearance,
+                appearance: nsh_platform_gpui::Appearance::System,
                 context: nsh_core::element::EngineContext::default().with(bridge.clone()),
                 ..Default::default()
             };
             let main_overrides = theme_overrides_json.clone();
             let main_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(main_options, window, cx);
+                view.set_appearance(appearance, cx);
+                let _ = view.set_theme_overrides(Some(&main_overrides), cx);
+                view.set_ui_scale(ui_scale, cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(nsh_locale, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<BotMainRoot>().app_id("ai.vibex.bot-main");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&main_overrides), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(nsh_locale, cx);
                 view
             });
 
@@ -421,8 +426,10 @@ impl VibexWorkbench {
                 text_system_font_count,
                 last_snapshot: Some(snapshot),
                 revision: 1,
+                paused: false,
             });
         } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+            host.paused = false;
             host.bridge.set_animations_paused(animations_paused);
             host.bridge.set_reduced_motion(reduced_motion);
             if host.last_dark != is_dark {
@@ -490,9 +497,27 @@ impl VibexWorkbench {
         }
     }
 
-    /// Stops and tears down the embedded NSH Bot Space views when Bot mode is
-    /// inactive so their engine and canvas threads do not keep ticking at 30fps
-    /// in the background.
+    /// Pauses the embedded NSH Bot Space views when Bot mode is temporarily
+    /// inactive (for example when switching to the Projects tab) without tearing
+    /// down their mounted surfaces, so switching back to Bots paints on frame 1
+    /// with zero flash and preserves scroll/UI state while background animations
+    /// stay completely idle.
+    pub(super) fn pause_bot_nsh_host(&mut self) {
+        if let Some(host) = self.bot_shell.nsh_host.as_mut()
+            && !host.paused
+        {
+            host.paused = true;
+            // Preserve any synchronous draft edits cached in the bridge so
+            // switching away from Bots never drops un-drained keystrokes.
+            self.bot_shell.composer_drafts = host.bridge.latest_snapshot().composer_drafts;
+            host.bridge
+                .dismiss_overlays(vibex_bot_ui::OverlayDismissScope::All);
+            host.bridge.set_animations_paused(true);
+        }
+    }
+
+    /// Stops and tears down the embedded NSH Bot Space views (used when
+    /// disabling `vibex_bot_beta` or refreshing system fonts).
     pub(super) fn stop_bot_nsh_host(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.bot_shell.nsh_host.take() {
             // Preserve any synchronous draft edits cached in the bridge before
@@ -527,6 +552,7 @@ impl VibexWorkbench {
             .min_h_0()
             .w_full()
             .overflow_hidden()
+            .bg(cx.theme().sidebar)
             .child(sidebar_view)
             .into_any_element()
     }
@@ -554,6 +580,7 @@ impl VibexWorkbench {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
+            .bg(cx.theme().background)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
                 if this.attachment_image_preview.is_some()
@@ -1154,6 +1181,12 @@ impl VibexWorkbench {
             suppressed_permission_request_ids: self
                 .bot_shell
                 .active_suppressed_permission_request_ids(),
+            peer_instances: self.bot_shell.peer_instances.clone(),
+            remote_grants: self.bot_shell.selected_remote_grants.clone(),
+            remote_delegations: self.bot_shell.selected_remote_delegations.clone(),
+            remote_peer_bots: self.bot_shell.remote_peer_bots.clone(),
+            remote_peer_workspaces: self.bot_shell.remote_peer_workspaces.clone(),
+            room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
         }
     }
 
@@ -1280,6 +1313,7 @@ impl VibexWorkbench {
         if self.runtime_catalog.is_none() {
             self.load_agent_runtime_catalog(cx);
         }
+        self.refresh_peer_catalog(cx);
         cx.notify();
     }
 
@@ -1328,6 +1362,7 @@ impl VibexWorkbench {
                 self.bot_shell.nsh_file_preview = None;
                 self.bot_shell.action_error = None;
                 self.bot_shell.space_target = Some(BotSpaceTarget::NewGroup);
+                self.refresh_peer_catalog(cx);
                 cx.notify();
             }
             BotSpaceCommand::OpenCreateBot => {
@@ -1385,6 +1420,12 @@ impl VibexWorkbench {
                     self.ui_state.workbench.active_tab = "agent".to_string();
                 }
                 self.select_session(session_id, cx);
+            }
+            BotSpaceCommand::OpenRemoteDelegation {
+                instance_id,
+                remote_session_id,
+            } => {
+                self.open_remote_delegation_session(instance_id, remote_session_id, cx);
             }
             BotSpaceCommand::ReleaseManagedSession { bot_id, session_id } => {
                 self.release_managed_session_from_ui(bot_id, session_id, cx);
@@ -1567,6 +1608,7 @@ impl VibexWorkbench {
                 autonomy_preset,
                 delegate_code_work,
                 allowed_project_ids,
+                remote_grants,
                 default_runtime,
             } => {
                 self.create_bot_from_nsh(
@@ -1578,6 +1620,7 @@ impl VibexWorkbench {
                     autonomy_preset,
                     delegate_code_work,
                     allowed_project_ids,
+                    remote_grants,
                     default_runtime,
                     cx,
                 );
@@ -1763,6 +1806,33 @@ impl VibexWorkbench {
             } => {
                 self.set_bot_project_access_from_nsh(bot_id, project_id, grant, cx);
             }
+            BotSpaceCommand::ToggleRemoteInstanceGrant {
+                bot_id,
+                instance_id,
+                grant_kind,
+                target_id,
+                allow_code_mutation,
+                grant_id,
+                grant,
+            } => {
+                self.toggle_bot_remote_instance_grant_from_nsh(
+                    bot_id,
+                    instance_id,
+                    grant_kind,
+                    target_id,
+                    allow_code_mutation,
+                    grant_id,
+                    grant,
+                    cx,
+                );
+            }
+            BotSpaceCommand::ResolveRemoteApproval {
+                bot_id,
+                local_approval_id,
+                response,
+            } => {
+                self.resolve_bot_remote_approval_from_ui(bot_id, local_approval_id, response, cx);
+            }
             BotSpaceCommand::HandOverWorkspace {
                 bot_id,
                 workspace_id,
@@ -1783,10 +1853,18 @@ impl VibexWorkbench {
             BotSpaceCommand::CreateRoom {
                 title,
                 member_bot_ids,
+                member_refs,
                 lead_bot_id,
                 reply_mode,
             } => {
-                self.create_bot_room_from_nsh(title, member_bot_ids, lead_bot_id, reply_mode, cx);
+                self.create_bot_room_from_nsh(
+                    title,
+                    member_bot_ids,
+                    member_refs,
+                    lead_bot_id,
+                    reply_mode,
+                    cx,
+                );
             }
             BotSpaceCommand::UpdateRoom {
                 room_id,
@@ -1794,6 +1872,7 @@ impl VibexWorkbench {
                 lead_bot_id,
                 sticky_bot_id: _,
                 member_bot_ids,
+                member_refs,
                 reply_mode,
             } => {
                 self.update_bot_room_from_nsh(
@@ -1801,6 +1880,7 @@ impl VibexWorkbench {
                     title,
                     lead_bot_id,
                     member_bot_ids,
+                    member_refs,
                     reply_mode,
                     cx,
                 );
@@ -2168,7 +2248,14 @@ impl VibexWorkbench {
                 this.bot_shell.sending_room_ids.remove(&task_rid);
                 this.bot_shell.room_send_tasks.remove(&task_rid);
                 match result {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(outcome)) => {
+                        if outcome.unreachable_members.is_empty() {
+                            this.bot_shell.room_unreachable_members.remove(&rid);
+                        } else {
+                            this.bot_shell
+                                .room_unreachable_members
+                                .insert(rid.clone(), outcome.unreachable_members);
+                        }
                         this.refresh_bots_snapshot(cx);
                         this.refresh_bot_room_messages(rid, cx);
                     }
@@ -2317,7 +2404,8 @@ impl VibexWorkbench {
         let Some(uri) = att.uri.as_deref() else {
             return;
         };
-        let path_str = uri.strip_prefix("file://").unwrap_or(uri);
+        let decoded_path = super::attachment_local_path(uri);
+        let path_str = decoded_path.as_deref().unwrap_or(uri);
         if let Some(bot_id) = self.active_direct_bot_id()
             && let Some(home_dir) = self
                 .bot_shell
@@ -3477,6 +3565,7 @@ impl VibexWorkbench {
         autonomy_preset: vibex_core::BotAutonomyPreset,
         delegate_code_work: bool,
         allowed_project_ids: Vec<ProjectId>,
+        remote_grants: Vec<vibex_bot_ui::BotCreateRemoteGrantDraft>,
         default_runtime: Option<SessionRuntimeSelection>,
         cx: &mut Context<Self>,
     ) {
@@ -3567,8 +3656,22 @@ impl VibexWorkbench {
         self.bot_shell.action_error = None;
         cx.notify();
 
-        let runner =
-            gpui_tokio::Tokio::spawn(cx, async move { backend.bot().create_bot(request).await });
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let bot = backend.bot().create_bot(request).await?;
+            for draft in remote_grants {
+                let _ = backend
+                    .bot()
+                    .set_remote_grant(vibex_core::SetBotRemoteGrantRequest {
+                        bot_id: bot.id.clone(),
+                        instance_id: draft.instance_id,
+                        grant_kind: draft.grant_kind,
+                        target_id: draft.target_id,
+                        allow_code_mutation: draft.allow_code_mutation,
+                    })
+                    .await;
+            }
+            Ok::<_, vibex_backend::BackendError>(bot)
+        });
         self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
             let result = runner.await;
             let _ = this.update(cx, |this, cx| match result {
@@ -4325,6 +4428,97 @@ impl VibexWorkbench {
         }));
     }
 
+    fn toggle_bot_remote_instance_grant_from_nsh(
+        &mut self,
+        bot_id: BotId,
+        instance_id: String,
+        grant_kind: vibex_core::BotRemoteGrantKind,
+        target_id: Option<String>,
+        allow_code_mutation: bool,
+        grant_id: Option<String>,
+        grant: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let bid = bot_id.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            if grant {
+                backend
+                    .bot()
+                    .set_remote_grant(vibex_core::SetBotRemoteGrantRequest {
+                        bot_id,
+                        instance_id,
+                        grant_kind,
+                        target_id,
+                        allow_code_mutation,
+                    })
+                    .await
+                    .map(|_| ())
+            } else if let Some(id) = grant_id {
+                backend.bot().remove_remote_grant(id).await.map(|_| ())
+            } else {
+                Ok(())
+            }
+        });
+        self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+            let result = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Err(err)) = result {
+                    this.bot_shell.action_error = Some(err.message);
+                }
+                this.refresh_bots_snapshot(cx);
+                this.refresh_bot_detail(bid, cx);
+            });
+        }));
+    }
+
+    fn open_remote_delegation_session(
+        &mut self,
+        instance_id: String,
+        session_id: VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized_target = vibex_core::normalize_peer_instance_id(&instance_id);
+        let peer_server_id = self
+            .bot_shell
+            .peer_instances
+            .iter()
+            .find(|p| vibex_core::normalize_peer_instance_id(&p.instance_id) == normalized_target)
+            .map(|p| p.server_id.clone());
+        let matched_runtime_id = self
+            .runtime_registry
+            .runtimes
+            .iter()
+            .find(|rt| {
+                vibex_core::normalize_peer_instance_id(&rt.id) == normalized_target
+                    || rt.credential.expected_server_id == instance_id
+                    || peer_server_id.as_deref().is_some_and(|sid| {
+                        !sid.is_empty() && rt.credential.expected_server_id == sid
+                    })
+            })
+            .map(|rt| rt.id.clone());
+        let Some(runtime_id) = matched_runtime_id else {
+            self.bot_shell.action_error = Some(
+                text(
+                    "This remote instance is not connected in your desktop Connections list.",
+                    "该远程实例尚未添加到桌面端「连接」列表，无法直接跳转查看会话。",
+                    "該遠端實例尚未加入桌面端「連線」清單，無法直接跳轉檢視會話。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        self.bot_shell.nsh_subview = None;
+        self.exit_bot_mode(cx);
+        if self.ui_state.workbench.active_tab != "agent" {
+            self.ui_state.workbench.active_tab = "agent".to_string();
+        }
+        self.select_scoped_session(runtime_id, session_id, cx);
+    }
+
     fn browse_nsh_workspace_dir(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
         let Some(home_dir) = self
             .bot_shell
@@ -4405,11 +4599,13 @@ impl VibexWorkbench {
         &mut self,
         raw_title: String,
         member_bot_ids: Vec<BotId>,
+        member_refs: Option<Vec<vibex_core::QualifiedBotRef>>,
         lead_bot_id: Option<BotId>,
         reply_mode: Option<vibex_core::BotRoomReplyMode>,
         cx: &mut Context<Self>,
     ) {
-        if member_bot_ids.is_empty() {
+        let has_refs = member_refs.as_ref().is_some_and(|refs| !refs.is_empty());
+        if member_bot_ids.is_empty() && !has_refs {
             self.bot_shell.action_error = Some(
                 text(
                     "Select at least one Bot.",
@@ -4426,7 +4622,7 @@ impl VibexWorkbench {
         };
         let trimmed = raw_title.trim().to_string();
         let title = if trimmed.is_empty() {
-            let names: Vec<String> = member_bot_ids
+            let mut names: Vec<String> = member_bot_ids
                 .iter()
                 .filter_map(|id| {
                     self.bot_shell
@@ -4437,6 +4633,20 @@ impl VibexWorkbench {
                 })
                 .take(3)
                 .collect();
+            if names.len() < 3
+                && let Some(refs) = member_refs.as_ref()
+            {
+                for r in refs.iter().filter(|r| !r.is_local()) {
+                    if names.len() >= 3 {
+                        break;
+                    }
+                    let label = r
+                        .cached_name
+                        .clone()
+                        .unwrap_or_else(|| r.bot_id.as_str().to_string());
+                    names.push(label);
+                }
+            }
             if names.is_empty() {
                 text("Bot Group", "Bot 群组", "Bot 群組").to_string()
             } else {
@@ -4449,6 +4659,7 @@ impl VibexWorkbench {
         let request = CreateBotRoomRequest {
             title,
             member_bot_ids,
+            member_refs,
             lead_bot_id: lead,
             group_id: None,
             reply_mode,
@@ -4480,12 +4691,14 @@ impl VibexWorkbench {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_bot_room_from_nsh(
         &mut self,
         room_id: String,
         title: Option<String>,
         lead_bot_id: Option<BotId>,
         member_bot_ids: Option<Vec<BotId>>,
+        member_refs: Option<Vec<vibex_core::QualifiedBotRef>>,
         reply_mode: Option<vibex_core::BotRoomReplyMode>,
         cx: &mut Context<Self>,
     ) {
@@ -4500,6 +4713,7 @@ impl VibexWorkbench {
             room_id,
             title: cleaned_title,
             member_bot_ids,
+            member_refs,
             lead_bot_id,
             reply_mode,
         };
@@ -6215,5 +6429,80 @@ mod tests {
             }
             _ => panic!("expected BotSpaceCommand::PreviewAttachment"),
         }
+
+        let posix_hash = MessageAttachment {
+            label: "shot #1.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///home/u/my%20shot%20%231.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(
+            super::super::composer_attachment_from_message(&posix_hash, "posix-hash".to_string())
+                .path
+                .as_deref(),
+            Some("/home/u/my shot #1.png")
+        );
+
+        let posix_localhost = MessageAttachment {
+            label: "diagram.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file://localhost/Users/demo/my%20shots/diagram.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(
+            super::super::composer_attachment_from_message(
+                &posix_localhost,
+                "posix-localhost".to_string()
+            )
+            .path
+            .as_deref(),
+            Some("/Users/demo/my shots/diagram.png")
+        );
+
+        let expected_win_hash = if cfg!(windows) {
+            r"C:\Users\demo\my shots\diagram #1.png"
+        } else {
+            "C:/Users/demo/my shots/diagram #1.png"
+        };
+        let win_attachment = MessageAttachment {
+            label: "diagram #1.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file:///C:/Users/demo/my%20shots/diagram%20%231.png".to_string()),
+            inline_text_offset: None,
+        };
+        let win_composer = super::super::composer_attachment_from_message(
+            &win_attachment,
+            "win-preview".to_string(),
+        );
+        assert!(win_composer.is_image());
+        assert_eq!(win_composer.path.as_deref(), Some(expected_win_hash));
+        assert_eq!(
+            attachment_preview_image_format(
+                Path::new(win_composer.path.as_deref().unwrap()),
+                win_composer.mime_type.as_deref(),
+            ),
+            Some(gpui::ImageFormat::Png)
+        );
+
+        let expected_win_localhost = if cfg!(windows) {
+            r"C:\Users\demo\my shots\diagram.png"
+        } else {
+            "C:/Users/demo/my shots/diagram.png"
+        };
+        let win_localhost = MessageAttachment {
+            label: "diagram.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: Some("file://localhost/C:/Users/demo/my%20shots/diagram.png".to_string()),
+            inline_text_offset: None,
+        };
+        assert_eq!(
+            super::super::composer_attachment_from_message(
+                &win_localhost,
+                "win-localhost".to_string()
+            )
+            .path
+            .as_deref(),
+            Some(expected_win_localhost)
+        );
     }
 }

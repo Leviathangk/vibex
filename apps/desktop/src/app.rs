@@ -485,7 +485,8 @@ use crate::sidebar_aggregate::{
 };
 use crate::sidebar_mirror::{
     CACHE_FLUSH_DEBOUNCE, RuntimeSidebarMirror, SidebarMirrorRegistry, SidebarProjectMirror,
-    SidebarSessionMirror, SidebarWorkspaceMirror, fetch_runtime_sidebar_mirror,
+    SidebarSessionMirror, SidebarWorkspaceMirror, collect_bot_created_session_ids,
+    collect_bot_managed_session_mirrors, fetch_runtime_sidebar_mirror,
     parse_mirrored_session_state, write_cache_atomic,
 };
 use crate::sidebar_store::{
@@ -1517,6 +1518,20 @@ const AGENT_SESSION_CONTENT_MIN_WIDTH_PX: f32 = 360.0;
 const USER_MESSAGE_COLUMN_WIDTH_RATIO: f32 = 0.78;
 /// The pill's horizontal padding (`px(14)`) plus its 1px library border.
 const USER_MESSAGE_PILL_HORIZONTAL_INSET_PX: f32 = 30.0;
+/// Bot-delegated bubbles add `pl(10)` + `pr(14)` + 1px border on each side +
+/// a `2.5px` left accent bar + `10px` flex gap (`38.5px` total), rounded up so
+/// the body cap never exceeds the delegated bubble's content box.
+const BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX: f32 = 40.0;
+/// Long user messages past these thresholds fold to a compact preview with an
+/// explicit expand/collapse control inside the bubble.
+const USER_MESSAGE_FOLD_TRIGGER_LINES: usize = 12;
+const USER_MESSAGE_FOLD_PREVIEW_LINES: usize = 8;
+const USER_MESSAGE_FOLD_TRIGGER_CHARS: usize = 700;
+const USER_MESSAGE_FOLD_PREVIEW_CHARS: usize = 460;
+const USER_MESSAGE_FOLD_MIN_HIDDEN_LINES: usize = 3;
+const USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS: usize = 120;
+const USER_MESSAGE_FOLD_TOGGLE_HEIGHT_PX: f32 = 34.0;
+const BOT_DELEGATED_EYEBROW_HEIGHT_PX: f32 = 24.0;
 /// Narrower timelines than this stay uncapped: the pill is unusable there
 /// anyway, and a cap would only wrap its text one character per line.
 const USER_MESSAGE_BODY_MIN_MAX_WIDTH_PX: f32 = 80.0;
@@ -2907,6 +2922,27 @@ impl ParkedOptimisticSubmissionState {
             && self.pending_agent_turn_session_ids.is_empty()
             && self.pending_agent_turn_revisions.is_empty()
             && self.pending_new_session_titles.is_empty()
+    }
+}
+
+/// Authority-scoped project unread completion marks and watermarks parked
+/// while another runtime holds the focal workbench canvas.
+///
+/// Without per-authority parking, switching from local to a remote instance
+/// wipes local unread state (or leaks focal remote unread marks into parked
+/// local snapshots served over the embedded bridge).
+#[derive(Default)]
+struct ParkedUnreadState {
+    session_ids: BTreeSet<String>,
+    message_counts: BTreeMap<String, usize>,
+    completion_watermarks: BTreeMap<String, i64>,
+}
+
+impl ParkedUnreadState {
+    fn is_empty(&self) -> bool {
+        self.session_ids.is_empty()
+            && self.message_counts.is_empty()
+            && self.completion_watermarks.is_empty()
     }
 }
 
@@ -6836,10 +6872,11 @@ fn timeline_content_width(
 /// `None` means the width is unknown — the timeline has not reported its first
 /// layout yet, or the child-agent panel owns its own width — and the body stays
 /// unconstrained, exactly as it was before the cap existed.
-fn user_message_body_max_width(
+fn user_message_body_max_width_for_inset(
     timeline_width: f32,
     content_max_width: Option<f32>,
     inset: f32,
+    pill_horizontal_inset: f32,
 ) -> Option<f32> {
     if !timeline_width.is_finite() || timeline_width <= 0.0 {
         return None;
@@ -6847,9 +6884,141 @@ fn user_message_body_max_width(
     let row_width = (timeline_width - inset * 2.0).min(content_max_width.unwrap_or(f32::INFINITY));
     // One pixel of slack keeps the cap inside the content box once taffy
     // rounds the fractional percentage widths on the way down.
-    let body_width =
-        row_width * USER_MESSAGE_COLUMN_WIDTH_RATIO - USER_MESSAGE_PILL_HORIZONTAL_INSET_PX - 1.0;
+    let body_width = row_width * USER_MESSAGE_COLUMN_WIDTH_RATIO - pill_horizontal_inset - 1.0;
     (body_width >= USER_MESSAGE_BODY_MIN_MAX_WIDTH_PX).then_some(body_width)
+}
+
+fn user_message_body_max_width(
+    timeline_width: f32,
+    content_max_width: Option<f32>,
+    inset: f32,
+) -> Option<f32> {
+    user_message_body_max_width_for_inset(
+        timeline_width,
+        content_max_width,
+        inset,
+        USER_MESSAGE_PILL_HORIZONTAL_INSET_PX,
+    )
+}
+
+fn bot_delegated_user_message_body_max_width(
+    timeline_width: f32,
+    content_max_width: Option<f32>,
+    inset: f32,
+) -> Option<f32> {
+    user_message_body_max_width_for_inset(
+        timeline_width,
+        content_max_width,
+        inset,
+        BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoldedUserMessageBody<'a> {
+    preview: &'a str,
+    hidden_lines: usize,
+    hidden_chars: usize,
+}
+
+/// Splits a long user message into its collapsed preview and hidden counts.
+///
+/// Short messages return `None` so ordinary prompts never render a fold toggle.
+fn folded_user_message_body(body: &str) -> Option<FoldedUserMessageBody<'_>> {
+    let trimmed_end = body.trim_end();
+    if trimmed_end.is_empty() {
+        return None;
+    }
+    let total_lines = trimmed_end.lines().count();
+    let total_chars = trimmed_end.chars().count();
+    if total_lines <= USER_MESSAGE_FOLD_TRIGGER_LINES
+        && total_chars <= USER_MESSAGE_FOLD_TRIGGER_CHARS
+    {
+        return None;
+    }
+
+    let mut line_breaks = 0usize;
+    let mut char_count = 0usize;
+    let mut cut_byte = trimmed_end.len();
+    let mut stopped_by_chars = false;
+    for (byte_idx, ch) in trimmed_end.char_indices() {
+        if ch == '\n' {
+            line_breaks += 1;
+            if line_breaks >= USER_MESSAGE_FOLD_PREVIEW_LINES {
+                cut_byte = byte_idx;
+                break;
+            }
+        }
+        char_count += 1;
+        if char_count >= USER_MESSAGE_FOLD_PREVIEW_CHARS {
+            cut_byte = byte_idx + ch.len_utf8();
+            stopped_by_chars = true;
+            break;
+        }
+    }
+
+    if cut_byte >= trimmed_end.len() {
+        return None;
+    }
+
+    if stopped_by_chars {
+        let prefix = &trimmed_end[..cut_byte];
+        let min_line_break_chars = USER_MESSAGE_FOLD_PREVIEW_CHARS / 2;
+        if let Some(newline_idx) = prefix.rfind('\n')
+            && prefix[..newline_idx].chars().count() >= min_line_break_chars
+        {
+            cut_byte = newline_idx;
+        } else if let Some(ws_idx) = prefix.rfind(char::is_whitespace)
+            && prefix[..ws_idx].chars().count() >= (USER_MESSAGE_FOLD_PREVIEW_CHARS * 3) / 4
+        {
+            cut_byte = ws_idx;
+        }
+    }
+
+    let preview = trimmed_end[..cut_byte].trim_end();
+    if preview.is_empty() {
+        return None;
+    }
+    let tail = trimmed_end[cut_byte..].trim_start_matches(['\r', '\n']);
+    let hidden_chars = tail.trim().chars().count();
+    if hidden_chars == 0 {
+        return None;
+    }
+    let hidden_lines = tail.lines().count();
+    if hidden_lines < USER_MESSAGE_FOLD_MIN_HIDDEN_LINES
+        && hidden_chars < USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS
+    {
+        return None;
+    }
+
+    Some(FoldedUserMessageBody {
+        preview,
+        hidden_lines,
+        hidden_chars,
+    })
+}
+
+fn user_message_fold_toggle_label(
+    revealed: bool,
+    hidden_lines: usize,
+    hidden_chars: usize,
+) -> SharedString {
+    if revealed {
+        return locale::text("Show less", "收起", "收起").into();
+    }
+    if hidden_lines >= 2 {
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("展开全部 · 还有 {hidden_lines} 行").into(),
+            locale::ResolvedLocale::ZhTw => format!("展開全部 · 還有 {hidden_lines} 行").into(),
+            _ => format!("Show more · {hidden_lines} more lines").into(),
+        }
+    } else {
+        match locale::current_locale() {
+            locale::ResolvedLocale::ZhCn => format!("展开全部 · 还有 {hidden_chars} 字").into(),
+            locale::ResolvedLocale::ZhTw => format!("展開全部 · 還有 {hidden_chars} 字").into(),
+            _ => format!("Show more · {hidden_chars} more chars").into(),
+        }
+    }
 }
 
 fn sidebar_panel_max_width(viewport_width: u32) -> f32 {
@@ -7140,6 +7309,7 @@ fn remote_sidebar_mutation_allows_parked_authority(
             | vibex_core::RemoteSidebarOrganizationMutation::SetWorktreeTitle { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::SetProjectNewSessionLocation { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::SetHierarchyMode { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
     )
 }
 
@@ -10293,6 +10463,7 @@ struct UserMessageMenuContext {
     attachments: Vec<MessageAttachment>,
     mentions: Vec<VibexUseMention>,
     timestamp: Option<i64>,
+    foldable: bool,
 }
 
 #[derive(Clone)]
@@ -13457,6 +13628,23 @@ impl NewSessionLogoSwap {
     }
 }
 
+/// Per-runtime snapshot of new-session state preserved across focal instance
+/// switches so switching between visited instances does not flash an empty
+/// initial new-session page while the fresh overview is in flight.
+#[derive(Clone)]
+struct CachedAuthorityNewSessionState {
+    agent_snapshots: Vec<AgentSnapshotEntry>,
+    runtime_provider_profiles: Vec<ProviderProfileSummary>,
+    runtime_catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+    agent_auth_contexts: BTreeMap<String, AgentAuthContext>,
+    agent_subscription_quotas: BTreeMap<String, AgentSubscriptionQuota>,
+    new_session_agent_id: Option<AgentId>,
+    new_session_runtime_selection: Option<SessionRuntimeSelection>,
+    new_session_workspace: NewSessionWorkspaceState,
+    new_session_folder_id: Option<String>,
+    new_session_group_id: Option<String>,
+}
+
 #[derive(Clone)]
 struct ComposerTerminalDrag {
     terminal_id: String,
@@ -13714,6 +13902,8 @@ enum SidebarMoveSelectionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarSessionFilter {
     Today,
+    UserSessions,
+    BotSessions,
     Running,
     WaitingForYou,
     Unread,
@@ -13723,8 +13913,10 @@ enum SidebarSessionFilter {
 
 impl SidebarSessionFilter {
     /// The selectable filters, in the order the filter surface lists them.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Today,
+        Self::UserSessions,
+        Self::BotSessions,
         Self::Running,
         Self::WaitingForYou,
         Self::Unread,
@@ -13732,9 +13924,15 @@ impl SidebarSessionFilter {
         Self::Pinned,
     ];
 
+    fn is_control_scope(self) -> bool {
+        matches!(self, Self::UserSessions | Self::BotSessions)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Today => locale::text("Today's sessions", "今日会话", "今日會話"),
+            Self::UserSessions => locale::text("User sessions", "用户会话", "使用者會話"),
+            Self::BotSessions => locale::text("Bot sessions", "Bot 会话", "Bot 會話"),
             Self::Running => locale::text("Running", "运行中", "執行中"),
             Self::WaitingForYou => locale::text("Waiting for you", "等待你处理", "等待你處理"),
             Self::Unread => locale::text("Unread", "未读", "未讀"),
@@ -13751,6 +13949,35 @@ impl SidebarSessionFilter {
             Self::Failed => 1 << 3,
             Self::Pinned => 1 << 4,
             Self::Today => 1 << 5,
+            Self::UserSessions => 1 << 6,
+            Self::BotSessions => 1 << 7,
+        }
+    }
+}
+
+/// Control and origin classification of one project session for the sidebar's
+/// `User sessions` and `Bot sessions` filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SidebarSessionControlKind {
+    /// Whether the user currently controls this session (no Bot holds active
+    /// write control over it).
+    pub(super) user_controlled: bool,
+    /// Whether a Bot created this session or currently holds write control over it.
+    pub(super) bot_created_or_controllable: bool,
+}
+
+impl SidebarSessionControlKind {
+    pub(super) const fn user_only() -> Self {
+        Self {
+            user_controlled: true,
+            bot_created_or_controllable: false,
+        }
+    }
+
+    pub(super) const fn from_bot_flags(bot_created: bool, bot_controlled: bool) -> Self {
+        Self {
+            user_controlled: !bot_controlled,
+            bot_created_or_controllable: bot_created || bot_controlled,
         }
     }
 }
@@ -13763,7 +13990,9 @@ impl SidebarSessionFilter {
 /// intersection: a session is kept when it matches any one of them, so checking
 /// a second posture widens the column instead of leaving it empty.
 /// [`SidebarSessionFilter::Today`] restricts visible sessions to today's local
-/// calendar day and intersects with any checked posture filters.
+/// calendar day, and [`SidebarSessionFilter::UserSessions`] /
+/// [`SidebarSessionFilter::BotSessions`] form a mutually exclusive control-scope
+/// axis; both intersect with any checked posture filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct SidebarSessionFilters {
     bits: u8,
@@ -13786,6 +14015,15 @@ impl SidebarSessionFilters {
 
     fn toggle(&mut self, filter: SidebarSessionFilter, checked: bool) {
         if checked {
+            match filter {
+                SidebarSessionFilter::UserSessions => {
+                    self.bits &= !SidebarSessionFilter::BotSessions.bit();
+                }
+                SidebarSessionFilter::BotSessions => {
+                    self.bits &= !SidebarSessionFilter::UserSessions.bit();
+                }
+                _ => {}
+            }
             self.bits |= filter.bit();
         } else {
             self.bits &= !filter.bit();
@@ -14855,6 +15093,7 @@ pub struct VibexWorkbench {
     session_removal_new_session_pending: bool,
     pub(crate) onboarding: onboarding::OnboardingState,
     agent_snapshots: Vec<AgentSnapshotEntry>,
+    authority_new_session_caches: HashMap<String, CachedAuthorityNewSessionState>,
     new_session_agent_id: Option<AgentId>,
     /// The Agent mark the new-session sentence was wearing, and the one it is
     /// changing to.
@@ -14899,6 +15138,7 @@ pub struct VibexWorkbench {
     new_session_instance_menu_open: bool,
     pending_new_session_workspace_setup: Option<NewSessionOpenTarget>,
     pending_new_session_open_project_menu: bool,
+    new_session_workspace_needs_inferred_target: bool,
     new_session_workspace_mode_menu_open: bool,
     new_session_worktree_input_syncing: bool,
     new_session_eligibility_error: Option<String>,
@@ -15217,6 +15457,10 @@ pub struct VibexWorkbench {
     /// (see [`session_completion_at_ms`]) is recorded here instead. The two
     /// never collide: a session is one transport for its whole life.
     unread_completion_watermarks: BTreeMap<String, i64>,
+    /// Authority-scoped project unread marks and watermarks parked while
+    /// another authority is active, keyed by sidebar authority (`local` or
+    /// `server:<id>`).
+    parked_unread_states: BTreeMap<String, ParkedUnreadState>,
     /// Session ids with an unresolved approval or input request, mapped to the
     /// request ids still waiting for an answer.
     ///
@@ -17116,6 +17360,7 @@ impl VibexWorkbench {
             session_removal_new_session_pending: false,
             onboarding,
             agent_snapshots: Vec::new(),
+            authority_new_session_caches: HashMap::new(),
             new_session_agent_id: None,
             new_session_logo_swap: None,
             new_session_runtime_selection: None,
@@ -17131,6 +17376,7 @@ impl VibexWorkbench {
             new_session_instance_menu_open: false,
             pending_new_session_workspace_setup: None,
             pending_new_session_open_project_menu: false,
+            new_session_workspace_needs_inferred_target: false,
             new_session_workspace_mode_menu_open: false,
             new_session_worktree_input_syncing: false,
             new_session_eligibility_error: None,
@@ -17243,6 +17489,7 @@ impl VibexWorkbench {
             unread_agent_completion_session_ids: BTreeSet::new(),
             unread_agent_message_counts: BTreeMap::new(),
             unread_completion_watermarks: BTreeMap::new(),
+            parked_unread_states: BTreeMap::new(),
             pending_user_request_ids: BTreeMap::new(),
             notification_suppressed_session_ids: BTreeSet::new(),
             pending_agent_failure_hints: Vec::new(),
@@ -18970,6 +19217,11 @@ impl VibexWorkbench {
             view.paused_queue_session_ids.clear();
             view.manual_queue_session_ids.clear();
         }
+        view.unread_session_ids = self
+            .parked_unread_states
+            .get(authority)
+            .map(|parked_unread| parked_unread.session_ids.clone())
+            .unwrap_or_default();
         sidebar_organization_revision(&mut view);
         view
     }
@@ -19304,6 +19556,52 @@ impl VibexWorkbench {
             .extend(parked.pending_agent_turn_revisions);
         self.pending_new_session_titles
             .extend(parked.pending_new_session_titles);
+    }
+
+    fn park_active_unread_state(&mut self, authority: &str) {
+        let parked = ParkedUnreadState {
+            session_ids: std::mem::take(&mut self.unread_agent_completion_session_ids),
+            message_counts: std::mem::take(&mut self.unread_agent_message_counts),
+            completion_watermarks: std::mem::take(&mut self.unread_completion_watermarks),
+        };
+        if parked.is_empty() {
+            return;
+        }
+        let slot = self
+            .parked_unread_states
+            .entry(authority.to_string())
+            .or_default();
+        slot.session_ids.extend(parked.session_ids);
+        for (session_id, count) in parked.message_counts {
+            let entry = slot.message_counts.entry(session_id).or_insert(0);
+            *entry = (*entry).max(count);
+        }
+        for (session_id, watermark) in parked.completion_watermarks {
+            let entry = slot.completion_watermarks.entry(session_id).or_insert(0);
+            *entry = (*entry).max(watermark);
+        }
+    }
+
+    fn restore_parked_unread_state(&mut self, authority: &str) {
+        let Some(parked) = self.parked_unread_states.remove(authority) else {
+            return;
+        };
+        self.unread_agent_completion_session_ids
+            .extend(parked.session_ids);
+        for (session_id, count) in parked.message_counts {
+            let entry = self
+                .unread_agent_message_counts
+                .entry(session_id)
+                .or_insert(0);
+            *entry = (*entry).max(count);
+        }
+        for (session_id, watermark) in parked.completion_watermarks {
+            let entry = self
+                .unread_completion_watermarks
+                .entry(session_id)
+                .or_insert(0);
+            *entry = (*entry).max(watermark);
+        }
     }
 
     fn settle_parked_optimistic_submission(
@@ -19708,12 +20006,91 @@ impl VibexWorkbench {
         self.ui_state.sidebar.project_appearances = view.project_appearances;
         self.ui_state.sidebar.worktree_titles = view.worktree_titles;
         self.ui_state.sidebar.project_location_preferences = view.project_location_preferences;
+        let actively_viewed = self
+            .actively_viewed_project_session_id()
+            .map(|id| id.as_str().to_string());
+        self.unread_agent_completion_session_ids = view
+            .unread_session_ids
+            .into_iter()
+            .filter(|session_id| {
+                if actively_viewed.as_deref() == Some(session_id.as_str()) {
+                    return false;
+                }
+                if let Ok(parsed) = VibexSessionId::parse(session_id.as_str())
+                    && self.is_bot_session(&parsed)
+                {
+                    return false;
+                }
+                self.registered_session(session_id.as_str())
+                    .is_none_or(|session| {
+                        !session_display_state_suppresses_unread(
+                            self.sidebar_session_row_state(session),
+                        )
+                    })
+            })
+            .collect();
+        self.unread_agent_message_counts.retain(|session_id, _| {
+            self.unread_agent_completion_session_ids
+                .contains(session_id)
+        });
+        for session_id in &self.unread_agent_completion_session_ids {
+            self.unread_agent_message_counts
+                .entry(session_id.clone())
+                .or_insert(1);
+        }
         // `hierarchy_mode` and `session_sort` are global shell preferences and
         // stay controlled by this Desktop shell.
+        let mut mirror_snapshot = snapshot.clone();
+        if let Some(active) = actively_viewed.as_deref() {
+            mirror_snapshot
+                .unread_session_ids
+                .retain(|session_id| session_id != active);
+        }
         self.sidebar_mirrors
-            .update_organization(&runtime_id, snapshot.clone());
+            .update_organization(&runtime_id, mirror_snapshot);
         self.invalidate_sidebar_projection_cache();
         self.queue_agent_ui_state();
+    }
+
+    fn sync_remote_sessions_unread(
+        &mut self,
+        session_ids: Vec<String>,
+        unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_none() || session_ids.is_empty() {
+            return;
+        }
+        self.enqueue_remote_sidebar_mutation(
+            vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread {
+                session_ids,
+                unread,
+            },
+            cx,
+        );
+    }
+
+    fn acknowledge_remote_actively_viewed_unread(
+        &mut self,
+        snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_client.is_none() {
+            return;
+        }
+        let Some(active) = self
+            .actively_viewed_project_session_id()
+            .map(|id| id.as_str().to_string())
+        else {
+            return;
+        };
+        if snapshot
+            .unread_session_ids
+            .iter()
+            .any(|session_id| session_id == &active)
+        {
+            self.sync_remote_sessions_unread(vec![active], false, cx);
+        }
     }
 
     fn apply_parked_remote_sidebar_organization_snapshot(
@@ -21869,6 +22246,10 @@ impl VibexWorkbench {
             _ => None,
         };
         let is_queue_mutation = remote_sidebar_mutation_is_queue_mutation(&pending.mutation);
+        let is_unread_mutation = matches!(
+            &pending.mutation,
+            vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
+        );
         let mutation = pending.mutation;
         let local_created_folder_id = pending.local_created_folder_id;
         let local_created_group_id = pending.local_created_group_id;
@@ -22081,6 +22462,12 @@ impl VibexWorkbench {
                             if !this.sidebar_store.has_pending_mutations(&task_runtime_id) {
                                 if is_focal {
                                     this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                                    if !is_unread_mutation {
+                                        this.acknowledge_remote_actively_viewed_unread(
+                                            &snapshot,
+                                            cx,
+                                        );
+                                    }
                                     this.reconcile_sidebar_state();
                                     this.schedule_composer_queue_flush(cx);
                                 } else {
@@ -22108,7 +22495,20 @@ impl VibexWorkbench {
                                 error_message = %error.message,
                                 "Remote sidebar organization mutation failed"
                             );
-                            if error.code == "remote_sidebar_organization_shell_unavailable" {
+                            if is_unread_mutation {
+                                this.sidebar_store.retain_pending_mutations(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        !matches!(
+                                            queued.mutation,
+                                            vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
+                                        )
+                                    },
+                                );
+                                if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                    this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
+                                }
+                            } else if error.code == "remote_sidebar_organization_shell_unavailable" {
                                 this.sidebar_store
                                     .set_queue_sync_disabled(&task_runtime_id, true);
                                 this.sidebar_store.clear_pending_mutations(&task_runtime_id);
@@ -22160,17 +22560,23 @@ impl VibexWorkbench {
                                 error = %error,
                                 "Remote sidebar organization mutation task failed"
                             );
-                            this.sidebar_store.clear_pending_mutations(&task_runtime_id);
-                            if is_focal || !is_queue_mutation {
-                                this.agent_error =
-                                    Some(format!("Remote sidebar sync failed: {error}"));
+                            if is_unread_mutation {
+                                if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                    this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
+                                }
+                            } else {
+                                this.sidebar_store.clear_pending_mutations(&task_runtime_id);
+                                if is_focal || !is_queue_mutation {
+                                    this.agent_error =
+                                        Some(format!("Remote sidebar sync failed: {error}"));
+                                }
+                                this.refresh_runtime_sidebar_organization_snapshot(
+                                    task_runtime_id,
+                                    authority,
+                                    cx,
+                                );
+                                cx.notify();
                             }
-                            this.refresh_runtime_sidebar_organization_snapshot(
-                                task_runtime_id,
-                                authority,
-                                cx,
-                            );
-                            cx.notify();
                         }
                     }
                 });
@@ -22213,6 +22619,7 @@ impl VibexWorkbench {
                     if let Ok(Ok(snapshot)) = outcome {
                         if is_focal {
                             this.apply_remote_sidebar_organization_snapshot(&snapshot);
+                            this.acknowledge_remote_actively_viewed_unread(&snapshot, cx);
                             this.reconcile_sidebar_state();
                         } else {
                             this.apply_parked_remote_sidebar_organization_snapshot(
@@ -22359,13 +22766,38 @@ impl VibexWorkbench {
                                         view.project_appearances.clone();
                                 }
                             });
+                        if effect.unread
+                            && let vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread {
+                                session_ids,
+                                unread,
+                            } = &mutation
+                        {
+                            let parked = self
+                                .parked_unread_states
+                                .entry(authority.to_string())
+                                .or_default();
+                            for session_id in session_ids {
+                                if *unread {
+                                    parked.session_ids.insert(session_id.clone());
+                                    parked.message_counts.entry(session_id.clone()).or_insert(1);
+                                } else {
+                                    parked.session_ids.remove(session_id);
+                                    parked.message_counts.remove(session_id);
+                                }
+                            }
+                            if parked.is_empty() {
+                                self.parked_unread_states.remove(authority);
+                            }
+                        }
                         if matches!(
                             mutation,
                             vibex_core::RemoteSidebarOrganizationMutation::SetHierarchyMode { .. }
                         ) {
                             self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
                         }
-                        self.queue_ui_state();
+                        if effect.organization || effect.navigation {
+                            self.queue_ui_state();
+                        }
                         let mut snapshot =
                             self.sidebar_organization_view_for(authority).to_remote();
                         snapshot.vibex_bot_enabled = self.ui_state.developer.vibex_bot_beta;
@@ -25671,36 +26103,73 @@ impl VibexWorkbench {
         cx.notify();
     }
 
-    /// Cancels an in-flight runtime switch (SSH restore, WSL restore, or direct
-    /// connect) without disturbing the already-active authority.
-    fn cancel_remote_runtime_switch(&mut self, runtime_id: &str, cx: &mut Context<Self>) {
+    fn clear_pending_runtime_switch_for(&mut self, runtime_id: &str) -> bool {
         if self.runtime_switch_pending.as_deref() != Some(runtime_id) {
-            return;
+            return false;
         }
         self.boot_task = None;
         self.runtime_switch_pending = None;
-        self.runtime_note = None;
-        if self.runtime_registry.active_runtime_id() != runtime_id {
-            if let Some(profile) = self.ssh_profile_for_runtime(runtime_id)
-                && self
-                    .ssh_tunnel_spec
-                    .as_ref()
-                    .is_some_and(|spec| ssh_tunnel_spec_matches_profile(spec, &profile))
-            {
-                self.ssh_tunnel = None;
-                self.ssh_tunnel_spec = None;
-                self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
-                self.ssh_tunnel_task = None;
-            }
-            if self.wsl_keepalive_runtime_id.as_deref() == Some(runtime_id) {
-                self.wsl_keepalive = None;
-                self.wsl_keepalive_runtime_id = None;
-                self.wsl_watch_generation = self.wsl_watch_generation.wrapping_add(1);
-                self.wsl_watch_task = None;
-            }
+        self.ssh_restore_fallback = None;
+        self.pending_scoped_session_focus = None;
+        self.pending_scoped_session_record_history = false;
+        self.pending_scoped_session_locate = false;
+        self.pending_scoped_new_session_runtime = None;
+        self.pending_scoped_new_session_project = None;
+        self.pending_scoped_new_project_menu = false;
+        if !self
+            .runtime_pool
+            .state(runtime_id)
+            .is_some_and(RuntimeConnectionState::is_online)
+        {
+            self.runtime_pool.release_loopback_port(runtime_id);
         }
+        self.runtime_note = None;
         if self.runtime.is_some() && matches!(self.runtime_status, RuntimeStatus::Starting) {
             self.runtime_status = RuntimeStatus::Ready;
+        }
+        true
+    }
+
+    fn drop_legacy_transport_for_runtime(&mut self, runtime_id: &str) {
+        if let Some(profile) = self.ssh_profile_for_runtime(runtime_id)
+            && self
+                .ssh_tunnel_spec
+                .as_ref()
+                .is_some_and(|spec| ssh_tunnel_spec_matches_profile(spec, &profile))
+        {
+            self.ssh_tunnel = None;
+            self.ssh_tunnel_spec = None;
+            self.ssh_tunnel_generation = self.ssh_tunnel_generation.wrapping_add(1);
+            self.ssh_tunnel_task = None;
+        }
+        if self.wsl_keepalive_runtime_id.as_deref() == Some(runtime_id) {
+            self.wsl_keepalive = None;
+            self.wsl_keepalive_runtime_id = None;
+            self.wsl_watch_generation = self.wsl_watch_generation.wrapping_add(1);
+            self.wsl_watch_task = None;
+        }
+    }
+
+    /// Cancels an in-flight runtime switch or pooled background connect/reconnect
+    /// attempt without disturbing the already-active authority.
+    fn cancel_remote_runtime_switch(&mut self, runtime_id: &str, cx: &mut Context<Self>) {
+        let had_pending_switch = self.clear_pending_runtime_switch_for(runtime_id);
+        let pooled_in_flight =
+            self.runtime_pool
+                .state(runtime_id)
+                .is_some_and(RuntimeConnectionState::is_connecting_or_reconnecting)
+                || self.runtime_pool.slot(runtime_id).is_some_and(|slot| {
+                    slot.connect_task.is_some() || slot.reconnect_task.is_some()
+                });
+        if !had_pending_switch && !pooled_in_flight {
+            return;
+        }
+        if pooled_in_flight {
+            self.disconnect_pooled_runtime(runtime_id.to_string(), cx);
+            return;
+        }
+        if self.runtime_registry.active_runtime_id() != runtime_id {
+            self.drop_legacy_transport_for_runtime(runtime_id);
         }
         self.sync_connections_live_status(cx);
         cx.notify();
@@ -26720,6 +27189,9 @@ impl VibexWorkbench {
         let remote_ui_browser_transport = self.ensure_remote_ui_browser_transport(tokio_runtime);
         self.new_session_workspace
             .clear(RequestId::new().to_string(), PathBuf::new());
+        if !self.restore_authority_new_session_state(&sidebar_authority, &runtime_id) {
+            self.new_session_workspace_needs_inferred_target = true;
+        }
         self.code_workbench.update(cx, |workbench, cx| {
             workbench.set_local_authority(false, cx);
             workbench.set_backend(facade.clone(), cx);
@@ -28198,6 +28670,17 @@ impl VibexWorkbench {
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
         self.runtime = Some(runtime.clone());
+        {
+            let peer_pool = self.runtime_pool.peer_pool();
+            let rt_weak = Arc::downgrade(&runtime);
+            peer_pool.set_on_peer_online(Arc::new(move |instance_id| {
+                if let Some(rt) = rt_weak.upgrade() {
+                    rt.peer_pool().ensure_pump(instance_id);
+                    rt.peer_pool().notify_progress();
+                }
+            }));
+            runtime.attach_peer_pool(peer_pool);
+        }
         runtime
             .agent()
             .manager()
@@ -29258,6 +29741,14 @@ impl VibexWorkbench {
             self.reset_authority_state(cx);
         }
         self.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+        if leaving_remote
+            && !self.restore_authority_new_session_state(
+                SidebarUiState::LOCAL_AUTHORITY,
+                LOCAL_RUNTIME_ID,
+            )
+        {
+            self.new_session_workspace_needs_inferred_target = true;
+        }
         self.mark_runtime_active(LOCAL_RUNTIME_ID, cx);
         match self.runtime.clone() {
             Some(runtime) => self.install_local_runtime(runtime, cx),
@@ -29269,6 +29760,8 @@ impl VibexWorkbench {
     /// runtimes never mixes sessions, workspaces, catalogs, or local-only
     /// computer state across authorities.
     fn reset_authority_state(&mut self, cx: &mut Context<Self>) {
+        let active_authority = self.ui_state.sidebar.active_authority().to_string();
+        self.cache_active_authority_new_session_state(&active_authority);
         // Invalidate and cancel every in-flight authority-scoped read before
         // switching sidebar arrangements: a slow `workspace_context_task` or
         // `agent_overview_task` from the authority we are leaving must never
@@ -29330,7 +29823,6 @@ impl VibexWorkbench {
         // in memory only, so it ends with that authority.
         self.dissolve_ad_hoc_pane_layout();
         self.pending_new_session = None;
-        let active_authority = self.ui_state.sidebar.active_authority().to_string();
         self.park_active_optimistic_submissions(&active_authority);
         self.authority_generation = self.authority_generation.wrapping_add(1);
         // Per-runtime sidebar mutation queues and tasks live in `sidebar_store`
@@ -29339,6 +29831,11 @@ impl VibexWorkbench {
         self.new_session_instance_menu_open = false;
         self.pending_new_session_workspace_setup = None;
         self.pending_new_session_open_project_menu = false;
+        self.new_session_workspace_needs_inferred_target = false;
+        self.new_session_agent_id = None;
+        self.new_session_runtime_selection = None;
+        self.new_session_folder_id = None;
+        self.new_session_group_id = None;
         self.new_session_eligibility_error = None;
         self.new_session_workspace.clear(
             RequestId::new().to_string(),
@@ -29370,9 +29867,7 @@ impl VibexWorkbench {
         self.archived_sessions_error = None;
         self.archive_undo_notice = None;
         self.session_turn_generations.clear();
-        self.unread_agent_completion_session_ids.clear();
-        self.unread_agent_message_counts.clear();
-        self.unread_completion_watermarks.clear();
+        self.park_active_unread_state(&active_authority);
         self.pending_user_request_ids.clear();
         self.pending_runtime_mode_notices.clear();
         self.notified_config_degradations.clear();
@@ -29402,6 +29897,82 @@ impl VibexWorkbench {
         self.agent_auth_contexts_loading = false;
         self.invalidate_sidebar_projection_cache();
         self.bot_shell.reset_for_backend_switch();
+    }
+
+    /// Snapshots the outgoing authority's new-session agents, runtime catalog,
+    /// and workspace draft so returning to it paints immediately without a
+    /// blank-agent or temporary-workspace flash while the fresh overview loads.
+    fn cache_active_authority_new_session_state(&mut self, authority: &str) {
+        if !self.sessions_loaded
+            && self.agent_snapshots.is_empty()
+            && self.runtime_catalog.is_none()
+        {
+            return;
+        }
+        let mut new_session_workspace = self.new_session_workspace.clone();
+        new_session_workspace.submission = vibex_desktop_model::NewSessionSubmissionState {
+            idempotency_key: new_session_workspace.submission.idempotency_key.clone(),
+            ..Default::default()
+        };
+        self.authority_new_session_caches.insert(
+            authority.to_string(),
+            CachedAuthorityNewSessionState {
+                agent_snapshots: self.agent_snapshots.clone(),
+                runtime_provider_profiles: self.runtime_provider_profiles.clone(),
+                runtime_catalog: self.runtime_catalog.clone(),
+                agent_auth_contexts: self.agent_auth_contexts.clone(),
+                agent_subscription_quotas: self.agent_subscription_quotas.clone(),
+                new_session_agent_id: self.new_session_agent_id.clone(),
+                new_session_runtime_selection: self.new_session_runtime_selection.clone(),
+                new_session_workspace,
+                new_session_folder_id: self.new_session_folder_id.clone(),
+                new_session_group_id: self.new_session_group_id.clone(),
+            },
+        );
+    }
+
+    /// Restores the incoming authority's cached new-session agents, catalog,
+    /// and workspace draft if this authority was previously loaded.
+    fn restore_authority_new_session_state(&mut self, authority: &str, runtime_id: &str) -> bool {
+        let explicit_project_id = (self.pending_scoped_new_session_runtime.as_deref()
+            == Some(runtime_id))
+        .then(|| self.pending_scoped_new_session_project.clone())
+        .flatten();
+        let Some(cached) = self.authority_new_session_caches.get(authority).cloned() else {
+            if let Some(project_id) = explicit_project_id.or_else(|| {
+                self.sidebar_mirrors.get(runtime_id).and_then(|mirror| {
+                    mirror
+                        .workspaces
+                        .iter()
+                        .find(|workspace| !workspace.is_worktree)
+                        .map(|workspace| workspace.project_id.clone())
+                        .or_else(|| mirror.projects.first().map(|project| project.id.clone()))
+                })
+            }) {
+                self.new_session_workspace.project_id = Some(project_id);
+            }
+            return false;
+        };
+        self.agent_snapshots = cached.agent_snapshots;
+        self.runtime_provider_profiles = cached.runtime_provider_profiles;
+        self.runtime_catalog = cached.runtime_catalog;
+        self.agent_auth_contexts = cached.agent_auth_contexts;
+        self.agent_subscription_quotas = cached.agent_subscription_quotas;
+        self.new_session_agent_id = cached.new_session_agent_id;
+        self.new_session_runtime_selection = cached.new_session_runtime_selection;
+        self.new_session_workspace = cached.new_session_workspace;
+        self.new_session_folder_id = cached.new_session_folder_id;
+        self.new_session_group_id = cached.new_session_group_id;
+        self.new_session_workspace_needs_inferred_target = false;
+        if let Some(explicit_project_id) = explicit_project_id
+            && self.new_session_workspace.project_id.as_ref() != Some(&explicit_project_id)
+        {
+            self.new_session_workspace.project_id = Some(explicit_project_id);
+            self.new_session_workspace.origin_workspace_id = None;
+            self.new_session_workspace.fixed_workspace = None;
+            self.new_session_workspace.eligibility = None;
+        }
+        true
     }
 
     /// The single entry point for changing the authoritative runtime. Every
@@ -29616,7 +30187,9 @@ impl VibexWorkbench {
             cx.notify();
         }
         if let Some(authority) = removed_authority {
+            self.authority_new_session_caches.remove(&authority);
             self.parked_composer_queues.remove(&authority);
+            self.parked_unread_states.remove(&authority);
             if let Some(parked) = self.parked_optimistic_submissions.remove(&authority) {
                 for rows in parked.optimistic_user_messages.values() {
                     for row in rows {
@@ -29813,49 +30386,14 @@ impl VibexWorkbench {
 
     /// Top-of-sidebar instance switcher container.
     ///
-    /// When only the local device is configured, pairs the lightweight switcher
-    /// strip with a quiet `+` shortcut that hands off to Settings -> Remote
-    /// instances. Once one or more remotes are configured (or local is attached
-    /// to a background host), the switcher expands across the full sidebar
-    /// width.
+    /// Always spans the full sidebar width in both single-host and multi-host
+    /// states; users can open the switcher popover to view or add remote
+    /// instances.
     fn render_sidebar_instance_switcher(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let single_host =
-            self.runtime_registry.runtimes.is_empty() && self.local_attached.is_none();
-        if single_host {
-            return h_flex()
-                .w_full()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.render_runtime_manager_trigger(window, cx)),
-                )
-                .child(
-                    Button::new("sidebar-add-instance")
-                        .small()
-                        .ghost()
-                        .compact()
-                        .size(px(36.0))
-                        .px_0()
-                        .rounded(gpui_component::button::ButtonRounded::Size(px(9.0)))
-                        .tooltip(locale::text("Add instance", "添加实例", "新增執行個體"))
-                        .child(
-                            Icon::new(IconName::Plus)
-                                .size(px(15.0))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_remote_instances_settings(window, cx);
-                        })),
-                )
-                .into_any_element();
-        }
         div()
             .w_full()
             .child(self.render_runtime_manager_trigger(window, cx))
@@ -31723,6 +32261,7 @@ impl VibexWorkbench {
                             }
                         }
 
+                        tokio::task::yield_now().await;
                         let mut tunnel = match TunnelProcess::spawn(&spawn_spec) {
                             Ok(t) => t,
                             Err(e) => {
@@ -32154,14 +32693,28 @@ impl VibexWorkbench {
                 let _ = tx.send(MirrorSignal::Disconnected).await;
                 return;
             };
+            let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
             let mut last_refresh = std::time::Instant::now();
             loop {
-                match subscription.next().await {
-                    Ok(Some(BackendEvent::Disconnected)) => {
+                enum PumpWake {
+                    Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
+                    Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
+                }
+                let wake = tokio::select! {
+                    event = subscription.next() => PumpWake::Backend(event),
+                    event = async {
+                        match bot_subscription.as_mut() {
+                            Some(sub) => sub.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => PumpWake::Bot(event),
+                };
+                match wake {
+                    PumpWake::Backend(Ok(Some(BackendEvent::Disconnected))) => {
                         let _ = tx.send(MirrorSignal::Disconnected).await;
                         return;
                     }
-                    Ok(Some(BackendEvent::RuntimeRenamed(renamed))) => {
+                    PumpWake::Backend(Ok(Some(BackendEvent::RuntimeRenamed(renamed)))) => {
                         current_name = renamed.display_name.clone();
                         if tx
                             .send(MirrorSignal::Renamed(renamed.display_name))
@@ -32185,7 +32738,9 @@ impl VibexWorkbench {
                             return;
                         }
                     }
-                    Ok(Some(event)) if backend_event_invalidates_sidebar_mirror(&event) => {
+                    PumpWake::Backend(Ok(Some(event)))
+                        if backend_event_invalidates_sidebar_mirror(&event) =>
+                    {
                         let elapsed = last_refresh.elapsed();
                         let min_gap = Duration::from_millis(400);
                         if elapsed < min_gap {
@@ -32207,10 +32762,41 @@ impl VibexWorkbench {
                             return;
                         }
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => {
+                    PumpWake::Backend(Ok(Some(_))) => {}
+                    PumpWake::Backend(Ok(None) | Err(_)) => {
                         let _ = tx.send(MirrorSignal::Disconnected).await;
                         return;
+                    }
+                    PumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::ManagedSessionUpdated { .. }
+                        | vibex_core::BotEvent::BotUpdated { .. }
+                        | vibex_core::BotEvent::BotCreated { .. }
+                        | vibex_core::BotEvent::BotDeleted { .. },
+                    ))) => {
+                        let elapsed = last_refresh.elapsed();
+                        let min_gap = Duration::from_millis(400);
+                        if elapsed < min_gap {
+                            tokio::time::sleep(min_gap - elapsed).await;
+                        }
+                        last_refresh = std::time::Instant::now();
+                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
+                            pump_runtime_id.clone(),
+                            current_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        )
+                        .await
+                            && tx
+                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    PumpWake::Bot(Ok(Some(_))) => {}
+                    PumpWake::Bot(Ok(None) | Err(_)) => {
+                        bot_subscription = None;
                     }
                 }
             }
@@ -32376,6 +32962,7 @@ impl VibexWorkbench {
     }
 
     fn disconnect_pooled_runtime(&mut self, runtime_id: String, cx: &mut Context<Self>) {
+        self.clear_pending_runtime_switch_for(&runtime_id);
         if let Some(client) = self.runtime_pool.pause_runtime(&runtime_id) {
             gpui_tokio::Tokio::handle(cx).spawn(async move {
                 let _ = client.backend.disconnect().await;
@@ -32384,6 +32971,7 @@ impl VibexWorkbench {
             let kind = self.remote_runtime_kind_for(&runtime_id);
             self.runtime_pool.mark_paused(&runtime_id, kind);
         }
+        self.drop_legacy_transport_for_runtime(&runtime_id);
         self.sidebar_mirrors.mark_offline(&runtime_id);
         self.sidebar_store.disconnect_runtime(&runtime_id);
         let was_active = self.runtime_registry.active_runtime_id() == runtime_id
@@ -32402,24 +32990,18 @@ impl VibexWorkbench {
     /// Cancels an in-flight runtime switch (triggered via `Esc`) without
     /// disturbing the currently active workbench canvas.
     fn cancel_pending_runtime_switch(&mut self, cx: &mut Context<Self>) {
-        let Some(pending_id) = self.runtime_switch_pending.take() else {
+        let Some(pending_id) = self.runtime_switch_pending.clone() else {
             return;
         };
         if self.backend.is_none() {
             // Do not cancel the initial boot before any authority exists.
-            self.runtime_switch_pending = Some(pending_id);
             return;
         }
-        self.boot_task = None;
-        self.ssh_restore_fallback = None;
-        self.pending_scoped_session_focus = None;
-        self.pending_scoped_session_record_history = false;
-        self.pending_scoped_session_locate = false;
-        self.pending_scoped_new_session_runtime = None;
-        self.pending_scoped_new_session_project = None;
-        self.pending_scoped_new_project_menu = false;
-        self.runtime_pool.release_loopback_port(&pending_id);
-        self.runtime_note = None;
+        self.clear_pending_runtime_switch_for(&pending_id);
+        self.runtime_pool.cancel_in_flight_connect(&pending_id);
+        if self.runtime_registry.active_runtime_id() != pending_id {
+            self.drop_legacy_transport_for_runtime(&pending_id);
+        }
         self.runtime_status = RuntimeStatus::Ready;
         self.sync_connections_live_status(cx);
         cx.notify();
@@ -32533,6 +33115,62 @@ impl VibexWorkbench {
             )
             .collect();
         let organization = Some(self.sidebar_organization_view().to_remote());
+        let visible_session_ids: BTreeSet<&VibexSessionId> = sessions
+            .iter()
+            .filter(|session| session.is_visible_on_sidebar())
+            .map(|session| &session.id)
+            .collect();
+        let awaiting_bot_snapshot = self.bot_shell.is_awaiting_backend_snapshot();
+        let bot_managed_sessions = if awaiting_bot_snapshot {
+            self.sidebar_mirrors
+                .get(&active_id)
+                .map(|existing| {
+                    existing
+                        .bot_managed_sessions
+                        .iter()
+                        .filter(|(session_id, _)| visible_session_ids.contains(session_id))
+                        .map(|(session_id, managed)| (session_id.clone(), managed.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            collect_bot_managed_session_mirrors(
+                self.bot_shell
+                    .statuses
+                    .iter()
+                    .flat_map(|status| status.managed_sessions.iter()),
+                &visible_session_ids,
+            )
+        };
+        let bot_created_session_ids = if awaiting_bot_snapshot {
+            self.sidebar_mirrors
+                .get(&active_id)
+                .map(|existing| {
+                    existing
+                        .bot_created_session_ids
+                        .iter()
+                        .filter(|session_id| visible_session_ids.contains(session_id))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            let mut created = collect_bot_created_session_ids(
+                self.bot_shell.all_managed_sessions.iter().chain(
+                    self.bot_shell
+                        .statuses
+                        .iter()
+                        .flat_map(|status| status.managed_sessions.iter()),
+                ),
+                &visible_session_ids,
+            );
+            for session_id in &self.bot_shell.bot_created_session_ids {
+                if visible_session_ids.contains(session_id) {
+                    created.insert(session_id.clone());
+                }
+            }
+            created
+        };
 
         RuntimeSidebarMirror {
             runtime_id: active_id,
@@ -32546,6 +33184,8 @@ impl VibexWorkbench {
             attention_session_ids,
             running_session_count,
             organization,
+            bot_managed_sessions,
+            bot_created_session_ids,
         }
     }
 
@@ -32582,16 +33222,44 @@ impl VibexWorkbench {
                 return;
             }
             let mut events = local_runtime.subscribe();
+            let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
             let mut last_refresh = std::time::Instant::now();
-            while let Ok(event) = events.recv().await {
-                if matches!(&event, DesktopEvent::Shutdown) {
-                    return;
+            loop {
+                enum LocalPumpWake {
+                    Desktop(
+                        Result<DesktopEvent, vibex_desktop_runtime::DesktopEventReceiverClosed>,
+                    ),
+                    Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
                 }
-                if matches!(
-                    &event,
-                    DesktopEvent::Timeline(e) if timeline_live_event_is_streaming_only(e)
-                ) {
-                    continue;
+                let wake = tokio::select! {
+                    event = events.recv() => LocalPumpWake::Desktop(event),
+                    event = async {
+                        match bot_subscription.as_mut() {
+                            Some(sub) => sub.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => LocalPumpWake::Bot(event),
+                };
+                match wake {
+                    LocalPumpWake::Desktop(Ok(DesktopEvent::Shutdown)) => return,
+                    LocalPumpWake::Desktop(Ok(DesktopEvent::Timeline(e)))
+                        if timeline_live_event_is_streaming_only(&e) =>
+                    {
+                        continue;
+                    }
+                    LocalPumpWake::Desktop(Ok(_)) => {}
+                    LocalPumpWake::Desktop(Err(_)) => return,
+                    LocalPumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::ManagedSessionUpdated { .. }
+                        | vibex_core::BotEvent::BotUpdated { .. }
+                        | vibex_core::BotEvent::BotCreated { .. }
+                        | vibex_core::BotEvent::BotDeleted { .. },
+                    ))) => {}
+                    LocalPumpWake::Bot(Ok(Some(_))) => continue,
+                    LocalPumpWake::Bot(Ok(None) | Err(_)) => {
+                        bot_subscription = None;
+                        continue;
+                    }
                 }
                 let elapsed = last_refresh.elapsed();
                 let min_gap = Duration::from_millis(400);
@@ -33180,14 +33848,21 @@ impl VibexWorkbench {
         }
 
         if self.config_bound_runtime_id.as_deref() == Some(target_id.as_str()) {
-            self.settings_view.update(cx, |settings, cx| {
-                settings.operator_access.reset_loaded();
-                settings.im_channels.reset_loaded();
-                if settings.active_section == SettingsSection::OperatorAccess {
-                    OperatorAccessController::reload(settings, cx);
-                } else if settings.active_section == SettingsSection::Channels {
-                    ImChannelsController::reload(settings, cx);
-                }
+            // `sync_config_target_views` can run while `FoundationSettings` is
+            // already leased on the call stack (e.g. navigating from Settings
+            // to Management Center), so defer the settings refresh until the
+            // outer entity update releases its lease.
+            let settings_view = self.settings_view.clone();
+            cx.defer(move |cx| {
+                settings_view.update(cx, |settings, cx| {
+                    settings.operator_access.reset_loaded();
+                    settings.im_channels.reset_loaded();
+                    if settings.active_section == SettingsSection::OperatorAccess {
+                        OperatorAccessController::reload(settings, cx);
+                    } else if settings.active_section == SettingsSection::Channels {
+                        ImChannelsController::reload(settings, cx);
+                    }
+                });
             });
         }
     }
@@ -35904,7 +36579,7 @@ impl VibexWorkbench {
                                         this.bot_shell.nsh_subview = None;
                                         this.bot_shell.nsh_file_preview = None;
                                         this.bot_shell.nsh_idle_review_open = false;
-                                        this.stop_bot_nsh_host(cx);
+                                        this.pause_bot_nsh_host();
                                     }
                                     this.selected_session_id = Some(reveal_sid);
                                     this.new_session_open = false;
@@ -35931,7 +36606,7 @@ impl VibexWorkbench {
                                         this.bot_shell.nsh_subview = None;
                                         this.bot_shell.nsh_file_preview = None;
                                         this.bot_shell.nsh_idle_review_open = false;
-                                        this.stop_bot_nsh_host(cx);
+                                        this.pause_bot_nsh_host();
                                     }
                                     this.selected_session_id = Some(focus_sid);
                                     this.new_session_open = false;
@@ -36143,6 +36818,7 @@ impl VibexWorkbench {
                                     .has_in_flight_mutations(&overview_runtime_id)
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
+                                this.acknowledge_remote_actively_viewed_unread(snapshot, cx);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
                                 sidebar_installed = true;
                             }
@@ -36153,9 +36829,22 @@ impl VibexWorkbench {
                                 this.commit_session_catalog(token);
                             }
                             this.reconcile_sidebar_state();
+                            let valid_cached_project =
+                                this.new_session_workspace.project_id.clone().filter(
+                                    |project_id| {
+                                        this.workspaces.iter().any(|(project, workspace)| {
+                                            project.id == *project_id
+                                                && !this.is_bot_home_workspace_record(workspace)
+                                        })
+                                    },
+                                );
                             if let Some(explicit_project_id) = scoped_new_session_target {
+                                this.new_session_workspace_needs_inferred_target = false;
                                 let target = explicit_project_id
                                     .map(NewSessionOpenTarget::Project)
+                                    .or_else(|| {
+                                        valid_cached_project.map(NewSessionOpenTarget::Project)
+                                    })
                                     .or_else(|| this.inferred_new_session_target());
                                 if let Some(target) = target {
                                     if let NewSessionOpenTarget::Project(project_id) = &target
@@ -36167,9 +36856,41 @@ impl VibexWorkbench {
                                         this.queue_ui_state();
                                     }
                                     this.pending_new_session_workspace_setup = Some(target);
+                                } else {
+                                    this.new_session_workspace.project_id = None;
+                                    this.new_session_workspace.origin_workspace_id = None;
+                                    this.new_session_workspace.fixed_workspace = None;
+                                    this.new_session_workspace.eligibility = None;
                                 }
                                 if scoped_open_project_menu {
                                     this.pending_new_session_open_project_menu = true;
+                                }
+                            } else if std::mem::take(
+                                &mut this.new_session_workspace_needs_inferred_target,
+                            ) && this.new_session_open
+                            {
+                                let target = valid_cached_project
+                                    .map(NewSessionOpenTarget::Project)
+                                    .or_else(|| this.inferred_new_session_target());
+                                if let Some(target) = target {
+                                    this.pending_new_session_workspace_setup = Some(target);
+                                } else {
+                                    this.new_session_workspace.project_id = None;
+                                    this.new_session_workspace.origin_workspace_id = None;
+                                    this.new_session_workspace.fixed_workspace = None;
+                                    this.new_session_workspace.eligibility = None;
+                                }
+                            } else if this.new_session_open
+                                && this.new_session_workspace.project_id.is_some()
+                                && valid_cached_project.is_none()
+                            {
+                                if let Some(target) = this.inferred_new_session_target() {
+                                    this.pending_new_session_workspace_setup = Some(target);
+                                } else {
+                                    this.new_session_workspace.project_id = None;
+                                    this.new_session_workspace.origin_workspace_id = None;
+                                    this.new_session_workspace.fixed_workspace = None;
+                                    this.new_session_workspace.eligibility = None;
                                 }
                             }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
@@ -38682,6 +39403,7 @@ impl VibexWorkbench {
     fn activate_sidebar_authority(&mut self, authority: &str, cx: &mut Context<Self>) {
         if self.ui_state.sidebar.active_authority() == authority {
             self.restore_parked_optimistic_submissions(authority);
+            self.restore_parked_unread_state(authority);
             return;
         }
         let previous_authority = self.ui_state.sidebar.active_authority().to_string();
@@ -38689,9 +39411,11 @@ impl VibexWorkbench {
         self.queue_agent_ui_state();
         self.park_active_composer_queue(&previous_authority);
         self.park_active_optimistic_submissions(&previous_authority);
+        self.park_active_unread_state(&previous_authority);
         self.ui_state.sidebar.switch_authority(authority);
         self.restore_parked_composer_queue(authority);
         self.restore_parked_optimistic_submissions(authority);
+        self.restore_parked_unread_state(authority);
         self.delegated_collapsed_ids = self
             .ui_state
             .sidebar
@@ -38722,6 +39446,36 @@ impl VibexWorkbench {
         self.invalidate_sidebar_projection_cache();
         self.queue_agent_ui_state();
         cx.notify();
+    }
+
+    /// Resolves the User/Bot control classification for one sidebar session on
+    /// `runtime_id`.
+    ///
+    /// Live `bot_shell` state is authoritative once the active focal runtime has
+    /// loaded its sessions and Bot snapshot; non-focal runtimes — and a focal
+    /// runtime whose sessions or Bot snapshot are still loading after a switch —
+    /// fall back to that runtime's mirrored Bot custody metadata in
+    /// [`Self::sidebar_mirrors`].
+    fn sidebar_session_control_kind_for_runtime(
+        &self,
+        runtime_id: &str,
+        session_id: &VibexSessionId,
+    ) -> SidebarSessionControlKind {
+        let is_active_runtime = runtime_id == self.active_sidebar_runtime_id();
+        if is_active_runtime
+            && self.sessions_loaded
+            && !self.bot_shell.is_awaiting_backend_snapshot()
+        {
+            return self.bot_shell.session_control_kind(session_id);
+        }
+        if let Some(mirror) = self.sidebar_mirrors.get(runtime_id) {
+            let (bot_created, bot_controlled) = mirror.bot_session_control_flags(session_id);
+            return SidebarSessionControlKind::from_bot_flags(bot_created, bot_controlled);
+        }
+        if is_active_runtime {
+            return self.bot_shell.session_control_kind(session_id);
+        }
+        SidebarSessionControlKind::user_only()
     }
 
     /// The sidebar projection with the toolbar's session filter applied.
@@ -38801,7 +39555,13 @@ impl VibexWorkbench {
                         state
                     };
                     sidebar_session_matches_filter_on_date(
-                        session, filter, state, unread, pinned, today,
+                        session,
+                        filter,
+                        state,
+                        unread,
+                        pinned,
+                        self.sidebar_session_control_kind_for_runtime(&runtime_id, &session.id),
+                        today,
                     )
                 };
                 // A worktree whose band the filter emptied leaves the column
@@ -38942,12 +39702,15 @@ impl VibexWorkbench {
             .iter()
             .filter_map(|group| {
                 let keep = |session: &AgentSession| {
+                    let control =
+                        self.sidebar_session_control_kind_for_runtime(runtime_id, &session.id);
                     sidebar_session_matches_filter_on_date(
                         session,
                         filter,
                         session.display_state(),
                         unread,
                         pinned,
+                        control,
                         today,
                     )
                 };
@@ -40170,12 +40933,14 @@ impl VibexWorkbench {
             return true;
         }
         let state = self.sidebar_session_row_state(session);
+        let runtime_id = self.active_sidebar_runtime_id();
         sidebar_session_matches_filter(
             session,
             filter,
             state,
             &self.unread_agent_completion_session_ids,
             &self.sidebar_state.pinned_ids,
+            self.sidebar_session_control_kind_for_runtime(&runtime_id, &session.id),
         )
     }
 
@@ -44432,6 +45197,20 @@ impl VibexWorkbench {
 
     fn agent_usage_counts(&self) -> BTreeMap<String, u64> {
         let mut counts = BTreeMap::new();
+        if self.sessions.is_empty() && !self.sessions_loaded {
+            if let Some(mirror) = self
+                .sidebar_mirrors
+                .get(self.runtime_registry.active_runtime_id())
+            {
+                for session in &mirror.sessions {
+                    if session.deleted_at_ms.is_some() {
+                        continue;
+                    }
+                    *counts.entry(session.agent_id.clone()).or_insert(0) += 1;
+                }
+            }
+            return counts;
+        }
         for session in &self.sessions {
             if session.deleted_at_ms.is_some() {
                 continue;
@@ -47169,7 +47948,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         self.dismiss_sidebar_for_navigation();
         let active_id = self.runtime_registry.active_runtime_id().to_string();
@@ -47288,7 +48067,7 @@ impl VibexWorkbench {
         self.new_session_open = false;
         self.new_session_error = None;
         self.sync_agent_streaming_surface_visibility();
-        if self.mark_project_session_read(&session_id) {
+        if self.mark_project_session_read_and_sync(&session_id, cx) {
             self.publish_sidebar_invalidation();
         }
         let runtime = self.local_authority();
@@ -48745,6 +49524,10 @@ impl VibexWorkbench {
             .cloned()
             .collect();
         let active_project_session_id = self.actively_viewed_project_session_id().cloned();
+        let previous_unread_ids = self
+            .remote_client
+            .is_some()
+            .then(|| self.unread_agent_completion_session_ids.clone());
         let project_unread_changed = update_unread_agent_completions(
             &mut self.unread_agent_completion_session_ids,
             &mut self.unread_agent_message_counts,
@@ -48752,6 +49535,10 @@ impl VibexWorkbench {
             active_project_session_id.as_ref(),
             &project_events,
         );
+        if project_unread_changed && let Some(previous) = previous_unread_ids {
+            let newly_unread = self.collect_unsynced_remote_unread_additions(&previous);
+            self.sync_remote_sessions_unread(newly_unread, true, cx);
+        }
         let bot_unread_changed = self.update_unread_bot_replies(&events);
         let unread_changed = project_unread_changed || bot_unread_changed;
         // The pending-request index feeds the sidebar rows directly, so it only
@@ -49335,11 +50122,17 @@ impl VibexWorkbench {
                 // `upsert_session_snapshot` invalidates the cached projection
                 // itself, and the branch below handles the unknown row, so the
                 // mark only has to be raised.
+                let previous_unread_ids = (!hidden && self.remote_client.is_some())
+                    .then(|| self.unread_agent_completion_session_ids.clone());
                 let terminal_unread_changed = !hidden
                     && self.mark_terminal_completions_unread(std::slice::from_ref(&session));
+                if terminal_unread_changed && let Some(previous) = previous_unread_ids {
+                    let newly_unread = self.collect_unsynced_remote_unread_additions(&previous);
+                    self.sync_remote_sessions_unread(newly_unread, true, cx);
+                }
                 let running_cleared_unread = !hidden
                     && session.display_state() == AgentSessionState::Running
-                    && self.mark_project_session_read(&session.id);
+                    && self.mark_project_session_read_and_sync(&session.id, cx);
                 if terminal_unread_changed || running_cleared_unread {
                     self.publish_sidebar_invalidation();
                 }
@@ -50419,6 +51212,10 @@ impl VibexWorkbench {
         turn.pending_permission.hash(&mut hasher);
         timeline_turn_process_expanded(turn, process_expansion).hash(&mut hasher);
         turn.user_row.is_some().hash(&mut hasher);
+        turn.user_row
+            .as_ref()
+            .and_then(|row| self.timeline_command_expansion.get(&row.id).copied())
+            .hash(&mut hasher);
         turn.live_status
             .as_ref()
             .map(|body| body.is_empty())
@@ -60726,7 +61523,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
         self.cancel_inline_user_message_edit(cx);
@@ -68538,7 +69335,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
             revealed = true;
         }
         let active_id = self.runtime_registry.active_runtime_id().to_string();
@@ -70433,7 +71230,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -70472,7 +71269,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -70537,7 +71334,7 @@ impl VibexWorkbench {
             self.bot_shell.nsh_subview = None;
             self.bot_shell.nsh_file_preview = None;
             self.bot_shell.nsh_idle_review_open = false;
-            self.stop_bot_nsh_host(cx);
+            self.pause_bot_nsh_host();
         }
         let sidebar_was_open = self.sidebar_overlay_open || self.sidebar_hover_preview_open;
         self.dismiss_sidebar_for_navigation();
@@ -71644,216 +72441,6 @@ impl VibexWorkbench {
                 })
                 .into_any_element(),
         )
-    }
-
-    fn render_zero_agent_onboarding(
-        &self,
-        empty_subtitle: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let locale = locale::current_locale().shared();
-        let offers = vibex_ui::recommended_zero_agent_install_offers();
-        let rows: Vec<_> = offers
-            .chunks(2)
-            .enumerate()
-            .map(|(row_index, chunk)| {
-                h_flex()
-                    .id(SharedString::from(format!("zero-agent-row-{row_index}")))
-                    .w_full()
-                    .min_w_0()
-                    .gap_2p5()
-                    .children(chunk.iter().map(|offer| {
-                        let agent_id = offer.agent_id.to_string();
-                        let installing = self
-                            .onboarding
-                            .installing_agent_ids
-                            .contains(offer.agent_id);
-                        let install_error = self
-                            .onboarding
-                            .agent_install_errors
-                            .get(offer.agent_id)
-                            .cloned();
-                        let copy_cmd = offer.official_install_command;
-                        let copied_notice = locale.text_filled(
-                            "Copied install command for {agent}",
-                            "已复制 {agent} 安装命令",
-                            "已複製 {agent} 安裝指令",
-                            &[("agent", offer.label.to_string())],
-                        );
-
-                        v_flex()
-                            .id(SharedString::from(format!(
-                                "zero-agent-card-{}",
-                                offer.agent_id
-                            )))
-                            .flex_1()
-                            .min_w_0()
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(cx.theme().border.opacity(0.65))
-                            .bg(cx.theme().background)
-                            .p_3()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(cx.theme().foreground)
-                                            .child(offer.label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(offer.managed_hint(locale)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(offer.tagline(locale)),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(cx.theme().muted.opacity(0.6))
-                                    .text_xs()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .child(offer.official_install_command),
-                            )
-                            .when_some(install_error, |this, error| {
-                                this.child(
-                                    div().text_xs().text_color(cx.theme().danger).child(error),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .pt_0p5()
-                                    .when(offer.supports_managed_install, |this| {
-                                        let install_id = agent_id.clone();
-                                        this.child(
-                                            Button::new(SharedString::from(format!(
-                                                "zero-agent-install-{}",
-                                                offer.agent_id
-                                            )))
-                                            .xsmall()
-                                            .primary()
-                                            .loading(installing)
-                                            .disabled(installing)
-                                            .label(if installing {
-                                                locale.text("Installing", "安装中", "安裝中")
-                                            } else {
-                                                locale.text("Install", "一键安装", "一鍵安裝")
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.onboarding_install_managed_agent(
-                                                    install_id.clone(),
-                                                    cx,
-                                                );
-                                            })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "zero-agent-copy-{}",
-                                            offer.agent_id
-                                        )))
-                                        .xsmall()
-                                        .outline()
-                                        .label(locale.text("Copy command", "复制命令", "複製指令"))
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_cmd.to_string(),
-                                                ));
-                                                hint_layer::push(
-                                                    window,
-                                                    hint_notification(
-                                                        NotificationType::Success,
-                                                        copied_notice.clone(),
-                                                    ),
-                                                    cx,
-                                                );
-                                            },
-                                        ),
-                                    ),
-                            )
-                    }))
-            })
-            .collect();
-
-        v_flex()
-            .id("zero-agent-onboarding")
-            .w_full()
-            .min_w_0()
-            .rounded(px(16.0))
-            .border_1()
-            .border_color(cx.theme().border.opacity(0.72))
-            .bg(cx.theme().secondary.opacity(0.35))
-            .p_4()
-            .gap_3()
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(cx.theme().foreground)
-                                    .child(locale.text(
-                                        "Add your first Agent",
-                                        "安装或添加第一个 Agent",
-                                        "安裝或新增第一個 Agent",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(empty_subtitle),
-                            ),
-                    )
-                    .child(
-                        Button::new("zero-agent-open-config-center")
-                            .xsmall()
-                            .ghost()
-                            .label(locale.text(
-                                "Open Config Center",
-                                "打开配置中心",
-                                "開啟設定中心",
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_management_and_discover_agents(cx);
-                            })),
-                    ),
-            )
-            .children(rows)
-            .into_any_element()
     }
 
     fn open_management_and_discover_agents(&mut self, cx: &mut Context<Self>) {
@@ -76156,8 +76743,26 @@ impl VibexWorkbench {
                 let _ = all_entity.update(cx, |this, cx| this.clear_sidebar_session_filters(cx));
             });
 
-        let mut rows = Vec::with_capacity(SidebarSessionFilter::ALL.len());
+        let show_control_scope_filters = self.ui_state.developer.vibex_bot_beta
+            || self.bot_shell.has_any_bot_linked_sessions()
+            || self.sidebar_mirrors.has_any_bot_linked_sessions()
+            || filters.contains(SidebarSessionFilter::UserSessions)
+            || filters.contains(SidebarSessionFilter::BotSessions);
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(SidebarSessionFilter::ALL.len() + 1);
         for filter in SidebarSessionFilter::ALL {
+            if filter.is_control_scope() && !show_control_scope_filters {
+                continue;
+            }
+            if show_control_scope_filters && filter == SidebarSessionFilter::Running {
+                rows.push(
+                    div()
+                        .mx_1()
+                        .my_1()
+                        .h(px(1.0))
+                        .bg(cx.theme().border.opacity(0.60))
+                        .into_any_element(),
+                );
+            }
             let entity = entity.clone();
             rows.push(
                 Checkbox::new(SharedString::from(format!(
@@ -76175,7 +76780,8 @@ impl VibexWorkbench {
                     let _ = entity.update(cx, |this, cx| {
                         this.toggle_sidebar_session_filter(filter, *checked, cx)
                     });
-                }),
+                })
+                .into_any_element(),
             );
         }
 
@@ -83760,53 +84366,54 @@ impl VibexWorkbench {
                     | WorktreeLifecycleDisplayState::Discarding
             )
         });
-        let (has_unread_completion, awaiting_user, turn_pending) = if is_focal {
-            let session_belongs_to_workspace = |session: &AgentSession| {
-                session.workspace_id == workspace.id
-                    || (session.project_id == workspace.project_id
-                        && session.workspace_root == workspace.root_path
-                        && session.workspace_mode == workspace.mode)
+        let (has_unread_completion, awaiting_user, turn_pending) =
+            if is_focal && self.sessions_loaded {
+                let session_belongs_to_workspace = |session: &AgentSession| {
+                    session.workspace_id == workspace.id
+                        || (session.project_id == workspace.project_id
+                            && session.workspace_root == workspace.root_path
+                            && session.workspace_mode == workspace.mode)
+                };
+                let has_unread = self.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && !session_display_state_suppresses_unread(session.display_state())
+                        && self
+                            .unread_agent_completion_session_ids
+                            .contains(session.id.as_str())
+                        && session_belongs_to_workspace(session)
+                });
+                let awaiting = self.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && session_awaits_user_input(
+                            session.display_state(),
+                            &self.pending_user_request_ids,
+                            session.id.as_str(),
+                        )
+                        && session_belongs_to_workspace(session)
+                });
+                // A locally dispatched turn keeps the workspace busy while its runtime
+                // is still being prepared, even though the authoritative summary has
+                // not counted the session as running yet.
+                let pending = self.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && self
+                            .pending_agent_turn_session_ids
+                            .contains(session.id.as_str())
+                        && session_belongs_to_workspace(session)
+                });
+                (has_unread, awaiting, pending)
+            } else {
+                let has_unread = projection.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && !session_display_state_suppresses_unread(session.display_state())
+                        && rt.org_view.unread_session_ids.contains(session.id.as_str())
+                });
+                let awaiting = projection.sessions.iter().any(|session| {
+                    session.deleted_at_ms.is_none()
+                        && session.display_state() == AgentSessionState::NeedsInput
+                });
+                (has_unread, awaiting, false)
             };
-            let has_unread = self.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && !session_display_state_suppresses_unread(session.display_state())
-                    && self
-                        .unread_agent_completion_session_ids
-                        .contains(session.id.as_str())
-                    && session_belongs_to_workspace(session)
-            });
-            let awaiting = self.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && session_awaits_user_input(
-                        session.display_state(),
-                        &self.pending_user_request_ids,
-                        session.id.as_str(),
-                    )
-                    && session_belongs_to_workspace(session)
-            });
-            // A locally dispatched turn keeps the workspace busy while its runtime
-            // is still being prepared, even though the authoritative summary has
-            // not counted the session as running yet.
-            let pending = self.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && self
-                        .pending_agent_turn_session_ids
-                        .contains(session.id.as_str())
-                    && session_belongs_to_workspace(session)
-            });
-            (has_unread, awaiting, pending)
-        } else {
-            let has_unread = projection.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && !session_display_state_suppresses_unread(session.display_state())
-                    && rt.org_view.unread_session_ids.contains(session.id.as_str())
-            });
-            let awaiting = projection.sessions.iter().any(|session| {
-                session.deleted_at_ms.is_none()
-                    && session.display_state() == AgentSessionState::NeedsInput
-            });
-            (has_unread, awaiting, false)
-        };
         let workspace_status = sidebar_workspace_status(
             projection.agent_summary,
             lifecycle_running,
@@ -84243,62 +84850,72 @@ impl VibexWorkbench {
         )
     }
 
+    fn mark_project_session_read_and_sync(
+        &mut self,
+        session_id: &VibexSessionId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let local_changed = self.mark_project_session_read(session_id);
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return local_changed;
+        };
+        let mirror_had_unread = self
+            .sidebar_mirrors
+            .get(&runtime_id)
+            .and_then(|mirror| mirror.organization.as_ref())
+            .is_some_and(|org| {
+                org.unread_session_ids
+                    .iter()
+                    .any(|id| id == session_id.as_str())
+            });
+        if local_changed || mirror_had_unread {
+            self.sync_remote_sessions_unread(vec![session_id.as_str().to_string()], false, cx);
+            return true;
+        }
+        false
+    }
+
+    fn collect_unsynced_remote_unread_additions(&self, previous: &BTreeSet<String>) -> Vec<String> {
+        let Some(runtime_id) = self.active_remote_runtime_id() else {
+            return Vec::new();
+        };
+        let mirrored_unread: std::collections::HashSet<&str> = self
+            .sidebar_mirrors
+            .get(&runtime_id)
+            .and_then(|mirror| mirror.organization.as_ref())
+            .map(|org| org.unread_session_ids.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        self.unread_agent_completion_session_ids
+            .iter()
+            .filter(|session_id| {
+                !previous.contains(*session_id) && !mirrored_unread.contains(session_id.as_str())
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Total unseen final replies across non-Bot project sessions, backing the
     /// `Projects` sidebar mode tab unread pill.
     pub(super) fn projects_unread_count(&self) -> usize {
-        let focal_unread: usize = self
-            .unread_agent_completion_session_ids
-            .iter()
-            .filter(|session_id| {
-                let Ok(id) = VibexSessionId::parse(session_id.as_str()) else {
-                    return true;
-                };
-                if self.is_bot_session(&id) {
-                    return false;
-                }
-                if let Some(session) = self.registered_session(id.as_str()) {
-                    return session_belongs_on_sidebar(session)
-                        && !session_display_state_suppresses_unread(
-                            self.sidebar_session_row_state(session),
-                        );
-                }
-                true
-            })
-            .map(|session_id| {
-                self.unread_agent_message_counts
-                    .get(session_id)
-                    .copied()
-                    .unwrap_or(1)
-                    .max(1)
-            })
-            .sum();
-
-        let scope = &self.ui_state.sidebar.runtime_scope;
-        if self.runtime_registry.runtimes.is_empty() || !scope.is_aggregated() {
-            return focal_unread;
-        }
-
         let active_id = self.runtime_registry.active_runtime_id();
-        let online_only = matches!(scope, SidebarRuntimeScope::Online);
-        let mut mirrored_unread = 0usize;
-
-        let mut count_mirror = |rt_id: &str| {
+        let count_mirror_unread = |rt_id: &str, exclude_session_id: Option<&str>| -> usize {
             let Some(mirror) = self.sidebar_mirrors.get(rt_id) else {
-                return;
+                return 0;
             };
             let Some(org) = mirror.organization.as_ref() else {
-                return;
+                return 0;
             };
             if org.unread_session_ids.is_empty() {
-                return;
+                return 0;
             }
             let unread_ids: std::collections::HashSet<&str> =
                 org.unread_session_ids.iter().map(String::as_str).collect();
-            mirrored_unread += mirror
+            mirror
                 .sessions
                 .iter()
                 .filter(|session| {
-                    session.is_visible_on_sidebar()
+                    exclude_session_id != Some(session.id.as_str())
+                        && session.is_visible_on_sidebar()
                         && unread_ids.contains(session.id.as_str())
                         && !session_display_state_suppresses_unread(parse_mirrored_session_state(
                             &session.state,
@@ -84306,11 +84923,55 @@ impl VibexWorkbench {
                             session.needs_attention,
                         ))
                 })
-                .count();
+                .count()
         };
 
+        let focal_unread: usize =
+            if !self.sessions_loaded && self.unread_agent_completion_session_ids.is_empty() {
+                let pending_focus = self
+                    .pending_scoped_session_focus
+                    .as_ref()
+                    .filter(|(rt_id, _)| rt_id == active_id)
+                    .map(|(_, session_id)| session_id.as_str());
+                count_mirror_unread(active_id, pending_focus)
+            } else {
+                self.unread_agent_completion_session_ids
+                    .iter()
+                    .filter(|session_id| {
+                        let Ok(id) = VibexSessionId::parse(session_id.as_str()) else {
+                            return true;
+                        };
+                        if self.is_bot_session(&id) {
+                            return false;
+                        }
+                        if let Some(session) = self.registered_session(id.as_str()) {
+                            return session_belongs_on_sidebar(session)
+                                && !session_display_state_suppresses_unread(
+                                    self.sidebar_session_row_state(session),
+                                );
+                        }
+                        true
+                    })
+                    .map(|session_id| {
+                        self.unread_agent_message_counts
+                            .get(session_id)
+                            .copied()
+                            .unwrap_or(1)
+                            .max(1)
+                    })
+                    .sum()
+            };
+
+        let scope = &self.ui_state.sidebar.runtime_scope;
+        if self.runtime_registry.runtimes.is_empty() || !scope.is_aggregated() {
+            return focal_unread;
+        }
+
+        let online_only = matches!(scope, SidebarRuntimeScope::Online);
+        let mut mirrored_unread = 0usize;
+
         if active_id != LOCAL_RUNTIME_ID {
-            count_mirror(LOCAL_RUNTIME_ID);
+            mirrored_unread += count_mirror_unread(LOCAL_RUNTIME_ID, None);
         }
         for rt in &self.runtime_registry.runtimes {
             if rt.id == active_id {
@@ -84325,7 +84986,7 @@ impl VibexWorkbench {
             {
                 continue;
             }
-            count_mirror(&rt.id);
+            mirrored_unread += count_mirror_unread(&rt.id, None);
         }
 
         focal_unread + mirrored_unread
@@ -85103,7 +85764,7 @@ impl VibexWorkbench {
                     | AgentSessionState::NeedsInput
                     | AgentSessionState::Error
             )
-            && if is_focal {
+            && if is_focal && self.sessions_loaded {
                 self.unread_agent_completion_session_ids
                     .contains(session.id.as_str())
             } else {
@@ -86171,14 +86832,32 @@ impl VibexWorkbench {
                                                 this.child(marks)
                                             })
                                             .when_some(
-                                                is_focal
-                                                    .then(|| {
-                                                        self.render_sidebar_bot_session_badge(
-                                                            &session.id,
-                                                            cx,
-                                                        )
+                                                if is_focal {
+                                                    self.render_sidebar_bot_session_badge(
+                                                        &session.id,
+                                                        cx,
+                                                    )
+                                                    .or_else(|| {
+                                                        (!self.sessions_loaded
+                                                            || self
+                                                                .bot_shell
+                                                                .is_awaiting_backend_snapshot())
+                                                            .then(|| {
+                                                                self.render_mirrored_sidebar_bot_session_badge(
+                                                                    rt,
+                                                                    &session.id,
+                                                                    cx,
+                                                                )
+                                                            })
+                                                            .flatten()
                                                     })
-                                                    .flatten(),
+                                                } else {
+                                                    self.render_mirrored_sidebar_bot_session_badge(
+                                                        rt,
+                                                        &session.id,
+                                                        cx,
+                                                    )
+                                                },
                                                 |this, badge| this.child(badge),
                                             ),
                                     )
@@ -86327,6 +87006,71 @@ impl VibexWorkbench {
         } else {
             row.into_any_element()
         }
+    }
+
+    fn render_mirrored_sidebar_bot_session_badge(
+        &self,
+        rt: &SidebarRuntimeRenderContext,
+        session_id: &VibexSessionId,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        if !self.ui_state.developer.vibex_bot_beta {
+            return None;
+        }
+        let managed = self
+            .sidebar_mirrors
+            .get(&rt.runtime_id)?
+            .bot_managed_sessions
+            .get(session_id)?;
+        let (badge_bg, badge_border, bot_accent) =
+            inline_tokens::bot_avatar_accent_colors(&managed.bot_avatar, cx);
+        let (dot_color, tooltip_text) = match managed.custody_state {
+            vibex_core::BotManagedSessionState::Controlled => {
+                let template = match managed.origin {
+                    vibex_core::BotManagedSessionOrigin::Created => locale::text(
+                        "Created & managed by @{bot}",
+                        "由 @{bot} 新建 · 托管中",
+                        "由 @{bot} 新建 · 託管中",
+                    ),
+                    vibex_core::BotManagedSessionOrigin::HandedOver => {
+                        locale::text("Managed by @{bot}", "由 @{bot} 托管中", "由 @{bot} 託管中")
+                    }
+                };
+                (bot_accent, template.replace("{bot}", &managed.bot_name))
+            }
+            vibex_core::BotManagedSessionState::PausedByHuman => (
+                cx.theme().warning,
+                locale::text(
+                    "Taken over by you · @{bot} paused",
+                    "你已接管 · @{bot} 已暂停",
+                    "你已接管 · @{bot} 已暫停",
+                )
+                .replace("{bot}", &managed.bot_name),
+            ),
+            vibex_core::BotManagedSessionState::Released => return None,
+        };
+
+        Some(
+            h_flex()
+                .id(rt.scoped_raw_id(format!("sidebar-session-bot-badge-{}", session_id.as_str())))
+                .flex_none()
+                .items_center()
+                .gap(px(3.0))
+                .px(px(4.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .child(inline_tokens::render_bot_avatar_icon(
+                    &managed.bot_avatar,
+                    px(13.0),
+                    cx,
+                ))
+                .child(div().size(px(5.0)).rounded_full().bg(dot_color))
+                .into_any_element(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -88653,6 +89397,10 @@ impl VibexWorkbench {
             cx.has_active_drag(),
         );
         let has_agent_choices = !agent_choices.is_empty();
+        let agents_loading = agent_choices.is_empty()
+            && ((!self.sessions_loaded && self.agent_error.is_none())
+                || self.runtime_switch_pending.is_some()
+                || self.agent_catalog_retry_pending);
         let creation_pending = self.pending_new_session.is_some();
         let card_color = theme::semantic_color("card", is_dark);
         let muted_color = theme::semantic_color("muted", is_dark);
@@ -88661,7 +89409,26 @@ impl VibexWorkbench {
         let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
         let border_color = theme::semantic_color("border", is_dark);
         let input_color = theme::semantic_color("input", is_dark);
-        let agent_tabs = if agent_choices.is_empty() {
+        let agent_tabs = if agents_loading {
+            vec![
+                h_flex()
+                    .id("new-session-agents-loading")
+                    .h(px(36.0))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(18.0))
+                    .text_xs()
+                    .text_color(muted_foreground)
+                    .child(
+                        ActivityIndicator::sidebar("new-session-agents-loading-indicator")
+                            .size(px(NEW_SESSION_AGENT_CHIP_MARK_SIZE))
+                            .color(muted_foreground),
+                    )
+                    .child(strings.loading_runtime)
+                    .into_any_element(),
+            ]
+        } else if agent_choices.is_empty() {
             vec![
                 Button::new("new-session-add-agent")
                     .small()
@@ -88918,6 +89685,26 @@ impl VibexWorkbench {
                         project.id == *project_id && !self.is_bot_home_workspace_record(workspace)
                     })
                     .map(|(project, _)| self.sidebar_project_display_name(project))
+                    .or_else(|| {
+                        self.sidebar_mirrors
+                            .get(self.runtime_registry.active_runtime_id())
+                            .and_then(|mirror| {
+                                mirror
+                                    .projects
+                                    .iter()
+                                    .find(|project| project.id == *project_id)
+                            })
+                            .map(|project| {
+                                let record = ProjectRecord {
+                                    id: project.id.clone(),
+                                    name: project.name.clone(),
+                                    root_path: project.root_path.clone(),
+                                    created_at_ms: 0,
+                                    updated_at_ms: 0,
+                                };
+                                self.sidebar_project_display_name(&record)
+                            })
+                    })
             })
             .unwrap_or_else(|| strings.new_session_working_in.to_string());
         let project_query = self
@@ -90269,12 +91056,6 @@ impl VibexWorkbench {
                                         this.child(agent_sort_control)
                                     }),
                             )
-                            .when(!has_agent_choices, |this| {
-                                this.child(self.render_zero_agent_onboarding(
-                                    strings.new_session_no_agents,
-                                    cx,
-                                ))
-                            })
                             .when_some(new_session_rephrase_undo, |this, undo| {
                                 this.child(
                                     div()
@@ -98235,6 +99016,27 @@ impl VibexWorkbench {
             );
         }
 
+        if context.foldable {
+            let toggle_entity = entity.clone();
+            let toggle_row_id = context.row.id.clone();
+            let toggle_turn_id = context.turn_id.clone();
+            let revealed = self.is_user_message_expanded(&context.row.id);
+            menu = menu.separator().item(
+                PopupMenuItem::new(if revealed {
+                    locale::text("Collapse Message", "收起消息", "收合訊息")
+                } else {
+                    locale::text("Expand Message", "展开消息", "展開訊息")
+                })
+                .on_click(move |_, _, cx| {
+                    let row_id = toggle_row_id.clone();
+                    let turn_id = toggle_turn_id.clone();
+                    let _ = toggle_entity.update(cx, |this, cx| {
+                        this.toggle_user_message_expansion(row_id, turn_id, cx);
+                    });
+                }),
+            );
+        }
+
         let fork_disabled = self.agent_action_pending
             || self.fork_session_pending
             || self.timeline.needs_authoritative_refetch
@@ -99798,14 +100600,35 @@ impl VibexWorkbench {
         }
         match row.kind {
             TimelineRowKind::UserMessage => {
-                let lines = estimated_wrapped_lines(&row.body, bubble_chars_per_line) as f32;
-                // bubble padding + text + gap + always-reserved hover action row
-                let base_height = lines * 24.0 + 20.0 + 4.0 + 26.0;
-                if self
+                let editing = self
                     .inline_user_message_edit
                     .as_ref()
-                    .is_some_and(|edit| edit.matches(&row.id, self.selected_session_id.as_ref()))
-                {
+                    .is_some_and(|edit| edit.matches(&row.id, self.selected_session_id.as_ref()));
+                let folded = (!editing)
+                    .then(|| folded_user_message_body(&row.body))
+                    .flatten();
+                let revealed = self.is_user_message_expanded(&row.id);
+                let visible_body = match folded {
+                    Some(folded) if !revealed => folded.preview,
+                    _ => row.body.as_str(),
+                };
+                let delegated = !editing
+                    && matches!(
+                        payload,
+                        Some(vibex_core::TimelinePayload::UserMessage(message))
+                            if bot_wiring::bot_delegated_input_attribution(Some(&message.provenance))
+                                .is_some()
+                    );
+                let lines = estimated_wrapped_lines(visible_body, bubble_chars_per_line) as f32;
+                // bubble padding + text + gap + always-reserved hover action row
+                let mut base_height = lines * 24.0 + 20.0 + 4.0 + 26.0;
+                if folded.is_some() {
+                    base_height += USER_MESSAGE_FOLD_TOGGLE_HEIGHT_PX;
+                }
+                if delegated {
+                    base_height += BOT_DELEGATED_EYEBROW_HEIGHT_PX;
+                }
+                if editing {
                     base_height + 40.0
                 } else {
                     base_height + self.estimated_user_message_attachment_strip_height(row)
@@ -100752,6 +101575,23 @@ impl VibexWorkbench {
             .as_ref()
             .is_some_and(|edit| edit.matches(&row.id, self.selected_session_id.as_ref()));
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
+        let search_highlight_active = search_highlight.is_some();
+        let delegated = (!editing)
+            .then(|| bot_wiring::bot_delegated_input_attribution(provenance.as_ref()))
+            .flatten();
+        let folded = (!editing)
+            .then(|| folded_user_message_body(&row.body))
+            .flatten();
+        let expanded = self.is_user_message_expanded(&row.id) || search_highlight_active;
+        let visible_body = match folded {
+            Some(folded) if !expanded => folded.preview.to_string(),
+            _ => row.body.clone(),
+        };
+        let body_max_width = if delegated.is_some() {
+            self.bot_delegated_user_message_body_max_width()
+        } else {
+            self.user_message_body_max_width()
+        };
         let attachment_strip = if editing {
             None
         } else {
@@ -100767,15 +101607,30 @@ impl VibexWorkbench {
         let inline_content = if editing {
             self.render_inline_user_message_editor(&row.id, cx)
         } else {
-            self.render_user_message_inline_content(
+            let body_el = self.render_user_message_inline_content(
                 &row.id,
-                row.body.clone(),
+                visible_body,
                 attachments,
                 &mentions,
                 search_highlight,
-                self.user_message_body_max_width(),
+                body_max_width,
                 cx,
-            )
+            );
+            if let Some(folded) = folded
+                && !search_highlight_active
+            {
+                let fold_toggle =
+                    self.render_user_message_fold_toggle(&row.id, turn_id, folded, expanded, cx);
+                v_flex()
+                    .min_w_0()
+                    .max_w_full()
+                    .when_some(body_max_width, |this, width| this.max_w(px(width)))
+                    .child(body_el)
+                    .child(fold_toggle)
+                    .into_any_element()
+            } else {
+                body_el
+            }
         };
         // A `/goal` prompt is an ordinary message with a badge. The badge and
         // the delivery mark share the bubble's lower-edge reaction region, so
@@ -100828,11 +101683,9 @@ impl VibexWorkbench {
             attachments: edit_attachments.clone(),
             mentions: mentions.clone(),
             timestamp,
+            foldable: folded.is_some(),
         };
-        let user_bubble: AnyElement = if !editing
-            && let Some((actor_bot_id, actor_bot_name)) =
-                bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
-        {
+        let user_bubble: AnyElement = if let Some((actor_bot_id, actor_bot_name)) = delegated {
             self.render_bot_delegated_user_message(
                 &row.id,
                 actor_bot_id,
@@ -100968,17 +101821,43 @@ impl VibexWorkbench {
             user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
         let timestamp = self.timeline_row_timestamp(row);
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
+        let search_highlight_active = search_highlight.is_some();
+        let folded = folded_user_message_body(&row.body);
+        let expanded = self.is_user_message_expanded(&row.id) || search_highlight_active;
+        let visible_body = match folded {
+            Some(folded) if !expanded => folded.preview.to_string(),
+            _ => row.body.clone(),
+        };
         let attachment_strip =
             self.render_user_message_attachment_strip(&row.id, &row.body, &attachments, cx);
-        let inline_content = self.render_user_message_inline_content(
+        let body_el = self.render_user_message_inline_content(
             &row.id,
-            row.body.clone(),
+            visible_body,
             attachments.clone(),
             &mentions,
             search_highlight,
             None,
             cx,
         );
+        let inline_content = if let Some(folded) = folded
+            && !search_highlight_active
+        {
+            let fold_toggle = self.render_user_message_fold_toggle(
+                &row.id,
+                row.turn_id.as_deref(),
+                folded,
+                expanded,
+                cx,
+            );
+            v_flex()
+                .min_w_0()
+                .max_w_full()
+                .child(body_el)
+                .child(fold_toggle)
+                .into_any_element()
+        } else {
+            body_el
+        };
         let menu_entity = cx.weak_entity();
         let menu_context = UserMessageMenuContext {
             row: row.clone(),
@@ -101003,6 +101882,7 @@ impl VibexWorkbench {
             attachments,
             mentions,
             timestamp,
+            foldable: folded.is_some(),
         };
         let user_bubble: AnyElement = if let Some((actor_bot_id, actor_bot_name)) =
             bot_wiring::bot_delegated_input_attribution(provenance.as_ref())
@@ -101207,6 +102087,97 @@ impl VibexWorkbench {
             session_content_max_width(self.ui_state.session.content_width),
             self.session_content_insets().horizontal,
         )
+    }
+
+    /// The definite width a bot-delegated user message body may wrap at.
+    ///
+    /// Delegated bubbles reserve horizontal space for the left accent bar and
+    /// its flex gap, so they wrap slightly narrower than regular user pills.
+    fn bot_delegated_user_message_body_max_width(&self) -> Option<f32> {
+        if self.rendering_child_agent_timeline() {
+            return None;
+        }
+        bot_delegated_user_message_body_max_width(
+            self.timeline_layout_width?,
+            session_content_max_width(self.ui_state.session.content_width),
+            self.session_content_insets().horizontal,
+        )
+    }
+
+    /// Whether a foldable user message row is currently expanded to show its
+    /// full body.
+    fn is_user_message_expanded(&self, row_id: &str) -> bool {
+        self.timeline_command_expansion
+            .get(row_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Expand or collapse a long user message bubble.
+    ///
+    /// Shares [`Self::timeline_command_expansion`] with the other timeline
+    /// disclosures, so the turn's layout signature and height estimate both
+    /// invalidate without jumping the scroll position.
+    fn toggle_user_message_expansion(
+        &mut self,
+        row_id: String,
+        turn_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let expanded = self.is_user_message_expanded(&row_id);
+        self.set_timeline_disclosure(row_id, turn_id.as_deref(), !expanded);
+        cx.notify();
+    }
+
+    /// The disclosure footer inside a long user message bubble that reveals
+    /// the folded tail or collapses it back to its preview.
+    fn render_user_message_fold_toggle(
+        &self,
+        row_id: &str,
+        turn_id: Option<&str>,
+        folded: FoldedUserMessageBody<'_>,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label =
+            user_message_fold_toggle_label(expanded, folded.hidden_lines, folded.hidden_chars);
+        let selector = format!("user-message-fold-toggle:{row_id}");
+        let debug_selector = selector.clone();
+        let toggle_id = row_id.to_string();
+        let toggle_turn_id = turn_id.map(str::to_string);
+        h_flex()
+            .id(selector)
+            .debug_selector(move || debug_selector.clone())
+            .w_full()
+            .min_w_0()
+            .mt(px(TIMELINE_BODY_REVEAL_CONTROL_GAP))
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .hover(|style| style.text_color(cx.theme().foreground))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                // Keep a toggle press from starting a window-level text
+                // selection across the bubble that is about to change height.
+                gpui_base::GlobalState::suppress_text_selection(cx);
+                cx.stop_propagation();
+            })
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(px(12.0))
+                .flex_none(),
+            )
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_user_message_expansion(toggle_id.clone(), toggle_turn_id.clone(), cx);
+            }))
+            .into_any_element()
     }
 
     fn render_agent_message_row(
@@ -105356,11 +106327,7 @@ impl VibexWorkbench {
                 .px_3()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(h_flex().min_w_0().h_full().items_center().gap_3().children(
-                    tabs.iter().map(|tab| {
-                        self.composer_suggestion_tab_button(target, *tab, active_tab == *tab, cx)
-                    }),
-                ))
+                .child(self.composer_suggestion_tab_bar(target, tabs, active_tab, cx))
                 .child(
                     div()
                         .flex_none()
@@ -105512,63 +106479,53 @@ impl VibexWorkbench {
         motion::fade_quick("composer-command-menu-enter", menu).into_any_element()
     }
 
-    /// One tab of the `/` popup header.
+    /// Header tab bar of the `/` popup.
     ///
-    /// The active tab keeps a persistent selected treatment — a foreground
-    /// label over an accent underline — because the popup's selected row
-    /// already spends the accent fill that a segmented control would use.
-    fn composer_suggestion_tab_button(
+    /// Renders the suggestion popup's header tabs with a sliding segmented
+    /// indicator while preventing mouse-down from stealing composer focus.
+    fn composer_suggestion_tab_bar(
         &mut self,
         target: ComposerTarget,
-        tab: ComposerSuggestionTab,
-        active: bool,
+        tabs: &'static [ComposerSuggestionTab],
+        active_tab: ComposerSuggestionTab,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = match tab {
-            ComposerSuggestionTab::Commands => locale::text("Commands", "命令", "命令"),
-            ComposerSuggestionTab::Phrases => locale::text("Quick phrases", "快捷短语", "快捷短語"),
-            ComposerSuggestionTab::Files => {
-                locale::text("Workspace files", "工作区文件", "工作區檔案")
-            }
-            ComposerSuggestionTab::Delegation => {
-                locale::text("Agent delegation", "Agent 委派", "Agent 委派")
-            }
-            ComposerSuggestionTab::Sessions => {
-                locale::text("Referenced conversations", "引用会话", "引用會話")
-            }
-        };
-        h_flex()
-            .id(format!(
-                "composer-suggestion-tab:{}:{}",
-                target.id(),
-                tab.id()
-            ))
-            .role(Role::Button)
-            .aria_label(label)
-            .aria_selected(active)
-            .h_full()
-            .items_center()
-            .border_b_2()
-            .border_color(if active {
-                cx.theme().accent
-            } else {
-                cx.theme().border.opacity(0.0)
-            })
-            .text_sm()
-            .when(active, |this| {
-                this.font_medium().text_color(cx.theme().popover_foreground)
-            })
-            .when(!active, |this| {
-                this.text_color(cx.theme().muted_foreground)
-                    .hover(|this| this.text_color(cx.theme().popover_foreground))
-            })
-            .child(label)
-            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.select_composer_suggestion_tab(target, tab, cx)
+        let selected_index = tabs.iter().position(|tab| *tab == active_tab).unwrap_or(0);
+
+        TabBar::new(format!("composer-suggestion-tabs:{}", target.id()))
+            .segmented()
+            .small()
+            .selected_index(selected_index)
+            .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                if let Some(&tab) = tabs.get(*index) {
+                    this.select_composer_suggestion_tab(target, tab, cx);
+                }
+            }))
+            .children(tabs.iter().map(|&tab| {
+                let label = match tab {
+                    ComposerSuggestionTab::Commands => locale::text("Commands", "命令", "命令"),
+                    ComposerSuggestionTab::Phrases => {
+                        locale::text("Quick phrases", "快捷短语", "快捷短語")
+                    }
+                    ComposerSuggestionTab::Files => {
+                        locale::text("Workspace files", "工作区文件", "工作區檔案")
+                    }
+                    ComposerSuggestionTab::Delegation => {
+                        locale::text("Agent delegation", "Agent 委派", "Agent 委派")
+                    }
+                    ComposerSuggestionTab::Sessions => {
+                        locale::text("Referenced conversations", "引用会话", "引用會話")
+                    }
+                };
+                let debug_id = format!("composer-suggestion-tab:{}:{}", target.id(), tab.id());
+                Tab::new()
+                    .label(label)
+                    .aria_label(label)
+                    .debug_selector(move || debug_id.clone())
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
             }))
             .into_any_element()
     }
@@ -111113,8 +112070,10 @@ impl VibexWorkbench {
             self.exit_bot_mode(cx);
         }
         let bot_mode = self.ui_state.developer.vibex_bot_beta && self.bot_shell.bot_mode;
-        if !bot_mode && self.bot_shell.nsh_host.is_some() {
+        if !self.ui_state.developer.vibex_bot_beta && self.bot_shell.nsh_host.is_some() {
             self.stop_bot_nsh_host(cx);
+        } else if !bot_mode && self.bot_shell.nsh_host.is_some() {
+            self.pause_bot_nsh_host();
         }
         if !self.ui_state.developer.repo_hub_beta && self.ui_state.workbench.active_tab == "forge" {
             self.ui_state.workbench.active_tab = "agent".to_string();
@@ -117361,6 +118320,15 @@ fn vibex_message_composer_insertion_in(
     Some((insertion, inline_attachments, serial))
 }
 
+fn strip_leading_slash_before_windows_drive(path: String) -> String {
+    if is_windows_drive_path(&path)
+        && let Some(stripped) = path.strip_prefix('/')
+    {
+        return stripped.to_string();
+    }
+    path
+}
+
 fn attachment_local_path(uri: &str) -> Option<String> {
     let uri = uri.trim();
     if uri.is_empty() {
@@ -117368,12 +118336,29 @@ fn attachment_local_path(uri: &str) -> Option<String> {
     }
     if let Ok(url) = url::Url::parse(uri)
         && url.scheme() == "file"
-        && let Ok(path) = url.to_file_path()
     {
-        return Some(path.to_string_lossy().into_owned());
+        return file_url_to_path(&url).map(|path| {
+            strip_leading_slash_before_windows_drive(path.to_string_lossy().into_owned())
+        });
     }
-    if let Some(path) = uri.strip_prefix("file://") {
-        return Some(path.to_string());
+    if let Some(rest) = uri
+        .strip_prefix("file://localhost/")
+        .or_else(|| uri.strip_prefix("file://"))
+    {
+        let decoded = percent_encoding::percent_decode_str(rest)
+            .decode_utf8_lossy()
+            .into_owned();
+        if decoded.is_empty() {
+            return None;
+        }
+        let normalized = if is_windows_drive_path(&decoded) {
+            strip_leading_slash_before_windows_drive(decoded)
+        } else if decoded.starts_with('/') {
+            decoded
+        } else {
+            format!("/{decoded}")
+        };
+        return Some(normalized);
     }
     (std::path::Path::new(uri).is_absolute() || uri.starts_with('/') || is_windows_drive_path(uri))
         .then(|| uri.to_string())
@@ -120669,21 +121654,24 @@ fn sidebar_session_is_today(session: &AgentSession, today: chrono::NaiveDate) ->
 ///
 /// Checked posture filters form a union: a session stays visible when it
 /// matches any one of them. [`SidebarSessionFilter::Today`] narrows the column
-/// to sessions from today's local calendar day and intersects with any checked
-/// posture filters. No checked filter is the "All sessions" state and keeps
-/// every row.
+/// to sessions from today's local calendar day, and
+/// [`SidebarSessionFilter::UserSessions`] / [`SidebarSessionFilter::BotSessions`]
+/// narrow by Bot control & origin; both intersect with any checked posture
+/// filters. No checked filter is the "All sessions" state and keeps every row.
 ///
 /// `display_state` is resolved by the caller the way
 /// [`VibexWorkbench::sidebar_session_row_state`] resolves it, so the filter and
 /// the row can never disagree about whether a session is running, parked on the
-/// reader or failed. `unread` and `pinned` are passed in because the status
-/// column draws both from sets only the shell holds in front of the projection.
+/// reader or failed. `unread`, `pinned`, and `control` are passed in because
+/// the status column draws them from sets only the shell holds in front of the
+/// projection.
 fn sidebar_session_matches_filter(
     session: &AgentSession,
     filters: SidebarSessionFilters,
     display_state: AgentSessionState,
     unread: &BTreeSet<String>,
     pinned: &BTreeSet<String>,
+    control: SidebarSessionControlKind,
 ) -> bool {
     sidebar_session_matches_filter_on_date(
         session,
@@ -120691,6 +121679,7 @@ fn sidebar_session_matches_filter(
         display_state,
         unread,
         pinned,
+        control,
         chrono::Local::now().date_naive(),
     )
 }
@@ -120711,6 +121700,7 @@ fn sidebar_session_matches_filter_on_date(
     display_state: AgentSessionState,
     unread: &BTreeSet<String>,
     pinned: &BTreeSet<String>,
+    control: SidebarSessionControlKind,
     today: chrono::NaiveDate,
 ) -> bool {
     if !filters.narrowed() {
@@ -120719,7 +121709,16 @@ fn sidebar_session_matches_filter_on_date(
     if filters.contains(SidebarSessionFilter::Today) && !sidebar_session_is_today(session, today) {
         return false;
     }
-    let posture_filters = filters.without(SidebarSessionFilter::Today);
+    if filters.contains(SidebarSessionFilter::UserSessions) && !control.user_controlled {
+        return false;
+    }
+    if filters.contains(SidebarSessionFilter::BotSessions) && !control.bot_created_or_controllable {
+        return false;
+    }
+    let posture_filters = filters
+        .without(SidebarSessionFilter::Today)
+        .without(SidebarSessionFilter::UserSessions)
+        .without(SidebarSessionFilter::BotSessions);
     if !posture_filters.narrowed() {
         return true;
     }
@@ -124782,8 +125781,12 @@ impl FoundationSettings {
     fn set_vibex_bot_beta(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let _ = self.workbench.update(cx, |this, cx| {
             this.ui_state.developer.vibex_bot_beta = enabled;
-            if !enabled && this.bot_shell.bot_mode {
-                this.exit_bot_mode(cx);
+            if !enabled {
+                if this.bot_shell.bot_mode {
+                    this.exit_bot_mode(cx);
+                } else {
+                    this.stop_bot_nsh_host(cx);
+                }
             }
             this.queue_ui_state();
             cx.notify();
@@ -125497,8 +126500,10 @@ impl FoundationSettings {
             self.connections_wsl_check_generation.wrapping_add(1);
         let generation = self.connections_wsl_check_generation;
         let workbench = self.workbench.clone();
-        let _ = workbench.update(cx, |workbench, cx| {
-            workbench.check_wsl_runtime_port(distro, port, generation, cx)
+        cx.defer(move |cx| {
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.check_wsl_runtime_port(distro, port, generation, cx)
+            });
         });
         cx.notify();
     }
@@ -125551,8 +126556,10 @@ impl FoundationSettings {
         self.connections_pairing_busy = true;
         self.connections_pairing_error = None;
         let workbench = self.workbench.clone();
-        let _ = workbench.update(cx, |workbench, cx| {
-            workbench.begin_pairing_entry_connect(entry, server_url, cx)
+        cx.defer(move |cx| {
+            let _ = workbench.update(cx, |workbench, cx| {
+                workbench.begin_pairing_entry_connect(entry, server_url, cx)
+            });
         });
         cx.notify();
     }
@@ -125857,17 +126864,47 @@ impl FoundationSettings {
                 });
             });
         } else if is_connecting {
-            if let Some(runtime_id) = runtime_id {
-                cx.defer(move |cx| {
-                    let _ = workbench.update(cx, |workbench, cx| {
-                        workbench.cancel_remote_runtime_switch(&runtime_id, cx);
+            cx.defer(move |cx| {
+                let _ = workbench.update(cx, |workbench, cx| {
+                    let resolved_runtime_id = runtime_id.or_else(|| match transport {
+                        ConnectionTransport::Ssh => workbench
+                            .ssh_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Wsl => workbench
+                            .wsl_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Direct => Some(id.clone()),
                     });
+                    if let Some(runtime_id) = resolved_runtime_id {
+                        workbench.cancel_remote_runtime_switch(&runtime_id, cx);
+                    }
                 });
-            }
+            });
         } else {
             cx.defer(move |cx| {
                 let _ = workbench.update(cx, |workbench, cx| {
-                    workbench.switch_to_runtime(LOCAL_RUNTIME_ID.to_string(), cx);
+                    let resolved_runtime_id = runtime_id.or_else(|| match transport {
+                        ConnectionTransport::Ssh => workbench
+                            .ssh_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Wsl => workbench
+                            .wsl_profiles
+                            .iter()
+                            .find(|profile| profile.id == id)
+                            .and_then(|profile| profile.registered_runtime_id.clone()),
+                        ConnectionTransport::Direct => Some(id.clone()),
+                    });
+                    if let Some(runtime_id) = resolved_runtime_id {
+                        workbench.disconnect_pooled_runtime(runtime_id, cx);
+                    } else {
+                        workbench.switch_to_runtime(LOCAL_RUNTIME_ID.to_string(), cx);
+                    }
                 });
             });
         }
@@ -127350,16 +128387,16 @@ impl FoundationSettings {
             let nsh_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(options, window, cx);
                 view.set_appearance(nsh_appearance, cx);
+                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
+                view.set_ui_scale(ui_scale, cx);
+                view.set_font_scale(Some(font_scale), cx);
+                view.set_locale(locale_init, cx);
                 let mut root =
                     nsh_platform_gpui::Root::of::<SettingsRoot>().app_id("ai.vibex.settings");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
                     root = root.tokens(tokens);
                 }
                 view.load(nsh_platform_gpui::App::Rust(root));
-                let _ = view.set_theme_overrides(Some(&overrides_init), cx);
-                view.set_ui_scale(ui_scale, cx);
-                view.set_font_scale(Some(font_scale), cx);
-                view.set_locale(locale_init, cx);
                 view
             });
 
@@ -127495,8 +128532,11 @@ impl FoundationSettings {
             }
             SettingsCommand::OpenOnboarding => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| {
-                    wb.open_onboarding_reentry(window, cx);
+                let workbench = self.workbench.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = workbench.update(cx, |wb, cx| {
+                        wb.open_onboarding_reentry(window, cx);
+                    });
                 });
             }
             SettingsCommand::SetNetworkProxyMode(mode) => {
@@ -127773,7 +128813,10 @@ impl FoundationSettings {
             }
             SettingsCommand::OpenAgentManagement => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| wb.open_management(cx));
+                let workbench = self.workbench.clone();
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |wb, cx| wb.open_management(cx));
+                });
             }
 
             // Archived
@@ -128158,11 +129201,10 @@ impl FoundationSettings {
                 ConnectionTransport::Ssh => self.remove_ssh_connection(&id, cx),
                 ConnectionTransport::Wsl => self.remove_wsl_connection(&id, cx),
                 ConnectionTransport::Direct => {
-                    let _ = self
-                        .workbench
-                        .update(cx, |wb, cx| wb.remove_runtime(id, cx));
-                    self.reload_connections_profiles();
-                    cx.notify();
+                    let workbench = self.workbench.clone();
+                    cx.defer(move |cx| {
+                        let _ = workbench.update(cx, |wb, cx| wb.remove_runtime(id, cx));
+                    });
                 }
             },
             SettingsCommand::ConnectionsResumeSshProvisioning(profile_id)
@@ -128401,11 +129443,17 @@ impl FoundationSettings {
             }
             SettingsCommand::OpenUsageStatistics => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| wb.open_usage(None, cx));
+                let workbench = self.workbench.clone();
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |wb, cx| wb.open_usage(None, cx));
+                });
             }
             SettingsCommand::OpenDiagnosticsManagement => {
                 self.close_settings_and_dialogs(window, cx);
-                let _ = self.workbench.update(cx, |wb, cx| wb.open_management(cx));
+                let workbench = self.workbench.clone();
+                cx.defer(move |cx| {
+                    let _ = workbench.update(cx, |wb, cx| wb.open_management(cx));
+                });
             }
 
             // Developer
@@ -136679,6 +137727,160 @@ mod tests {
                     // Ground truth for the wrapped height: the same body as a
                     // plain text element at a definite width, with the Markdown
                     // root's own typography.
+                    div()
+                        .w(px(reference_width))
+                        .min_w_0()
+                        .text_sm()
+                        .line_height(px(22.0))
+                        .whitespace_normal()
+                        .on_prepaint(move |bounds, _, _| {
+                            measured_reference.set(f32::from(bounds.size.height));
+                        })
+                        .child(gpui::Text::new_inaccessible(self.body.clone().into())),
+                )
+        }
+    }
+
+    struct BotDelegatedUserMessageBubbleTextFitProbe {
+        body: String,
+        list_width: f32,
+        row_height: f32,
+        content_max_width: Option<f32>,
+        body_max_width: Option<f32>,
+        measured_bubble: Rc<Cell<(f32, f32, f32)>>,
+        measured_column_width: Rc<Cell<f32>>,
+        measured_reference: Rc<Cell<f32>>,
+    }
+
+    impl Render for BotDelegatedUserMessageBubbleTextFitProbe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let list_width = self.list_width;
+            let row_height = self.row_height;
+            let content_max_width = self.content_max_width;
+            let body_max_width = self.body_max_width;
+            let row_body = self.body.clone();
+            let measured_bubble = self.measured_bubble.clone();
+            let measured_column_width = self.measured_column_width.clone();
+            let measured_reference = self.measured_reference.clone();
+            let column_width = self.measured_column_width.get();
+            let reference_width = body_max_width.unwrap_or_else(|| {
+                (column_width - BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX).max(40.0)
+            });
+            let row_sizes = Rc::new(vec![size(px(list_width), px(row_height))]);
+            v_flex()
+                .w(px(list_width))
+                .child(
+                    gpui_base::v_virtual_list(
+                        cx.entity(),
+                        "bot-delegated-user-message-fit-list",
+                        row_sizes,
+                        move |_this, _range, window, cx| {
+                            let body_el = probe_user_message_text(
+                                "bot-delegated-user-message-fit-probe",
+                                row_body.clone(),
+                                body_max_width,
+                                window,
+                                cx,
+                            );
+                            let bubble_slot = measured_bubble.clone();
+                            let col_slot = measured_column_width.clone();
+                            let delegated = v_flex()
+                                .min_w_0()
+                                .items_end()
+                                .gap(px(4.0))
+                                .max_w_full()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .child(div().text_xs().child("Sent by @Bot")),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink(1.0)
+                                        .max_w_full()
+                                        .on_prepaint(move |bounds, _, _| {
+                                            bubble_slot.set((
+                                                f32::from(bounds.origin.y),
+                                                f32::from(bounds.origin.y + bounds.size.height),
+                                                f32::from(bounds.size.width),
+                                            ));
+                                        })
+                                        .child(
+                                            Bubble::new()
+                                                .alignment(MessageAlignment::End)
+                                                .flex_shrink(1.0)
+                                                .max_w_full()
+                                                .content(
+                                                    BubbleContent::new()
+                                                        .border_1()
+                                                        .rounded(px(12.0))
+                                                        .pl(px(10.0))
+                                                        .pr(px(14.0))
+                                                        .py(px(10.0))
+                                                        .text_sm()
+                                                        .line_height(relative(1.5))
+                                                        .child(
+                                                            h_flex()
+                                                                .min_w_0()
+                                                                .max_w_full()
+                                                                .items_stretch()
+                                                                .gap(px(10.0))
+                                                                .child(div().w(px(2.5)).flex_none())
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .flex_1()
+                                                                        .child(body_el),
+                                                                ),
+                                                        ),
+                                                ),
+                                        ),
+                                );
+                            let row = div().flex().w_full().justify_end().child(
+                                v_flex()
+                                    .min_w_0()
+                                    .w(relative(USER_MESSAGE_COLUMN_WIDTH_RATIO))
+                                    .items_end()
+                                    .gap_1()
+                                    .on_prepaint(move |bounds, _, _| {
+                                        col_slot.set(f32::from(bounds.size.width));
+                                    })
+                                    .child(delegated)
+                                    .child(
+                                        h_flex()
+                                            .h(px(USER_MESSAGE_FIT_PROBE_ACTIONS_HEIGHT))
+                                            .w(px(132.0)),
+                                    ),
+                            );
+                            vec![
+                                h_flex()
+                                    .w_full()
+                                    .h(px(row_height))
+                                    .justify_center()
+                                    .items_start()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .when_some(content_max_width, |this, max_width| {
+                                                this.max_w(px(max_width))
+                                            })
+                                            .child(v_flex().w_full().min_w_0().gap_3().child(row)),
+                                    )
+                                    .into_any_element(),
+                            ]
+                        },
+                    )
+                    .w_full()
+                    .h(px(row_height + 32.0))
+                    .px_4()
+                    .py_4(),
+                )
+                .child(
                     div()
                         .w(px(reference_width))
                         .min_w_0()
@@ -145564,7 +146766,14 @@ mod tests {
             filters
         };
         let keeps = |state: AgentSessionState, filters: SidebarSessionFilters| {
-            sidebar_session_matches_filter(&session, filters, state, &unread, &pinned)
+            sidebar_session_matches_filter(
+                &session,
+                filters,
+                state,
+                &unread,
+                &pinned,
+                SidebarSessionControlKind::user_only(),
+            )
         };
 
         // No checked posture is the "All sessions" state.
@@ -145623,14 +146832,16 @@ mod tests {
             filters(&[SidebarSessionFilter::Unread]),
             AgentSessionState::Idle,
             &unread,
-            &pinned
+            &pinned,
+            SidebarSessionControlKind::user_only(),
         ));
         assert!(sidebar_session_matches_filter(
             &session,
             filters(&[SidebarSessionFilter::Pinned]),
             AgentSessionState::Idle,
             &unread,
-            &pinned
+            &pinned,
+            SidebarSessionControlKind::user_only(),
         ));
         // The reader facts are independent toggles too.
         assert!(sidebar_session_matches_filter(
@@ -145638,7 +146849,8 @@ mod tests {
             filters(&[SidebarSessionFilter::Unread, SidebarSessionFilter::Pinned,]),
             AgentSessionState::Idle,
             &unread,
-            &pinned
+            &pinned,
+            SidebarSessionControlKind::user_only(),
         ));
 
         // A narrowed filter is what makes an empty column say "nothing matches"
@@ -145765,6 +146977,7 @@ mod tests {
             AgentSessionState::Idle,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(sidebar_session_matches_filter_on_date(
@@ -145773,6 +146986,7 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(!sidebar_session_matches_filter_on_date(
@@ -145781,6 +146995,7 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(!sidebar_session_matches_filter_on_date(
@@ -145789,6 +147004,7 @@ mod tests {
             AgentSessionState::Idle,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
 
@@ -145804,6 +147020,7 @@ mod tests {
             AgentSessionState::Idle,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(sidebar_session_matches_filter_on_date(
@@ -145812,6 +147029,7 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(sidebar_session_matches_filter_on_date(
@@ -145820,6 +147038,7 @@ mod tests {
             AgentSessionState::Error,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
             today,
         ));
         assert!(!sidebar_session_matches_filter_on_date(
@@ -145828,6 +147047,173 @@ mod tests {
             AgentSessionState::Running,
             &empty,
             &empty,
+            SidebarSessionControlKind::user_only(),
+            today,
+        ));
+    }
+
+    /// "User sessions" and "Bot sessions" are mutually exclusive control-scope
+    /// toggles that intersect with `Today` and checked posture filters, and
+    /// classify sessions by active Bot control vs. Bot creation/control.
+    #[test]
+    fn the_user_and_bot_session_filters_classify_control_and_origin() {
+        let now = chrono::Local::now();
+        let today = now.date_naive();
+        let today_ms = now.timestamp_millis();
+        let empty = BTreeSet::new();
+
+        let session = AgentSession {
+            id: VibexSessionId::parse("session_control_scope").expect("session id"),
+            title: "Control scope".into(),
+            project_id: ProjectId::parse("project_filter").expect("project id"),
+            workspace_id: WorkspaceId::new(),
+            workspace_root: "/tmp/vibex-filter".into(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: today_ms,
+            updated_at_ms: today_ms,
+            last_message_at_ms: today_ms,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        // Checking one control-scope filter clears the other while keeping postures intact.
+        let mut scope = SidebarSessionFilters::default();
+        scope.toggle(SidebarSessionFilter::Running, true);
+        scope.toggle(SidebarSessionFilter::UserSessions, true);
+        assert!(scope.contains(SidebarSessionFilter::UserSessions));
+        assert!(!scope.contains(SidebarSessionFilter::BotSessions));
+        assert!(scope.contains(SidebarSessionFilter::Running));
+
+        scope.toggle(SidebarSessionFilter::BotSessions, true);
+        assert!(scope.contains(SidebarSessionFilter::BotSessions));
+        assert!(!scope.contains(SidebarSessionFilter::UserSessions));
+        assert!(scope.contains(SidebarSessionFilter::Running));
+
+        let mut user_only_filter = SidebarSessionFilters::default();
+        user_only_filter.toggle(SidebarSessionFilter::UserSessions, true);
+        let mut bot_only_filter = SidebarSessionFilters::default();
+        bot_only_filter.toggle(SidebarSessionFilter::BotSessions, true);
+
+        // 1. Plain user session (not Bot-created, not Bot-controlled).
+        let plain_user = SidebarSessionControlKind::from_bot_flags(false, false);
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            plain_user,
+            today,
+        ));
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            plain_user,
+            today,
+        ));
+
+        // 2. Bot-created & actively Bot-controlled session.
+        let bot_active = SidebarSessionControlKind::from_bot_flags(true, true);
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+
+        // 3. User-created session currently handed over to a Bot (actively Bot-controlled).
+        let user_handed_to_bot = SidebarSessionControlKind::from_bot_flags(false, true);
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            user_handed_to_bot,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            user_handed_to_bot,
+            today,
+        ));
+
+        // 4. Bot-created session whose control was returned to the user (paused/released).
+        // Appears in User sessions (currently user-controlled) AND Bot sessions (Bot-created).
+        let bot_created_user_controlled = SidebarSessionControlKind::from_bot_flags(true, false);
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            user_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_created_user_controlled,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_only_filter,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_created_user_controlled,
+            today,
+        ));
+
+        // 5. Control scope intersects with checked posture filters.
+        let mut bot_running = SidebarSessionFilters::default();
+        bot_running.toggle(SidebarSessionFilter::BotSessions, true);
+        bot_running.toggle(SidebarSessionFilter::Running, true);
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            bot_running,
+            AgentSessionState::Idle,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+        assert!(sidebar_session_matches_filter_on_date(
+            &session,
+            bot_running,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            bot_active,
+            today,
+        ));
+        assert!(!sidebar_session_matches_filter_on_date(
+            &session,
+            bot_running,
+            AgentSessionState::Running,
+            &empty,
+            &empty,
+            plain_user,
             today,
         ));
     }
@@ -163555,7 +164941,7 @@ Intro paragraph.
         assert!(frame.contains(".bg(surface)"));
 
         let shell = source
-            .split_once("        let preview_panel = preview_animation.render_child.then(|| {")
+            .split_once("        let preview_panel =")
             .and_then(|(_, tail)| {
                 tail.split_once("\n        h_flex()\n            .id(\"foundation-shell\")")
             })
@@ -163959,6 +165345,16 @@ Intro paragraph.
             "the instance switcher belongs above New Session at the top of the sidebar"
         );
 
+        let switcher = source
+            .split_once("    fn render_sidebar_instance_switcher(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_runtime_manager_trigger("))
+            .map(|(body, _)| body)
+            .expect("sidebar instance switcher should remain inspectable");
+        assert!(
+            !switcher.contains("sidebar-add-instance"),
+            "the sidebar instance switcher must span full width without a trailing + button"
+        );
+
         let trigger = source
             .split_once("    fn render_runtime_manager_trigger(")
             .and_then(|(_, tail)| tail.split_once("\n    fn "))
@@ -164060,6 +165456,39 @@ Intro paragraph.
         assert!(
             source.contains("this.cancel_pending_runtime_switch(cx);"),
             "pressing Esc during an in-flight switch must cancel the pending switch cleanly"
+        );
+    }
+
+    #[test]
+    fn settings_connection_cancel_and_disconnect_stop_pooled_runtime_attempts() {
+        let source = include_str!("app.rs");
+
+        let cancel_fn = source
+            .split_once("    fn cancel_remote_runtime_switch(")
+            .and_then(|(_, tail)| tail.split_once("\n    /// Queues a saved profile"))
+            .map(|(body, _)| body)
+            .expect("cancel_remote_runtime_switch should remain inspectable");
+        assert!(
+            cancel_fn.contains("self.disconnect_pooled_runtime("),
+            "cancelling a connecting remote must also pause and stop pooled background connect/reconnect loops"
+        );
+        assert!(
+            cancel_fn.contains("is_connecting_or_reconnecting"),
+            "cancelling must detect Connecting and Reconnecting states in runtime_pool"
+        );
+
+        let disconnect_row_fn = source
+            .split_once("    fn disconnect_connection_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    // -----------------------------------------------------------------------\n    // Archived domain helpers"))
+            .map(|(body, _)| body)
+            .expect("disconnect_connection_row should remain inspectable");
+        assert!(
+            disconnect_row_fn.contains("workbench.cancel_remote_runtime_switch(&runtime_id, cx)"),
+            "clicking Cancel on a connecting row must cancel both foreground switches and pooled background attempts"
+        );
+        assert!(
+            disconnect_row_fn.contains("workbench.disconnect_pooled_runtime(runtime_id, cx)"),
+            "clicking Disconnect on a connected row must pause/disconnect that pooled runtime"
         );
     }
 
@@ -165779,9 +167208,9 @@ Intro paragraph.
             .map(|(body, _)| body)
             .expect("permission actions should remain inspectable");
         assert!(actions.contains("let resolve_session_id = self.timeline.session_id.clone();"));
-        assert!(
-            actions.contains("this.resolve_permission(\n                            session_id,")
-        );
+        assert!(actions.contains("let Some(session_id) = resolve_session_id.clone() else {"));
+        let compact_actions: String = actions.chars().filter(|ch| !ch.is_whitespace()).collect();
+        assert!(compact_actions.contains("this.resolve_permission(session_id,"));
     }
 
     /// A terminal session in a group pane draws its PTY page.
@@ -167784,6 +169213,150 @@ Intro paragraph.
             ),
             None
         );
+    }
+
+    #[test]
+    fn bot_delegated_user_message_body_cap_reserves_accent_bar_inset() {
+        let regular = user_message_body_max_width(1013.0, None, AGENT_TIMELINE_LIST_PADDING_X_PX)
+            .expect("regular cap");
+        let delegated = bot_delegated_user_message_body_max_width(
+            1013.0,
+            None,
+            AGENT_TIMELINE_LIST_PADDING_X_PX,
+        )
+        .expect("delegated cap");
+        let expected_delta = BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX
+            - USER_MESSAGE_PILL_HORIZONTAL_INSET_PX;
+        assert!(
+            ((regular - delegated) - expected_delta).abs() < 0.01,
+            "delegated cap {delegated} should be {expected_delta}px narrower than regular cap {regular}"
+        );
+        let column =
+            (1013.0 - AGENT_TIMELINE_LIST_PADDING_X_PX * 2.0) * USER_MESSAGE_COLUMN_WIDTH_RATIO;
+        assert!(delegated <= column - BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX);
+        assert_eq!(
+            bot_delegated_user_message_body_max_width(0.0, None, AGENT_TIMELINE_LIST_PADDING_X_PX),
+            None
+        );
+        assert_eq!(
+            bot_delegated_user_message_body_max_width(
+                f32::NAN,
+                None,
+                AGENT_TIMELINE_LIST_PADDING_X_PX
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn folded_user_message_body_folds_only_long_messages() {
+        // Short messages and messages right at the line threshold stay unfolded.
+        assert!(folded_user_message_body("Fix the user bubble clipping.").is_none());
+        let twelve_lines = (1..=USER_MESSAGE_FOLD_TRIGGER_LINES)
+            .map(|idx| format!("line {idx}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(folded_user_message_body(&twelve_lines).is_none());
+
+        // Multi-line messages past the threshold fold to the preview line count
+        // and report the hidden line count accurately.
+        let sixteen_lines = (1..=16)
+            .map(|idx| format!("line {idx}: payload"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let folded_lines =
+            folded_user_message_body(&sixteen_lines).expect("16-line message should fold");
+        assert_eq!(
+            folded_lines.preview.lines().count(),
+            USER_MESSAGE_FOLD_PREVIEW_LINES
+        );
+        assert_eq!(
+            folded_lines.hidden_lines,
+            16 - USER_MESSAGE_FOLD_PREVIEW_LINES
+        );
+        assert!(folded_lines.hidden_chars > 0);
+
+        // Long single-paragraph prose (> trigger chars) folds cleanly near the
+        // char budget without splitting mid-word when whitespace is available.
+        let long_prose = "word ".repeat(200);
+        let folded_prose =
+            folded_user_message_body(&long_prose).expect("1000-char prose should fold");
+        assert!(folded_prose.preview.chars().count() <= USER_MESSAGE_FOLD_PREVIEW_CHARS);
+        assert!(!folded_prose.preview.ends_with("wo"));
+        assert!(folded_prose.hidden_chars >= USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS);
+
+        // Long CJK text without ASCII spaces folds safely on a UTF-8 char boundary.
+        let long_cjk = "测试用户气泡长文本折叠边界是否安全不会切坏字符。".repeat(40);
+        let folded_cjk = folded_user_message_body(&long_cjk).expect("long CJK message should fold");
+        assert!(folded_cjk.preview.chars().count() <= USER_MESSAGE_FOLD_PREVIEW_CHARS);
+        assert!(folded_cjk.hidden_chars >= USER_MESSAGE_FOLD_MIN_HIDDEN_CHARS);
+
+        // A message whose tail after the preview cut is tiny does not waste
+        // vertical space on a fold toggle.
+        let tiny_tail = format!(
+            "{}\nshort tail",
+            "x".repeat(USER_MESSAGE_FOLD_PREVIEW_CHARS + 20)
+        );
+        assert!(folded_user_message_body(&tiny_tail).is_none());
+    }
+
+    #[gpui::test]
+    fn bot_delegated_user_message_bubble_covers_its_wrapped_text(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let body = "先帮我检查一下今天在飞书群里同步的排查日志，特别是 bot 代发长消息在气泡里右侧和底部是否会出现文字裁切的问题，如果出现换行高度不足，请一并确认折叠展开逻辑以及虚拟列表估算高度。".repeat(3);
+
+        for (list_width, content_max_width) in [
+            (1013.0, None),
+            (1013.0, Some(AGENT_CONTENT_NARROW_MAX_WIDTH)),
+            (1400.0, None),
+        ] {
+            let measured_bubble = Rc::new(Cell::new((0.0, 0.0, 0.0)));
+            let measured_column_width = Rc::new(Cell::new(0.0));
+            let measured_reference = Rc::new(Cell::new(0.0));
+            let observed_bubble = measured_bubble.clone();
+            let observed_column = measured_column_width.clone();
+            let observed_reference = measured_reference.clone();
+            let body_max_width = bot_delegated_user_message_body_max_width(
+                list_width,
+                content_max_width,
+                AGENT_TIMELINE_LIST_PADDING_X_PX,
+            );
+            let (_, window_cx) =
+                cx.add_window_view(|_, _| BotDelegatedUserMessageBubbleTextFitProbe {
+                    body: body.clone(),
+                    list_width,
+                    row_height: 800.0,
+                    content_max_width,
+                    body_max_width,
+                    measured_bubble,
+                    measured_column_width,
+                    measured_reference,
+                });
+            window_cx.run_until_parked();
+            for _ in 0..3 {
+                window_cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                });
+            }
+            let (top, bottom, bubble_width) = observed_bubble.get();
+            let column_width = observed_column.get();
+            let reference = observed_reference.get();
+            let pill_height = bottom - top;
+            let body_max_width = body_max_width.expect("delegated body cap");
+            assert!(
+                body_max_width
+                    <= column_width - BOT_DELEGATED_USER_MESSAGE_PILL_HORIZONTAL_INSET_PX + 0.5,
+                "delegated body cap {body_max_width} exceeded available content width in column {column_width}"
+            );
+            assert!(
+                bubble_width <= column_width + 0.5,
+                "delegated bubble width {bubble_width} overflowed column {column_width}"
+            );
+            assert!(
+                pill_height >= reference + 20.0 - 0.5,
+                "delegated pill height {pill_height} at list_width={list_width} clipped wrapped text height {reference}"
+            );
+        }
     }
 
     /// The session gutters answer to the pane, not to the content cap: every
@@ -171511,6 +173084,30 @@ mod route_picker_tests {
     }
 
     #[test]
+    fn new_session_empty_agents_shows_loading_or_add_agent_without_onboarding_card() {
+        let source = include_str!("app.rs");
+
+        let panel = source
+            .split_once("    fn render_new_session_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn show_turn_preview_rail("))
+            .map(|(body, _)| body)
+            .expect("render_new_session_panel should remain inspectable");
+        assert!(
+            !panel.contains("render_zero_agent_onboarding"),
+            "new-session home page must not render the zero-agent onboarding card"
+        );
+        assert!(
+            panel.contains("new-session-agents-loading"),
+            "new-session agent bar must show a quiet loading state while agent choices are loading or switching runtimes"
+        );
+        assert!(
+            panel.contains("new-session-add-agent")
+                && panel.contains("open_management_and_discover_agents"),
+            "new-session agent bar must offer an Add Agent button when loaded with zero agents"
+        );
+    }
+
+    #[test]
     fn archived_folder_and_group_context_menu_and_page_contracts() {
         let source = include_str!("app.rs");
 
@@ -172225,6 +173822,8 @@ mod route_picker_tests {
                 ),
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
             let cached_a = Rc::new(Vec::new());
             this.sidebar_store
@@ -172446,6 +174045,8 @@ mod route_picker_tests {
                 ),
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // 1. Same-ID cross-runtime UI state isolation (rename, context menu, appearance popover).
@@ -172585,6 +174186,8 @@ mod route_picker_tests {
                 organization: Some(this.sidebar_organization_view().to_remote()),
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
             this.activate_sidebar_authority("server:remote-a", cx);
             assert_eq!(this.ui_state.sidebar.active_authority(), "server:remote-a");
@@ -172798,6 +174401,8 @@ mod route_picker_tests {
                 organization: None,
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             let offline_proj = ProjectId::parse("project_offline_c").unwrap();
@@ -172839,6 +174444,8 @@ mod route_picker_tests {
                 organization: None,
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // 1. Tabs mode targeting non-focal online Tab (LOCAL_RUNTIME_ID).
@@ -173149,6 +174756,8 @@ mod route_picker_tests {
                 organization: None,
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 1,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Offline remote-c mirror
@@ -173191,6 +174800,8 @@ mod route_picker_tests {
                 organization: None,
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Enter Tabs mode on non-focal online LOCAL_RUNTIME_ID and start batch mode.
@@ -173353,6 +174964,8 @@ mod route_picker_tests {
                     organization: None,
                     attention_session_ids: BTreeSet::new(),
                     running_session_count: 5,
+                    bot_managed_sessions: BTreeMap::new(),
+                    bot_created_session_ids: BTreeSet::new(),
                 });
             }
 
@@ -173569,6 +175182,8 @@ mod route_picker_tests {
                 organization: None,
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
             // Park the local authority by switching the shell to a remote authority.
             this.activate_sidebar_authority("server:remote-b", cx);
@@ -175628,6 +177243,8 @@ mod route_picker_tests {
                 }),
                 attention_session_ids: BTreeSet::new(),
                 running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
             });
 
             // Simulate clicking a session on non-focal runtime "remote-b":
@@ -175800,5 +177417,886 @@ mod route_picker_tests {
             .expect("reveal_delegated_session should remain inspectable");
         assert!(!reveal_fn.contains("DelegatedPageLoad::Interactive"));
         assert!(reveal_fn.contains("DelegatedPageLoad::Background"));
+    }
+
+    #[gpui::test]
+    fn remote_sidebar_snapshot_hydrates_unread_and_parks_unread_per_authority(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let local_project = ProjectId::parse("project_local_unread").unwrap();
+            let local_workspace = vibex_core::WorkspaceId::parse("workspace_local_unread").unwrap();
+            let local_session_a = VibexSessionId::parse("session_local_a").unwrap();
+            let local_session_b = VibexSessionId::parse("session_local_b").unwrap();
+
+            let remote_project = ProjectId::parse("project_remote_unread").unwrap();
+            let remote_workspace =
+                vibex_core::WorkspaceId::parse("workspace_remote_unread").unwrap();
+            let remote_session_a = VibexSessionId::parse("session_remote_a").unwrap();
+            let remote_session_b = VibexSessionId::parse("session_remote_b").unwrap();
+
+            // Seed local focal unread state.
+            this.sessions_loaded = true;
+            this.unread_agent_completion_session_ids
+                .insert(local_session_a.as_str().to_string());
+            this.unread_agent_message_counts
+                .insert(local_session_a.as_str().to_string(), 2);
+
+            // Seed a remote mirror with 2 unread sessions.
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-dev".to_string(),
+                display_name: "dev".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: remote_project.clone(),
+                    name: "Remote".to_string(),
+                    root_path: "/srv/remote".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: remote_workspace.clone(),
+                    project_id: remote_project.clone(),
+                    root_path: "/srv/remote".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![
+                    SidebarSessionMirror {
+                        id: remote_session_a.clone(),
+                        workspace_id: remote_workspace.clone(),
+                        project_id: remote_project.clone(),
+                        title: "Remote A".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 100,
+                        updated_at_ms: 200,
+                        last_message_at_ms: Some(200),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                    SidebarSessionMirror {
+                        id: remote_session_b.clone(),
+                        workspace_id: remote_workspace.clone(),
+                        project_id: remote_project.clone(),
+                        title: "Remote B".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 150,
+                        updated_at_ms: 250,
+                        last_message_at_ms: Some(250),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                ],
+                session_groups: Vec::new(),
+                organization: Some(vibex_core::RemoteSidebarOrganizationSnapshot {
+                    revision: 4,
+                    unread_session_ids: vec![
+                        remote_session_a.as_str().to_string(),
+                        remote_session_b.as_str().to_string(),
+                    ],
+                    ..Default::default()
+                }),
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
+            });
+
+            // Switch focal authority to remote-dev while targeting remote_session_a.
+            this.runtime_registry.set_active("remote-dev");
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-dev", cx);
+            this.pending_scoped_session_focus = Some(("remote-dev".to_string(), remote_session_a.clone()));
+            assert!(!this.sessions_loaded);
+            assert_eq!(
+                this.projects_unread_count(),
+                1,
+                "while remote overview is loading, projects_unread_count must use the active mirror unread set excluding the pending clicked session"
+            );
+
+            // Hydrate remote organization snapshot while remote_session_a is selected.
+            this.selected_session_id = Some(remote_session_a.clone());
+            this.pending_scoped_session_focus = None;
+            this.apply_remote_sidebar_organization_snapshot(
+                &vibex_core::RemoteSidebarOrganizationSnapshot {
+                    revision: 5,
+                    unread_session_ids: vec![
+                        remote_session_a.as_str().to_string(),
+                        remote_session_b.as_str().to_string(),
+                    ],
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !this
+                    .unread_agent_completion_session_ids
+                    .contains(remote_session_a.as_str()),
+                "actively viewed remote session must be excluded from focal unread state"
+            );
+            assert!(
+                this.unread_agent_completion_session_ids
+                    .contains(remote_session_b.as_str()),
+                "clicking one remote session must not mark other unread remote sessions read"
+            );
+
+            // While remote is focal, local's parked organization view must keep local's own unread
+            // state rather than leaking remote_session_b.
+            let local_view = this.sidebar_organization_view_for(SidebarUiState::LOCAL_AUTHORITY);
+            assert!(
+                local_view
+                    .unread_session_ids
+                    .contains(local_session_a.as_str()),
+                "parked local authority must retain its parked unread sessions"
+            );
+            assert!(
+                !local_view
+                    .unread_session_ids
+                    .contains(remote_session_b.as_str()),
+                "parked local authority must not leak focal remote unread sessions"
+            );
+
+            // Remote SetSessionsUnread mutations against the parked local authority must update
+            // local's parked unread state cleanly without leaking into the focal remote state.
+            let local_mirror = RuntimeSidebarMirror {
+                runtime_id: LOCAL_RUNTIME_ID.to_string(),
+                display_name: "Local".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![SidebarProjectMirror {
+                    id: local_project.clone(),
+                    name: "Local".to_string(),
+                    root_path: "/local".to_string(),
+                }],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: local_workspace.clone(),
+                    project_id: local_project.clone(),
+                    root_path: "/local".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![
+                    SidebarSessionMirror {
+                        id: local_session_a.clone(),
+                        workspace_id: local_workspace.clone(),
+                        project_id: local_project.clone(),
+                        title: "Local A".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 100,
+                        updated_at_ms: 200,
+                        last_message_at_ms: Some(200),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                    SidebarSessionMirror {
+                        id: local_session_b.clone(),
+                        workspace_id: local_workspace.clone(),
+                        project_id: local_project.clone(),
+                        title: "Local B".to_string(),
+                        agent_id: "codex".to_string(),
+                        state: "idle".to_string(),
+                        created_at_ms: 150,
+                        updated_at_ms: 250,
+                        last_message_at_ms: Some(250),
+                        archived_at_ms: None,
+                        deleted_at_ms: None,
+                        needs_attention: false,
+                        is_running: false,
+                    },
+                ],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
+            };
+            this.sidebar_mirrors.upsert(local_mirror);
+            let (reply_tx, mut reply_rx) = tokio::sync::oneshot::channel();
+            this.serve_sidebar_organization(
+                SidebarOrganizationRequest::Mutate {
+                    mutation: Box::new(
+                        vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread {
+                            session_ids: vec![local_session_a.as_str().to_string()],
+                            unread: false,
+                        },
+                    ),
+                    expected_revision: None,
+                    reply: reply_tx,
+                },
+                cx,
+            );
+            let updated_local = reply_rx
+                .try_recv()
+                .expect("SetSessionsUnread reply should be sent synchronously")
+                .expect("parked local SetSessionsUnread should succeed");
+            assert!(
+                !updated_local
+                    .unread_session_ids
+                    .contains(&local_session_a.as_str().to_string()),
+                "clearing a parked local session unread flag must persist in parked state"
+            );
+            assert!(
+                this.unread_agent_completion_session_ids
+                    .contains(remote_session_b.as_str()),
+                "parked local unread mutation must not affect focal remote unread state"
+            );
+
+            // Switch back to local and verify parked unread state is restored (local_session_a
+            // remains read after the parked mutation, and remote_session_b stays parked on remote).
+            this.runtime_registry.set_active(LOCAL_RUNTIME_ID);
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            assert!(
+                !this
+                    .unread_agent_completion_session_ids
+                    .contains(local_session_a.as_str())
+            );
+            assert!(
+                !this
+                    .unread_agent_completion_session_ids
+                    .contains(remote_session_b.as_str())
+            );
+            let remote_view = this.sidebar_organization_view_for("server:remote-dev");
+            assert!(
+                remote_view
+                    .unread_session_ids
+                    .contains(remote_session_b.as_str()),
+                "remote unread state must remain parked after switching back to local"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn snapshot_focal_sidebar_mirror_captures_bot_managed_sessions_and_renders_mirrored_badge(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.developer.vibex_bot_beta = true;
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let project_id = ProjectId::parse("project_bot_mirror").unwrap();
+            let workspace_id = vibex_core::WorkspaceId::parse("workspace_bot_mirror").unwrap();
+            let managed_session_id = VibexSessionId::parse("session_bot_managed").unwrap();
+            let plain_session_id = VibexSessionId::parse("session_plain_unmanaged").unwrap();
+            let bot_id = vibex_core::BotId::parse("bot_custodian").unwrap();
+
+            let project = ProjectRecord {
+                id: project_id.clone(),
+                name: "Vibex".to_string(),
+                root_path: "/workspace/vibex".to_string(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            let workspace = WorkspaceRecord {
+                id: workspace_id.clone(),
+                project_id: project_id.clone(),
+                root_path: "/workspace/vibex".to_string(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            };
+            let make_session = |id: &VibexSessionId, title: &str| AgentSession {
+                id: id.clone(),
+                title: title.into(),
+                project_id: project_id.clone(),
+                workspace_id: workspace_id.clone(),
+                workspace_root: "/workspace/vibex".into(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                agent_id: AgentId::parse("codex").unwrap(),
+                state: AgentSessionState::Idle,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 100,
+                updated_at_ms: 200,
+                last_message_at_ms: 250,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            };
+
+            this.workspaces = vec![(project, workspace)];
+            this.sessions = vec![
+                make_session(&managed_session_id, "Bot Managed"),
+                make_session(&plain_session_id, "Plain Session"),
+            ];
+            this.bot_shell.statuses = vec![vibex_core::BotStatusSnapshot {
+                bot: vibex_core::BotRecord {
+                    id: bot_id.clone(),
+                    slug: "custodian".to_string(),
+                    name: "Custodian".to_string(),
+                    description: String::new(),
+                    template_id: None,
+                    avatar: vibex_core::BotAvatar::default(),
+                    reply_style: vibex_core::BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: Default::default(),
+                    execution_policy: Default::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: vibex_core::WorkspaceId::new(),
+                    home_session_id: None,
+                    accepted_offers: Vec::new(),
+                    memory_config: Default::default(),
+                    look_around: Default::default(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    archived_at_ms: None,
+                },
+                expression: vibex_core::BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                managed_sessions: vec![vibex_core::BotManagedSessionSummary {
+                    bot_id: bot_id.clone(),
+                    bot_name: "Custodian".to_string(),
+                    bot_avatar: vibex_core::BotAvatar::default(),
+                    session_id: managed_session_id.clone(),
+                    project_id: project_id.clone(),
+                    project_name: "Vibex".to_string(),
+                    workspace_id: workspace_id.clone(),
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    branch_name: Some("main".to_string()),
+                    title: "Bot Managed".to_string(),
+                    session_state: AgentSessionState::Idle,
+                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                    custody_state: vibex_core::BotManagedSessionState::Controlled,
+                    keep_open: false,
+                    needs_attention: false,
+                    item_id: None,
+                    item_number: None,
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                }],
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: String::new(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+            }];
+
+            let mut mirror = this.snapshot_focal_sidebar_mirror();
+            assert_eq!(
+                mirror
+                    .bot_managed_sessions
+                    .get(&managed_session_id)
+                    .map(|entry| entry.bot_name.as_str()),
+                Some("Custodian"),
+                "snapshot_focal_sidebar_mirror must preserve Bot custody metadata"
+            );
+            assert!(
+                !mirror.bot_managed_sessions.contains_key(&plain_session_id),
+                "unmanaged sessions must not get Bot custody metadata"
+            );
+
+            // Store the snapshot under a non-focal remote runtime and verify mirrored badge renders.
+            mirror.runtime_id = "remote-dev".to_string();
+            this.sidebar_mirrors.upsert(mirror);
+            let remote_rt = this.sidebar_runtime_render_context("remote-dev", false, true);
+            assert!(
+                this.render_mirrored_sidebar_bot_session_badge(&remote_rt, &managed_session_id, cx)
+                    .is_some(),
+                "non-focal remote Bot-managed session must render its mirrored Bot custody badge"
+            );
+            assert!(
+                this.render_mirrored_sidebar_bot_session_badge(&remote_rt, &plain_session_id, cx)
+                    .is_none(),
+                "non-focal unmanaged session must not render a Bot custody badge"
+            );
+
+            this.ui_state.developer.vibex_bot_beta = false;
+            assert!(
+                this.render_mirrored_sidebar_bot_session_badge(&remote_rt, &managed_session_id, cx)
+                    .is_none(),
+                "mirrored Bot custody badge must respect the vibex_bot_beta flag"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_sidebar_user_and_bot_session_filters_use_mirrored_bot_metadata_across_instances(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.developer.vibex_bot_beta = true;
+            let view =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let remote_project_id = ProjectId::parse("project_remote_filter").unwrap();
+            let remote_workspace_id =
+                vibex_core::WorkspaceId::parse("workspace_remote_filter").unwrap();
+            let bot_active_id = VibexSessionId::parse("session_remote_bot_active").unwrap();
+            let bot_paused_id = VibexSessionId::parse("session_remote_bot_paused").unwrap();
+            let bot_released_id = VibexSessionId::parse("session_remote_bot_released").unwrap();
+            let user_handed_id = VibexSessionId::parse("session_remote_user_handed").unwrap();
+            let plain_user_id = VibexSessionId::parse("session_remote_plain_user").unwrap();
+            let bot_id = vibex_core::BotId::parse("bot_remote_filter").unwrap();
+
+            let make_mirror_session = |id: &VibexSessionId, title: &str, updated_at_ms: i64| {
+                SidebarSessionMirror {
+                    id: id.clone(),
+                    workspace_id: remote_workspace_id.clone(),
+                    project_id: remote_project_id.clone(),
+                    title: title.to_string(),
+                    agent_id: "codex".to_string(),
+                    state: "idle".to_string(),
+                    created_at_ms: updated_at_ms - 50,
+                    updated_at_ms,
+                    last_message_at_ms: Some(updated_at_ms),
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    needs_attention: false,
+                    is_running: false,
+                }
+            };
+
+            let mut bot_managed_sessions = BTreeMap::new();
+            bot_managed_sessions.insert(
+                bot_active_id.clone(),
+                crate::sidebar_mirror::SidebarBotManagedSessionMirror {
+                    bot_id: bot_id.clone(),
+                    bot_name: "RemoteBot".to_string(),
+                    bot_avatar: vibex_core::BotAvatar::default(),
+                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                    custody_state: vibex_core::BotManagedSessionState::Controlled,
+                },
+            );
+            bot_managed_sessions.insert(
+                bot_paused_id.clone(),
+                crate::sidebar_mirror::SidebarBotManagedSessionMirror {
+                    bot_id: bot_id.clone(),
+                    bot_name: "RemoteBot".to_string(),
+                    bot_avatar: vibex_core::BotAvatar::default(),
+                    origin: vibex_core::BotManagedSessionOrigin::Created,
+                    custody_state: vibex_core::BotManagedSessionState::PausedByHuman,
+                },
+            );
+            bot_managed_sessions.insert(
+                user_handed_id.clone(),
+                crate::sidebar_mirror::SidebarBotManagedSessionMirror {
+                    bot_id: bot_id.clone(),
+                    bot_name: "RemoteBot".to_string(),
+                    bot_avatar: vibex_core::BotAvatar::default(),
+                    origin: vibex_core::BotManagedSessionOrigin::HandedOver,
+                    custody_state: vibex_core::BotManagedSessionState::Controlled,
+                },
+            );
+            let bot_created_session_ids = BTreeSet::from([
+                bot_active_id.clone(),
+                bot_paused_id.clone(),
+                bot_released_id.clone(),
+            ]);
+
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-gpu".to_string(),
+                display_name: "Remote GPU".to_string(),
+                is_live: true,
+                synced_at_ms: Some(2_000),
+                projects: vec![SidebarProjectMirror {
+                    id: remote_project_id.clone(),
+                    name: "Remote Repo".to_string(),
+                    root_path: "/srv/remote-repo".to_string(),
+                }],
+                workspaces: vec![SidebarWorkspaceMirror {
+                    id: remote_workspace_id.clone(),
+                    project_id: remote_project_id.clone(),
+                    root_path: "/srv/remote-repo".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: vec![
+                    make_mirror_session(&bot_active_id, "Bot Active", 500),
+                    make_mirror_session(&bot_paused_id, "Bot Paused", 490),
+                    make_mirror_session(&bot_released_id, "Bot Released", 480),
+                    make_mirror_session(&user_handed_id, "User Handed", 470),
+                    make_mirror_session(&plain_user_id, "Plain User", 460),
+                ],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions,
+                bot_created_session_ids,
+            });
+
+            // Populate local focal `bot_shell.statuses` so switching to the remote
+            // instance exercises the real-world case where previous-backend
+            // `statuses` are non-empty during `reset_for_backend_switch()`.
+            let local_bot_id = vibex_core::BotId::parse("bot_local_prev").unwrap();
+            this.bot_shell.statuses = vec![vibex_core::BotStatusSnapshot {
+                bot: vibex_core::BotRecord {
+                    id: local_bot_id,
+                    slug: "local-bot".to_string(),
+                    name: "LocalBot".to_string(),
+                    description: String::new(),
+                    template_id: None,
+                    avatar: vibex_core::BotAvatar::default(),
+                    reply_style: vibex_core::BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: Default::default(),
+                    execution_policy: Default::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: vibex_core::WorkspaceId::new(),
+                    home_session_id: None,
+                    accepted_offers: Vec::new(),
+                    memory_config: Default::default(),
+                    look_around: Default::default(),
+                    created_at_ms: 100,
+                    updated_at_ms: 200,
+                    archived_at_ms: None,
+                },
+                expression: vibex_core::BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                managed_sessions: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: String::new(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+            }];
+
+            let collect_ids = |groups: &Rc<Vec<SidebarProjectProjection>>| -> BTreeSet<String> {
+                groups
+                    .iter()
+                    .flat_map(|g| &g.compact_sessions)
+                    .map(|s| s.id.as_str().to_string())
+                    .collect()
+            };
+
+            let mut bot_filter = SidebarSessionFilters::default();
+            bot_filter.toggle(SidebarSessionFilter::BotSessions, true);
+            let mut user_filter = SidebarSessionFilters::default();
+            user_filter.toggle(SidebarSessionFilter::UserSessions, true);
+
+            let expected_bot_ids = BTreeSet::from([
+                bot_active_id.as_str().to_string(),
+                bot_paused_id.as_str().to_string(),
+                bot_released_id.as_str().to_string(),
+                user_handed_id.as_str().to_string(),
+            ]);
+            let expected_user_ids = BTreeSet::from([
+                bot_paused_id.as_str().to_string(),
+                bot_released_id.as_str().to_string(),
+                plain_user_id.as_str().to_string(),
+            ]);
+
+            // 1. Non-focal remote instance (e.g. clicking its tab in multi-instance sidebar):
+            // Bot sessions filter must show remote Bot sessions and User sessions filter
+            // must exclude sessions currently under active Bot write control.
+            this.set_sidebar_session_filter(bot_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-gpu")),
+                expected_bot_ids,
+                "non-focal remote Bot sessions filter must classify via mirrored Bot metadata"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-gpu")),
+                expected_user_ids,
+                "non-focal remote User sessions filter must exclude Bot-controlled sessions"
+            );
+
+            // 2. Switching focal authority to the remote instance while `!sessions_loaded`
+            // and `bot_shell` has been reset for the backend switch:
+            this.runtime_registry.set_active("remote-gpu");
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-gpu", cx);
+            assert!(!this.sessions_loaded);
+            assert!(this.bot_shell.is_awaiting_backend_snapshot());
+
+            this.set_sidebar_session_filter(bot_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_bot_ids,
+                "focal remote Bot sessions filter must fall back to mirror while sessions load"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_user_ids,
+                "focal remote User sessions filter must fall back to mirror while sessions load"
+            );
+
+            // 3. Once `sessions_loaded` becomes true, before the incoming backend's
+            // `apply_bots_snapshot` lands, filtering and focal mirror snapshotting
+            // must still use the incoming runtime's mirrored Bot metadata even though
+            // previous-runtime `bot_shell.statuses` is non-empty.
+            let (remote_workspaces, remote_sessions, _) = this
+                .sidebar_mirrors
+                .get("remote-gpu")
+                .expect("remote mirror")
+                .to_projection_inputs();
+            this.workspaces = remote_workspaces;
+            this.sessions = remote_sessions;
+            this.sessions_loaded = true;
+            this.invalidate_sidebar_projection_cache();
+
+            this.set_sidebar_session_filter(bot_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_bot_ids,
+                "focal remote Bot sessions filter must fall back to mirror while Bot snapshot is pending"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            assert_eq!(
+                collect_ids(&this.sidebar_filtered_groups()),
+                expected_user_ids,
+                "focal remote User sessions filter must fall back to mirror while Bot snapshot is pending"
+            );
+
+            let preserved_mirror = this.snapshot_focal_sidebar_mirror();
+            assert!(preserved_mirror.bot_managed_sessions.contains_key(&bot_active_id));
+            assert!(preserved_mirror.bot_created_session_ids.contains(&bot_released_id));
+        });
+    }
+
+    #[gpui::test]
+    fn authority_new_session_cache_preserves_agents_and_workspace_across_runtime_switches(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        workbench.update(cx, |this, cx| {
+            let local_project = ProjectId::parse("project_local_cached").unwrap();
+            let local_workspace = vibex_core::WorkspaceId::parse("workspace_local_cached").unwrap();
+            let remote_project_a = ProjectId::parse("project_remote_mirror_a").unwrap();
+            let remote_project_b = ProjectId::parse("project_remote_mirror_b").unwrap();
+            let remote_workspace_a =
+                vibex_core::WorkspaceId::parse("workspace_remote_mirror_a").unwrap();
+            let agent_entry: vibex_core::AgentSnapshotEntry =
+                serde_json::from_value(serde_json::json!({
+                    "id": "codex",
+                    "label": "Codex",
+                    "runtimeKind": "acp",
+                    "sourceKind": "builtin",
+                    "added": true,
+                    "enabled": true,
+                    "orderIndex": 0,
+                    "installed": true,
+                    "configured": true,
+                    "installStatus": "installed",
+                    "managedInstall": {"managed": true, "status": "installed"},
+                    "configStatus": "configured",
+                    "runtimeStatus": "ready",
+                    "models": ["gpt-5.4"],
+                    "modes": [],
+                    "capabilityHints": [],
+                    "env": {},
+                    "params": {},
+                    "diagnostics": [],
+                    "nativeConfigPaths": []
+                }))
+                .expect("agent fixture");
+
+            // Populate local new-session state with agents, selected agent, and project draft.
+            this.sessions_loaded = true;
+            this.agent_snapshots = vec![agent_entry.clone()];
+            this.new_session_agent_id = Some(AgentId::parse("codex").unwrap());
+            this.new_session_workspace.project_id = Some(local_project.clone());
+            this.new_session_workspace.origin_workspace_id = Some(local_workspace.clone());
+            this.new_session_workspace.submission.stage =
+                NewSessionSubmissionStage::CreatingSession;
+            this.new_session_workspace.submission.error_code = Some("stale_error".to_string());
+
+            // Seed a mirror for an unvisited remote runtime.
+            this.sidebar_mirrors.upsert(RuntimeSidebarMirror {
+                runtime_id: "remote-a".to_string(),
+                display_name: "Remote A".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1_000),
+                projects: vec![
+                    SidebarProjectMirror {
+                        id: remote_project_a.clone(),
+                        name: "Remote Repo A".to_string(),
+                        root_path: "/srv/repo-a".to_string(),
+                    },
+                    SidebarProjectMirror {
+                        id: remote_project_b.clone(),
+                        name: "Remote Repo B".to_string(),
+                        root_path: "/srv/repo-b".to_string(),
+                    },
+                ],
+                workspaces: vec![crate::sidebar_mirror::SidebarWorkspaceMirror {
+                    id: remote_workspace_a.clone(),
+                    project_id: remote_project_a.clone(),
+                    root_path: "/srv/repo-a".to_string(),
+                    branch: Some("main".to_string()),
+                    is_worktree: false,
+                }],
+                sessions: Vec::new(),
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
+            });
+
+            // Switch from local to unvisited remote-a: local gets cached, remote-a misses cache
+            // and immediately seeds its workspace project from the mirror without flashing empty.
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority("server:remote-a", cx);
+            this.new_session_workspace
+                .clear(RequestId::new().to_string(), PathBuf::new());
+            let restored_remote =
+                this.restore_authority_new_session_state("server:remote-a", "remote-a");
+            assert!(
+                !restored_remote,
+                "first switch to unvisited remote authority should report cache miss"
+            );
+            assert_eq!(
+                this.new_session_workspace.project_id.as_ref(),
+                Some(&remote_project_a),
+                "cache miss must seed new_session_workspace.project_id from sidebar mirror"
+            );
+
+            // Switch back to local: cache hit restores agents, selected agent, and project draft
+            // immediately while stripping transient submission state.
+            this.reset_authority_state(cx);
+            this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+            let restored_local = this.restore_authority_new_session_state(
+                SidebarUiState::LOCAL_AUTHORITY,
+                LOCAL_RUNTIME_ID,
+            );
+            assert!(
+                restored_local,
+                "returning to previously loaded local authority must hit the new-session cache"
+            );
+            assert_eq!(this.agent_snapshots.len(), 1);
+            assert_eq!(
+                this.new_session_agent_id.as_ref().map(|id| id.as_str()),
+                Some("codex")
+            );
+            assert_eq!(
+                this.new_session_workspace.project_id.as_ref(),
+                Some(&local_project)
+            );
+            assert_eq!(
+                this.new_session_workspace.origin_workspace_id.as_ref(),
+                Some(&local_workspace)
+            );
+            assert_eq!(
+                this.new_session_workspace.submission.stage,
+                NewSessionSubmissionStage::Idle
+            );
+            assert!(this.new_session_workspace.submission.error_code.is_none());
+            assert!(!this.new_session_workspace_needs_inferred_target);
+
+            // Explicit scoped new-session project overrides a cached project cleanly.
+            this.pending_scoped_new_session_runtime = Some(LOCAL_RUNTIME_ID.to_string());
+            this.pending_scoped_new_session_project = Some(remote_project_b.clone());
+            assert!(this.restore_authority_new_session_state(
+                SidebarUiState::LOCAL_AUTHORITY,
+                LOCAL_RUNTIME_ID,
+            ));
+            assert_eq!(
+                this.new_session_workspace.project_id.as_ref(),
+                Some(&remote_project_b)
+            );
+            assert!(
+                this.new_session_workspace.origin_workspace_id.is_none(),
+                "explicit scoped project override must clear stale origin_workspace_id"
+            );
+        });
     }
 }

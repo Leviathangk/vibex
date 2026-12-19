@@ -15,16 +15,16 @@ use vibex_core::{
     RELAY_DAILY_ALLOWANCE_EXHAUSTED_CODE, RELAY_NETWORK_BLOCKED_CODE, RelayBridgeMessage,
     RelayControlMessage, RelayError, RelayErrorCode, RelayFrameKind, RelayHandshakeHello,
     RelayHandshakeReady, RelayHeartbeat, RelayPeerId, RelayPeerMessage, RelayPeerRole,
-    RelayProtocolVersion, RelayRefusal, RelayRemoteHandshakeContext, RelayRoomId, RelaySessionId,
-    RemoteClaimPairingOfferRequest, RemoteJsonMessageV2, RemoteProtocolError,
-    RemoteRequestEnvelope, RemoteRpcResponseV2, RemoteRpcResultMetadata, VibexError, VibexResult,
-    unix_timestamp_ms,
+    RelayPlaintextEnvelope, RelayProtocolVersion, RelayRefusal, RelayRemoteHandshakeContext,
+    RelayRoomId, RelaySessionId, RemoteClaimPairingOfferRequest, RemoteJsonMessageV2,
+    RemoteProtocolError, RemoteRequestEnvelope, RemoteRpcResponseV2, RemoteRpcResultMetadata,
+    VibexError, VibexResult, unix_timestamp_ms,
 };
 use vibex_relay::{
-    RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1, RELAY_CRYPTO_SUITE_V2, RelayCryptoSuite, RelayKeypair,
-    RelaySession, RelaySessionConfig, relay_handshake_authentication_tag,
-    relay_handshake_transcript, relay_transcript_hash_with_ephemeral,
-    verify_relay_handshake_authentication_tag,
+    RELAY_CAPABILITY_BINARY_V1, RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1, RELAY_CRYPTO_SUITE_V2,
+    RelayCryptoSuite, RelayKeypair, RelaySession, RelaySessionConfig,
+    relay_handshake_authentication_tag, relay_handshake_transcript,
+    relay_transcript_hash_with_ephemeral, verify_relay_handshake_authentication_tag,
 };
 use vibex_remote::{RelayAttachmentTasks, RelayRemoteOutbound, RemoteDispatcher};
 
@@ -1085,8 +1085,8 @@ impl RelayClientRuntime {
                         false,
                     );
                 };
-                let plaintext = match session.crypto.open_json(&frame) {
-                    Ok(plaintext) => plaintext,
+                let (plaintext, binary) = match session.crypto.open_frame(&frame) {
+                    Ok(opened) => (opened.envelope, opened.binary),
                     Err(err) => {
                         return bridge_error(
                             &bridge,
@@ -1185,13 +1185,15 @@ impl RelayClientRuntime {
                         false,
                     );
                 }
+                // Whether the answer may be deflated inside the encryption:
+                // the gateway's rule for what it answers, never for the
+                // legacy dispatcher's envelopes.
+                let mut compressible = false;
                 let response_json = if let (Some(gateway), Some(context)) = (
                     self.inner.remote_gateway.as_ref(),
                     session.remote_context.as_ref(),
                 ) {
-                    if let Ok(message) = serde_json::from_value::<RemoteJsonMessageV2>(
-                        plaintext.business_payload_json.clone(),
-                    ) {
+                    if let Some(message) = opened_json_message(binary.as_ref(), &plaintext) {
                         match gateway
                             .relay_process_json(
                                 context,
@@ -1204,7 +1206,18 @@ impl RelayClientRuntime {
                             .await
                         {
                             Ok(mut messages) if messages.len() == 1 => {
-                                serde_json::to_value(messages.remove(0))
+                                let reply = RelayRemoteOutbound::reply(messages.remove(0));
+                                compressible = reply.is_compressible();
+                                match reply {
+                                    RelayRemoteOutbound::Json { message, .. } => {
+                                        serde_json::to_value(message)
+                                    }
+                                    RelayRemoteOutbound::Binary(_) => {
+                                        Err(serde_json::Error::io(std::io::Error::other(
+                                            "legacy Relay bridge cannot return binary",
+                                        )))
+                                    }
+                                }
                             }
                             Ok(_) => Err(serde_json::Error::io(std::io::Error::other(
                                 "unexpected relay response count",
@@ -1214,7 +1227,7 @@ impl RelayClientRuntime {
                             ))),
                         }
                     } else if let Ok(bytes) =
-                        decode_remote_binary_payload(&plaintext.business_payload_json)
+                        opened_binary_payload(binary, &plaintext.business_payload_json)
                     {
                         match gateway
                             .relay_process_binary(
@@ -1226,7 +1239,13 @@ impl RelayClientRuntime {
                             .await
                         {
                             Ok(mut messages) if messages.len() == 1 => match messages.remove(0) {
-                                RelayRemoteOutbound::Json(message) => serde_json::to_value(message),
+                                RelayRemoteOutbound::Json {
+                                    message,
+                                    compressible: marked,
+                                } => {
+                                    compressible = marked;
+                                    serde_json::to_value(message)
+                                }
                                 RelayRemoteOutbound::Binary(_) => {
                                     Err(serde_json::Error::io(std::io::Error::other(
                                         "legacy Relay bridge cannot return binary",
@@ -1264,10 +1283,11 @@ impl RelayClientRuntime {
                         );
                     }
                 };
-                let encrypted = match session.crypto.seal_json(
+                let encrypted = match session.crypto.seal_json_with(
                     RelayFrameKind::Response,
                     Some(bridge.correlation_id.clone()),
                     response_json,
+                    compressible,
                 ) {
                     Ok(encrypted) => encrypted,
                     Err(err) => {
@@ -1436,8 +1456,8 @@ impl RelayClientRuntime {
                 "Relay session is unknown",
             )];
         };
-        let plaintext = match session.crypto.open_json(&frame) {
-            Ok(plaintext) => plaintext,
+        let (plaintext, binary) = match session.crypto.open_frame(&frame) {
+            Ok(opened) => (opened.envelope, opened.binary),
             Err(error) => {
                 return vec![peer_error(
                     &settings,
@@ -1448,9 +1468,7 @@ impl RelayClientRuntime {
                 )];
             }
         };
-        let json_message =
-            serde_json::from_value::<RemoteJsonMessageV2>(plaintext.business_payload_json.clone())
-                .ok();
+        let json_message = opened_json_message(binary.as_ref(), &plaintext);
         match &json_message {
             // The device read up to this frame: release it from the window.
             // It concerns this writer only, so the gateway never sees it.
@@ -1485,6 +1503,10 @@ impl RelayClientRuntime {
                 }
                 _ => None,
             };
+            let is_hello = matches!(
+                message,
+                RemoteJsonMessageV2::Control(vibex_core::RemoteControlMessageV2::Hello(_))
+            );
             let result = gateway
                 .relay_process_json(
                     context,
@@ -1498,9 +1520,19 @@ impl RelayClientRuntime {
                 .map(|messages| {
                     messages
                         .into_iter()
-                        .map(RelayRemoteOutbound::Json)
+                        .map(RelayRemoteOutbound::reply)
                         .collect::<Vec<_>>()
                 });
+            // A hello the gateway accepted set the device's capabilities:
+            // batch its live events if it reads `event_batch` frames.
+            if is_hello && result.is_ok() {
+                let event_batches = session
+                    .subscriptions
+                    .lock()
+                    .map(|subscriptions| subscriptions.event_batches())
+                    .unwrap_or(false);
+                session.pacing.set_event_batch(event_batches);
+            }
             let authenticated_device_id = if result.is_ok()
                 && let Some(auth) = hello_auth
             {
@@ -1511,7 +1543,7 @@ impl RelayClientRuntime {
                 None
             };
             (result, authenticated_device_id)
-        } else if let Ok(bytes) = decode_remote_binary_payload(&plaintext.business_payload_json) {
+        } else if let Ok(bytes) = opened_binary_payload(binary, &plaintext.business_payload_json) {
             if session.remote_auth.is_none() {
                 return vec![peer_error(
                     &settings,
@@ -1588,6 +1620,7 @@ impl RelayClientRuntime {
                 priority,
                 bulk,
                 session.pacing.intake(),
+                session.pacing.raw_binary(),
                 sender.clone(),
             )));
         }
@@ -1707,6 +1740,13 @@ impl RelayClientRuntime {
             .iter()
             .any(|capability| capability == RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1);
         session.set_compress_outbound(supports_deflate);
+        // Terminal output and file chunks go as raw bytes to a device that
+        // opens binary plaintexts, base64url-encoded to any other.
+        let opens_binary = hello
+            .capabilities
+            .iter()
+            .any(|capability| capability == RELAY_CAPABILITY_BINARY_V1);
+        session.set_binary_outbound(opens_binary);
         // A device that acknowledges what it reads gets a flow window; any
         // other is paced at half rate.
         let acknowledges = hello
@@ -1738,7 +1778,8 @@ impl RelayClientRuntime {
                 bulk_outbound: test_outbound,
                 event_tasks: None,
                 forwarder: None,
-                pacing: PeerPacing::new(acknowledges, &self.current_pacing(), Instant::now()),
+                pacing: PeerPacing::new(acknowledges, &self.current_pacing(), Instant::now())
+                    .with_raw_binary(opens_binary),
             },
         );
         let mut ready = RelayHandshakeReady::new(
@@ -2014,6 +2055,7 @@ async fn forward_session_outbound(
     mut priority: Option<mpsc::Receiver<RelayRemoteOutbound>>,
     mut bulk: Option<mpsc::Receiver<RelayRemoteOutbound>>,
     intake: Arc<relay_pacer::PeerIntake>,
+    raw_binary: bool,
     sender: mpsc::Sender<SessionOutbound>,
 ) {
     async fn next(
@@ -2046,7 +2088,7 @@ async fn forward_session_outbound(
                 let Some(message) = message else {
                     break;
                 };
-                let bytes = relay_pacer::estimate_sealed_bytes(&message);
+                let bytes = relay_pacer::estimate_sealed_bytes(&message, raw_binary);
                 intake.reserve(bytes);
                 SessionOutbound {
                     session_id: session_id.clone(),
@@ -2096,6 +2138,12 @@ fn next_paced_frame(
         let Some((lane, bytes)) = session.pacing.peek_next() else {
             continue;
         };
+        // A live event for a device that reads batches waits a moment for
+        // the events that may follow it (`event_batch_v1`).
+        if let Some(at) = session.pacing.hold_until(now) {
+            wake_at(at);
+            continue;
+        }
         match session.pacing.fits(lane, bytes, now) {
             Ok(()) => candidates.push((lane, session.pacing.last_served(), session_id.clone())),
             Err(relay_pacer::Blocked::Until(at)) => wake_at(at),
@@ -2477,10 +2525,11 @@ fn seal_peer_outbound(
     session: &mut ActiveRelaySession,
     message: RelayRemoteOutbound,
 ) -> VibexResult<RelayPeerMessage> {
-    use base64::Engine as _;
-
-    let (payload, correlation_id, kind) = match message {
-        RelayRemoteOutbound::Json(message) => {
+    let encrypted = match message {
+        RelayRemoteOutbound::Json {
+            message,
+            compressible,
+        } => {
             let correlation_id = match &message {
                 RemoteJsonMessageV2::RpcRequest(request) => request.correlation_id.clone(),
                 RemoteJsonMessageV2::RpcResponse(response) => response.correlation_id.clone(),
@@ -2491,7 +2540,9 @@ fn seal_peer_outbound(
                 RemoteJsonMessageV2::DeviceRpcResponse(response) => {
                     vibex_core::CorrelationId::parse(response.request_id.as_str()).ok()
                 }
-                RemoteJsonMessageV2::DeviceEvent(_)
+                RemoteJsonMessageV2::RpcResponseChunk(_)
+                | RemoteJsonMessageV2::EventBatch(_)
+                | RemoteJsonMessageV2::DeviceEvent(_)
                 | RemoteJsonMessageV2::Control(_)
                 | RemoteJsonMessageV2::Unknown => None,
             };
@@ -2501,24 +2552,67 @@ fn seal_peer_outbound(
                     "Remote v2 Relay response could not be encoded",
                 )
             })?;
-            (payload, correlation_id, RelayFrameKind::Response)
+            // Deflated (`plaintext_deflate_v1`) only when the gateway
+            // marked it compressible: never an answer that carries a secret.
+            session.crypto.seal_json_with(
+                RelayFrameKind::Response,
+                correlation_id,
+                payload,
+                compressible,
+            )?
         }
-        RelayRemoteOutbound::Binary(bytes) => (
-            serde_json::json!({
-                "encoding": "remote_binary_base64url",
-                "bytes": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
-            }),
-            None,
-            RelayFrameKind::Event,
-        ),
+        // Raw bytes to a device that advertised `relay_binary_v1`, the
+        // base64url envelope to any other (`RelaySession::seal_binary`).
+        RelayRemoteOutbound::Binary(bytes) => {
+            session
+                .crypto
+                .seal_binary(RelayFrameKind::Event, None, &bytes)?
+        }
     };
-    let encrypted = session.crypto.seal_json(kind, correlation_id, payload)?;
     Ok(RelayPeerMessage {
         room_id: room_id.clone(),
         sender_peer_id: settings.pc_peer_id.clone(),
         recipient_peer_id: recipient_peer_id.clone(),
         message: RelayControlMessage::Encrypted(encrypted),
     })
+}
+
+/// The Remote v2 JSON message an opened frame carries, if it carries one.
+///
+/// A frame with raw bytes (`relay_binary_v1`) carries none, whatever its
+/// envelope says: a well-formed one holds `{"encoding":
+/// "remote_binary_raw"}`, and one that also held a JSON message would
+/// otherwise have that message handled and its bytes silently dropped. It
+/// goes to [`opened_binary_payload`] instead, which refuses it unless the
+/// envelope is the binary one.
+fn opened_json_message(
+    binary: Option<&Vec<u8>>,
+    plaintext: &RelayPlaintextEnvelope,
+) -> Option<RemoteJsonMessageV2> {
+    if binary.is_some() {
+        return None;
+    }
+    serde_json::from_value::<RemoteJsonMessageV2>(plaintext.business_payload_json.clone()).ok()
+}
+
+/// The binary payload of an opened frame: the raw bytes of a
+/// `relay_binary_v1` plaintext, or the base64url envelope older devices send.
+fn opened_binary_payload(
+    binary: Option<Vec<u8>>,
+    payload: &serde_json::Value,
+) -> Result<Vec<u8>, ()> {
+    match binary {
+        // Raw bytes come only with the binary envelope: a frame that pairs
+        // them with anything else (a JSON message) is malformed.
+        Some(bytes)
+            if payload.get("encoding").and_then(serde_json::Value::as_str)
+                == Some(vibex_relay::RELAY_BINARY_PLAINTEXT_ENCODING) =>
+        {
+            Ok(bytes)
+        }
+        Some(_) => Err(()),
+        None => decode_remote_binary_payload(payload),
+    }
 }
 
 fn decode_remote_binary_payload(value: &serde_json::Value) -> Result<Vec<u8>, ()> {
@@ -3249,6 +3343,197 @@ mod tests {
                 .crypto
                 .compress_outbound()
         );
+    }
+
+    /// `relay_binary_v1`: a device that opens binary plaintexts gets raw
+    /// bytes, any other the base64url envelope; the pacer's estimate follows
+    /// the encoding each device gets.
+    #[tokio::test]
+    async fn handle_pair_sends_raw_binary_only_to_peers_that_advertise_it() {
+        let dispatcher = RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled());
+        let runtime = RelayClientRuntime::new(dispatcher);
+        let settings = runtime.get_settings().await;
+        let room_id = settings.room_id.clone();
+        let mut sessions = HashMap::new();
+        let pair = |caps: Vec<String>| {
+            let mut hello = RelayHandshakeHello::new(
+                room_id.clone(),
+                RelayPeerId::new(),
+                RelayKeypair::generate().public_key_base64(),
+            );
+            hello.role = RelayPeerRole::Device;
+            hello.capabilities = caps;
+            RelayBridgeMessage {
+                correlation_id: CorrelationId::new(),
+                room_id: room_id.clone(),
+                message: RelayControlMessage::Hello(hello),
+            }
+        };
+        let legacy = pair(vec!["remote_v2".to_string()]);
+        let modern = pair(vec![
+            "remote_v2".to_string(),
+            RELAY_CAPABILITY_BINARY_V1.to_string(),
+        ]);
+        let mut ready = Vec::new();
+        for hello in [legacy, modern] {
+            let RelayControlMessage::Ready(accepted) = runtime
+                .handle_bridge_message(hello, &mut sessions)
+                .await
+                .message
+            else {
+                panic!("expected Ready");
+            };
+            ready.push(accepted.session_id);
+        }
+        let (legacy_id, modern_id) = (&ready[0], &ready[1]);
+        assert!(!sessions[legacy_id].crypto.binary_outbound());
+        assert!(!sessions[legacy_id].pacing.raw_binary());
+        assert!(sessions[modern_id].crypto.binary_outbound());
+        assert!(sessions[modern_id].pacing.raw_binary());
+
+        // Bytes deflate cannot shrink, as a compressed file chunk would be.
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let bytes: Vec<u8> = (0..32 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let mut sealed_len = |session_id: &RelaySessionId| {
+            let session = sessions.get_mut(session_id).unwrap();
+            let recipient = session.crypto.remote_peer_id().clone();
+            let message = seal_peer_outbound(
+                &settings,
+                &recipient,
+                &settings.room_id,
+                session,
+                RelayRemoteOutbound::Binary(bytes.clone()),
+            )
+            .unwrap();
+            serde_json::to_string(&message).unwrap().len()
+        };
+        let legacy_len = sealed_len(legacy_id);
+        let modern_len = sealed_len(modern_id);
+        // One base64 instead of two: about three quarters of the size.
+        assert!(
+            modern_len * 4 < legacy_len * 3 + 4096,
+            "raw={modern_len} base64={legacy_len}"
+        );
+        // The pacer's estimate (lane thresholds, intake) tracks what is
+        // sent, without the base64 step a raw frame no longer takes; the
+        // window and the buckets charge the exact size.
+        let message = RelayRemoteOutbound::Binary(bytes.clone());
+        for (raw, sent) in [(false, legacy_len), (true, modern_len)] {
+            let estimate = relay_pacer::estimate_sealed_bytes(&message, raw);
+            assert!(
+                estimate.abs_diff(sent) <= 1024,
+                "raw={raw} estimate={estimate} sent={sent}"
+            );
+        }
+    }
+
+    /// `plaintext_deflate_v1` deflates only what the gateway marked
+    /// compressible: an answer that may carry a secret is sealed as it is.
+    #[tokio::test]
+    async fn only_frames_marked_compressible_are_deflated_for_the_relay() {
+        let dispatcher = RemoteDispatcher::new(RemoteServiceConfig::loopback_disabled());
+        let runtime = RelayClientRuntime::new(dispatcher);
+        let settings = runtime.get_settings().await;
+        let mut sessions = HashMap::new();
+        let mut hello = RelayHandshakeHello::new(
+            settings.room_id.clone(),
+            RelayPeerId::new(),
+            RelayKeypair::generate().public_key_base64(),
+        );
+        hello.role = RelayPeerRole::Device;
+        hello.capabilities = vec![
+            "remote_v2".to_string(),
+            RELAY_CAPABILITY_PLAINTEXT_DEFLATE_V1.to_string(),
+        ];
+        let RelayControlMessage::Ready(ready) = runtime
+            .handle_bridge_message(
+                RelayBridgeMessage {
+                    correlation_id: CorrelationId::new(),
+                    room_id: settings.room_id.clone(),
+                    message: RelayControlMessage::Hello(hello),
+                },
+                &mut sessions,
+            )
+            .await
+            .message
+        else {
+            panic!("expected Ready");
+        };
+        let session = sessions.get_mut(&ready.session_id).unwrap();
+        assert!(session.crypto.compress_outbound());
+        let answer = RemoteJsonMessageV2::RpcResponse(RemoteRpcResponseV2 {
+            request_id: vibex_core::RequestId::new(),
+            correlation_id: None,
+            payload: Some(serde_json::json!({
+                "secret": "provider-api-key",
+                "items": vec!["the same answer text again"; 128],
+            })),
+            error: None,
+            metadata: RemoteRpcResultMetadata::default(),
+            completed_at_ms: 0,
+        });
+        let recipient = session.crypto.remote_peer_id().clone();
+        let mut sealed_len = |message: RelayRemoteOutbound| {
+            let sealed =
+                seal_peer_outbound(&settings, &recipient, &settings.room_id, session, message)
+                    .unwrap();
+            serde_json::to_string(&sealed).unwrap().len()
+        };
+        let compressed = sealed_len(RelayRemoteOutbound::compressible(answer.clone()));
+        let plain = sealed_len(RelayRemoteOutbound::json(answer));
+        assert!(
+            compressed * 4 < plain,
+            "compressible={compressed} not compressible={plain}"
+        );
+    }
+
+    /// A frame that carries raw bytes is never read as a JSON message too:
+    /// one whose envelope holds a Remote v2 message instead of the binary
+    /// encoding is refused rather than handled with its bytes dropped.
+    #[test]
+    fn a_frame_with_both_a_json_message_and_raw_bytes_is_refused() {
+        let envelope = |payload: serde_json::Value| RelayPlaintextEnvelope {
+            room_id: RelayRoomId::new(),
+            session_id: RelaySessionId::new(),
+            sender_peer_id: RelayPeerId::new(),
+            recipient_peer_id: RelayPeerId::new(),
+            kind: RelayFrameKind::Command,
+            counter: 1,
+            correlation_id: None,
+            issued_at_ms: 0,
+            business_payload_json: payload,
+        };
+        let message = serde_json::to_value(RemoteJsonMessageV2::Control(
+            vibex_core::RemoteControlMessageV2::Ping(vibex_core::RemotePing {
+                nonce: 1,
+                sent_at_ms: 0,
+            }),
+        ))
+        .unwrap();
+        let bytes = b"VBX2 raw".to_vec();
+
+        // A JSON frame, and a well-formed binary one.
+        assert!(opened_json_message(None, &envelope(message.clone())).is_some());
+        let binary = envelope(serde_json::json!({
+            "encoding": vibex_relay::RELAY_BINARY_PLAINTEXT_ENCODING,
+        }));
+        assert!(opened_json_message(Some(&bytes), &binary).is_none());
+        assert_eq!(
+            opened_binary_payload(Some(bytes.clone()), &binary.business_payload_json),
+            Ok(bytes.clone())
+        );
+
+        // Both: no JSON message is taken from it, and the bytes are refused.
+        let both = envelope(message);
+        assert!(opened_json_message(Some(&bytes), &both).is_none());
+        assert!(opened_binary_payload(Some(bytes), &both.business_payload_json).is_err());
     }
 
     #[tokio::test]
@@ -4267,7 +4552,7 @@ mod tests {
         let intake = pacing.intake();
         // The lanes already hold the limit's worth of bulk frames.
         let backlog = RelayRemoteOutbound::Binary(vec![0; relay_pacer::PEER_INTAKE_LIMIT_BYTES]);
-        let backlog_bytes = relay_pacer::estimate_sealed_bytes(&backlog);
+        let backlog_bytes = relay_pacer::estimate_sealed_bytes(&backlog, false);
         intake.reserve(backlog_bytes);
         pacing.enqueue_bulk(backlog, backlog_bytes);
         let forwarder = tokio::spawn(forward_session_outbound(
@@ -4275,6 +4560,7 @@ mod tests {
             Some(priority_rx),
             Some(bulk_rx),
             intake.clone(),
+            false,
             sender,
         ));
         for _ in 0..2 {
@@ -4293,7 +4579,7 @@ mod tests {
             "the bulk producer waits while the backlog stands"
         );
         priority_tx
-            .send(RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+            .send(RelayRemoteOutbound::reply(RemoteJsonMessageV2::Control(
                 vibex_core::RemoteControlMessageV2::Pong(vibex_core::RemotePing {
                     nonce: 1,
                     sent_at_ms: 0,
@@ -4307,8 +4593,8 @@ mod tests {
             .unwrap();
         assert!(first.bulk_bytes.is_none());
         assert!(matches!(
-            first.message,
-            RelayRemoteOutbound::Json(RemoteJsonMessageV2::Control(
+            first.message.json_message(),
+            Some(RemoteJsonMessageV2::Control(
                 vibex_core::RemoteControlMessageV2::Pong(_)
             ))
         ));
@@ -4328,7 +4614,7 @@ mod tests {
             .expect("a bulk frame carries its intake count");
         assert_eq!(
             bytes,
-            relay_pacer::estimate_sealed_bytes(&RelayRemoteOutbound::Binary(vec![1; 1024]))
+            relay_pacer::estimate_sealed_bytes(&RelayRemoteOutbound::Binary(vec![1; 1024]), false)
         );
         assert!(intake.buffered() >= bytes);
         forwarder.abort();

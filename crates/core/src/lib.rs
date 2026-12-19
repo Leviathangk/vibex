@@ -36,6 +36,7 @@ pub mod model_route;
 pub mod operator;
 pub mod pairing_code_link;
 pub mod path_rewrite;
+pub mod peer;
 pub mod permission;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
@@ -310,6 +311,7 @@ pub use pairing_code_link::{
     PAIRING_CODE_LINK_SCHEMA_VERSION, PAIRING_CODE_LINK_SCHEME, RemotePairingCodeLink,
     certificate_fingerprint, is_local_network_address, url_host_is_local_network,
 };
+pub use peer::*;
 pub use permission::{
     ApprovalResponder, PermissionActionDetail, PermissionMode, PermissionRequest,
     PermissionRequestStatus, PermissionResolution, PermissionResponseKind,

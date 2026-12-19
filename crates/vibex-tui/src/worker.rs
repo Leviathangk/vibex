@@ -1318,6 +1318,7 @@ impl Dispatch {
                 entry_id,
                 item_id: _,
                 approval_request_id,
+                source_instance_id,
                 session_id,
             } => {
                 let outcome: BackendResult<()> = if let Some(offer_id) =
@@ -1326,6 +1327,18 @@ impl Dispatch {
                     self.facade
                         .bot()
                         .accept_offer(bot_id, offer_id.to_string(), None)
+                        .await
+                        .map(|_| ())
+                } else if source_instance_id.is_some()
+                    && let Some(local_approval_id) = approval_request_id
+                {
+                    self.facade
+                        .bot()
+                        .resolve_remote_approval(
+                            local_approval_id,
+                            vibex_core::PermissionResponseKind::Approve,
+                            None,
+                        )
                         .await
                         .map(|_| ())
                 } else if let Some(raw_request_id) = approval_request_id {
@@ -1374,9 +1387,22 @@ impl Dispatch {
                 entry_id,
                 item_id,
                 approval_request_id,
+                source_instance_id,
                 session_id,
             } => {
-                let outcome: BackendResult<()> = if let Some(raw_request_id) = approval_request_id {
+                let outcome: BackendResult<()> = if source_instance_id.is_some()
+                    && let Some(local_approval_id) = approval_request_id
+                {
+                    self.facade
+                        .bot()
+                        .resolve_remote_approval(
+                            local_approval_id,
+                            vibex_core::PermissionResponseKind::Deny,
+                            None,
+                        )
+                        .await
+                        .map(|_| ())
+                } else if let Some(raw_request_id) = approval_request_id {
                     match vibex_core::RequestId::parse(raw_request_id) {
                         Ok(request_id) => {
                             let resolution = vibex_core::PermissionResolution {
