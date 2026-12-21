@@ -8,16 +8,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use vibex_core::{BrowserCaptureQuality, ComputerApprovalPolicy, IntelligentUiMode};
+use vibex_core::{
+    AgentAutoUpdateMode, AgentUpdateCheckInterval, BrowserCaptureQuality, ComputerApprovalPolicy,
+    IntelligentUiMode,
+};
 use vibex_desktop_model::{
     AppearanceUiState, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage, BrowserUiState,
     CloseBehavior, ComposerQueueSendMode, ComputerPanelMode, ComputerUiState,
     DesktopBehaviorUiState, DeveloperUiState, EditorAutosaveMode, HelperAiSource, HelperAiUiState,
     LocaleMode, MessageSendKey, NetworkProxyMode, NetworkProxyUiState, NewSessionLocation,
     PhoneLivePreviewRoute, PhoneUiState, PreviewWindowMode, ReasoningDisplayMode,
-    ReasoningExpansionMode, SessionContentWidthMode, SessionUiState, SidebarHierarchyMode,
-    StartupDestination, TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory,
-    ThemeMode, UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope,
+    ReasoningExpansionMode, RepoHubDefaultTab, SessionContentWidthMode, SessionUiState,
+    SidebarHierarchyMode, SpeechAcceleration, SpeechSttSource, SpeechUiState, StartupDestination,
+    TerminalOpenMode, TerminalPreferencesUiState, TerminalWorkingDirectory, ThemeMode,
+    UpdateChannelPreference, WorkbenchUiState, WorkspaceStateScope,
 };
 
 use crate::theme::{SettingsThemePalette, ThemeRgba};
@@ -44,10 +48,13 @@ pub enum SettingsSection {
     Session,
     Archived,
     HelperAi,
+    Bot,
+    RepoHub,
     Terminal,
     Browser,
     Computer,
     Phone,
+    Speech,
     ComputeWorkers,
     Shortcuts,
     Data,
@@ -56,18 +63,21 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::General,
         Self::Appearance,
         Self::Shortcuts,
         Self::Workbench,
         Self::Session,
         Self::Archived,
+        Self::Bot,
         Self::HelperAi,
+        Self::RepoHub,
         Self::Terminal,
         Self::Browser,
         Self::Computer,
         Self::Phone,
+        Self::Speech,
         Self::ComputeWorkers,
         Self::Connections,
         Self::OperatorAccess,
@@ -86,10 +96,13 @@ impl SettingsSection {
             Self::Session => locale.tr("Session", "会话", "工作階段"),
             Self::Archived => locale.tr("Archived", "归档", "封存"),
             Self::HelperAi => locale.tr("Helper AI", "辅助 AI", "輔助 AI"),
+            Self::Bot => locale.tr("Bot", "Bot", "Bot"),
+            Self::RepoHub => locale.tr("Repo Hub", "仓库中心", "倉庫中心"),
             Self::Terminal => locale.tr("Terminal", "终端", "終端機"),
             Self::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
             Self::Computer => locale.tr("Computer", "电脑操作", "電腦操作"),
-            Self::Phone => locale.tr("Phone", "手机", "手機"),
+            Self::Phone => locale.tr("Phone control", "手机控制", "手機控制"),
+            Self::Speech => locale.tr("Speech", "语音输入", "語音輸入"),
             Self::ComputeWorkers => locale.tr("Compute workers", "计算节点", "運算節點"),
             Self::Connections => locale.tr("Remote instances", "远端实例", "遠端實例"),
             Self::OperatorAccess => locale.tr("External control", "外部控制", "外部控制"),
@@ -122,7 +135,9 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
             SettingsSection::Workbench,
             SettingsSection::Session,
             SettingsSection::Archived,
+            SettingsSection::Bot,
             SettingsSection::HelperAi,
+            SettingsSection::RepoHub,
         ],
     },
     NavGroupSpec {
@@ -132,6 +147,7 @@ pub const NAV_GROUPS: [NavGroupSpec; 5] = [
             SettingsSection::Browser,
             SettingsSection::Computer,
             SettingsSection::Phone,
+            SettingsSection::Speech,
             SettingsSection::ComputeWorkers,
         ],
     },
@@ -203,6 +219,56 @@ pub enum LocalClientsStatusSnapshot {
         error: Option<String>,
     },
     Unavailable,
+}
+
+// ---------------------------------------------------------------------------
+// Tools & Control: Phone control paired devices
+// ---------------------------------------------------------------------------
+
+/// Availability state of the paired phones list on the Phone control page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhoneDevicesStatus {
+    #[default]
+    Loading,
+    Ready,
+    /// Desktop is attached to a remote runtime; paired phones belong to the
+    /// local runtime they are paired with.
+    Unavailable,
+}
+
+/// Semantic tone for a phone device's virtual-screen / control-state badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PhoneDeviceTone {
+    #[default]
+    Muted,
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// One paired phone shown on the Phone control settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PairedPhoneDeviceRow {
+    pub device_id: String,
+    pub name: String,
+    pub permission_label: String,
+    pub activity_label: String,
+    pub online: bool,
+    pub revoked: bool,
+    pub phone_control_present: bool,
+    pub phone_control_allowed: bool,
+    pub vscreen_pill: Option<(String, PhoneDeviceTone)>,
+}
+
+/// Snapshot of paired phone devices on the Phone control settings page.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PhoneDevicesSnapshot {
+    pub status: PhoneDevicesStatus,
+    pub devices: Vec<PairedPhoneDeviceRow>,
+    /// Device ids with a toggle or management mutation in flight.
+    pub busy_ids: Vec<String>,
+    pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -848,11 +914,56 @@ pub struct ComputerSettingsSnapshot {
     pub readiness_note: String,
     pub driver_busy: bool,
     pub driver_installed: bool,
+    pub driver_update_available: bool,
+    pub driver_latest_version: Option<String>,
     pub permissions_summary: Option<String>,
     pub platform_note: String,
     pub show_wayland_setting: bool,
     pub wayland_detail: Option<String>,
     pub capabilities: Vec<ComputerCapabilityRow>,
+}
+
+// ---------------------------------------------------------------------------
+// Speech Runtime & Offline Model Manager Snapshot
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechDownloadSnapshot {
+    pub model_id: String,
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpeechModelRowSnapshot {
+    pub id: String,
+    pub name: String,
+    pub description_en: String,
+    pub description_zh: String,
+    pub size_bytes: u64,
+    pub license: String,
+    pub recommended: bool,
+    pub installed: bool,
+    pub linked_source: Option<String>,
+    pub loaded: bool,
+    pub downloading: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpeechRuntimeMetaSnapshot {
+    pub runtime_installed: bool,
+    pub runtime_version: String,
+    pub runtime_supported: bool,
+    pub vad_installed: bool,
+    pub loaded_model_id: Option<String>,
+    pub loaded_backend: Option<String>,
+    pub loaded_vad: bool,
+    pub cpal_input_available: bool,
+    pub default_input_device_name: Option<String>,
+    pub download: Option<SpeechDownloadSnapshot>,
+    pub models: Vec<SpeechModelRowSnapshot>,
+    pub last_error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1068,11 @@ pub struct AboutSettingsSnapshot {
     pub docs_url: String,
     pub license_url: String,
     pub source_url: String,
+    pub agent_updates_local_available: bool,
+    pub agent_updates_checking: bool,
+    pub agent_updates_last_checked_at_ms: Option<i64>,
+    pub agent_updates_managed_count: u32,
+    pub agent_updates_actionable_count: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1102,15 @@ pub struct SettingsSnapshot {
     pub network_proxy: NetworkProxyUiState,
     pub workbench: WorkbenchUiState,
     pub sidebar_hierarchy: SidebarHierarchyMode,
+    pub sidebar_top_nav_customized: bool,
+    pub repo_hub_sidebar_disabled: bool,
+    pub bot_workspace_enabled: bool,
+    pub show_bot_created_worktrees: bool,
+    pub bot_show_unread_badge: bool,
+    pub bot_inspector_width: u32,
+    pub bot_sidebar_has_organization: bool,
+    pub bot_sidebar_pinned_count: usize,
+    pub bot_sidebar_group_count: usize,
     pub editor_autosave: EditorAutosaveMode,
     pub editor_autosave_delay_ms: u64,
     pub project_location_override_count: usize,
@@ -999,6 +1124,8 @@ pub struct SettingsSnapshot {
     pub browser: BrowserUiState,
     pub computer: ComputerUiState,
     pub phone: PhoneUiState,
+    pub speech: SpeechUiState,
+    pub speech_provider_profiles: Arc<[(String, String)]>,
     pub helper_ai: HelperAiUiState,
     pub developer: DeveloperUiState,
 
@@ -1013,6 +1140,7 @@ pub struct SettingsSnapshot {
     pub theme_palette_cards: Arc<[ThemePaletteCardSnapshot]>,
     pub proxy_testing: bool,
     pub local_clients: LocalClientsStatusSnapshot,
+    pub phone_devices: Arc<PhoneDevicesSnapshot>,
     pub compute_workers: Arc<ComputeWorkersSnapshot>,
 
     // Domain snapshots (Arc-shared to avoid deep cloning unchanged domains)
@@ -1024,6 +1152,7 @@ pub struct SettingsSnapshot {
     pub helper_ai_test: HelperAiTestSnapshot,
     pub browser_meta: Arc<BrowserSettingsSnapshot>,
     pub computer_meta: Arc<ComputerSettingsSnapshot>,
+    pub speech_meta: Arc<SpeechRuntimeMetaSnapshot>,
     pub relay_server_allows_live_preview: bool,
     pub shortcuts: Arc<ShortcutsSnapshot>,
     pub storage_usage: StorageUsageSnapshot,
@@ -1052,6 +1181,15 @@ impl Default for SettingsSnapshot {
             network_proxy: NetworkProxyUiState::default(),
             workbench: WorkbenchUiState::default(),
             sidebar_hierarchy: SidebarHierarchyMode::default(),
+            sidebar_top_nav_customized: false,
+            repo_hub_sidebar_disabled: false,
+            bot_workspace_enabled: true,
+            show_bot_created_worktrees: false,
+            bot_show_unread_badge: true,
+            bot_inspector_width: 360,
+            bot_sidebar_has_organization: false,
+            bot_sidebar_pinned_count: 0,
+            bot_sidebar_group_count: 0,
             editor_autosave: EditorAutosaveMode::default(),
             editor_autosave_delay_ms: 1000,
             project_location_override_count: 0,
@@ -1065,6 +1203,8 @@ impl Default for SettingsSnapshot {
             browser: BrowserUiState::default(),
             computer: ComputerUiState::default(),
             phone: PhoneUiState::default(),
+            speech: SpeechUiState::default(),
+            speech_provider_profiles: Arc::from([]),
             helper_ai: HelperAiUiState::default(),
             developer: DeveloperUiState::default(),
             available_font_families: Arc::from([]),
@@ -1077,6 +1217,7 @@ impl Default for SettingsSnapshot {
             theme_palette_cards: Arc::from([]),
             proxy_testing: false,
             local_clients: LocalClientsStatusSnapshot::Loading,
+            phone_devices: Arc::new(PhoneDevicesSnapshot::default()),
             compute_workers: Arc::new(ComputeWorkersSnapshot::default()),
             connections: Arc::new(ConnectionsSnapshot::default()),
             operator_access: Arc::new(OperatorAccessSnapshot::default()),
@@ -1086,6 +1227,7 @@ impl Default for SettingsSnapshot {
             helper_ai_test: HelperAiTestSnapshot::Idle,
             browser_meta: Arc::new(BrowserSettingsSnapshot::default()),
             computer_meta: Arc::new(ComputerSettingsSnapshot::default()),
+            speech_meta: Arc::new(SpeechRuntimeMetaSnapshot::default()),
             relay_server_allows_live_preview: true,
             shortcuts: Arc::new(ShortcutsSnapshot::default()),
             storage_usage: StorageUsageSnapshot::Unloaded,
@@ -1168,6 +1310,7 @@ pub enum SettingsCommand {
 
     // Workbench
     SetSidebarHierarchy(SidebarHierarchyMode),
+    ResetSidebarTopNavOrder,
     SetShowGitChangeCount(bool),
     SetDefaultNewSessionLocation(NewSessionLocation),
     ClearProjectLocationOverrides,
@@ -1177,6 +1320,15 @@ pub enum SettingsCommand {
     ResetWorkbenchLayout,
     SetEditorAutosaveMode(EditorAutosaveMode),
     SetEditorAutosaveDelayMs(u64),
+    SetBotWorkspaceEnabled(bool),
+    SetShowBotCreatedWorktrees(bool),
+    SetBotShowUnreadBadge(bool),
+    SetBotInspectorWidth(u32),
+    ResetBotSidebarOrganization,
+    SetRepoHubSidebarDisabled(bool),
+    SetRepoHubDefaultTab(RepoHubDefaultTab),
+    SetRepoHubComposerReferences(bool),
+    SetRepoHubGitBranchCard(bool),
 
     // Session
     SetTurnPreviewRail(bool),
@@ -1257,6 +1409,7 @@ pub enum SettingsCommand {
     SetComputerEnabled(bool),
     SetComputerVirtualDesktop(bool),
     InstallComputerDriver,
+    UpgradeComputerDriver,
     RecheckComputerDriver,
     OpenComputerPanel,
     SetComputerPanelMode(ComputerPanelMode),
@@ -1267,9 +1420,41 @@ pub enum SettingsCommand {
     SetComputerWaylandOptIn(Option<bool>),
 
     // Phone
+    RefreshPhoneDevices,
+    SetPhoneDeviceAllowed {
+        device_id: String,
+        allowed: bool,
+    },
+    RenamePhoneDevice {
+        device_id: String,
+        name: String,
+    },
+    RevokePhoneDevice(String),
+    RestorePhoneDevice(String),
+    DeletePhoneDevice(String),
+    OpenPhonePairing,
     SetPhoneLivePreviewEnabled(bool),
     SetPhoneLivePreviewRoute(PhoneLivePreviewRoute),
     SetPhoneLivePreviewMaxWidth(u32),
+
+    // Speech
+    SetSpeechEnabled(bool),
+    SetSpeechSttSource(SpeechSttSource),
+    SetSpeechBuiltinModel(String),
+    SetSpeechAcceleration(SpeechAcceleration),
+    SetSpeechIdleUnloadSecs(Option<u32>),
+    SetSpeechLocalBaseUrl(String),
+    SetSpeechProvider {
+        profile_id: Option<String>,
+        model: String,
+    },
+    SetSpeechLanguage(Option<String>),
+    DownloadSpeechModel(String),
+    CancelSpeechDownload,
+    LinkSpeechLocalModel(String),
+    DeleteSpeechModel(String),
+    UnloadSpeechWorker,
+    RefreshSpeechStatus,
 
     // Shortcuts
     SaveShortcut {
@@ -1410,14 +1595,18 @@ pub enum SettingsCommand {
     // Developer
     SetShowFpsMonitor(bool),
     SetImChannelsBeta(bool),
-    SetVibexBotBeta(bool),
-    SetRepoHubBeta(bool),
 
     // About
     AboutTriggerUpdateAction,
     SetUpdateChannel(UpdateChannelPreference),
     SetAutoUpdate(bool),
     SetShowUpdatePrompts(bool),
+    SetAgentUpdatesAutoCheck(bool),
+    SetAgentUpdatesCheckInterval(AgentUpdateCheckInterval),
+    SetAgentUpdatesShowPrompts(bool),
+    SetAgentUpdatesNotifyOs(bool),
+    SetAgentUpdatesAutoMode(AgentAutoUpdateMode),
+    CheckAgentUpdatesNow,
 }
 
 // ---------------------------------------------------------------------------

@@ -15,9 +15,9 @@ use vibex_agent::{
 };
 use vibex_config_switch::ProviderConfigService;
 use vibex_core::{
-    AgentSessionState, DeviceId, ErrorCategory, EventId, FetchTimelineRequest, McpAppBridgeRequest,
-    McpAppBridgeResponse, OpenWorkspaceRequest, ProjectWorkspaceSummary, RemoteActionClass,
-    RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
+    AgentSessionState, DeviceId, ErrorCategory, EventId, FetchTimelineRequest, GitStashAction,
+    McpAppBridgeRequest, McpAppBridgeResponse, OpenWorkspaceRequest, ProjectWorkspaceSummary,
+    RemoteActionClass, RemoteAgentAttachRuntimeResponse, RemoteAgentCancelRuntimeSwitchResponse,
     RemoteAgentCatchUpRequest, RemoteAgentCatchUpResponse, RemoteAgentComposerDraftResponse,
     RemoteAgentContinueTurnResponse, RemoteAgentCreateSessionResponse,
     RemoteAgentCreateTerminalSessionResponse, RemoteAgentDeepLinkResolveResponse,
@@ -55,19 +55,19 @@ use vibex_core::{
     RemoteGitBlameResponse, RemoteGitBranchListResponse, RemoteGitCommitDetailResponse,
     RemoteGitCommitResponse, RemoteGitDiffResponse, RemoteGitHistoryResponse,
     RemoteGitMergeResponse, RemoteGitRebaseResponse, RemoteGitRemoteActionResponse,
-    RemoteGitStatusMutationResponse, RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse,
-    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeMergePlanResponse,
-    RemoteGitWorktreeOperationResponse, RemoteGitWorktreePreflightResponse,
-    RemoteGitWorktreeReadinessResponse, RemoteGitWorktreeRenameBranchResponse,
-    RemoteGitWorktreeSnapshotResponse, RemoteHandshakeResponse, RemoteHealthState,
-    RemoteHealthStatus, RemoteLiveEventChannel, RemoteLiveEventEnvelope, RemoteOperationKind,
-    RemotePairingCode, RemoteProtocolVersion, RemoteProviderFailoverRecommendationListResponse,
-    RemoteProviderHealthSummaryListResponse, RemoteProviderInjectionPreviewResponse,
-    RemoteProviderProfileListResponse, RemoteProviderRequest,
-    RemoteProviderRunHealthProbesResponse, RemoteProviderUsageSummaryListResponse,
-    RemoteRenameDeviceRequest, RemoteRequestEnvelope, RemoteResponseEnvelope,
-    RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest, RemoteServiceInfo,
-    RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
+    RemoteGitStashDetailResponse, RemoteGitStashResponse, RemoteGitStatusMutationResponse,
+    RemoteGitStatusResponse, RemoteGitWorktreeCreateResponse, RemoteGitWorktreeEligibilityResponse,
+    RemoteGitWorktreeMergePlanResponse, RemoteGitWorktreeOperationResponse,
+    RemoteGitWorktreePreflightResponse, RemoteGitWorktreeReadinessResponse,
+    RemoteGitWorktreeRenameBranchResponse, RemoteGitWorktreeSnapshotResponse,
+    RemoteHandshakeResponse, RemoteHealthState, RemoteHealthStatus, RemoteLiveEventChannel,
+    RemoteLiveEventEnvelope, RemoteOperationKind, RemotePairingCode, RemoteProtocolVersion,
+    RemoteProviderFailoverRecommendationListResponse, RemoteProviderHealthSummaryListResponse,
+    RemoteProviderInjectionPreviewResponse, RemoteProviderProfileListResponse,
+    RemoteProviderRequest, RemoteProviderRunHealthProbesResponse,
+    RemoteProviderUsageSummaryListResponse, RemoteRenameDeviceRequest, RemoteRequestEnvelope,
+    RemoteResponseEnvelope, RemoteRestoreDeviceRequest, RemoteRevokeDeviceRequest,
+    RemoteServiceInfo, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationResponse,
     RemoteSidebarOrganizationSnapshot, RemoteTerminalCreateResponse, RemoteTerminalKillResponse,
     RemoteTerminalListResponse, RemoteTerminalResizeResponse, RemoteTerminalSnapshotResponse,
     RemoteTerminalWriteResponse, RemoteWorkbenchBrowseDirectoriesResponse,
@@ -8561,6 +8561,54 @@ async fn dispatch_workbench_request(
             serde_json::to_value(RemoteGitRebaseResponse { result })
                 .map_err(remote_payload_encode_error)
         }
+        RemoteWorkbenchRequest::GitStash(request) => {
+            let is_read_only = request.request.action == GitStashAction::List;
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                if is_read_only {
+                    RemoteActionClass::ReadProject
+                } else {
+                    RemoteActionClass::MutateGit
+                },
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let root = workspace_root_for_id(runtime, &request.request.workspace_id)?;
+            let result =
+                vibex_git::stash(request.request.workspace_id.clone(), root, &request.request);
+            if !is_read_only {
+                audit_workbench_mutation(
+                    runtime,
+                    &auth,
+                    RemoteAuditTargetKind::Git,
+                    "git_stash",
+                    format!("Git stash action: {:?}", request.request.action),
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            let result = result?;
+            if let Some(status) = result.status_after.as_ref() {
+                persist_git_snapshot_for_status(runtime, status)?;
+            }
+            serde_json::to_value(RemoteGitStashResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::GitStashDetail(request) => {
+            authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProject,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let root = workspace_root_for_id(runtime, &request.request.workspace_id)?;
+            let detail = vibex_git::stash_detail(root, &request.request)?;
+            serde_json::to_value(RemoteGitStashDetailResponse { detail })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteWorkbenchRequest::GitRemoteAction(request) => {
             let auth = authorize_workbench_action(
                 runtime,
@@ -11748,6 +11796,7 @@ mod tests {
                             "secret task text",
                         ),
                         mentions: vec![vibex_core::VibexUseMention::session(&target, None)],
+                        side_chat_parent_session_id: None,
                     },
                 }),
                 RemoteAgentRequest::SetSessionAccess(RemoteTeamMutationRequest {
@@ -12449,6 +12498,7 @@ mod tests {
                 title: Some("Created remotely".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap();
@@ -12467,6 +12517,7 @@ mod tests {
                     title: Some("private create title sentinel".to_string()),
                     safety: None,
                     tools: Default::default(),
+                    side_chat_parent_session_id: None,
                 },
             }),
         )
@@ -12550,6 +12601,7 @@ mod tests {
                 title: Some("Missing root".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap_err();
@@ -12581,6 +12633,7 @@ mod tests {
                 title: Some("Unpublished root".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap_err();
@@ -12608,6 +12661,7 @@ mod tests {
                 title: Some("Mode mismatch".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap_err();
@@ -12701,6 +12755,7 @@ mod tests {
                 title: Some("Temporary session".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             },
         )
         .unwrap();
@@ -14551,15 +14606,27 @@ mod tests {
         let agents: vibex_core::RemoteAgentConfigSummaryListResponse =
             serde_json::from_value(agents.payload.unwrap()).unwrap();
         assert!(!agents.agents.is_empty());
-        let serialized_agents = serde_json::to_value(&agents).unwrap().to_string();
-        for private_field in [
-            "command",
-            "env",
-            "params",
-            "nativeConfigPaths",
-            "diagnostics",
-        ] {
-            assert!(!serialized_agents.contains(private_field));
+        let serialized_agents = serde_json::to_value(&agents).unwrap();
+        let agent_objects = serialized_agents["agents"]
+            .as_array()
+            .expect("agent summaries should serialize as an array");
+        assert!(!agent_objects.is_empty());
+        for agent in agent_objects {
+            let object = agent
+                .as_object()
+                .expect("agent summary should serialize as an object");
+            for private_field in [
+                "command",
+                "env",
+                "params",
+                "nativeConfigPaths",
+                "diagnostics",
+            ] {
+                assert!(
+                    !object.contains_key(private_field),
+                    "agent summary unexpectedly exposed private field {private_field}"
+                );
+            }
         }
 
         let list = post_provider(

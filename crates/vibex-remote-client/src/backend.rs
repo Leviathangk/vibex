@@ -52,6 +52,7 @@ use vibex_core::{
     GitCommitRequest, GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest,
     GitHistoryResponse, GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest,
     GitRebaseResult, GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest,
+    GitStashAction, GitStashDetail, GitStashDetailRequest, GitStashRequest, GitStashResult,
     GitStatusSummary, GitWorktreeArchiveRequest, GitWorktreeAssistanceSessionRequest,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictStageRequest, GitWorktreeCreateRequest,
     GitWorktreeCreateResult, GitWorktreeDestructivePreflight, GitWorktreeDiscardRequest,
@@ -128,12 +129,14 @@ use vibex_core::{
     RemoteGitDiffRequest, RemoteGitDiffResponse, RemoteGitHistoryRequest, RemoteGitHistoryResponse,
     RemoteGitMergeRequest, RemoteGitMergeResponse, RemoteGitRebaseRequest, RemoteGitRebaseResponse,
     RemoteGitRemoteActionRequest, RemoteGitRemoteActionResponse, RemoteGitStageRequest,
-    RemoteGitStatusMutationResponse, RemoteGitStatusRequest, RemoteGitStatusResponse,
-    RemoteGitWorktreeEligibilityRequest, RemoteGitWorktreeEligibilityResponse,
-    RemoteGitWorktreeRenameBranchRequest, RemoteGitWorktreeSnapshotRequest,
-    RemoteGitWorktreeSnapshotResponse, RemoteOperationKind, RemotePairingOfferSummary,
-    RemoteProviderHealthSummaryListRequest, RemoteProviderHealthSummaryListResponse,
-    RemoteProviderManagementSnapshot, RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
+    RemoteGitStashDetailRequest, RemoteGitStashDetailResponse, RemoteGitStashRequest,
+    RemoteGitStashResponse, RemoteGitStatusMutationResponse, RemoteGitStatusRequest,
+    RemoteGitStatusResponse, RemoteGitWorktreeEligibilityRequest,
+    RemoteGitWorktreeEligibilityResponse, RemoteGitWorktreeRenameBranchRequest,
+    RemoteGitWorktreeSnapshotRequest, RemoteGitWorktreeSnapshotResponse, RemoteOperationKind,
+    RemotePairingOfferSummary, RemoteProviderHealthSummaryListRequest,
+    RemoteProviderHealthSummaryListResponse, RemoteProviderManagementSnapshot,
+    RemoteProviderRequest, RemoteProviderRunHealthProbesRequest,
     RemoteProviderRunHealthProbesResponse, RemoteRenameDeviceRequest, RemoteRevokeDeviceRequest,
     RemoteTerminalCreateRequest, RemoteTerminalCreateResponse, RemoteTerminalKillRequest,
     RemoteTerminalKillResponse, RemoteTerminalListRequest, RemoteTerminalListResponse,
@@ -4573,6 +4576,80 @@ impl GitBackend for WebRemoteBackend {
                 ));
             }
             Ok(result)
+        })
+    }
+
+    fn git_stash(
+        &self,
+        request: MutationRequest<GitStashRequest>,
+    ) -> BackendFuture<'_, GitStashResult> {
+        let this = self.clone();
+        Box::pin(async move {
+            let is_read_only = request.payload.action == GitStashAction::List;
+            if !is_read_only {
+                request.validate()?;
+            }
+            let key = (!is_read_only).then(|| Self::mutation_key(&request));
+            let workspace_id = request.payload.workspace_id.clone();
+            let request_id = (!is_read_only).then_some(request.request_id);
+            let expected_revision = request.expected_revision;
+            let payload = RemoteWorkbenchRequest::GitStash(RemoteGitStashRequest {
+                auth: this.auth(),
+                request: request.payload,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    request_id,
+                    key.as_deref()
+                        .map(|key| (key, expected_revision.as_deref(), None)),
+                    if is_read_only {
+                        vibex_core::RemoteTimeoutClass::Standard
+                    } else {
+                        vibex_core::RemoteTimeoutClass::LongRunning
+                    },
+                )
+                .await?;
+            let result = decode::<RemoteGitStashResponse>(value)?.result;
+            if result.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(result)
+        })
+    }
+
+    fn git_stash_detail(
+        &self,
+        request: GitStashDetailRequest,
+    ) -> BackendFuture<'_, GitStashDetail> {
+        let this = self.clone();
+        Box::pin(async move {
+            let workspace_id = request.workspace_id.clone();
+            let payload = RemoteWorkbenchRequest::GitStashDetail(RemoteGitStashDetailRequest {
+                auth: this.auth(),
+                request,
+            });
+            let value = this
+                .rpc(
+                    RemoteOperationKind::Git,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::Standard,
+                )
+                .await?;
+            let detail = decode::<RemoteGitStashDetailResponse>(value)?.detail;
+            if detail.workspace_id != workspace_id {
+                return Err(BackendError::failed(
+                    "remote_git_workspace_mismatch",
+                    "remote Git response workspace does not match the request",
+                ));
+            }
+            Ok(detail)
         })
     }
 }
@@ -9386,6 +9463,7 @@ fn remote_capabilities_for_grant(
     let has_composer_draft = features.contains("agent_composer_draft");
     let has_workbench = features.is_empty() || features.contains("workspace_file");
     let has_git = features.is_empty() || features.contains("git");
+    let has_stash = features.contains("git_stash");
     let has_worktree_read = features.contains("git_worktree_read");
     let has_worktree_lifecycle = features.contains("git_worktree_lifecycle");
     let has_terminal = features.is_empty() || features.contains("terminal");
@@ -9636,6 +9714,14 @@ fn remote_capabilities_for_grant(
                 (
                     BackendOperation::GitRemoteAction,
                     permits(RemoteActionClass::MutateGit),
+                ),
+                (
+                    BackendOperation::GitStashRead,
+                    has_stash && permits(RemoteActionClass::ReadProject),
+                ),
+                (
+                    BackendOperation::GitStashMutate,
+                    has_stash && permits(RemoteActionClass::MutateGit),
                 ),
                 (
                     BackendOperation::GitWorktreeRenameBranch,
@@ -9961,9 +10047,52 @@ impl vibex_backend::BotEventSubscription for RemoteBotEventSubscription {
     }
 }
 
+struct RemoteBotLiveEventSubscription {
+    transport: Arc<dyn RemoteTransport>,
+}
+
+impl vibex_backend::BotLiveEventSubscription for RemoteBotLiveEventSubscription {
+    fn next(&mut self) -> BackendFuture<'_, Option<vibex_core::BotLiveCoPilotEvent>> {
+        let transport = Arc::clone(&self.transport);
+        Box::pin(async move {
+            loop {
+                match transport.next_bot_event().await? {
+                    None | Some(RemoteTransportEvent::Closed) => return Ok(None),
+                    Some(RemoteTransportEvent::Control(
+                        vibex_core::RemoteControlMessageV2::Close(_),
+                    )) => {
+                        return Ok(None);
+                    }
+                    Some(RemoteTransportEvent::Event(inbound))
+                        if inbound.event.channel == "bot" =>
+                    {
+                        let Some(payload) = inbound.event.payload else {
+                            continue;
+                        };
+                        if let Ok(vibex_core::BotEvent::LiveCoPilotEvent { event }) =
+                            serde_json::from_value::<vibex_core::BotEvent>(payload)
+                        {
+                            return Ok(Some(*event));
+                        }
+                    }
+                    Some(_) => continue,
+                }
+            }
+        })
+    }
+}
+
 impl vibex_backend::BotBackend for WebRemoteBackend {
     fn subscribe_bot_events(&self) -> BackendResult<Box<dyn vibex_backend::BotEventSubscription>> {
         Ok(Box::new(RemoteBotEventSubscription {
+            transport: Arc::clone(&self.transport),
+        }))
+    }
+
+    fn subscribe_bot_live_events(
+        &self,
+    ) -> BackendResult<Box<dyn vibex_backend::BotLiveEventSubscription>> {
+        Ok(Box::new(RemoteBotLiveEventSubscription {
             transport: Arc::clone(&self.transport),
         }))
     }
@@ -10592,6 +10721,123 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         instance_id: String,
     ) -> BackendFuture<'_, Vec<vibex_core::PeerWorkspaceSummary>> {
         self.bot_rpc(vibex_core::RemoteBotAction::ListPeerWorkspaces { instance_id })
+    }
+
+    fn probe_bot_live_capabilities(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::BotLivePlatformCapabilities> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotProbeCapabilities)
+    }
+
+    fn get_bot_live_snapshot(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::BotLiveCoPilotSnapshot>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotGetSnapshot)
+    }
+
+    fn start_bot_live_copilot(
+        &self,
+        request: vibex_core::StartBotLiveCoPilotRequest,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotStart(Box::new(
+            request,
+        )))
+    }
+
+    fn stop_bot_live_copilot(
+        &self,
+        reason: Option<String>,
+    ) -> BackendFuture<'_, Option<vibex_core::BotLiveSummary>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotStop { reason })
+    }
+
+    fn send_bot_live_text(&self, text: String) -> BackendFuture<'_, ()> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSendText { text })
+    }
+
+    fn set_bot_live_mode(
+        &self,
+        mode: vibex_core::BotLiveCoPilotMode,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetMode { mode })
+    }
+
+    fn set_bot_live_capture_scope(
+        &self,
+        capture_scope: vibex_core::BotLiveCaptureScope,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetCaptureScope { capture_scope })
+    }
+
+    fn set_bot_live_muted(
+        &self,
+        muted: bool,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSetMuted { muted })
+    }
+
+    fn pause_bot_live_copilot(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotPause)
+    }
+
+    fn resume_bot_live_copilot(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotResume)
+    }
+
+    fn hard_stop_bot_live_copilot(
+        &self,
+        reason: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotHardStop { reason })
+    }
+
+    fn resolve_bot_live_confirm(
+        &self,
+        request_id: String,
+        approved: bool,
+        source: vibex_core::BotLiveConfirmSource,
+    ) -> BackendFuture<'_, vibex_core::BotLiveConfirmResolution> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotResolveConfirm {
+            request_id,
+            approved,
+            source,
+        })
+    }
+
+    fn set_bot_live_confirm_hover(&self, hovered: bool) -> BackendFuture<'_, ()> {
+        let fut = self.bot_rpc::<serde_json::Value>(
+            vibex_core::RemoteBotAction::LiveCoPilotSetConfirmHover { hovered },
+        );
+        Box::pin(async move {
+            let _ = fut.await?;
+            Ok(())
+        })
+    }
+
+    fn ingest_bot_live_pointer_click(&self, x: f64, y: f64) -> BackendFuture<'_, ()> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotIngestPointerClick { x, y })
+    }
+
+    fn ingest_bot_live_circle_region(
+        &self,
+        rect: vibex_core::ComputerRect,
+    ) -> BackendFuture<'_, vibex_core::DeicticPointerContext> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotIngestCircleRegion { rect })
+    }
+
+    fn replay_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotReplayDemo)
+    }
+
+    fn save_bot_live_demo(
+        &self,
+        topic: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotSaveDemo { topic })
+    }
+
+    fn clear_bot_live_demo(&self) -> BackendFuture<'_, vibex_core::BotLiveCoPilotSnapshot> {
+        self.bot_rpc(vibex_core::RemoteBotAction::LiveCoPilotClearDemo)
     }
 }
 
@@ -11956,6 +12202,7 @@ mod tests {
                 provenance: vibex_core::MessageProvenance::HumanInput,
             },
             mentions: Vec::new(),
+            side_chat_parent_session_id: None,
         }
     }
 
@@ -12188,6 +12435,22 @@ mod tests {
                 .git
                 .supports(BackendOperation::GitWorktreeLifecycleMutate)
         );
+        assert!(!snapshot.git.supports(BackendOperation::GitStashRead));
+        assert!(!snapshot.git.supports(BackendOperation::GitStashMutate));
+    }
+
+    #[test]
+    fn negotiated_remote_gates_git_stash_by_feature_and_permissions() {
+        let full = full_control_server_info(&["git", "git_stash"]);
+        let full_snapshot = remote_capabilities(Some(&full));
+        assert!(full_snapshot.git.supports(BackendOperation::GitStashRead));
+        assert!(full_snapshot.git.supports(BackendOperation::GitStashMutate));
+
+        let mut read_only = full_control_server_info(&["git", "git_stash"]);
+        read_only.device_permissions = vec![RemoteActionClass::ReadProject];
+        let ro_snapshot = remote_capabilities(Some(&read_only));
+        assert!(ro_snapshot.git.supports(BackendOperation::GitStashRead));
+        assert!(!ro_snapshot.git.supports(BackendOperation::GitStashMutate));
     }
 
     #[test]

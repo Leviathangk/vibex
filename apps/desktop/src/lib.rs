@@ -3,11 +3,14 @@ use serde::Serialize;
 pub mod actions;
 mod activity_indicator;
 mod agent_auth_bridge;
+mod agent_updates;
 pub mod app;
 mod appearance_background;
 pub mod appearance_theme;
 mod arena;
 pub mod assets;
+pub mod bot_live_overlay;
+pub mod bot_live_pill;
 pub mod browser_surface;
 pub mod browser_transport;
 pub mod code_workbench;
@@ -44,6 +47,7 @@ pub mod resize_seam;
 pub mod responsive;
 pub mod runtime_pool;
 pub mod selection_guard;
+pub mod selection_menu;
 mod settings_nsh_host;
 pub mod shimmer;
 pub mod sidebar_aggregate;
@@ -61,6 +65,7 @@ pub mod terminal_transport;
 pub mod testing;
 pub mod theme;
 pub mod topbar_nsh;
+pub mod translation;
 pub mod typography;
 pub mod usage;
 mod usage_hover;
@@ -128,6 +133,7 @@ pub struct FirstFrameProbe {
     pub management_contract: testing::ManagementContractProbe,
     pub embedded_browser_contract: testing::EmbeddedBrowserContractProbe,
     pub computer_use_contract: testing::ComputerUseContractProbe,
+    pub bot_live_copilot_contract: testing::BotLiveCoPilotContractProbe,
 }
 
 pub fn first_frame_probe() -> FirstFrameProbe {
@@ -158,6 +164,7 @@ pub fn first_frame_probe() -> FirstFrameProbe {
         management_contract: testing::management_contract_probe(),
         embedded_browser_contract: testing::embedded_browser_contract_probe(),
         computer_use_contract: testing::computer_use_contract_probe(),
+        bot_live_copilot_contract: testing::bot_live_copilot_contract_probe(),
     }
 }
 

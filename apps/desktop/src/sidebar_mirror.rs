@@ -9,7 +9,7 @@
 //! rapidly-churning transient fields (`running`, `needs_attention`, `is_live`)
 //! are stripped so streaming output never causes disk write storms.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -19,10 +19,10 @@ use gpui::Task;
 use serde::{Deserialize, Serialize};
 use vibex_backend::{BackendFacade, BackendResult};
 use vibex_core::{
-    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, BotAvatar, BotId,
-    BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary, ProjectId,
-    ProjectRecord, RemoteSidebarOrganizationSnapshot, SessionToolSettings, VibexSessionId,
-    WorkspaceId, WorkspaceMode, WorkspaceRecord,
+    AgentId, AgentSession, AgentSessionSafety, AgentSessionState, BotAvatar, BotHomeSessionSummary,
+    BotId, BotManagedSessionOrigin, BotManagedSessionState, BotManagedSessionSummary,
+    BotRoomRecord, BotStatusSnapshot, ProjectId, ProjectRecord, RemoteSidebarOrganizationSnapshot,
+    SessionToolSettings, VibexSessionId, WorkspaceId, WorkspaceMode, WorkspaceRecord,
 };
 use vibex_desktop_model::WorkspaceContextProjection;
 
@@ -124,7 +124,7 @@ impl SidebarSessionMirror {
 
     fn stripped_for_cache(&self) -> Self {
         let stable_state = match self.state.as_str() {
-            "closed" | "archived" => self.state.clone(),
+            "error" | "closed" | "archived" => self.state.clone(),
             _ => "idle".to_string(),
         };
         Self {
@@ -583,6 +583,30 @@ impl RuntimeSidebarMirror {
         removed
     }
 
+    pub fn strip_sessions(&mut self, excluded_ids: &BTreeSet<String>) -> bool {
+        if excluded_ids.is_empty() {
+            return false;
+        }
+        let before = self.sessions.len();
+        self.sessions
+            .retain(|s| !excluded_ids.contains(s.id.as_str()));
+        let removed = self.sessions.len() != before;
+        if removed {
+            self.attention_session_ids
+                .retain(|id| !excluded_ids.contains(id.as_str()));
+            self.bot_managed_sessions
+                .retain(|id, _| !excluded_ids.contains(id.as_str()));
+            self.bot_created_session_ids
+                .retain(|id| !excluded_ids.contains(id.as_str()));
+            self.running_session_count = self
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                .count();
+        }
+        removed
+    }
+
     pub fn remove_project_optimistic(&mut self, project_id: &ProjectId) -> bool {
         let before_projects = self.projects.len();
         self.projects.retain(|p| &p.id != project_id);
@@ -614,20 +638,23 @@ impl RuntimeSidebarMirror {
 
 /// Parses a serialized mirrored session state string plus transient flags into
 /// an [`AgentSessionState`].
+///
+/// Mirrors the focal row precedence in `sidebar_session_row_state`: an active
+/// user-input / approval wait (`needs_attention` with non-error state) outranks
+/// a still-open running turn (`is_running`).
 pub fn parse_mirrored_session_state(
     state: &str,
     is_running: bool,
     needs_attention: bool,
 ) -> AgentSessionState {
+    if needs_attention && state != "error" {
+        return AgentSessionState::NeedsInput;
+    }
     if is_running {
         return AgentSessionState::Running;
     }
     if needs_attention {
-        return if state == "error" {
-            AgentSessionState::Error
-        } else {
-            AgentSessionState::NeedsInput
-        };
+        return AgentSessionState::Error;
     }
     match state {
         "initializing" => AgentSessionState::Initializing,
@@ -730,6 +757,17 @@ pub async fn fetch_runtime_sidebar_mirror(
         });
     }
 
+    let side_chat_session_ids: BTreeSet<&str> = org_snapshot
+        .as_ref()
+        .map(|snapshot| {
+            snapshot
+                .side_chat_session_ids
+                .iter()
+                .map(String::as_str)
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut sessions = Vec::with_capacity(raw_sessions.len());
     let mut attention_session_ids = BTreeSet::new();
     let mut running_session_count = 0usize;
@@ -737,6 +775,7 @@ pub async fn fetch_runtime_sidebar_mirror(
         if bot_session_ids.contains(&session.id)
             || bot_home_workspace_ids.contains(&session.workspace_id)
             || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+            || side_chat_session_ids.contains(session.id.as_str())
             || !project_map.contains_key(session.project_id.as_str())
         {
             continue;
@@ -796,6 +835,81 @@ pub async fn fetch_runtime_sidebar_mirror(
         running_session_count,
         bot_managed_sessions,
         bot_created_session_ids,
+    })
+}
+
+/// Lightweight per-runtime Bot & Group Room mirror maintained for non-focal
+/// online instances (and preserved across focal switches) so the Bots sidebar
+/// supports instant multi-instance `Tabs` and `Grouped` rendering.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BotRuntimeMirror {
+    pub statuses: Vec<BotStatusSnapshot>,
+    pub rooms: Vec<BotRoomRecord>,
+    pub bot_topics: HashMap<BotId, Vec<BotHomeSessionSummary>>,
+    pub bot_previews: HashMap<BotId, String>,
+    pub bot_last_activity_ms: HashMap<BotId, i64>,
+    pub room_previews: HashMap<String, String>,
+    pub room_unread_counts: HashMap<String, usize>,
+    pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+}
+
+/// Fetches a lightweight Bot & Group Room sidebar mirror for a runtime using
+/// only summary RPCs (`list_bot_statuses`, `list_bot_rooms`, `list_home_sessions`).
+pub async fn fetch_runtime_bot_mirror(facade: &BackendFacade) -> BackendResult<BotRuntimeMirror> {
+    let bot_api = facade.bot();
+    let (statuses_res, rooms_res) =
+        tokio::join!(bot_api.list_bot_statuses(), bot_api.list_bot_rooms());
+    let statuses = statuses_res?;
+    let rooms = rooms_res.unwrap_or_default();
+
+    let topic_futs = statuses.iter().map(|status| {
+        let bot_id = status.bot.id.clone();
+        let api = facade.bot();
+        async move { (bot_id.clone(), api.list_home_sessions(bot_id).await) }
+    });
+    let mut bot_topics: HashMap<BotId, Vec<BotHomeSessionSummary>> = HashMap::new();
+    let mut bot_previews: HashMap<BotId, String> = HashMap::new();
+    let mut bot_last_activity_ms: HashMap<BotId, i64> = HashMap::new();
+
+    for (bot_id, res) in futures_util::future::join_all(topic_futs).await {
+        if let Ok(topics) = res {
+            let mut latest_ts = 0_i64;
+            let mut latest_preview: Option<(i64, String)> = None;
+            for topic in &topics {
+                if topic.archived_at_ms.is_some() {
+                    continue;
+                }
+                latest_ts = latest_ts.max(topic.updated_at_ms);
+                if let Some(preview) = topic
+                    .preview
+                    .as_deref()
+                    .and_then(vibex_core::sanitize_bot_preview_text)
+                    && latest_preview
+                        .as_ref()
+                        .is_none_or(|(ts, _)| topic.updated_at_ms >= *ts)
+                {
+                    latest_preview = Some((topic.updated_at_ms, preview));
+                }
+            }
+            if latest_ts > 0 {
+                bot_last_activity_ms.insert(bot_id.clone(), latest_ts);
+            }
+            if let Some((_, preview)) = latest_preview {
+                bot_previews.insert(bot_id.clone(), preview);
+            }
+            bot_topics.insert(bot_id, topics);
+        }
+    }
+
+    Ok(BotRuntimeMirror {
+        statuses,
+        rooms,
+        bot_topics,
+        bot_previews,
+        bot_last_activity_ms,
+        room_previews: HashMap::new(),
+        room_unread_counts: HashMap::new(),
+        selected_session_by_bot: HashMap::new(),
     })
 }
 
@@ -914,7 +1028,11 @@ impl SidebarMirrorRegistry {
                     .collect(),
             })
             .collect();
-        if mirror.organization.as_ref() == Some(&organization)
+        let side_chat_ids: BTreeSet<String> =
+            organization.side_chat_session_ids.iter().cloned().collect();
+        let stripped = mirror.strip_sessions(&side_chat_ids);
+        if !stripped
+            && mirror.organization.as_ref() == Some(&organization)
             && mirror.session_groups == session_groups
         {
             return false;
@@ -924,6 +1042,23 @@ impl SidebarMirrorRegistry {
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
+    }
+
+    pub fn strip_sessions_all(&mut self, excluded_ids: &BTreeSet<String>) -> bool {
+        if excluded_ids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for mirror in self.mirrors.values_mut() {
+            if mirror.strip_sessions(excluded_ids) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+            self.dirty = true;
+        }
+        changed
     }
 
     pub fn rename_project(&mut self, runtime_id: &str, project_id: &ProjectId, name: &str) -> bool {
@@ -1671,5 +1806,47 @@ mod tests {
         let mut mutable = cached.clone();
         assert!(mutable.remove_session_optimistic(&created_released));
         assert!(!mutable.bot_created_session_ids.contains(&created_released));
+    }
+
+    #[test]
+    fn mirrored_state_precedence_and_error_cache_preservation() {
+        // An active approval / user-input wait outranks a still-open running turn,
+        // matching focal `sidebar_session_row_state`.
+        assert_eq!(
+            parse_mirrored_session_state("needs_input", true, true),
+            AgentSessionState::NeedsInput
+        );
+        assert_eq!(
+            parse_mirrored_session_state("running", true, true),
+            AgentSessionState::NeedsInput
+        );
+        assert_eq!(
+            parse_mirrored_session_state("running", true, false),
+            AgentSessionState::Running
+        );
+        assert_eq!(
+            parse_mirrored_session_state("error", false, true),
+            AgentSessionState::Error
+        );
+
+        // Durable failed sessions remain `error` in offline cache while clearing
+        // live `needs_attention` / `is_running` flags so they still match the
+        // Failed filter without raising live attention alerts.
+        let mut errored = sample_session("failed", 700, false, true);
+        errored.state = "error".to_string();
+        let mirror = sample_mirror("remote-offline", vec![errored]);
+        let stripped = mirror.strip_transient_for_cache();
+        assert_eq!(stripped.sessions[0].state, "error");
+        assert!(!stripped.sessions[0].needs_attention);
+        assert!(!stripped.sessions[0].is_running);
+        assert!(stripped.attention_session_ids.is_empty());
+        assert_eq!(
+            parse_mirrored_session_state(
+                &stripped.sessions[0].state,
+                stripped.sessions[0].is_running,
+                stripped.sessions[0].needs_attention,
+            ),
+            AgentSessionState::Error
+        );
     }
 }

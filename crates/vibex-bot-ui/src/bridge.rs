@@ -2,7 +2,7 @@
 //! Native Shell (`nsh`) Bot Space root component.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -339,6 +339,52 @@ pub struct BotSidebarGroup {
     pub collapsed: bool,
 }
 
+/// Multi-instance sidebar presentation mirrored from the desktop workbench's
+/// unified sidebar scope & layout toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotSidebarMultiInstanceMode {
+    #[default]
+    Single,
+    Tabs,
+    Grouped,
+}
+
+/// Health status tone of a runtime instance header in the multi-instance Bot
+/// sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotRuntimeHealthTone {
+    #[default]
+    Ready,
+    Warning,
+    Danger,
+    Muted,
+}
+
+/// Per-instance Bot & Group Room slice projected into the Bot left sidebar
+/// when multi-instance `Tabs` or `Grouped` layout is active.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BotRuntimeSectionSnapshot {
+    pub runtime_id: String,
+    pub display_name: String,
+    pub is_local: bool,
+    pub is_focal: bool,
+    pub is_online: bool,
+    pub is_connecting: bool,
+    pub needs_attention_home_conflict: bool,
+    pub health_tone: BotRuntimeHealthTone,
+    pub route_label: String,
+    pub offline_relative_label: Option<String>,
+    pub collapsed: bool,
+    pub statuses: Vec<BotStatusSnapshot>,
+    pub rooms: Vec<BotRoomRecord>,
+    pub bot_topics: HashMap<BotId, Vec<BotHomeSessionSummary>>,
+    pub bot_previews: HashMap<BotId, String>,
+    pub bot_last_activity_ms: HashMap<BotId, i64>,
+    pub room_previews: HashMap<String, String>,
+    pub room_unread_counts: HashMap<String, usize>,
+    pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+}
+
 /// Embedded brand SVG logo supplied by the desktop host for an Agent, Provider, or Model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotBrandIcon {
@@ -533,6 +579,10 @@ pub struct BotSpaceSnapshot {
     pub direct_session_running: Option<bool>,
     pub creating_bot: Option<BotCreatingSnapshot>,
     pub action_error: Option<String>,
+    /// Monotonic counter incremented each time the host records a new
+    /// `action_error`, so consecutive failures with identical error messages
+    /// are still distinguished from the baseline error visible before send.
+    pub action_error_revision: u64,
     pub copy_notice: Option<String>,
     pub export_notice: Option<String>,
 
@@ -576,6 +626,7 @@ pub struct BotSpaceSnapshot {
     pub doc_editor: Option<BotDocEditorSnapshot>,
 
     pub runtime_catalog: Option<SessionRuntimeOptionCatalog>,
+    pub saved_runtime_selections_by_agent: BTreeMap<AgentId, SessionRuntimeSelection>,
     pub default_new_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime: Option<SessionRuntimeSelection>,
     pub active_bot_runtime_state: Option<AgentSessionRuntimeSelectionState>,
@@ -617,6 +668,33 @@ pub struct BotSpaceSnapshot {
     /// Remote federated room members that were unreachable on the latest send,
     /// keyed by `room_id`.
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
+    /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
+    pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
+    /// Persisted per-Bot Live Co-Pilot preferences keyed by `BotId`.
+    pub bot_live_configs: HashMap<BotId, vibex_core::BotLiveCoPilotConfig>,
+    /// Latest conservative host capability probe for Live Co-Pilot readiness.
+    pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
+    /// Saved Provider Profiles `(profile_id, display_name)` selectable for Live Co-Pilot.
+    pub live_provider_profiles: Vec<(String, String)>,
+    /// Effective global Speech / STT setting inherited by Bot Default Live Co-Pilot.
+    pub global_speech_stt: vibex_core::BotLiveSttConfig,
+    /// Scope key currently recording composer dictation inside Bot Space (if any).
+    pub speech_dictation_scope: Option<String>,
+    /// True while an active Bot composer dictation clip is being transcribed.
+    pub speech_dictation_transcribing: bool,
+    /// Elapsed recording duration in milliseconds for the active Bot dictation.
+    pub speech_dictation_elapsed_ms: u64,
+    /// Percentage (`0..=100`) while an offline speech model is downloading.
+    pub speech_download_percent: Option<u8>,
+    /// Monotonic dictation completion payload `(seq, scope_key, text, auto_send)`
+    /// consumed once by the active Bot composer to append/send transcribed text.
+    pub speech_dictation_insert: Option<(u64, String, String, bool)>,
+    /// Unified desktop sidebar multi-instance layout mode (`Single`, `Tabs`, or `Grouped`).
+    pub multi_instance_mode: BotSidebarMultiInstanceMode,
+    /// Selected instance tab ID when `multi_instance_mode == BotSidebarMultiInstanceMode::Tabs`.
+    pub selected_runtime_id: Option<String>,
+    /// Ordered runtime sections when `multi_instance_mode != BotSidebarMultiInstanceMode::Single`.
+    pub runtime_sections: Vec<BotRuntimeSectionSnapshot>,
 }
 
 /// Remote instance grant drafted during Bot creation before a `BotId` exists.
@@ -651,6 +729,19 @@ impl BotSpaceSnapshot {
 
     pub fn room_scope_key(room_id: &str) -> String {
         format!("room:{room_id}")
+    }
+
+    /// Returns the currently selected instance section in `Tabs` mode, falling
+    /// back to the focal runtime or the first available section.
+    pub fn selected_runtime_section(&self) -> Option<&BotRuntimeSectionSnapshot> {
+        if self.runtime_sections.is_empty() {
+            return None;
+        }
+        self.selected_runtime_id
+            .as_deref()
+            .and_then(|id| self.runtime_sections.iter().find(|s| s.runtime_id == id))
+            .or_else(|| self.runtime_sections.iter().find(|s| s.is_focal))
+            .or_else(|| self.runtime_sections.first())
     }
 
     /// Returns the currently selected direct topic session for `bot_id`,
@@ -874,6 +965,7 @@ impl BotSpaceSnapshot {
             workspaces: self.workspaces.clone(),
             doc_editor: self.doc_editor.clone(),
             runtime_catalog: self.runtime_catalog.clone(),
+            saved_runtime_selections_by_agent: self.saved_runtime_selections_by_agent.clone(),
             active_bot_runtime: self.active_bot_runtime.clone(),
             active_bot_runtime_state: self.active_bot_runtime_state.clone(),
             runtime_agent_icons: self.runtime_agent_icons.clone(),
@@ -886,6 +978,11 @@ impl BotSpaceSnapshot {
             remote_peer_bots: self.remote_peer_bots.clone(),
             remote_peer_workspaces: self.remote_peer_workspaces.clone(),
             room_unreachable_members: self.room_unreachable_members.clone(),
+            active_live_copilot: self.active_live_copilot.clone(),
+            bot_live_configs: self.bot_live_configs.clone(),
+            live_platform_capabilities: self.live_platform_capabilities.clone(),
+            live_provider_profiles: self.live_provider_profiles.clone(),
+            global_speech_stt: self.global_speech_stt.clone(),
             ..Self::default()
         }
     }
@@ -898,6 +995,58 @@ pub enum BotSpaceCommand {
     SelectBotTopic {
         bot_id: BotId,
         session_id: VibexSessionId,
+    },
+    SelectScopedBot {
+        runtime_id: String,
+        bot_id: BotId,
+    },
+    SelectScopedBotTopic {
+        runtime_id: String,
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
+    SelectScopedRoom {
+        runtime_id: String,
+        room_id: String,
+    },
+    OpenCreateBotForRuntime {
+        runtime_id: String,
+    },
+    OpenNewGroupForRuntime {
+        runtime_id: String,
+    },
+    ToggleRuntimeSectionCollapsed {
+        runtime_id: String,
+    },
+    ConnectRuntime {
+        runtime_id: String,
+    },
+    /// Switches the sidebar to single-instance scope focused on `runtime_id`.
+    FocusRuntime {
+        runtime_id: String,
+    },
+    /// Opens the desktop Runtime Manager detail sheet for `runtime_id`.
+    OpenRuntimeDetails {
+        runtime_id: String,
+    },
+    /// Reconnects an offline or conflicted pooled remote runtime.
+    ReconnectRuntime {
+        runtime_id: String,
+    },
+    /// Disconnects a pooled remote runtime.
+    DisconnectRuntime {
+        runtime_id: String,
+    },
+    /// Moves `runtime_id` to the first slot in the shared sidebar instance order.
+    MoveRuntimeSectionToTop {
+        runtime_id: String,
+    },
+    /// Reorders `runtime_id` before or after `target_runtime_id` in the shared
+    /// sidebar instance order.
+    ReorderRuntimeSection {
+        runtime_id: String,
+        target_runtime_id: String,
+        after: bool,
     },
     CreateDirectTopic {
         bot_id: BotId,
@@ -1041,6 +1190,43 @@ pub enum BotSpaceCommand {
     OpenExternalUrl(String),
     OpenPathExternal(String),
 
+    /// Opens or focuses the Floating Bot Companion Pill for `bot_id` (starting
+    /// a session or offering handover if another Bot holds the desktop lease).
+    OpenLiveCoPilot {
+        bot_id: BotId,
+    },
+    /// Starts a Live Co-Pilot session for `bot_id`, optionally forcing atomic
+    /// handover from another active Bot.
+    StartLiveCoPilot {
+        bot_id: BotId,
+        force_handover: bool,
+    },
+    /// Cleanly ends the active Live Co-Pilot session and archives its summary.
+    StopLiveCoPilot,
+    /// Persists updated per-Bot Live Co-Pilot configuration in desktop UI state.
+    UpdateBotLiveConfig {
+        bot_id: BotId,
+        config: vibex_core::BotLiveCoPilotConfig,
+    },
+    /// Triggers a fresh host readiness & capability probe for Live Co-Pilot.
+    RefreshBotLiveCapabilities,
+    /// Opens the desktop Computer panel / action audit ledger window.
+    OpenComputerPanel,
+    /// Opens the desktop Settings dialog directly to the Speech input page.
+    OpenSpeechSettings,
+    /// Starts or stops composer voice dictation for the given Bot/Room scope key.
+    ToggleBotDictation {
+        scope_key: String,
+    },
+    /// Finishes active Bot composer voice dictation, optionally auto-sending once transcribed.
+    StopBotDictation {
+        auto_send: bool,
+    },
+    /// Cancels active Bot composer voice dictation without transcribing.
+    CancelBotDictation,
+    /// Pre-warms the installed offline speech worker on mic hover.
+    PrepareSpeechModel,
+
     CreateBot {
         name: String,
         description: String,
@@ -1091,6 +1277,13 @@ pub enum BotSpaceCommand {
     DismissNeedsYou {
         bot_id: BotId,
         item_id: BotItemId,
+    },
+    ReplyNeedsYouItem {
+        bot_id: BotId,
+        item_id: BotItemId,
+        session_id: VibexSessionId,
+        item_title: String,
+        reply_text: String,
     },
     ResolvePermission {
         bot_id: BotId,

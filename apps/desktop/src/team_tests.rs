@@ -11,7 +11,7 @@ use vibex_db::{
 };
 
 enum Observed {
-    Message(HumanAgentMessageRequest),
+    Message(Box<HumanAgentMessageRequest>),
     Permission(ResolvePermissionRequest),
     Timeline(VibexSessionId),
     Delegation(MutationRequest<HumanDelegationRequest>),
@@ -93,7 +93,9 @@ impl vibex_backend::AgentBackend for TeamAgent {
         request: MutationRequest<HumanAgentMessageRequest>,
     ) -> BackendFuture<'_, Vec<TimelineItem>> {
         self.received.lock().unwrap().push(request.payload.clone());
-        let _ = self.observed.send(Observed::Message(request.payload));
+        let _ = self
+            .observed
+            .send(Observed::Message(Box::new(request.payload)));
         Box::pin(async { Ok(Vec::new()) })
     }
     fn resolve_permission(
@@ -1265,6 +1267,7 @@ fn team_worker_revision_rearms_its_queue_and_keeps_its_lifecycle_state(cx: &mut 
             AutoContinueTurnStatus {
                 session_updated_at_ms: 1,
                 ended_normally: Some(true),
+                confirmed_no_turn: false,
                 explicitly_cancelled: false,
             },
         );
@@ -1439,6 +1442,7 @@ async fn auto_continue_does_not_settle_a_revision_without_a_verdict(cx: &mut Tes
             AutoContinueTurnStatus {
                 session_updated_at_ms: unfinished.updated_at_ms,
                 ended_normally: None,
+                confirmed_no_turn: false,
                 explicitly_cancelled: false,
             },
         );
@@ -1674,12 +1678,16 @@ fn team_tree_collapse_and_keyboard_order_follow_grouped_and_compact_rows(cx: &mu
     draw(cx);
     cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {
-            window.focus(&workbench.delegated_row_focus[session(0).id.as_str()], cx);
+            let focus = workbench.delegated_row_focus.borrow()[session(0).id.as_str()].clone();
+            window.focus(&focus, cx);
         });
     });
     cx.simulate_keystrokes("down");
     cx.update(|window, cx| {
-        assert!(workbench.read(cx).delegated_row_focus[session(1).id.as_str()].is_focused(window))
+        assert!(
+            workbench.read(cx).delegated_row_focus.borrow()[session(1).id.as_str()]
+                .is_focused(window)
+        )
     });
     for hierarchy in [
         SidebarHierarchyMode::Compact,
@@ -3432,6 +3440,494 @@ fn team_root_page_never_files_a_navigation_root_as_a_delegated_child(cx: &mut Te
             !workbench.delegated_roots_dirty,
             "a row a mutation took off the sidebar is not a stale list"
         );
+
+        // A side-chat session is deliberately routed into
+        // `side_chat_sessions_by_id` rather than `self.sessions`, so seeing it
+        // as an ownership root on the delegated tree page must update its
+        // cached snapshot without marking `delegated_roots_dirty` (otherwise
+        // local runtimes enter an infinite delegated-tree -> overview reload
+        // loop).
+        let side_chat = session(9);
+        workbench.ui_state.session.side_chat_sessions.insert(
+            session(0).id.to_string(),
+            side_chat.id.to_string(),
+        );
+        workbench.delegated_roots_dirty = false;
+        workbench.apply_delegated_page(
+            None,
+            false,
+            SessionTreePage {
+                nodes: vec![node(9, None, 0)],
+                registry: vec![side_chat.clone()],
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(
+            !workbench.delegated_roots_dirty,
+            "a side-chat root must not mark delegated_roots_dirty or trigger an overview reload spin loop"
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_chat.id.as_str()),
+            Some(&side_chat),
+            "side-chat snapshot metadata should still be refreshed in side_chat_sessions_by_id"
+        );
+    });
+}
+
+#[gpui::test]
+fn apply_loaded_ui_state_evicts_side_chat_sessions_from_sidebar_and_publishes_ids(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    workbench.update(cx, |workbench, cx| {
+        let main = session(0);
+        let side_chat = session(10);
+        workbench.sessions = vec![main.clone(), side_chat.clone()];
+        workbench
+            .sidebar_mirrors
+            .upsert(crate::sidebar_mirror::RuntimeSidebarMirror {
+                runtime_id: "remote-dev-home".to_string(),
+                display_name: "dev-home".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1),
+                projects: Vec::new(),
+                workspaces: Vec::new(),
+                sessions: vec![
+                    crate::sidebar_mirror::SidebarSessionMirror::from_session(&main),
+                    crate::sidebar_mirror::SidebarSessionMirror::from_session(&side_chat),
+                ],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
+            });
+
+        let mut persisted = DesktopUiStateV1::default();
+        persisted.session.side_chat_sessions.insert(
+            main.id.as_str().to_string(),
+            side_chat.id.as_str().to_string(),
+        );
+
+        workbench.apply_loaded_ui_state(persisted, cx);
+
+        assert!(
+            workbench
+                .sessions
+                .iter()
+                .all(|item| item.id != side_chat.id),
+            "side chat must be evicted from desktop sidebar sessions when UI state hydrates"
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_chat.id.as_str()),
+            Some(&side_chat)
+        );
+        let mirror = workbench
+            .sidebar_mirrors
+            .get("remote-dev-home")
+            .expect("remote mirror should remain registered");
+        assert!(
+            mirror.sessions.iter().all(|item| item.id != side_chat.id),
+            "side chat must be stripped from cached sidebar mirrors"
+        );
+        assert!(
+            workbench
+                .sidebar_organization_view()
+                .side_chat_session_ids
+                .contains(side_chat.id.as_str()),
+            "sidebar organization view should advertise side-chat ids to mirrors and mobile"
+        );
+    });
+}
+
+#[gpui::test]
+fn side_chat_companion_is_isolated_from_main_session_companion(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let main = session(0);
+            let mut side_chat = session(11);
+            side_chat.state = AgentSessionState::Running;
+            let main_id = main.id.clone();
+            let side_id = side_chat.id.clone();
+
+            workbench.sessions = vec![main];
+            workbench.selected_session_id = Some(main_id.clone());
+            workbench.ui_state.session.side_chat_sessions.insert(
+                main_id.as_str().to_string(),
+                side_id.as_str().to_string(),
+            );
+            workbench
+                .side_chat_sessions_by_id
+                .insert(side_id.as_str().to_string(), side_chat);
+            let _ = workbench.ui_state.arena.unlock("claude");
+
+            // Give both main (Idle) and side chat (Running) the same unlocked Agent.
+            workbench.borrow_session_view(&main_id);
+            workbench.timeline.session_id = Some(main_id.clone());
+            workbench.runtime_selection = Some(selection_state("claude-sonnet"));
+            workbench.with_session_view(&side_id, |this| {
+                this.timeline.session_id = Some(side_id.clone());
+                this.runtime_selection = Some(selection_state("claude-sonnet"));
+            });
+
+            // Simulate repeated alternating frames between main chat (Idle) and
+            // side chat (Running). Previously both shared `self.session_companion`,
+            // causing main chat to show a leaving companion and resetting side
+            // chat back to its entrance animation every frame.
+            let mut side_companion_id = None;
+            for _ in 0..3 {
+                let main_snapshot =
+                    workbench.with_session_view_for_render(Some(&main_id), |this| {
+                        this.sync_composer_shell_snapshot(true, window, cx)
+                    });
+                assert!(
+                    main_snapshot.floating_companion.is_none(),
+                    "idle main chat must not display the Boss patrol while only side chat is running"
+                );
+
+                let side_snapshot =
+                    workbench.with_session_view_for_render(Some(&side_id), |this| {
+                        this.sync_composer_shell_snapshot(true, window, cx)
+                    });
+                let floating = side_snapshot
+                    .floating_companion
+                    .expect("running side chat must mount its own Boss patrol lane");
+                assert_ne!(
+                    floating.companion.entity_id(),
+                    workbench.session_companion.entity_id(),
+                    "side chat must use a dedicated Companion entity isolated from main chat"
+                );
+                if let Some(prev_id) = side_companion_id {
+                    assert_eq!(floating.companion.entity_id(), prev_id);
+                } else {
+                    side_companion_id = Some(floating.companion.entity_id());
+                }
+            }
+
+            // Re-checking main chat after side chat is roaming must still keep
+            // main chat idle without disturbing side chat's companion mirror.
+            let main_after = workbench.with_session_view_for_render(Some(&main_id), |this| {
+                this.sync_composer_shell_snapshot(true, window, cx)
+            });
+            assert!(main_after.floating_companion.is_none());
+            let side_slot = workbench
+                .secondary_session_companions
+                .get(side_id.as_str())
+                .expect("side chat companion slot should exist");
+            assert!(
+                side_slot.lane_mirror.visible_lane_height(false).is_some(),
+                "side chat companion must stay roaming after main chat renders"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn sidebar_side_chat_status_reflects_running_needs_input_error_unread_and_idle(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    workbench.update(cx, |workbench, cx| {
+        let main = session(0);
+        let other = session(12);
+        let mut side_chat = session(13);
+        let main_id = main.id.clone();
+        let side_id = side_chat.id.clone();
+
+        assert!(
+            workbench
+                .side_chat_sidebar_status(other.id.as_str())
+                .is_none(),
+            "sessions without a side chat should not render a side-chat status"
+        );
+        assert!(
+            workbench
+                .render_sidebar_side_chat_badge(&other.id, cx)
+                .is_none()
+        );
+
+        workbench
+            .ui_state
+            .session
+            .side_chat_sessions
+            .insert(main_id.as_str().to_string(), side_id.as_str().to_string());
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat.clone());
+
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((side_id.as_str().to_string(), AgentSessionState::Idle, false))
+        );
+        assert!(
+            workbench
+                .render_sidebar_side_chat_badge(&main_id, cx)
+                .is_some()
+        );
+
+        // Running side chat surfaces as Running even when main chat is Idle.
+        side_chat.state = AgentSessionState::Running;
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat.clone());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((
+                side_id.as_str().to_string(),
+                AgentSessionState::Running,
+                false
+            ))
+        );
+
+        // NeedsInput outranks Running when a permission/question is pending.
+        workbench
+            .pending_user_request_ids
+            .entry(side_id.as_str().to_string())
+            .or_default()
+            .insert("req-1".to_string());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((
+                side_id.as_str().to_string(),
+                AgentSessionState::NeedsInput,
+                false
+            ))
+        );
+        workbench.pending_user_request_ids.remove(side_id.as_str());
+
+        // Error state is preserved on the parent row badge.
+        side_chat.state = AgentSessionState::Error;
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat.clone());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((
+                side_id.as_str().to_string(),
+                AgentSessionState::Error,
+                false
+            ))
+        );
+
+        // Settled unread reply shows unread while hidden, and clears when visible.
+        side_chat.state = AgentSessionState::Idle;
+        workbench
+            .side_chat_sessions_by_id
+            .insert(side_id.as_str().to_string(), side_chat);
+        workbench
+            .unread_agent_completion_session_ids
+            .insert(side_id.as_str().to_string());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((side_id.as_str().to_string(), AgentSessionState::Idle, true))
+        );
+
+        workbench.ui_state.workbench.preview_visible = true;
+        workbench.last_visibility.preview_docked = true;
+        workbench
+            .code_active_side_chat_session_ids
+            .borrow_mut()
+            .insert(side_id.as_str().to_string());
+        assert_eq!(
+            workbench.side_chat_sidebar_status(main_id.as_str()),
+            Some((side_id.as_str().to_string(), AgentSessionState::Idle, false))
+        );
+    });
+}
+
+#[gpui::test]
+fn clicking_side_chat_mention_opens_right_panel_and_blocks_nesting(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let main_a = session(0);
+            let main_b = session(14);
+            let mut side_chat = session(15);
+            side_chat.title = "侧聊".to_string();
+            let main_a_id = main_a.id.clone();
+            let main_b_id = main_b.id.clone();
+            let side_id = side_chat.id.clone();
+
+            workbench.sessions = vec![main_a, main_b];
+            workbench.selected_session_id = Some(main_a_id.clone());
+            workbench
+                .ui_state
+                .session
+                .side_chat_sessions
+                .insert(main_a_id.as_str().to_string(), side_id.as_str().to_string());
+            workbench
+                .side_chat_sessions_by_id
+                .insert(side_id.as_str().to_string(), side_chat);
+            workbench.ui_state.workbench.preview_visible = false;
+
+            // Clicking a `@侧聊` session mention chip inside main_a opens the
+            // right-panel Side Chat tab instead of replacing the main session.
+            let token = vibex_ui::inline_token::InlineToken {
+                kind: vibex_ui::inline_token::InlineTokenKind::Session,
+                label: "侧聊".to_string(),
+                target: format!("vibex://session/{}", side_id.as_str()),
+                raw: "@侧聊".to_string(),
+                agent_identity: None,
+            };
+            workbench.activate_inline_token(token.clone(), window, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "clicking a side-chat mention must keep the parent main session selected"
+            );
+            assert!(
+                workbench.ui_state.workbench.preview_visible,
+                "clicking a side-chat mention should reveal the right editor panel"
+            );
+            assert!(
+                workbench
+                    .code_active_side_chat_session_ids
+                    .borrow()
+                    .contains(side_id.as_str()),
+                "clicking a side-chat mention should open the side chat tab in the right panel"
+            );
+
+            // Clicking the same side-chat mention from a different main session
+            // navigates the main column to its parent main_a (never to side_chat)
+            // and opens the side chat tab in the right panel.
+            workbench.selected_session_id = Some(main_b_id);
+            workbench.ui_state.workbench.preview_visible = false;
+            workbench.activate_inline_token(token, window, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "navigating to a side-chat reference from another session must select its parent"
+            );
+            assert!(workbench.ui_state.workbench.preview_visible);
+            assert!(
+                workbench
+                    .code_active_side_chat_session_ids
+                    .borrow()
+                    .contains(side_id.as_str())
+            );
+
+            // Side chats must never join an ad-hoc main split pane.
+            assert!(!workbench.session_can_join_ad_hoc_split(side_id.as_str()));
+
+            // Restoring a persisted state that accidentally saved the side-chat
+            // id as `selected_session_id` heals back to its parent main session.
+            let mut persisted = DesktopUiStateV1::default();
+            persisted.workbench.selected_session_id = Some(side_id.as_str().to_string());
+            persisted
+                .session
+                .side_chat_sessions
+                .insert(main_a_id.as_str().to_string(), side_id.as_str().to_string());
+            workbench.apply_loaded_ui_state(persisted, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "persisted side-chat selection should heal to its parent main session"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn composer_side_chat_suggestion_remembers_parent_and_routes_token_clicks_to_right_panel(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let mut main_a = session(0);
+            main_a.title = "修复打开侧聊时轮次预览条抽搐问题".to_string();
+            let main_b = session(14);
+            let side_id = session(15).id;
+            let main_a_id = main_a.id.clone();
+            let main_b_id = main_b.id.clone();
+
+            workbench.sessions = vec![main_a, main_b];
+            workbench.selected_session_id = Some(main_b_id);
+            workbench.ui_state.workbench.preview_visible = false;
+
+            let suggestion = vibex_core::AgentCommandEntry {
+                id: format!("reference:session:{}", side_id.as_str()),
+                trigger: vibex_core::AgentCommandTrigger::Mention,
+                source_kind: vibex_core::AgentCommandSourceKind::Reference,
+                label: "@侧聊 · 修复打开侧聊时…".to_string(),
+                description: Some("antigravity".to_string()),
+                insertion_text: "@侧聊 · 修复打开侧聊时… ".to_string(),
+                command_name: None,
+                provider_kind: Some(vibex_core::ProviderKind::Acp),
+                prompt_id: None,
+                skill_id: None,
+                reference_path: None,
+                selection_behavior: vibex_core::AgentCommandSelectionBehavior::Insert,
+                execution_behavior: vibex_core::AgentCommandExecutionBehavior::None,
+                destructive: false,
+                metadata: vec![
+                    vibex_core::ProviderBindingMetadata {
+                        key: vibex_desktop_runtime::COMPOSER_SESSION_REFERENCE_KEY.to_string(),
+                        value: format!("vibex://session/{}", side_id.as_str()),
+                    },
+                    vibex_core::ProviderBindingMetadata {
+                        key: vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY
+                            .to_string(),
+                        value: main_a_id.as_str().to_string(),
+                    },
+                    vibex_core::ProviderBindingMetadata {
+                        key: vibex_desktop_runtime::COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY
+                            .to_string(),
+                        value: "修复打开侧聊时轮次预览条抽搐问题".to_string(),
+                    },
+                ],
+            };
+
+            assert_eq!(
+                composer_suggestion_side_chat_display(&suggestion),
+                Some((
+                    "侧聊".to_string(),
+                    Some("修复打开侧聊时轮次预览条抽搐问题".to_string())
+                ))
+            );
+
+            // Recording the suggestion's metadata teaches the workbench about the
+            // side chat's parent before local UI state has ever opened it.
+            workbench.remember_side_chat_parent_from_entry(&suggestion);
+            assert!(workbench.is_side_chat_session_id(side_id.as_str()));
+            assert_eq!(
+                workbench.side_chat_parent_session_id(&side_id),
+                Some(main_a_id.clone())
+            );
+            assert_eq!(
+                workbench
+                    .known_side_chat_parents()
+                    .get(side_id.as_str())
+                    .map(String::as_str),
+                Some(main_a_id.as_str())
+            );
+
+            // Clicking the composer token chip directly navigates to parent
+            // main_a and opens the side chat in the right panel (never mounting
+            // the side chat as `selected_session_id`).
+            let token_id =
+                VibexUseMention::session(&side_id, Some("@侧聊 · 修复打开侧聊时…")).encode();
+            workbench.open_composer_token_reference(&token_id, window, cx);
+            assert_eq!(
+                workbench.selected_session_id.as_ref(),
+                Some(&main_a_id),
+                "clicking a composer side-chat chip should navigate to its parent main session"
+            );
+            assert!(workbench.ui_state.workbench.preview_visible);
+            assert!(
+                workbench
+                    .code_active_side_chat_session_ids
+                    .borrow()
+                    .contains(side_id.as_str())
+            );
+        });
     });
 }
 
@@ -3557,7 +4053,7 @@ fn timeline_row(
 #[gpui::test]
 fn a_loaded_page_never_pins_an_unconfirmed_stop_to_a_settled_revision(cx: &mut TestAppContext) {
     let (workbench, cx, _) = fixture(cx, 1);
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         workbench.update(cx, |workbench, cx| {
             let session_id = session(0).id.clone();
             let revision = session(0).updated_at_ms;
@@ -3575,9 +4071,23 @@ fn a_loaded_page_never_pins_an_unconfirmed_stop_to_a_settled_revision(cx: &mut T
             assert_eq!(authoritative_loaded_turn_status(&items), None);
             workbench.cache_auto_continue_turn_status(&session_id, revision, None, cx);
             workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
-            // The unjudged revision is what the shell's real queue does with
-            // `None`: it waits, and the head must still leave once the
-            // authority's probe answers normally.
+            // An unjudged timeline load must NOT look like a confirmed-empty
+            // session: automatic dispatch waits and probes instead of firing.
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "an unjudged loaded page must not release a queued auto-send"
+            );
+            assert_eq!(
+                workbench.composer_queue.len(),
+                1,
+                "queued message must remain held until a normal completion verdict arrives"
+            );
+            // The head leaves once the authority's probe answers normally.
             workbench.cache_auto_continue_turn_status(&session_id, revision, Some(true), cx);
             assert!(
                 workbench
@@ -3585,6 +4095,211 @@ fn a_loaded_page_never_pins_an_unconfirmed_stop_to_a_settled_revision(cx: &mut T
                     .is_some_and(|status| status.ended_normally == Some(true)),
                 "a normal completion is the only verdict the queue may act on"
             );
+            assert!(
+                workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "a confirmed normal completion releases the queued auto-send"
+            );
+            assert!(workbench.composer_queue.is_empty());
+        });
+    });
+}
+
+/// After Vibex exits mid-turn and restarts, `recover_interrupted_sessions`
+/// leaves the session in `Error` with an interrupted-turn error item. A
+/// restored pre-send queue entry must NOT auto-dispatch — even after the
+/// startup timeline load caches an unjudged `None`, even if the probe budget is
+/// exhausted, and even for a due scheduled entry. Instead, auto-continue
+/// recovers the interrupted turn first, and the queued entry only auto-sends
+/// once that recovered turn finishes normally (or when the user manually sends
+/// it).
+#[gpui::test]
+fn interrupted_session_on_restart_recovers_before_dispatching_restored_queue(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    let session_id = session(0).id.clone();
+    let restart_revision = session(0).updated_at_ms + 50;
+    let now = unix_timestamp_ms();
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            // Simulate restart recovery: the running turn was interrupted when
+            // Vibex exited and is now in `Error`.
+            let mut interrupted = session(0);
+            interrupted.state = AgentSessionState::Error;
+            interrupted.updated_at_ms = restart_revision;
+            workbench.upsert_session_snapshot(interrupted);
+            workbench
+                .auto_continue_session_ids
+                .insert(session_id.as_str().to_string());
+
+            // 1. Startup timeline load sees the interrupted Error item and
+            // caches an unjudged `None` via `authoritative_loaded_turn_status`.
+            let interrupted_items = vec![
+                timeline_row(
+                    &session_id,
+                    1,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: "finish previous work".into(),
+                        attachments: Vec::new(),
+                        ..Default::default()
+                    }),
+                ),
+                timeline_row(
+                    &session_id,
+                    2,
+                    TimelineSource::Provider,
+                    TimelinePayload::Error(vibex_core::TimelineErrorPayload {
+                        code: "agent_turn_recovered_after_restart".into(),
+                        message: "Agent session was interrupted before the provider turn completed"
+                            .into(),
+                        recoverable: true,
+                    }),
+                ),
+            ];
+            assert_eq!(authoritative_loaded_turn_status(&interrupted_items), None);
+            workbench.cache_auto_continue_turn_status(&session_id, restart_revision, None, cx);
+
+            // Restore an ordinary queued message: must NOT auto-send.
+            workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "restored queued message must not auto-send after startup load on an interrupted session"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 2. Even if probe attempts are exhausted on an Error session, it
+            // must still refuse to auto-dispatch.
+            workbench.auto_continue_probe_tasks.remove(session_id.as_str());
+            workbench.auto_continue_probe_attempts.insert(
+                session_id.to_string(),
+                AutoContinueProbeAttempt {
+                    session_updated_at_ms: restart_revision,
+                    attempted_at: Instant::now() - AUTO_CONTINUE_PROBE_RETRY_BACKOFF,
+                    attempts: AUTO_CONTINUE_PROBE_MAX_ATTEMPTS,
+                },
+            );
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "an Error session with no obtainable probe verdict must still hold its queued message"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 3. A due scheduled message on the interrupted Error session also
+            // waits behind recovery rather than overtaking it.
+            workbench.composer_queue =
+                vec![head_queue_message(2, &session_id, Some(now - 1_000))];
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::Automatic,
+                    window,
+                    cx,
+                ),
+                "a due scheduled message must wait for an interrupted Error session to recover"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 4. Authoritative probe confirms the interrupted turn did not end
+            // normally -> auto-continue arms its recovery countdown while the
+            // queued message remains held.
+            workbench.composer_queue = vec![head_queue_message(1, &session_id, None)];
+            workbench.cache_auto_continue_turn_status_with_cancellation(
+                &session_id,
+                restart_revision,
+                Some(false),
+                false,
+                cx,
+            );
+            assert!(
+                workbench
+                    .auto_continue_countdowns
+                    .contains_key(session_id.as_str()),
+                "auto-continue must arm recovery for the interrupted turn instead of being preempted"
+            );
+            assert!(
+                !workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::AfterCompletion,
+                    window,
+                    cx,
+                ),
+                "queued message stays held while the interrupted turn is waiting to recover"
+            );
+            assert_eq!(workbench.composer_queue.len(), 1);
+
+            // 5. The interrupted turn resumes (`Running`) and completes
+            // normally (`Idle`, `ended_normally == Some(true)`).
+            let mut running = session(0);
+            running.state = AgentSessionState::Running;
+            running.updated_at_ms = restart_revision + 10;
+            workbench.upsert_session_snapshot(running);
+            assert!(!workbench.maybe_dispatch_next_composer_queue_message(
+                None,
+                ComposerQueueDispatchBehavior::Automatic,
+                window,
+                cx,
+            ));
+
+            let mut recovered = session(0);
+            recovered.state = AgentSessionState::Idle;
+            recovered.updated_at_ms = restart_revision + 20;
+            workbench.upsert_session_snapshot(recovered);
+            workbench.cache_auto_continue_turn_status(
+                &session_id,
+                restart_revision + 20,
+                Some(true),
+                cx,
+            );
+            assert!(
+                workbench.maybe_dispatch_next_composer_queue_message(
+                    None,
+                    ComposerQueueDispatchBehavior::AfterCompletion,
+                    window,
+                    cx,
+                ),
+                "queued message auto-dispatches once the recovered turn completes normally"
+            );
+            assert!(workbench.composer_queue.is_empty());
+
+            // 6. Manual user send (`ForceNext`) still sends immediately even on
+            // an interrupted Error session.
+            let mut interrupted_again = session(0);
+            interrupted_again.state = AgentSessionState::Error;
+            interrupted_again.updated_at_ms = restart_revision + 30;
+            workbench.upsert_session_snapshot(interrupted_again);
+            workbench.cache_auto_continue_turn_status(
+                &session_id,
+                restart_revision + 30,
+                Some(false),
+                cx,
+            );
+            workbench.composer_queue = vec![head_queue_message(3, &session_id, None)];
+            assert!(
+                workbench.maybe_dispatch_next_composer_queue_message(
+                    Some(&session_id),
+                    ComposerQueueDispatchBehavior::ForceNext,
+                    window,
+                    cx,
+                ),
+                "manual user send must still dispatch on an interrupted session"
+            );
+            assert!(workbench.composer_queue.is_empty());
         });
     });
 }
@@ -3751,6 +4466,7 @@ fn an_authoritative_overview_read_wakes_a_waiting_auto_send(cx: &mut TestAppCont
                 AutoContinueTurnStatus {
                     session_updated_at_ms: session(0).updated_at_ms,
                     ended_normally: Some(false),
+                    confirmed_no_turn: false,
                     explicitly_cancelled: false,
                 },
             );
@@ -5425,10 +6141,12 @@ fn only_pane_tab_drops_compare_the_drags_host() {
     assert!(sidebar.contains("match drag.host.group_id()"));
 }
 
-/// The ad-hoc layout is window-local and not part of `DesktopUiStateV1`, so
-/// changing it queues no ui-state write; a group's layout change still does.
+/// The ad-hoc layout is saved in `DesktopUiStateV1::session_split` under the
+/// runtime authority on screen, and nowhere else: a change queues a ui-state
+/// write and leaves the sidebar organization — what remote clients sync —
+/// exactly as it was. Merging the split forgets the saved copy.
 #[gpui::test]
-fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
+fn an_ad_hoc_layout_change_is_saved_under_its_authority(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().expect("tempdir should exist");
     let (workbench, cx, _receiver) = fixture(cx, 3);
     workbench.update(cx, |workbench, cx| {
@@ -5442,6 +6160,9 @@ fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
                 .as_ref()
                 .is_some_and(ThrottledUiStateWriter::has_pending_write)
         };
+        let authority = SidebarUiState::LOCAL_AUTHORITY;
+        let organization = workbench.ui_state.sidebar.organization.clone();
+        let revision = workbench.sidebar_organization_view().revision;
         let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
         let ids: Vec<String> = (0..3).map(|index| session(index).id.to_string()).collect();
         workbench.ad_hoc_pane_layout = Some(PaneLayout::single_pane(main, &ids));
@@ -5455,19 +6176,425 @@ fn an_ad_hoc_layout_change_queues_no_ui_state_write(cx: &mut TestAppContext) {
             cx,
         );
         assert_eq!(ad_hoc_pane_count(workbench), 2);
+        assert!(pending(workbench), "the ad-hoc split is saved");
+        assert_eq!(
+            workbench.ui_state.session_split.get(authority),
+            workbench.ad_hoc_pane_layout.as_ref()
+        );
+        assert_eq!(workbench.ui_state.session_split.len(), 1);
+        // Local only: the sidebar organization and its revision are untouched.
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert_eq!(workbench.sidebar_organization_view().revision, revision);
+
         workbench.merge_session_group_panes(&PaneHostKey::AdHoc, cx);
         assert!(workbench.ad_hoc_pane_layout.is_none());
-        assert!(!pending(workbench), "the ad-hoc split is never saved");
+        assert!(
+            workbench.ui_state.session_split.is_empty(),
+            "a merged split is forgotten"
+        );
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+    });
+}
 
-        group(workbench, 3);
-        workbench.drop_session_group_tab(
-            &PaneHostKey::Group("team".into()),
+/// A split saved by an earlier run comes back once the authority's sessions
+/// have loaded. Panes whose sessions no longer exist are dropped, and a split
+/// left with nothing to split is forgotten rather than restored.
+#[gpui::test]
+fn a_saved_ad_hoc_split_is_restored_without_its_missing_sessions(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    workbench.update(cx, |workbench, _| {
+        let authority = SidebarUiState::LOCAL_AUTHORITY.to_string();
+        let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+        let mut saved = PaneLayout::single_pane(
             main,
-            &ids[2],
-            SessionGroupPaneDropRegion::Bottom,
+            &[session(0).id.to_string(), session(1).id.to_string()],
+        );
+        let second = saved
+            .split_with_new_session(
+                main,
+                session(1).id.as_str(),
+                vibex_desktop_model::SplitDirection::Horizontal,
+                "pane-2",
+                "split-1",
+            )
+            .unwrap();
+        saved
+            .split_with_new_session(
+                &second,
+                "session_team_gone",
+                vibex_desktop_model::SplitDirection::Vertical,
+                "pane-3",
+                "split-2",
+            )
+            .unwrap();
+        assert_eq!(saved.tree.pane_count(), 3);
+        workbench
+            .ui_state
+            .session_split
+            .insert(authority.clone(), saved);
+
+        // Nothing is restored before the session list is known.
+        workbench.sessions_loaded = false;
+        workbench.restore_ad_hoc_pane_layout();
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+
+        workbench.sessions_loaded = true;
+        workbench.reconcile_sidebar_state();
+        let restored = workbench
+            .ad_hoc_pane_layout
+            .clone()
+            .expect("the saved split is restored");
+        assert_eq!(restored.tree.pane_ids(), [main, "pane-2"]);
+        assert_eq!(
+            restored.tree.ordered_session_ids(),
+            [session(0).id.to_string(), session(1).id.to_string()]
+        );
+        assert_eq!(
+            workbench.ui_state.session_split.get(&authority),
+            Some(&restored),
+            "the saved copy no longer names the missing session"
+        );
+        // The selected session is in the split, so the split is in front with
+        // its pane holding the keyboard.
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        assert_eq!(
+            restored.focused_session_id().as_deref(),
+            Some(session(0).id.as_str())
+        );
+
+        // A saved split that would come back as the plain view is forgotten.
+        workbench.park_ad_hoc_pane_layout();
+        workbench.ui_state.session_split.insert(
+            authority.clone(),
+            PaneLayout::single_pane(
+                main,
+                &[session(0).id.to_string(), "session_team_gone".to_string()],
+            ),
+        );
+        workbench.reconcile_sidebar_state();
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(workbench.ui_state.session_split.is_empty());
+    });
+}
+
+/// Switching runtime authority parks the split instead of forgetting it: the
+/// saved copy stays under the authority it belongs to.
+#[gpui::test]
+fn an_authority_switch_parks_the_ad_hoc_split(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let saved = workbench.ad_hoc_pane_layout.clone();
+        assert!(saved.is_some());
+        workbench.reset_authority_state(cx);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(workbench.new_session_pane_target.is_none());
+        assert_eq!(
+            workbench
+                .ui_state
+                .session_split
+                .get(SidebarUiState::LOCAL_AUTHORITY),
+            saved.as_ref()
+        );
+    });
+}
+
+/// Registers `index` as a session of another project and Worktree.
+fn register_foreign_session(workbench: &mut VibexWorkbench, index: usize) -> AgentSession {
+    let mut foreign = session(index);
+    foreign.project_id = ProjectId::parse("project_other").unwrap();
+    foreign.workspace_id = WorkspaceId::parse("workspace_other").unwrap();
+    foreign.workspace_root = "/other-test".into();
+    workbench
+        .delegated_sessions
+        .insert(foreign.id.to_string(), foreign.clone());
+    foreign
+}
+
+/// An ad-hoc split holds sessions of different projects and Worktrees side by
+/// side. In group scope the right-hand column of a session the split shows is
+/// keyed by its own Worktree — even when the session is also a group member —
+/// because preview tabs and file paths only mean something in one checkout.
+#[gpui::test]
+fn an_ad_hoc_split_keeps_each_worktrees_column_apart_in_group_scope(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    workbench.update(cx, |workbench, cx| {
+        workbench.ui_state.workbench.workspace_state_scope = WorkspaceStateScope::Group;
+        group(workbench, 2);
+        let foreign = register_foreign_session(workbench, 2);
+        assert_eq!(
+            workbench.workspace_state_owner(&session(0)),
+            "group:team",
+            "a group member keeps its group's column outside a split"
+        );
+
+        assert!(workbench.open_in_split(
+            foreign.id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert_eq!(ad_hoc_pane_count(workbench), 2);
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        assert_eq!(workbench.workspace_state_owner(&foreign), "workspace_other");
+        assert_eq!(
+            workbench.workspace_state_owner(&session(0)),
+            "workspace_team",
+            "the split, not the group, shows this member"
+        );
+        // A member the split does not hold still shares its group's column.
+        assert_eq!(workbench.workspace_state_owner(&session(1)), "group:team");
+    });
+}
+
+/// "New chat here" in an empty ad-hoc pane starts a draft in the Worktree of
+/// the session beside it, and the session the draft creates lands in that
+/// pane and takes the keyboard.
+#[gpui::test]
+fn new_chat_here_fills_the_empty_ad_hoc_pane_it_was_started_from(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+    let empty_pane = workbench.update(cx, |workbench, cx| {
+        let foreign = register_foreign_session(workbench, 1);
+        workbench.workspaces.push((
+            ProjectRecord {
+                id: foreign.project_id.clone(),
+                name: "Other project".into(),
+                root_path: "/other-test".into(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            WorkspaceRecord {
+                id: foreign.workspace_id.clone(),
+                project_id: foreign.project_id.clone(),
+                root_path: "/other-test".into(),
+                mode: WorkspaceMode::CurrentCheckout,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+        ));
+        assert!(workbench.open_in_split(
+            foreign.id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let foreign_pane = workbench
+            .ad_hoc_pane_layout
+            .as_ref()
+            .and_then(|layout| layout.tree.pane_containing_session(foreign.id.as_str()))
+            .unwrap();
+        let layout = workbench.ad_hoc_pane_layout.as_mut().unwrap();
+        let empty_pane = layout
+            .tree
+            .split_open_pane(
+                &foreign_pane,
+                vibex_desktop_model::SplitDirection::Vertical,
+                "pane-empty",
+                "split-empty",
+                SessionGroupSplitPosition::After,
+            )
+            .unwrap();
+        workbench.commit_pane_layout_change(&PaneHostKey::AdHoc);
+        empty_pane
+    });
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.open_new_session_in_pane(&PaneHostKey::AdHoc, &empty_pane, window, cx);
+        })
+    });
+    workbench.update(cx, |workbench, cx| {
+        assert!(workbench.new_session_open);
+        assert_eq!(
+            workbench.new_session_pane_target,
+            Some((PaneHostKey::AdHoc, empty_pane.clone()))
+        );
+        assert_eq!(
+            workbench
+                .new_session_workspace
+                .project_id
+                .as_ref()
+                .map(ProjectId::as_str),
+            Some("project_other"),
+            "the draft targets the pane's neighbour, not the selected session"
+        );
+
+        let mut created = session(5);
+        created.project_id = ProjectId::parse("project_other").unwrap();
+        created.workspace_id = WorkspaceId::parse("workspace_other").unwrap();
+        workbench.open_pending_new_session(
+            created.clone(),
+            selection("worker-model"),
+            None,
+            false,
+            watch::channel(false).0,
             cx,
         );
-        assert!(pending(workbench), "a group's layout is saved");
+        assert!(workbench.new_session_pane_target.is_none());
+        let layout = workbench.ad_hoc_pane_layout.as_ref().unwrap();
+        assert_eq!(
+            layout.tree.pane_containing_session(created.id.as_str()),
+            Some(empty_pane.clone())
+        );
+        assert_eq!(layout.focused_pane_id, empty_pane);
+        assert_eq!(workbench.selected_session_id, Some(created.id));
+        assert_eq!(workbench.active_pane_host(), Some(PaneHostKey::AdHoc));
+        assert!(layout.tree.contains_pane(main));
+    });
+}
+
+/// "New chat here" in a group's empty pane starts the draft in the group,
+/// and the session it creates joins the group in that pane.
+#[gpui::test]
+fn new_chat_here_fills_the_empty_group_pane_it_was_started_from(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 2);
+    let main = vibex_desktop_model::SESSION_GROUP_MAIN_PANE_ID;
+    let empty_pane = workbench.update(cx, |workbench, _| {
+        group(workbench, 2);
+        let group = workbench
+            .ui_state
+            .sidebar
+            .organization
+            .group_mut("team")
+            .unwrap();
+        group
+            .pane_layout
+            .tree
+            .split_open_pane(
+                main,
+                vibex_desktop_model::SplitDirection::Horizontal,
+                "pane-empty",
+                "split-empty",
+                SessionGroupSplitPosition::After,
+            )
+            .unwrap()
+    });
+    cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            let host = PaneHostKey::Group("team".into());
+            workbench.open_new_session_in_pane(&host, &empty_pane, window, cx);
+        })
+    });
+    workbench.update(cx, |workbench, cx| {
+        assert_eq!(workbench.new_session_group_id.as_deref(), Some("team"));
+        let created = session(5);
+        workbench.open_pending_new_session(
+            created.clone(),
+            selection("worker-model"),
+            None,
+            false,
+            watch::channel(false).0,
+            cx,
+        );
+        let group = workbench
+            .ui_state
+            .sidebar
+            .organization
+            .group("team")
+            .unwrap();
+        assert!(group.contains(created.id.as_str()));
+        assert_eq!(
+            group
+                .pane_layout
+                .tree
+                .pane_containing_session(created.id.as_str()),
+            Some(empty_pane.clone())
+        );
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+    });
+}
+
+/// "Save as group" turns a single-Worktree split into a session group that
+/// keeps the split's arrangement; the split and its saved copy go, and the
+/// group is what shows those sessions from then on.
+#[gpui::test]
+fn saving_an_ad_hoc_split_as_a_group_keeps_its_arrangement(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 3);
+    let split = workbench.update(cx, |workbench, cx| {
+        assert!(workbench.open_in_split(
+            session(1).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert!(workbench.open_in_split(
+            session(2).id.as_str(),
+            vibex_desktop_model::SplitDirection::Vertical,
+            cx,
+        ));
+        assert!(matches!(
+            workbench.save_split_as_group_availability(),
+            SaveSplitAsGroupAvailability::Available { .. }
+        ));
+        workbench.ad_hoc_pane_layout.clone().unwrap()
+    });
+    let saved = cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.save_ad_hoc_split_as_group(window, cx)
+        })
+    });
+    assert!(saved);
+    workbench.update(cx, |workbench, _| {
+        let organization = &workbench.ui_state.sidebar.organization;
+        let group_id = organization
+            .group_of_session(session(0).id.as_str())
+            .expect("the split's sessions form a group")
+            .to_string();
+        let group = organization.group(&group_id).unwrap();
+        assert_eq!(group.workspace_id, "workspace_team");
+        assert_eq!(group.member_count(), 3);
+        assert_eq!(group.pane_layout.tree, split.tree);
+        assert!(workbench.ad_hoc_pane_layout.is_none());
+        assert!(workbench.ui_state.session_split.is_empty());
+        assert_eq!(
+            workbench.active_pane_host(),
+            Some(PaneHostKey::Group(group_id))
+        );
+    });
+}
+
+/// "Save as group" stays disabled, with its reason, for a split that spans
+/// Worktrees or holds a session another group already has.
+#[gpui::test]
+fn save_as_group_is_refused_for_mixed_worktrees_and_grouped_sessions(cx: &mut TestAppContext) {
+    let (workbench, cx, _receiver) = fixture(cx, 4);
+    workbench.update(cx, |workbench, cx| {
+        let foreign = register_foreign_session(workbench, 3);
+        assert!(workbench.open_in_split(
+            foreign.id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        let availability = workbench.save_split_as_group_availability();
+        assert_eq!(availability, SaveSplitAsGroupAvailability::MixedWorktrees);
+        assert!(availability.disabled_reason().is_some());
+
+        workbench.dissolve_ad_hoc_pane_layout();
+        workbench.select_session(session(0).id, cx);
+        group(workbench, 2);
+        assert!(workbench.open_in_split(
+            session(2).id.as_str(),
+            vibex_desktop_model::SplitDirection::Horizontal,
+            cx,
+        ));
+        assert_eq!(
+            workbench.save_split_as_group_availability(),
+            SaveSplitAsGroupAvailability::AlreadyGrouped
+        );
+    });
+    let organization = workbench.update(cx, |workbench, _| {
+        workbench.ui_state.sidebar.organization.clone()
+    });
+    let saved = cx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.save_ad_hoc_split_as_group(window, cx)
+        })
+    });
+    assert!(!saved);
+    workbench.update(cx, |workbench, _| {
+        assert_eq!(workbench.ui_state.sidebar.organization, organization);
+        assert!(workbench.ad_hoc_pane_layout.is_some());
     });
 }
 
@@ -6603,7 +7730,6 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
     //    while exit animations are still active.
     workbench.update(cx, |workbench, cx| {
         workbench.ad_hoc_pane_layout = None;
-        workbench.ui_state.developer.vibex_bot_beta = true;
         workbench.enter_bot_mode(cx);
         workbench.ui_state.workbench.sidebar_visible = true;
         workbench.sidebar_hover_preview_open = false;
@@ -6751,7 +7877,6 @@ fn a11y_panel_transitions_never_emit_duplicate_node_ids(cx: &mut TestAppContext)
     for tab in ["management", "usage", "forge"] {
         workbench.update(cx, |workbench, cx| {
             workbench.new_session_open = false;
-            workbench.ui_state.developer.repo_hub_beta = true;
             workbench.ui_state.workbench.active_tab = tab.to_string();
             cx.notify();
         });

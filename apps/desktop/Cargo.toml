@@ -88,9 +88,11 @@ rfd = { version = "0.17.2", default-features = false, features = ["wayland", "xd
 reqwest.workspace = true
 vibex-agent = { path = "../../crates/agent" }
 vibex-bot = { path = "../../crates/bot" }
+vibex-speech = { path = "../../crates/speech" }
 vibex-browser = { path = "../../crates/browser" }
 vibex-computer = { path = "../../crates/computer" }
 vibex-phone = { path = "../../crates/phone" }
+vibex-realtime = { path = "../../crates/realtime" }
 vibex-agent-acp = { path = "../../crates/agent-acp" }
 vibex-app-update = { path = "../../crates/app-update" }
 vibex-config-switch = { path = "../../crates/config-switch", features = ["os-keychain"] }
@@ -153,6 +155,7 @@ gpui = { workspace = true, features = ["test-support"] }
 # in Korean text on screen.
 ttf-parser = "0.25"
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
 vibex-db = { path = "../../crates/db" }
 vibex-remote-client = { path = "../../crates/vibex-remote-client" }
 vibex-remote = { path = "../../crates/remote" }

@@ -9,8 +9,11 @@ mod agent_limit_notices;
 pub mod agent_local_account;
 mod agent_quota;
 mod agent_self_check;
+mod agent_update;
 mod auth_catalog;
 mod bot;
+pub mod bot_live;
+mod bot_live_agent;
 mod browser;
 mod catalog;
 pub mod composer;
@@ -112,9 +115,11 @@ use acp_terminal::DesktopAcpTerminalHost;
 
 pub use agent_auth_context::AgentAuthContextService;
 pub use bot::BotHandle;
+pub use bot_live::BotLiveCoPilotRuntime;
 pub use browser::BrowserRuntime;
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
+    driver_upgrade_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
 pub use forge_watcher::{
@@ -132,6 +137,7 @@ pub use peer_pool::{
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_limit_notices::AgentLimitNoticeTracker;
 pub use agent_quota::AgentSubscriptionQuotaService;
+pub use agent_update::AgentUpdateMonitor;
 pub use auth_catalog::AgentAuthCatalogService;
 pub use catalog::{
     ProviderModelRuntimeOptionKey, ProviderModelRuntimeOptionProbeResult,
@@ -140,7 +146,8 @@ pub use catalog::{
 };
 pub use composer::{
     COMPOSER_AGENT_REFERENCE_KEY, COMPOSER_DELEGATE_NOW_KEY, COMPOSER_SELECTION_REFERENCE_KEY,
-    COMPOSER_SESSION_REFERENCE_KEY, ComposerCommandSource, discover_composer_commands,
+    COMPOSER_SESSION_REFERENCE_KEY, COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY,
+    COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY, ComposerCommandSource, discover_composer_commands,
 };
 pub use composer_drafts::ComposerDraftsBridge;
 pub use compute::{
@@ -855,9 +862,19 @@ pub struct AgentHandle {
     auth_catalog: Arc<AgentAuthCatalogService>,
     auth_contexts: Arc<AgentAuthContextService>,
     install_service: Arc<AgentInstallService>,
+    update_monitor: Arc<std::sync::OnceLock<std::sync::Weak<AgentUpdateMonitor>>>,
 }
 
 impl AgentHandle {
+    pub(crate) fn install_service(&self) -> &Arc<AgentInstallService> {
+        &self.install_service
+    }
+
+    fn notify_update_monitor(&self, agent_id: &vibex_core::AgentId) {
+        if let Some(monitor) = self.update_monitor.get().and_then(std::sync::Weak::upgrade) {
+            monitor.reconcile_agent(agent_id);
+        }
+    }
     pub fn manager(&self) -> Arc<AgentManager> {
         self.manager.clone()
     }
@@ -994,6 +1011,7 @@ impl AgentHandle {
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
         let state = self.install_service.install(agent_id.clone()).await?;
         self.refresh_agent_model_catalog(&agent_id).await;
+        self.notify_update_monitor(&agent_id);
         Ok(state)
     }
 
@@ -1005,13 +1023,14 @@ impl AgentHandle {
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
         let state = self.install_service.rollback(agent_id.clone()).await?;
         self.refresh_agent_model_catalog(&agent_id).await;
+        self.notify_update_monitor(&agent_id);
         Ok(state)
     }
 
     /// A managed installation changes the launch identity the Agent-account
     /// model catalog is keyed by. Re-discover it here so the next new session
     /// does not have to fail once before the catalog catches up.
-    async fn refresh_agent_model_catalog(&self, agent_id: &vibex_core::AgentId) {
+    pub(crate) async fn refresh_agent_model_catalog(&self, agent_id: &vibex_core::AgentId) {
         if let Err(error) = self
             .auth_contexts
             .refresh_agent_model_catalog(agent_id)
@@ -1030,14 +1049,18 @@ impl AgentHandle {
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        self.install_service.check_update(agent_id).await
+        let state = self.install_service.check_update(agent_id.clone()).await?;
+        self.notify_update_monitor(&agent_id);
+        Ok(state)
     }
 
     pub async fn uninstall_managed_agent(
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        self.install_service.uninstall(agent_id).await
+        let state = self.install_service.uninstall(agent_id.clone()).await?;
+        self.notify_update_monitor(&agent_id);
+        Ok(state)
     }
 
     pub async fn authenticate(
@@ -3254,11 +3277,61 @@ pub trait DesktopRuntimeFacade: Send + Sync {
     async fn shutdown(&self) -> Result<(), VibexError>;
 }
 
+/// Composite [`vibex_remote::RemoteBotService`] routing Live Co-Pilot Remote v2
+/// actions to [`BotLiveCoPilotRuntime`] and all standard Bot RPCs to [`BotHandle`].
+struct DesktopRemoteBotService {
+    bots: BotHandle,
+    bot_live: Arc<std::sync::OnceLock<Arc<BotLiveCoPilotRuntime>>>,
+}
+
+#[async_trait::async_trait]
+impl vibex_remote::RemoteBotService for DesktopRemoteBotService {
+    async fn execute_bot_action(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        match action {
+            RemoteBotAction::LiveCoPilotProbeCapabilities
+            | RemoteBotAction::LiveCoPilotGetSnapshot
+            | RemoteBotAction::LiveCoPilotStart(_)
+            | RemoteBotAction::LiveCoPilotStop { .. }
+            | RemoteBotAction::LiveCoPilotSendText { .. }
+            | RemoteBotAction::LiveCoPilotSetMode { .. }
+            | RemoteBotAction::LiveCoPilotSetCaptureScope { .. }
+            | RemoteBotAction::LiveCoPilotSetMuted { .. }
+            | RemoteBotAction::LiveCoPilotPause
+            | RemoteBotAction::LiveCoPilotResume
+            | RemoteBotAction::LiveCoPilotHardStop { .. }
+            | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
+            | RemoteBotAction::LiveCoPilotSetConfirmHover { .. }
+            | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
+            | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
+            | RemoteBotAction::LiveCoPilotReplayDemo
+            | RemoteBotAction::LiveCoPilotSaveDemo { .. }
+            | RemoteBotAction::LiveCoPilotClearDemo => {
+                let live = self.bot_live.get().ok_or_else(|| {
+                    VibexError::capability(
+                        vibex_core::bot_live_codes::NOT_ACTIVE,
+                        "Bot Live Co-Pilot runtime is still starting",
+                    )
+                })?;
+                live.execute_remote_action(action).await
+            }
+            other => self.bots.execute_remote_action(other, sender_label).await,
+        }
+    }
+}
+
 pub struct DesktopRuntime {
     config: DesktopRuntimeConfig,
     app_update: AppUpdateService,
+    agent_updates: Arc<AgentUpdateMonitor>,
     agent: AgentHandle,
     bots: BotHandle,
+    bot_live: Arc<BotLiveCoPilotRuntime>,
+    speech: Arc<vibex_speech::SpeechService>,
     forge: ForgeHandle,
     peer_pool: PeerPoolHandle,
     /// Computer-use service, its engine helper and its loopback MCP endpoint.
@@ -3486,6 +3559,10 @@ impl DesktopRuntime {
         // the Agent runtime; it only needs the database path and the runtime
         // options, both of which exist by now.
         let db_path = manager.database_path().to_path_buf();
+        reconcile_legacy_side_chats_from_ui_state(
+            &db_path,
+            &config.home_dir.join(DESKTOP_UI_STATE_FILE),
+        );
         let install_service = Arc::new(AgentInstallService::new_with_runtime_options(
             db_path.clone(),
             config.home_dir.join("acp-agents"),
@@ -3504,7 +3581,8 @@ impl DesktopRuntime {
         let team_budget = vibex_use::load_budget_policy(&config.home_dir, &db_path)?;
         let usage = AgentUsageService::new(db_path.clone())?;
         let agent_quota =
-            AgentSubscriptionQuotaService::with_managed_installs(install_service.clone());
+            AgentSubscriptionQuotaService::with_managed_installs(install_service.clone())
+                .with_acp_runtime(acp_runtime.clone());
         let (usage_sender, usage_receiver) = mpsc::unbounded_channel();
         manager.install_usage_telemetry_sender(usage_sender)?;
         let runtime_switch_bridge = Arc::new(AcpRuntimeSwitchBridge::new(
@@ -3646,6 +3724,10 @@ impl DesktopRuntime {
         vibex_use.attach_peer_pool(peer_pool.clone());
         let files = FileHandle::new(db_path.clone());
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
+        let agent_update_monitor_cell =
+            Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
+        let bot_live_remote_cell =
+            Arc::new(std::sync::OnceLock::<Arc<BotLiveCoPilotRuntime>>::new());
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -3667,6 +3749,7 @@ impl DesktopRuntime {
                 auth_catalog: auth_catalog.clone(),
                 auth_contexts: auth_contexts.clone(),
                 install_service: install_service.clone(),
+                update_monitor: agent_update_monitor_cell.clone(),
             })))
             .with_management_snapshot_source({
                 let (source, cell) = ManagementSnapshotSource::new();
@@ -3683,6 +3766,7 @@ impl DesktopRuntime {
                     auth_catalog: auth_catalog.clone(),
                     auth_contexts: auth_contexts.clone(),
                     install_service: install_service.clone(),
+                    update_monitor: agent_update_monitor_cell.clone(),
                 },
                 files.clone(),
                 providers.clone(),
@@ -3719,7 +3803,10 @@ impl DesktopRuntime {
             }))
             .with_sidebar_organization_source(sidebar_organization.clone())
             .with_team_service(vibex_use.clone())
-            .with_bot_service(Arc::new(bots.clone()))
+            .with_bot_service(Arc::new(DesktopRemoteBotService {
+                bots: bots.clone(),
+                bot_live: Arc::clone(&bot_live_remote_cell),
+            }))
             .with_forge_service(Arc::new(forge.clone()))
             .with_timeline_display_settings_source(timeline_display_settings.clone())
             .with_composer_draft_source(composer_drafts.clone());
@@ -3827,7 +3914,13 @@ impl DesktopRuntime {
             auth_catalog,
             auth_contexts,
             install_service,
+            update_monitor: agent_update_monitor_cell.clone(),
         };
+        let agent_updates = Arc::new(AgentUpdateMonitor::new(
+            config.home_dir.clone(),
+            agent.clone(),
+        ));
+        let _ = agent_update_monitor_cell.set(Arc::downgrade(&agent_updates));
         // The embedded browser is assembled here, before the runtime handle
         // exists, because the runtime struct owns it. The endpoint and the MCP
         // tool installation happen after the struct is built, so a failure in
@@ -3909,11 +4002,24 @@ impl DesktopRuntime {
                 sidebar_organization.clone(),
             ),
         )?;
+        let speech = vibex_speech::SpeechService::new(&config.home_dir);
+        let bot_live = BotLiveCoPilotRuntime::new(
+            db_path.clone(),
+            bots.clone(),
+            computer.clone(),
+            model_gateway.clone(),
+            providers.clone(),
+            speech.clone(),
+        );
+        let _ = bot_live_remote_cell.set(Arc::clone(&bot_live));
         let runtime = Arc::new(Self {
             config,
             app_update,
+            agent_updates,
             agent,
             bots,
+            bot_live,
+            speech,
             forge,
             peer_pool,
             providers,
@@ -3968,6 +4074,9 @@ impl DesktopRuntime {
             .attach_event_publishers(runtime.events.clone(), runtime.remote.gateway.clone());
         {
             let mut bot_tasks = runtime.bots.start_background_tasks();
+            if let Some(acp_quota_task) = runtime.agent_quota.spawn_acp_quota_listener() {
+                bot_tasks.push(acp_quota_task);
+            }
             let mut bot_events_rx = runtime.bots.subscribe_events();
             let remote_gateway = runtime.remote.gateway.clone();
             bot_tasks.push(tokio::spawn(async move {
@@ -3975,6 +4084,23 @@ impl DesktopRuntime {
                     match bot_events_rx.recv().await {
                         Ok(event) => {
                             let _ = remote_gateway.publish_bot_event(&event);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
+            let mut live_events_rx = runtime.bot_live.subscribe_events();
+            let live_remote_gateway = runtime.remote.gateway.clone();
+            bot_tasks.push(tokio::spawn(async move {
+                loop {
+                    match live_events_rx.recv().await {
+                        Ok(event) => {
+                            let _ = live_remote_gateway.publish_bot_event(
+                                &vibex_core::BotEvent::LiveCoPilotEvent {
+                                    event: Box::new(event),
+                                },
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -5130,6 +5256,8 @@ impl DesktopRuntime {
         })?;
         let mut timeline = self.agent.manager.subscribe();
         let mut session_updates = self.agent.manager.subscribe_session_updates();
+        let mut title_updates = self.agent.manager.subscribe_title_updates();
+        let title_update_bots = self.bots.clone();
         let timeline_events = self.events.clone();
         let session_event_tx = self.events.clone();
         let session_gateway = self.remote.gateway.clone();
@@ -5424,6 +5552,17 @@ impl DesktopRuntime {
                             }
                             _ => {}
                         }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }));
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match title_updates.recv().await {
+                    Ok(session) => {
+                        title_update_bots.notify_direct_topic_updated(&session.id);
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -5832,6 +5971,7 @@ impl DesktopRuntime {
             self.ui_state_path(),
             self.agent.clone(),
             self.workspace.clone(),
+            self.bots.clone(),
             self.vibex_use.clone(),
             self.remote.gateway(),
             self.events.subscribe(),
@@ -5860,6 +6000,80 @@ impl DesktopRuntime {
     /// service owned by this authoritative runtime.
     pub fn bots(&self) -> BotHandle {
         self.bots.clone()
+    }
+
+    /// Authoritative full-duplex Bot Live Co-Pilot session coordinator
+    /// (single-Bot desktop write lease, vendor-agnostic `LiveCortexBackend`,
+    /// deictic pointer grounding, and redacted timeline archival).
+    pub fn bot_live(&self) -> Arc<BotLiveCoPilotRuntime> {
+        self.bot_live.clone()
+    }
+
+    /// Global offline & remote Speech-to-Text service (native `cpal` capture,
+    /// `transcribe.cpp` isolated worker + Silero VAD, and single mic lease).
+    pub fn speech(&self) -> Arc<vibex_speech::SpeechService> {
+        self.speech.clone()
+    }
+
+    /// Resolves a persisted [`vibex_desktop_model::SpeechUiState`] into a
+    /// concrete [`vibex_speech::SpeechTranscriptionSource`] (resolving any
+    /// Provider Profile base URL and secret through `ProviderConfigService`).
+    pub fn resolve_speech_transcription_source(
+        &self,
+        state: &vibex_desktop_model::SpeechUiState,
+    ) -> VibexResult<Option<vibex_speech::SpeechTranscriptionSource>> {
+        if !state.enabled {
+            return Ok(None);
+        }
+        match state.stt_source {
+            vibex_desktop_model::SpeechSttSource::Off => Ok(None),
+            vibex_desktop_model::SpeechSttSource::Builtin => {
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::Builtin {
+                    model_id: state.builtin_model_id.clone(),
+                    acceleration: state.acceleration,
+                    idle_unload_secs: state.idle_unload_secs,
+                    language: state.language.clone(),
+                }))
+            }
+            vibex_desktop_model::SpeechSttSource::LocalLoopback => {
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::HttpEndpoint(
+                    vibex_realtime::ComposedSttEndpoint {
+                        base_url: state.local_base_url.clone(),
+                        model: "whisper-1".to_string(),
+                        language: state.language.clone(),
+                        bearer_token: None,
+                        local_loopback_only: true,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                )))
+            }
+            vibex_desktop_model::SpeechSttSource::Provider => {
+                let Some(profile_id) = state
+                    .provider_profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(VibexError::validation(
+                        "speech_provider_not_configured",
+                        "select a Provider Profile in Settings > Speech before using provider STT",
+                    ));
+                };
+                let provider_service = self.providers.service();
+                let (base_url, bearer_token) =
+                    crate::bot_live::resolve_provider_http_endpoint(&provider_service, profile_id)?;
+                Ok(Some(vibex_speech::SpeechTranscriptionSource::HttpEndpoint(
+                    vibex_realtime::ComposedSttEndpoint {
+                        base_url,
+                        model: state.provider_model.clone(),
+                        language: state.language.clone(),
+                        bearer_token,
+                        local_loopback_only: false,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                )))
+            }
+        }
     }
 
     /// Forge & Repository Hub runtime service (PR/Issue/CI/Release CLI integration,
@@ -5941,6 +6155,10 @@ impl DesktopRuntime {
 
     pub fn app_update(&self) -> AppUpdateService {
         self.app_update.clone()
+    }
+
+    pub fn agent_updates(&self) -> Arc<AgentUpdateMonitor> {
+        Arc::clone(&self.agent_updates)
     }
 
     pub fn ui_state_path(&self) -> PathBuf {
@@ -6736,6 +6954,7 @@ impl DesktopRuntime {
             return Ok(());
         }
         let mut first_error = None;
+        self.agent_updates.shutdown();
         self.peer_pool.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;
@@ -6766,6 +6985,10 @@ impl DesktopRuntime {
             }
             Err(error) => record_shutdown_error(&mut first_error, error),
         }
+        // Stop any active Bot Live Co-Pilot session before closing the model
+        // gateway and computer-use helper so summaries archive cleanly.
+        self.bot_live.shutdown().await;
+        self.speech.shutdown().await;
         // The gateway stops before the Agent runtime: a process that is still
         // running should see its endpoint disappear rather than be handed a
         // half-shut service.
@@ -7117,6 +7340,61 @@ fn collect_eligible_background_quota_agents(
         })
         .map(|agent| agent.id)
         .collect()
+}
+
+/// Backfills `session_side_chats` from any legacy `parent -> side_chat` links
+/// persisted in `desktop-ui-state.json` before side-chat ownership became
+/// authoritative in SQLite. Best-effort so a corrupt UI state file never blocks
+/// runtime boot.
+fn reconcile_legacy_side_chats_from_ui_state(db_path: &Path, ui_state_path: &Path) {
+    if !ui_state_path.exists() {
+        return;
+    }
+    let loaded = match vibex_desktop_model::UiStateStore::new(ui_state_path).load_read_only() {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tracing::warn!(
+                target: "vibex_desktop",
+                %error,
+                "failed to read desktop UI state for legacy side-chat reconciliation"
+            );
+            return;
+        }
+    };
+    let pairs: Vec<(VibexSessionId, VibexSessionId)> = loaded
+        .state
+        .session
+        .side_chat_sessions
+        .iter()
+        .filter_map(|(parent_id, side_chat_id)| {
+            let parent = VibexSessionId::parse(parent_id.clone()).ok()?;
+            let side_chat = VibexSessionId::parse(side_chat_id.clone()).ok()?;
+            (parent != side_chat).then_some((parent, side_chat))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    match open_database(db_path) {
+        Ok(mut conn) => {
+            if let Err(error) = apply_migrations(&mut conn).and_then(|_| {
+                vibex_db::SessionSideChatRepository::reconcile_from_pairs(&conn, &pairs)
+            }) {
+                tracing::warn!(
+                    target: "vibex_desktop",
+                    error_code = %error.code,
+                    "failed to reconcile legacy side-chat links into database"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "vibex_desktop",
+                error_code = %error.code,
+                "failed to open database for legacy side-chat reconciliation"
+            );
+        }
+    }
 }
 
 fn build_agent_manager(

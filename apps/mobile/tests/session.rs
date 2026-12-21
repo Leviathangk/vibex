@@ -1748,6 +1748,24 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         voice: None,
         bot: vibex_mobile_ui::screens::session::BotSessionHost::inert(),
         forge: vibex_mobile_ui::screens::forge::ForgeHost::empty(),
+        management: {
+            let mut m = vibex_mobile_ui::screens::management::ManagementHost::empty();
+            let open = m.open;
+            let active_tab = m.active_tab;
+            m.on_open = Rc::new(move || open.set(true));
+            m.on_close = Rc::new(move || open.set(false));
+            m.on_select_tab = Rc::new(move |tab| active_tab.set(tab));
+            m
+        },
+        usage: {
+            let mut u = vibex_mobile_ui::screens::usage::UsageHost::empty();
+            let open = u.open;
+            let range = u.range;
+            u.on_open = Rc::new(move || open.set(true));
+            u.on_close = Rc::new(move || open.set(false));
+            u.on_select_range = Rc::new(move |next| range.set(next));
+            u
+        },
         session_actions,
         session_rename,
         session_busy,
@@ -5145,13 +5163,25 @@ fn BotShell() -> impl IntoElement {
             BotAuthorizedProjectRowView, BotItemRowView, BotManagedSessionRowView,
             BotMemorySummaryView, BotRoutineRowView, BotWorkerRowView,
         },
-        bot_chat::{BotChatBannerView, BotOfferCardView, BotSidebarRowView},
+        bot_chat::{BotChatBannerView, BotDirectTopicView, BotOfferCardView, BotSidebarRowView},
         needs_you_inbox::{NeedsYouCardView, SnoozePresetView},
         session::BotSessionHost,
     };
 
     let mut host = host_with(None, None);
     let mut bot = BotSessionHost::inert();
+    let nova_topics = vec![BotDirectTopicView {
+        bot_id: "bot-nova".to_owned(),
+        session_id: "sess-nova-home".to_owned(),
+        title: "Main chat".to_owned(),
+        is_home: true,
+        is_archived: false,
+        is_active: true,
+        is_running: true,
+        unread_count: 0,
+        pending_attention_count: 1,
+        preview: None,
+    }];
     bot.sidebar_bots.set(vec![
         BotSidebarRowView {
             bot_id: "bot-nova".to_owned(),
@@ -5164,6 +5194,8 @@ fn BotShell() -> impl IntoElement {
             is_running: true,
             is_paused: false,
             active: true,
+            topics_supported: true,
+            topics: nova_topics.clone(),
         },
         BotSidebarRowView {
             bot_id: "bot-echo".to_owned(),
@@ -5176,6 +5208,8 @@ fn BotShell() -> impl IntoElement {
             is_running: false,
             is_paused: false,
             active: false,
+            topics_supported: true,
+            topics: Vec::new(),
         },
     ]);
     bot.needs_you_count.set(1);
@@ -5198,6 +5232,13 @@ fn BotShell() -> impl IntoElement {
             action_label: "Authorize project".to_owned(),
             accepted: false,
         }],
+        active_session_id: Some("sess-nova-home".to_owned()),
+        active_topic_title: "Main chat".to_owned(),
+        active_topic_is_home: true,
+        active_topic_is_archived: false,
+        topic_count: 1,
+        topics_supported: true,
+        topics: nova_topics,
     }));
 
     let sidebar_bots = bot.sidebar_bots;
@@ -5300,6 +5341,7 @@ fn BotShell() -> impl IntoElement {
             avatar_svg: None,
             title: "Approve release push".to_owned(),
             detail: "Worker wants to push tag v0.1.15".to_owned(),
+            options: Vec::new(),
             target_session_id: "one".to_owned(),
             can_approve: true,
             can_snooze: true,
@@ -5457,6 +5499,287 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
 }
 
 #[component]
+fn BotTopicsShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotChatBannerView, BotDirectTopicView, BotSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let mut bot = BotSessionHost::inert();
+
+    let initial_topics = vec![
+        BotDirectTopicView {
+            bot_id: "bot-nova".to_owned(),
+            session_id: "sess-home".to_owned(),
+            title: "Main chat".to_owned(),
+            is_home: true,
+            is_archived: false,
+            is_active: false,
+            is_running: false,
+            unread_count: 0,
+            pending_attention_count: 0,
+            preview: None,
+        },
+        BotDirectTopicView {
+            bot_id: "bot-nova".to_owned(),
+            session_id: "sess-side".to_owned(),
+            title: "Release triage".to_owned(),
+            is_home: false,
+            is_archived: false,
+            is_active: true,
+            is_running: true,
+            unread_count: 0,
+            pending_attention_count: 0,
+            preview: Some("Checking CI status".to_owned()),
+        },
+        BotDirectTopicView {
+            bot_id: "bot-nova".to_owned(),
+            session_id: "sess-archived".to_owned(),
+            title: "Old incident".to_owned(),
+            is_home: false,
+            is_archived: true,
+            is_active: false,
+            is_running: false,
+            unread_count: 0,
+            pending_attention_count: 0,
+            preview: None,
+        },
+    ];
+
+    let sync_topics = {
+        let sidebar_bots = bot.sidebar_bots;
+        let banner_sig = bot.chat.banner;
+        Rc::new(move |topics: Vec<BotDirectTopicView>, active_sid: String| {
+            let active_topic = topics
+                .iter()
+                .find(|t| t.session_id == active_sid)
+                .or_else(|| topics.first())
+                .cloned();
+            let active_title = active_topic
+                .as_ref()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "Main chat".to_owned());
+            let active_is_home = active_topic.as_ref().is_none_or(|t| t.is_home);
+            let active_is_archived = active_topic.as_ref().is_some_and(|t| t.is_archived);
+            let topic_count = topics.iter().filter(|t| !t.is_archived).count().max(1);
+            sidebar_bots.set(vec![BotSidebarRowView {
+                bot_id: "bot-nova".to_owned(),
+                name: "Nova".to_owned(),
+                avatar_svg: None,
+                expression_label: "Working".to_owned(),
+                active_workers: 0,
+                needs_you_count: 0,
+                unread_count: 0,
+                is_running: true,
+                is_paused: false,
+                active: true,
+                topics_supported: true,
+                topics: topics.clone(),
+            }]);
+            banner_sig.set(Some(BotChatBannerView {
+                bot_id: "bot-nova".to_owned(),
+                bot_name: "Nova".to_owned(),
+                expression_label: "Working".to_owned(),
+                is_paused: false,
+                authority_host_label: "mac-mini".to_owned(),
+                is_headless_server: false,
+                avatar_svg: None,
+                active_worker_count: 0,
+                needs_you_count: 0,
+                first_look_summary: None,
+                quota_resume_caption: None,
+                offers: Vec::new(),
+                active_session_id: Some(active_sid),
+                active_topic_title: active_title,
+                active_topic_is_home: active_is_home,
+                active_topic_is_archived: active_is_archived,
+                topic_count,
+                topics_supported: true,
+                topics,
+            }));
+        })
+    };
+
+    sync_topics(initial_topics, "sess-side".to_owned());
+
+    let topics_counter = std::rc::Rc::new(std::cell::Cell::new(1usize));
+    let banner_sig = bot.chat.banner;
+    bot.chat.on_select_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    t.is_active = t.session_id == sid;
+                    t
+                })
+                .collect();
+            sync(next, sid.to_owned());
+        })
+    };
+    bot.chat.on_create_topic = {
+        let sync = sync_topics.clone();
+        let counter = topics_counter.clone();
+        Rc::new(move |bot_id, title| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let idx = counter.get();
+            counter.set(idx + 1);
+            let new_sid = format!("sess-new-{idx}");
+            let mut next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    t.is_active = false;
+                    t
+                })
+                .collect();
+            next.push(BotDirectTopicView {
+                bot_id: bot_id.to_owned(),
+                session_id: new_sid.clone(),
+                title: title.unwrap_or_else(|| format!("Side topic {idx}")),
+                is_home: false,
+                is_archived: false,
+                is_active: true,
+                is_running: false,
+                unread_count: 0,
+                pending_attention_count: 0,
+                preview: None,
+            });
+            sync(next, new_sid);
+        })
+    };
+    bot.chat.on_rename_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid, new_title| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let active_sid = current
+                .active_session_id
+                .clone()
+                .unwrap_or_else(|| "sess-home".to_owned());
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    if t.session_id == sid {
+                        t.title = new_title.to_owned();
+                    }
+                    t
+                })
+                .collect();
+            sync(next, active_sid);
+        })
+    };
+    bot.chat.on_archive_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid, archived| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let active_sid = if archived && current.active_session_id.as_deref() == Some(sid) {
+                "sess-home".to_owned()
+            } else {
+                current
+                    .active_session_id
+                    .clone()
+                    .unwrap_or_else(|| "sess-home".to_owned())
+            };
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .map(|mut t| {
+                    if t.session_id == sid {
+                        t.is_archived = archived;
+                    }
+                    t.is_active = t.session_id == active_sid;
+                    t
+                })
+                .collect();
+            sync(next, active_sid);
+        })
+    };
+
+    on_back_press(session::handle_back);
+    host.bot = bot;
+    session::session(host)
+}
+
+#[test]
+fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
+    let mut config = EngineConfig::new(Root::of::<BotTopicsShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1200.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. In-chat topic bar displays the active side topic and opens the Topics sheet.
+    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
+    app.wait_for("Release triage").unwrap();
+    app.press("id:mobile-bot-chat-topic-pill").unwrap();
+    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.wait_for("id:mobile-bot-topic-sheet-row-sess-home")
+        .unwrap();
+    app.wait_for("id:mobile-bot-topic-sheet-row-sess-side")
+        .unwrap();
+
+    // 2. Rename the side topic from inside the Topics sheet.
+    app.press("id:mobile-bot-topic-rename-sess-side").unwrap();
+    app.wait_for("Rename topic").unwrap();
+    app.type_text("text:Release triage", " v2").unwrap();
+    app.press("role:button[Save]").unwrap();
+    app.wait_for_gone("Rename topic", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("Release triage v2").unwrap();
+
+    // 3. Archive the active side topic from the Topics sheet -> falls back to Main chat.
+    app.press("id:mobile-bot-chat-topics-button").unwrap();
+    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.press("id:mobile-bot-topic-archive-sess-side").unwrap();
+    app.wait_for("Main chat").unwrap();
+    app.back().unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-topics-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 4. Back on single-topic Main chat, the compact topic bar stays tucked away while
+    //    the header Topics button opens the Topics sheet to create a new side topic.
+    app.press("id:mobile-bot-chat-topics-button").unwrap();
+    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.press("id:mobile-bot-topics-sheet-new").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-topics-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
+    app.wait_for("Side topic 1").unwrap();
+
+    // Creating another topic directly from the in-chat topic bar's '+' button switches straight into it.
+    app.press("id:mobile-bot-chat-new-topic-button").unwrap();
+    app.wait_for("Side topic 2").unwrap();
+
+    // 5. Opening the Sessions drawer renders the Bot's unarchived direct topics and switches on tap.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topics").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-home")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-new-1")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-new-2")
+        .unwrap();
+    app.press("id:mobile-sidebar-bot-topic-sess-home").unwrap();
+    app.wait_for("Main chat").unwrap();
+}
+
+#[component]
 fn EmptyBotShell() -> impl IntoElement {
     use vibex_mobile_ui::screens::{bot_chat::BotChatBannerView, session::BotSessionHost};
 
@@ -5476,6 +5799,13 @@ fn EmptyBotShell() -> impl IntoElement {
         first_look_summary: None,
         quota_resume_caption: None,
         offers: Vec::new(),
+        active_session_id: Some("sess-nova-home".to_owned()),
+        active_topic_title: "Main chat".to_owned(),
+        active_topic_is_home: true,
+        active_topic_is_archived: false,
+        topic_count: 1,
+        topics_supported: false,
+        topics: Vec::new(),
     }));
     let activity_open = bot.activity.open;
     let activity_bot_id = bot.activity.bot_id;
@@ -6386,4 +6716,174 @@ fn smart_card_adapts_metric_grid_prevents_table_overflow_and_opens_popup_viewer(
         .unwrap();
     app.wait_for("id:smart-card-sheet >> role:button[Close]")
         .unwrap();
+}
+
+#[test]
+fn sidebar_header_opens_config_center_and_usage_statistics() {
+    let mut config = EngineConfig::new(
+        Root::of::<Shell>().tokens(
+            nsh_base::Theme::from_json(include_str!("../theme.json"))
+                .expect("theme.json is generated by gen-theme")
+                .into_tokens(),
+        ),
+    );
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("role:button[Sessions]").unwrap();
+
+    // Open the left sessions screen.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:sessions-header-management").unwrap();
+    app.wait_for("id:sessions-header-usage").unwrap();
+    app.wait_for("id:sidebar-more-options").unwrap();
+
+    // Verify top header buttons stay within 390px and Config Center sits left of Usage,
+    // while Sidebar options (`...`) sits lower on the Projects header row.
+    let mgmt_bounds = app
+        .screen()
+        .layout("id:sessions-header-management")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let usage_bounds = app
+        .screen()
+        .layout("id:sessions-header-usage")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    let more_bounds = app
+        .screen()
+        .layout("id:sidebar-more-options")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        mgmt_bounds.origin.x.0 >= 0.0
+            && mgmt_bounds.origin.x.0 + mgmt_bounds.size.width.0 <= usage_bounds.origin.x.0
+            && usage_bounds.origin.x.0 + usage_bounds.size.width.0 <= 390.0,
+        "header entry buttons should sit side-by-side within 390px: mgmt={mgmt_bounds:?}, usage={usage_bounds:?}"
+    );
+    assert!(
+        more_bounds.origin.y.0 > mgmt_bounds.origin.y.0 + 40.0,
+        "sidebar options button should sit on the Projects row below the top header: more={more_bounds:?}, mgmt={mgmt_bounds:?}"
+    );
+
+    // Tapping Config Center opens the mobile Config Center page, switches tabs cleanly,
+    // and pressing Back returns directly to the left screen.
+    app.press("id:sessions-header-management").unwrap();
+    app.wait_for("id:management-page").unwrap();
+    app.press("id:management-tab-providers").unwrap();
+    app.wait_for("text:Model Providers").unwrap();
+    app.press("id:management-tab-prompts").unwrap();
+    app.wait_for("id:management-new-prompt-button").unwrap();
+    app.press("id:management-back-button").unwrap();
+    app.wait_for_gone("id:management-page", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // Returning from Config Center lands back on the left sessions screen directly.
+    app.wait_for("id:sessions-header-usage").unwrap();
+    app.press("id:sessions-header-usage").unwrap();
+    app.wait_for("id:usage-page").unwrap();
+    app.press("id:usage-filter-button").unwrap();
+    app.wait_for("text:Filter usage").unwrap();
+    app.press("role:button[Done]").unwrap();
+    app.wait_for_gone("text:Filter usage", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.press("id:usage-back-button").unwrap();
+    app.wait_for_gone("id:usage-page", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // Returning from Usage Statistics also lands back on the left sessions screen.
+    app.wait_for("id:sessions-header-management").unwrap();
+}
+
+#[component]
+fn UsageHeatmapFixtureShell() -> impl IntoElement {
+    let host = vibex_mobile_ui::screens::usage::UsageHost::empty();
+    host.open.set(true);
+    let mut days = Vec::with_capacity(365);
+    for i in 0..365usize {
+        let active = i >= 330;
+        let tokens = if active {
+            ((i - 329) as u64) * 5_000
+        } else {
+            0
+        };
+        let turns = if active { (i - 329) as u64 } else { 0 };
+        days.push(vibex_mobile_ui::screens::usage::UsageHeatmapDayView {
+            date_label: format!("2026-11-{:02}", (i % 28) + 1),
+            month_label: (i % 30 == 0).then(|| "Nov".to_string()),
+            tokens,
+            turns,
+            tokens_text: if tokens > 0 {
+                format!("{}K", tokens / 1_000)
+            } else {
+                "0".to_string()
+            },
+        });
+    }
+    host.snapshot
+        .set(vibex_mobile_ui::screens::usage::UsageSnapshotView {
+            has_data: true,
+            range_subtitle: "Last 7 days".to_string(),
+            kpis: vibex_mobile_ui::screens::usage::UsageSummaryKpisView {
+                total_tokens: "1.2M".to_string(),
+                turns: "42".to_string(),
+                cache_hit_rate: "68%".to_string(),
+                output_tokens: "180K".to_string(),
+                ..Default::default()
+            },
+            heatmap: vibex_mobile_ui::screens::usage::UsageHeatmapView {
+                start_weekday: 0,
+                days,
+                max_tokens: 175_000,
+                max_turns: 35,
+                active_days: 35,
+            },
+            ..Default::default()
+        });
+    vibex_mobile_ui::screens::usage::usage_page(host)
+}
+
+#[test]
+fn usage_heatmap_renders_non_zero_canvas_in_recent_and_full_year_modes() {
+    let mut config = EngineConfig::new(
+        Root::of::<UsageHeatmapFixtureShell>().tokens(
+            nsh_base::Theme::from_json(include_str!("../theme.json"))
+                .expect("theme.json is generated by gen-theme")
+                .into_tokens(),
+        ),
+    );
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("id:usage-chart-tab-heatmap").unwrap();
+
+    // Switch to Heatmap tab: default Recent (5M) mode renders full-width canvas directly.
+    app.press("id:usage-chart-tab-heatmap").unwrap();
+    app.wait_for("id:usage-heatmap-canvas").unwrap();
+    assert!(app.screen().shows("35 active days"));
+    let recent_bounds = app
+        .screen()
+        .layout("id:usage-heatmap-canvas")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        recent_bounds.size.width.0 > 240.0 && recent_bounds.size.height.0 >= 120.0,
+        "recent heatmap canvas must have non-zero width and height: {recent_bounds:?}"
+    );
+
+    // Switch to 1Y mode: horizontally scrollable canvas also mounts with full width & height.
+    app.press("role:button[1Y]").unwrap();
+    app.wait_for("id:usage-heatmap-canvas").unwrap();
+    let full_bounds = app
+        .screen()
+        .layout("id:usage-heatmap-canvas")
+        .unwrap()
+        .unwrap()
+        .bounds;
+    assert!(
+        full_bounds.size.width.0 > 600.0 && full_bounds.size.height.0 >= 120.0,
+        "full-year heatmap canvas must preserve full width & height inside horizontal scroll: {full_bounds:?}"
+    );
 }

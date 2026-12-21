@@ -18,6 +18,10 @@ use std::sync::Arc;
 
 use nsh_core::prelude::*;
 use vibex_core::AgentUsageTrendMetric;
+use vibex_nsh_ui::{
+    CardGridReveal, StaggeredReveal, page_chrome_fade_motion_spec, park_motion_at_start,
+    play_motion_from_start,
+};
 
 pub use crate::bridge::{
     ThemeRgba, USAGE_RANGES, UsageAppearance, UsageBridge, UsageCommand, UsageContentState,
@@ -44,6 +48,76 @@ fn use_bridge_snapshot() -> (Arc<UsageBridge>, Signal<UsageSnapshot>) {
 #[component]
 pub fn UsageDashboardRoot() -> impl IntoElement {
     let (bridge, snapshot) = use_bridge_snapshot();
+    let (initial_enter_seq, initial_visible, initial_state) = snapshot.with_untracked(|snap| {
+        (
+            snap.enter_seq,
+            snap.page_visible,
+            usage_content_state(
+                snap.statistics.as_ref().map(|s| s.totals.requests),
+                snap.loading,
+                snap.error.is_some(),
+            ),
+        )
+    });
+    let start_parked = !initial_visible || initial_enter_seq > 0;
+    let chrome_motion = motion();
+    let reveal = if start_parked {
+        StaggeredReveal::new_parked()
+    } else {
+        StaggeredReveal::new()
+    };
+    if start_parked {
+        park_motion_at_start(&chrome_motion, page_chrome_fade_motion_spec());
+    }
+    provide_context(CardGridReveal(reveal));
+    let last_enter_seq = stored(0_u64);
+    let was_visible = stored(initial_visible);
+    let last_content_state = stored(initial_state);
+
+    effect(move || {
+        let (enter_seq, page_visible, state) = snapshot.with(|snap| {
+            (
+                snap.enter_seq,
+                snap.page_visible,
+                usage_content_state(
+                    snap.statistics.as_ref().map(|s| s.totals.requests),
+                    snap.loading,
+                    snap.error.is_some(),
+                ),
+            )
+        });
+        let enter_bumped = enter_seq > 0
+            && last_enter_seq.with(|slot| {
+                if *slot == enter_seq {
+                    false
+                } else {
+                    *slot = enter_seq;
+                    true
+                }
+            });
+        let prev_visible = was_visible.with(|slot| {
+            let prev = *slot;
+            *slot = page_visible;
+            prev
+        });
+        let arrived_from_loading = last_content_state.with(|slot| {
+            let prev = *slot;
+            *slot = state;
+            prev == UsageContentState::Loading && state == UsageContentState::Ready
+        });
+        if !page_visible {
+            park_motion_at_start(&chrome_motion, page_chrome_fade_motion_spec());
+            reveal.park();
+        } else if enter_bumped {
+            play_motion_from_start(&chrome_motion, page_chrome_fade_motion_spec());
+            reveal.play();
+        } else if arrived_from_loading {
+            reveal.play();
+        } else if !prev_visible {
+            chrome_motion.reset();
+            reveal.reset();
+        }
+    });
 
     let viewport_width = signal(1160.0_f32);
     let initial_month = month_first_day(resolve_today_date(
@@ -116,7 +190,7 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
             )
         });
         match banner {
-            Some(b) => b.mb(px(16.0)).into_element(),
+            Some(b) => b.mb(px(16.0)).bind_motion(&chrome_motion).into_element(),
             None => view().h(px(0.0)).into_element(),
         }
     });
@@ -128,6 +202,7 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
         }
         render_toolbar(snapshot, signals, b_toolbar.clone())
             .mb(px(16.0))
+            .bind_motion(&chrome_motion)
             .into_element()
     });
 
@@ -147,6 +222,10 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
             render_subscription_quotas_card(&snap, vw, signals, theme, b_content.clone());
 
         let mut stack = view().flex_col().w_full().gap(px(16.0));
+        let push_staggered = |stack: View, slot: usize, child: AnyElement| {
+            let slot_motion = reveal.slot_clamped(slot);
+            stack.child(view().w_full().bind_motion(&slot_motion).child(child))
+        };
 
         match state {
             UsageContentState::Ready => {
@@ -166,62 +245,92 @@ pub fn UsageDashboardRoot() -> impl IntoElement {
                     )
                 });
 
-                stack = stack
-                    .child(render_summary_grid(
-                        &stats.totals,
-                        &stats.trend_buckets,
-                        vw,
-                        locale,
-                        theme,
-                    ))
-                    .child(render_trend_card(stats, vw, signals, locale, theme))
-                    .child(render_insights_grid(
-                        &snap,
-                        stats,
-                        vw,
-                        signals,
-                        theme,
-                        b_content.clone(),
-                    ));
-                if let Some(q) = quotas_card {
-                    stack = stack.child(q);
-                }
-                if let Some(wh) = weekday_heatmap {
-                    stack = stack.child(wh);
-                }
-                stack = stack.child(render_dimensions_table_card(
+                // Summary KPI cards stagger individually across slots 0..=3.
+                stack = stack.child(render_summary_grid(
+                    &stats.totals,
+                    &stats.trend_buckets,
+                    vw,
+                    locale,
+                    theme,
+                ));
+                stack = push_staggered(
+                    stack,
+                    4,
+                    render_trend_card(stats, vw, signals, locale, theme).into_element(),
+                );
+                // Insights grid staggers its two cards across slots 5..=6.
+                stack = stack.child(render_insights_grid(
                     &snap,
-                    stats_arc,
-                    signals.table_search,
+                    stats,
+                    vw,
+                    signals,
                     theme,
                     b_content.clone(),
                 ));
+                let mut next_slot = 7_usize;
+                if let Some(q) = quotas_card {
+                    stack = push_staggered(stack, next_slot, q.into_element());
+                    next_slot = next_slot.saturating_add(1);
+                }
+                if let Some(wh) = weekday_heatmap {
+                    stack = push_staggered(stack, next_slot, wh.into_element());
+                    next_slot = next_slot.saturating_add(1);
+                }
+                stack = push_staggered(
+                    stack,
+                    next_slot,
+                    render_dimensions_table_card(
+                        &snap,
+                        stats_arc,
+                        signals.table_search,
+                        theme,
+                        b_content.clone(),
+                    )
+                    .into_element(),
+                );
             }
             UsageContentState::Loading => {
-                stack = stack.child(loading_skeleton_dashboard(vw, theme));
+                stack = push_staggered(
+                    stack,
+                    0,
+                    loading_skeleton_dashboard(vw, theme).into_element(),
+                );
                 if let Some(q) = quotas_card {
-                    stack = stack.child(q);
+                    stack = push_staggered(stack, 1, q.into_element());
                 }
             }
             UsageContentState::Empty => {
+                let mut next_slot = 0_usize;
                 if let Some(q) = quotas_card {
-                    stack = stack.child(q);
+                    stack = push_staggered(stack, next_slot, q.into_element());
+                    next_slot = next_slot.saturating_add(1);
                 }
-                stack = stack.child(empty_usage_state(locale, theme));
+                stack = push_staggered(
+                    stack,
+                    next_slot,
+                    empty_usage_state(locale, theme).into_element(),
+                );
             }
             UsageContentState::Unavailable => {
+                let mut next_slot = 0_usize;
                 if let Some(q) = quotas_card {
-                    stack = stack.child(q);
+                    stack = push_staggered(stack, next_slot, q.into_element());
+                    next_slot = next_slot.saturating_add(1);
                 }
-                stack = stack.child(centered_message(
-                    locale.tr(
-                        "Usage data is not available",
-                        "用量数据当前不可用",
-                        "用量資料目前不可用",
-                    ),
-                    180.0,
-                    theme,
-                ));
+                stack = push_staggered(
+                    stack,
+                    next_slot,
+                    centered_message(
+                        locale.tr(
+                            "Usage data is not available",
+                            "用量数据当前不可用",
+                            "用量資料目前不可用",
+                        ),
+                        180.0,
+                        theme,
+                    )
+                    .into_element(),
+                );
             }
         }
 

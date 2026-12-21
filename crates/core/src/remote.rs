@@ -43,7 +43,8 @@ use crate::git::{
     GitBranchListResponse, GitCommitDetail, GitCommitDetailRequest, GitCommitRequest,
     GitCommitResult, GitDiffRequest, GitDiffResponse, GitHistoryRequest, GitHistoryResponse,
     GitMergeRequest, GitMergeResult, GitProjectEligibility, GitRebaseRequest, GitRebaseResult,
-    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStatusSummary,
+    GitRemoteActionRequest, GitRemoteActionResult, GitStageRequest, GitStashAction, GitStashDetail,
+    GitStashDetailRequest, GitStashRequest, GitStashResult, GitStatusSummary,
     GitWorktreeLifecycleSnapshot,
 };
 use crate::ids::{
@@ -2066,6 +2067,8 @@ pub enum RemoteWorkbenchOperationKind {
     GitBranchCheckout,
     GitMerge,
     GitRebase,
+    GitStash,
+    GitStashDetail,
     GitRemoteAction,
     GitWorktreeEligibility,
     GitWorktreeSnapshot,
@@ -2638,6 +2641,32 @@ pub struct RemoteGitRebaseResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteGitStashRequest {
+    pub auth: RemoteAuthProof,
+    pub request: GitStashRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitStashResponse {
+    pub result: GitStashResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitStashDetailRequest {
+    pub auth: RemoteAuthProof,
+    pub request: GitStashDetailRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitStashDetailResponse {
+    pub detail: GitStashDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoteGitRemoteActionRequest {
     pub auth: RemoteAuthProof,
     pub request: GitRemoteActionRequest,
@@ -2759,6 +2788,8 @@ pub enum RemoteWorkbenchRequest {
     GitBranchCheckout(RemoteGitBranchCheckoutRequest),
     GitMerge(RemoteGitMergeRequest),
     GitRebase(RemoteGitRebaseRequest),
+    GitStash(RemoteGitStashRequest),
+    GitStashDetail(RemoteGitStashDetailRequest),
     GitRemoteAction(RemoteGitRemoteActionRequest),
     GitWorktreeEligibility(RemoteGitWorktreeEligibilityRequest),
     GitWorktreeSnapshot(RemoteGitWorktreeSnapshotRequest),
@@ -2808,6 +2839,7 @@ impl RemoteWorkbenchRequest {
             | Self::GitDiff(_)
             | Self::GitHistory(_)
             | Self::GitCommitDetail(_)
+            | Self::GitStashDetail(_)
             | Self::GitBlame(_)
             | Self::GitBranchList(_)
             | Self::GitWorktreeEligibility(_)
@@ -2822,6 +2854,7 @@ impl RemoteWorkbenchRequest {
             // idle lease, which cancelling part-way cannot leave half done.
             | Self::ProjectPortExportStatus(_)
             | Self::ProjectPortDownloadChunk(_) => true,
+            Self::GitStash(request) => matches!(request.request.action, GitStashAction::List),
             Self::OpenWorkspace(_)
             | Self::EnsureTemporarySessionRoot(_)
             | Self::DeleteWorkspace(_)
@@ -2897,6 +2930,8 @@ impl RemoteWorkbenchRequest {
             Self::GitBranchCheckout(_) => RemoteWorkbenchOperationKind::GitBranchCheckout,
             Self::GitMerge(_) => RemoteWorkbenchOperationKind::GitMerge,
             Self::GitRebase(_) => RemoteWorkbenchOperationKind::GitRebase,
+            Self::GitStash(_) => RemoteWorkbenchOperationKind::GitStash,
+            Self::GitStashDetail(_) => RemoteWorkbenchOperationKind::GitStashDetail,
             Self::GitRemoteAction(_) => RemoteWorkbenchOperationKind::GitRemoteAction,
             Self::GitWorktreeEligibility(_) => RemoteWorkbenchOperationKind::GitWorktreeEligibility,
             Self::GitWorktreeSnapshot(_) => RemoteWorkbenchOperationKind::GitWorktreeSnapshot,
@@ -6221,6 +6256,20 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// Repo Hub entry points when false.
     #[serde(default)]
     pub repo_hub_enabled: bool,
+    /// Session ids attached to a parent conversation as side chats.
+    ///
+    /// Side chats belong to their parent session rather than the top-level
+    /// sidebar or mobile session list; carrying their ids here also protects
+    /// mirrors and compact clients against stale caches or older hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub side_chat_session_ids: Vec<String>,
+    /// Mapping from side-chat session id to its parent main session id.
+    ///
+    /// Allows compact clients and mirrors to resolve a side-chat reference back
+    /// to its parent main conversation instead of mounting the side chat as a
+    /// standalone session.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub side_chat_parents: std::collections::BTreeMap<String, String>,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.
@@ -6910,6 +6959,7 @@ mod tests {
                         title: Some("Mobile session".to_string()),
                         safety: None,
                         tools: Default::default(),
+                        side_chat_parent_session_id: None,
                     },
                 }),
                 RemoteAgentOperationKind::CreateSession,

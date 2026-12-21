@@ -23,11 +23,13 @@
 //! | `restore_policy` | `AcpRuntimeClient::restore_policy_for_agent` |
 //! | `parameterized_model_picker` | `initialize` client capabilities |
 //! | `advertise_client_fs_capabilities` | `initialize` client capabilities |
+//! | `v1_capabilities` | `initialize` ACP v1 `1.26.0` client capabilities |
 //!
 //! A descriptor always wins over a profile: managed adapters are exact-version
 //! contracts, profiles are best-effort family knowledge.
 
 use crate::goal::GoalDialect;
+use crate::protocol::ClientV1CapabilitiesPolicy;
 use crate::registry::{AgentEventEnricherKind, RestorePolicy};
 
 /// How much is actually known about an agent's ACP behavior. Product surfaces
@@ -175,6 +177,12 @@ pub struct AgentDialectProfile {
     /// whose lifecycle updates are broken and work reliably only with their
     /// own built-in file tools.
     pub advertise_client_fs_capabilities: bool,
+    /// Per-agent policy for ACP v1 `1.26.0` client capabilities
+    /// (`session.notices`, `session.compaction`, `session.tokenUsage`,
+    /// `elicitation.url`). Defaults to [`ClientV1CapabilitiesPolicy::full_v1`]
+    /// so every Tier 1/2/3 agent benefits automatically while keeping surgical
+    /// per-dialect opt-out available.
+    pub v1_capabilities: ClientV1CapabilitiesPolicy,
     /// The agent implements the bare `session/steer` method, which is not ACP
     /// core and carries no capability flag: it arrives over the extension
     /// channel, so `initialize` never announces it and the only way to learn
@@ -203,6 +211,7 @@ impl AgentDialectProfile {
             restore_policy: RestorePolicy::ResumeThenLoadThenNew,
             parameterized_model_picker: false,
             advertise_client_fs_capabilities: true,
+            v1_capabilities: ClientV1CapabilitiesPolicy::full_v1(),
             standard_steering: false,
             rationale: "generic ACP behavior only; capability comes from runtime probing",
             goal: GoalDialect::unsupported(),
@@ -255,6 +264,12 @@ impl AgentDialectProfile {
 
     const fn without_client_fs_capabilities(mut self) -> Self {
         self.advertise_client_fs_capabilities = false;
+        self
+    }
+
+    #[allow(dead_code)]
+    const fn with_v1_capabilities(mut self, policy: ClientV1CapabilitiesPolicy) -> Self {
+        self.v1_capabilities = policy;
         self
     }
 
@@ -427,8 +442,9 @@ const AGENT_DIALECT_PROFILES: &[AgentDialectProfile] = &[
     // Factory Droid rejects forwarded MCP entries; the catalog already opts
     // out of the preset feature, and this keeps the wire empty on every path.
     AgentDialectProfile::generic("factory-droid")
-        .profiled("rejects forwarded MCP server entries")
-        .with_mcp_delivery(McpWireDelivery::Rejected),
+        .profiled("rejects forwarded MCP server entries; normalizes standard coding tool events")
+        .with_mcp_delivery(McpWireDelivery::Rejected)
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
     // OpenCode carries substantial runtime handling (wire-API projection,
     // stream-error classification, prompt correlation) but no managed
     // descriptor; record the tier so coverage reporting is honest. Its restore
@@ -436,6 +452,97 @@ const AGENT_DIALECT_PROFILES: &[AgentDialectProfile] = &[
     // runtime negotiates both, and guessing here would override live evidence.
     AgentDialectProfile::generic("opencode")
         .profiled("dedicated runtime handling for wire APIs and stream-error recovery"),
+    // Meta Muse Code requires `MUSE_EXPERIMENTAL_ACP=on` to enable its ACP server.
+    AgentDialectProfile::generic("muse-code")
+        .profiled("requires experimental ACP gate and scrubs Meta API key on account launches")
+        .with_required_env(&[("MUSE_EXPERIMENTAL_ACP", "on")])
+        .with_credential_scrub(&["META_API_KEY"]),
+    // fast-agent expects a starting model environment variable when launched from
+    // the Registry spec and scrubs conflicting API keys on account launches.
+    AgentDialectProfile::generic("fast-agent")
+        .profiled("sets default model environment variable and scrubs provider keys")
+        .with_required_env(&[("FAST_AGENT_MODEL", "codexplan")])
+        .with_credential_scrub(&["GENERIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]),
+    // Augment CLI self-updates unless disabled in environment.
+    AgentDialectProfile::generic("auggie")
+        .profiled("disables background CLI auto-update during ACP sessions")
+        .with_required_env(&[("AUGMENT_DISABLE_AUTO_UPDATE", "1")])
+        .with_credential_scrub(&["AUGMENT_SESSION_AUTH", "AUGMENT_API_TOKEN"]),
+    // VT Code requires ACP enablement flags in its process environment.
+    AgentDialectProfile::generic("vtcode")
+        .profiled("enables ACP protocol mode via VT_ACP_ENABLED environment flags")
+        .with_required_env(&[("VT_ACP_ENABLED", "1"), ("VT_ACP_ZED_ENABLED", "1")]),
+    // Kimchi disables background update checks and telemetry under managed launches.
+    AgentDialectProfile::generic("kimchi")
+        .profiled("disables update checks/telemetry and normalizes standard coding tool events")
+        .with_required_env(&[
+            ("KIMCHI_NO_UPDATE_CHECK", "1"),
+            ("KIMCHI_TELEMETRY_ENABLED", "0"),
+        ])
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // Qwen Code scrubs inherited OpenAI/DashScope keys on agent-account launches.
+    AgentDialectProfile::generic("qwen-code")
+        .profiled(
+            "scrubs inherited API keys on Qwen OAuth launches and normalizes standard coding tools",
+        )
+        .with_credential_scrub(&["OPENAI_API_KEY", "OPENAI_BASE_URL", "DASHSCOPE_API_KEY"])
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // TRAE CLI scrubs inherited provider keys on personal/enterprise account launches.
+    AgentDialectProfile::generic("trae")
+        .profiled(
+            "scrubs inherited provider keys on TRAE account launches and normalizes coding tools",
+        )
+        .with_credential_scrub(&["TRAE_API_KEY", "OPENAI_API_KEY"])
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // OMP (Oh My Pi) emits standard ACP coding tool calls over `omp acp`.
+    AgentDialectProfile::generic("omp")
+        .profiled("normalizes OMP standard coding tool calls into canonical timeline cards")
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // Kilo CLI shares OpenCode's ACP coding tool conventions and scrubs KILO_API_KEY on OAuth launches.
+    AgentDialectProfile::generic("kilo")
+        .profiled(
+            "normalizes Kilo standard coding tool calls and scrubs API key on account launches",
+        )
+        .with_credential_scrub(&["KILO_API_KEY"])
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // Goose emits standard ACP tool calls (`developer__shell`, file ops, web search).
+    AgentDialectProfile::generic("goose")
+        .profiled("normalizes Goose standard coding tool calls into canonical timeline cards")
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // Kiro CLI emits standard ACP coding tool calls and scrubs AWS/API overrides on account launches.
+    AgentDialectProfile::generic("kiro")
+        .profiled("normalizes Kiro standard coding tool calls into canonical timeline cards")
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // Qoder & Qoder CN emit standard ACP coding tool calls and scrub QODER_API_KEY on OAuth launches.
+    AgentDialectProfile::generic("qoder")
+        .profiled("scrubs inherited Qoder API key on OAuth launches and normalizes coding tools")
+        .with_credential_scrub(&["QODER_API_KEY"])
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    AgentDialectProfile::generic("qoder-cn")
+        .profiled("scrubs inherited Qoder API key on CN OAuth launches and normalizes coding tools")
+        .with_credential_scrub(&["QODER_API_KEY"])
+        .with_enricher(AgentEventEnricherKind::StandardCoding),
+    // OpenHands reads LLM_* environment variables unless scrubbed on account launches.
+    AgentDialectProfile::generic("openhands")
+        .profiled("scrubs inherited LLM_* keys on OpenHands account launches")
+        .with_credential_scrub(&["LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"]),
+    // GitLab Duo reads GITLAB_TOKEN unless scrubbed on interactive OAuth launches.
+    AgentDialectProfile::generic("gitlab-duo")
+        .profiled("scrubs inherited GitLab token on account launches")
+        .with_credential_scrub(&["GITLAB_TOKEN"]),
+    // Blackbox AI reads BLACKBOX_API_KEY unless scrubbed on account launches.
+    AgentDialectProfile::generic("blackbox")
+        .profiled("scrubs inherited Blackbox API key on account launches")
+        .with_credential_scrub(&["BLACKBOX_API_KEY"]),
+    // Docker Agent (cagent) disables telemetry banner noise, normalizes coding
+    // tool calls, and advertises `_meta.steering.supported = true` over ACP.
+    AgentDialectProfile::generic("cagent")
+        .profiled(
+            "disables anonymous telemetry notice, normalizes coding tools, and supports steering",
+        )
+        .with_required_env(&[("TELEMETRY_ENABLED", "false")])
+        .with_enricher(AgentEventEnricherKind::StandardCoding)
+        .with_standard_steering(),
 ];
 
 /// Dialect profile for `agent_id`, or the generic fallback.
@@ -462,6 +569,12 @@ pub fn agent_supports_parameterized_model_picker(agent_id: &str) -> bool {
 /// Whether `initialize` should advertise `clientCapabilities.fs` for this agent.
 pub fn agent_advertises_client_fs_capabilities(agent_id: &str) -> bool {
     agent_dialect_profile(agent_id).advertise_client_fs_capabilities
+}
+
+/// ACP v1 `1.26.0` client capability policy advertised in `initialize` for
+/// this agent (covers Tier 1, Tier 2 profiled, and Tier 3 generic/custom agents).
+pub fn agent_v1_capabilities_policy(agent_id: &str) -> ClientV1CapabilitiesPolicy {
+    agent_dialect_profile(agent_id).v1_capabilities
 }
 
 /// Whether this agent implements the bare `session/steer` method.
@@ -531,6 +644,7 @@ mod tests {
     #[test]
     fn only_the_standard_steering_agent_is_recorded_as_supporting_it() {
         assert!(agent_supports_standard_steering("codebuddy-code"));
+        assert!(agent_supports_standard_steering("cagent"));
         for agent_id in [
             "claude",
             "codex",
@@ -542,6 +656,29 @@ mod tests {
             assert!(
                 !agent_supports_standard_steering(agent_id),
                 "{agent_id} must not be offered bare session/steer"
+            );
+        }
+    }
+
+    #[test]
+    fn high_frequency_new_agents_use_standard_coding_enricher() {
+        for agent_id in [
+            "qwen-code",
+            "trae",
+            "omp",
+            "cagent",
+            "kilo",
+            "goose",
+            "kiro",
+            "kimchi",
+            "qoder",
+            "qoder-cn",
+            "factory-droid",
+        ] {
+            assert_eq!(
+                agent_dialect_profile(agent_id).event_enricher,
+                AgentEventEnricherKind::StandardCoding,
+                "{agent_id} should use StandardCoding enricher"
             );
         }
     }

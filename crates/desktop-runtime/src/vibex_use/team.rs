@@ -10,6 +10,17 @@ use vibex_core::team::*;
 
 const HUMAN_INBOX: &str = "human:team-inbox";
 
+/// Compact session record used to build `@` conversation suggestions without
+/// loading per-session timeline aggregates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferenceableSessionSummary {
+    pub session_id: VibexSessionId,
+    pub title: String,
+    pub agent_id: AgentId,
+    pub side_chat_parent_session_id: Option<VibexSessionId>,
+    pub side_chat_parent_title: Option<String>,
+}
+
 fn storage_error(_: rusqlite::Error) -> VibexError {
     VibexError::storage("team_storage_failed", "failed to read or update the team")
 }
@@ -97,6 +108,42 @@ fn mention_prompt_context(conn: &Connection, mentions: &[VibexUseMention]) -> Op
         context.push_str(&read::fence_reference_digests(&digests));
     }
     Some(context)
+}
+
+fn combine_prompt_contexts(primary: Option<String>, secondary: Option<String>) -> Option<String> {
+    match (primary, secondary) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn resolve_side_chat_prompt_context(
+    conn: &Connection,
+    side_chat_session_id: &VibexSessionId,
+    parent_session_id: Option<&VibexSessionId>,
+    granted_by: &str,
+) -> VibexResult<Option<String>> {
+    let Some(parent_session_id) = parent_session_id else {
+        return Ok(None);
+    };
+    if parent_session_id == side_chat_session_id {
+        return Ok(None);
+    }
+    visible_session(conn, parent_session_id)?;
+    if vibex_db::BotSessionRepository::is_bot_session(conn, parent_session_id)? {
+        return Ok(None);
+    }
+    SessionGrantRepository::grant(
+        conn,
+        side_chat_session_id,
+        parent_session_id,
+        "side_chat",
+        granted_by,
+    )?;
+    vibex_db::SessionSideChatRepository::link(conn, side_chat_session_id, parent_session_id)?;
+    read::side_chat_parent_prompt_context(conn, parent_session_id, read::SIDE_CHAT_CONTEXT_CHARS)
 }
 
 fn human_identity(identity: &str) -> VibexResult<()> {
@@ -288,19 +335,26 @@ impl VibexUseService {
         &self,
         query: &str,
         limit: usize,
-    ) -> VibexResult<Vec<(VibexSessionId, String, AgentId)>> {
+    ) -> VibexResult<Vec<ReferenceableSessionSummary>> {
         let capped_limit = limit.min(TEAM_PAGE_LIMIT);
         if capped_limit == 0 {
             return Ok(Vec::new());
         }
         let conn = self.open()?;
         let sql = format!(
-            "SELECT s.session_id, s.title, s.current_agent_id, s.workspace_root FROM agent_sessions s
+            "SELECT s.session_id, s.title, s.current_agent_id, s.workspace_root,
+                    sc.parent_session_id, parent.title
+             FROM agent_sessions s
+             LEFT JOIN session_side_chats sc ON sc.side_chat_session_id = s.session_id
+             LEFT JOIN agent_sessions parent
+                    ON parent.session_id = sc.parent_session_id
+                   AND parent.deleted_at_ms IS NULL
              WHERE s.deleted_at_ms IS NULL AND s.archived_at_ms IS NULL
                AND {}
                AND (?1 = '' OR instr(lower(s.title), lower(?1)) > 0
                     OR instr(lower(s.session_id), lower(?1)) > 0
-                    OR instr(lower(s.current_agent_id), lower(?1)) > 0)
+                    OR instr(lower(s.current_agent_id), lower(?1)) > 0
+                    OR instr(lower(COALESCE(parent.title, '')), lower(?1)) > 0)
              ORDER BY s.updated_at_ms DESC, s.session_id DESC",
             vibex_db::BotSessionRepository::NON_BOT_AGENT_SESSION_PREDICATE,
         );
@@ -312,16 +366,34 @@ impl VibexUseService {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(storage_error)?;
         let mut sessions = Vec::with_capacity(capped_limit);
         for row in rows {
-            let (id, title, agent_id, workspace_root) = row.map_err(storage_error)?;
+            let (id, title, agent_id, workspace_root, parent_id, parent_title) =
+                row.map_err(storage_error)?;
             if vibex_core::is_bot_home_root_path(&workspace_root, None) {
                 continue;
             }
-            sessions.push((VibexSessionId::parse(id)?, title, AgentId::parse(agent_id)?));
+            let session_id = VibexSessionId::parse(id)?;
+            let side_chat_parent_session_id = parent_id
+                .and_then(|raw| VibexSessionId::parse(raw).ok())
+                .filter(|parent| parent != &session_id);
+            let side_chat_parent_title = side_chat_parent_session_id.as_ref().and_then(|_| {
+                parent_title
+                    .map(|raw| raw.trim().to_string())
+                    .filter(|trimmed| !trimmed.is_empty())
+            });
+            sessions.push(ReferenceableSessionSummary {
+                session_id,
+                title,
+                agent_id: AgentId::parse(agent_id)?,
+                side_chat_parent_session_id,
+                side_chat_parent_title,
+            });
             if sessions.len() >= capped_limit {
                 break;
             }
@@ -364,7 +436,11 @@ impl VibexUseService {
             "SELECT s.session_id FROM agent_sessions s
              LEFT JOIN session_ownership_edges edge ON edge.child_session_id = s.session_id
              WHERE s.deleted_at_ms IS NULL AND (?3 OR s.archived_at_ms IS NULL)
-               AND ((?1 IS NULL AND edge.parent_session_id IS NULL) OR edge.parent_session_id = ?1)
+               AND ((?1 IS NULL AND edge.parent_session_id IS NULL
+                     AND NOT EXISTS (
+                         SELECT 1 FROM session_side_chats sc
+                         WHERE sc.side_chat_session_id = s.session_id
+                     )) OR edge.parent_session_id = ?1)
                AND s.session_id > ?2 ORDER BY s.session_id LIMIT ?4",
             params![
                 request
@@ -570,7 +646,15 @@ impl VibexUseService {
         // The runtime constructs routing instructions from the typed selection.
         // Text, history and arbitrary client-supplied prompt context do not
         // become an authorization credential.
-        request.message.prompt_context = mention_prompt_context(&conn, &request.mentions);
+        let side_chat_context = resolve_side_chat_prompt_context(
+            &conn,
+            &request.message.session_id,
+            request.side_chat_parent_session_id.as_ref(),
+            &granted_by,
+        )?;
+        let mention_context = mention_prompt_context(&conn, &request.mentions);
+        request.message.prompt_context =
+            combine_prompt_contexts(side_chat_context, mention_context);
         drop(conn);
         let coordinator = self.require_coordinator()?;
         let submission_id = coordinator.prepare_submission_with_mentions(
@@ -602,7 +686,15 @@ impl VibexUseService {
         {
             request.message.provenance = MessageProvenance::HumanInput;
         }
-        request.message.prompt_context = mention_prompt_context(&conn, &request.mentions);
+        let side_chat_context = resolve_side_chat_prompt_context(
+            &conn,
+            &request.message.session_id,
+            request.side_chat_parent_session_id.as_ref(),
+            &granted_by,
+        )?;
+        let mention_context = mention_prompt_context(&conn, &request.mentions);
+        request.message.prompt_context =
+            combine_prompt_contexts(side_chat_context, mention_context);
         drop(conn);
         let coordinator = self.require_coordinator()?;
         coordinator.submit_in_background_with_mentions(

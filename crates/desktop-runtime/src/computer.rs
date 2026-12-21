@@ -1046,6 +1046,16 @@ impl ComputerRuntime {
         state
     }
 
+    /// Queries `cua-driver check-update --json` for the currently installed
+    /// driver, returning `None` when missing, offline, or unsupported.
+    pub async fn check_driver_update(
+        &self,
+        force_refresh: bool,
+    ) -> Option<vibex_computer::driver::DriverUpdateInfo> {
+        let driver = vibex_computer::CuaDriverCli::discover()?;
+        driver.check_update(force_refresh).await
+    }
+
     /// The driver state as last probed.
     pub async fn driver_state(&self) -> DriverState {
         self.driver.lock().await.clone()
@@ -1077,72 +1087,155 @@ impl ComputerRuntime {
                 return state;
             }
         };
-        let mut installer = tokio::process::Command::new(&command.program);
-        installer
-            .args(&command.args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        // The vendor script downloads and installs a host binary, so the mount
-        // it would otherwise inherit is not part of the install: the packages
-        // and the `python` it may use are the machine's own.
-        vibex_core::process_environment::sanitize_inherited_appimage_environment(
-            installer.as_std_mut(),
-        );
-        // The installer is a console program and Vibex is a GUI one, so without
-        // this the whole install — minutes of it — runs behind a black window
-        // on the reader's desktop.
-        vibex_core::process_environment::apply_windows_no_window(installer.as_std_mut());
-        let runtime_handle = tokio::runtime::Handle::try_current().ok();
-        let spawned =
-            vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
-                let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
-                vibex_core::process_environment::attach_parent_death_signal(installer.as_std_mut());
-                installer.spawn()
-            });
-        let outcome = match spawned {
-            Ok(child) => {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(DRIVER_INSTALL_TIMEOUT_SECS),
-                    child.wait_with_output(),
-                )
-                .await
-            }
-            Err(error) => Ok(Err(error)),
-        };
-        let state = match outcome {
-            Ok(Ok(output)) if output.status.success() => {
-                let detected = self.detect_driver().await;
-                match detected {
-                    DriverState::Installed {
-                        responsive: true, ..
-                    } => detected,
-                    DriverState::Installed { .. } => DriverState::InstallFailed {
-                        detail: "the installer finished, but the driver it left behind does not \
-                                 answer"
-                            .to_string(),
-                    },
-                    _ => DriverState::InstallFailed {
-                        detail: "the installer finished but no driver was found on this machine"
-                            .to_string(),
-                    },
-                }
-            }
-            Ok(Ok(output)) => DriverState::InstallFailed {
-                detail: bounded_output(&output.stderr, &output.stdout),
-            },
-            Ok(Err(error)) => DriverState::InstallFailed {
-                detail: error.to_string(),
-            },
-            Err(_) => DriverState::InstallFailed {
-                detail: format!(
-                    "the installer did not finish within {DRIVER_INSTALL_TIMEOUT_SECS}s"
-                ),
-            },
+        let state = match run_driver_command(&command).await {
+            Ok(()) => self.finalize_driver_after_install().await,
+            Err(detail) => DriverState::InstallFailed { detail },
         };
         *self.driver.lock().await = state.clone();
         state
+    }
+
+    /// Upgrades an already-installed `cua-driver` to the latest release on an
+    /// explicit user action.
+    ///
+    /// Stops any active helper and background daemon first so Windows binary
+    /// locks and stale Linux/macOS daemons do not survive the swap, prefers the
+    /// driver's built-in `cua-driver update --apply`, and falls back cleanly to
+    /// the canonical platform installer if `update --apply` fails or is missing.
+    /// When the computer-use endpoint is already running, restarts the helper
+    /// live so the upgraded driver takes effect without restarting Vibex.
+    pub async fn upgrade_driver(self: &Arc<Self>) -> DriverState {
+        if matches!(*self.driver.lock().await, DriverState::Installing) {
+            return DriverState::Installing;
+        }
+        *self.driver.lock().await = DriverState::Installing;
+        let endpoint_was_running = self.endpoint_url.lock().await.is_some();
+
+        // Release any managed helper and stop lingering daemon processes before
+        // replacing the binary on disk.
+        self.service.shutdown_engine().await;
+        *self.helper.lock().await = None;
+
+        let existing_driver = vibex_computer::CuaDriverCli::discover();
+        if let Some(driver) = &existing_driver {
+            driver.stop_daemon_best_effort().await;
+        }
+
+        let platform = vibex_computer::driver::detect_platform();
+        let upgrade_outcome = if let Some(driver) = &existing_driver {
+            let cmd = driver_upgrade_command(driver.executable());
+            match run_driver_command(&cmd).await {
+                Ok(()) => Ok(()),
+                Err(update_err) => match driver_install_command(platform) {
+                    Some(fallback) => run_driver_command(&fallback)
+                        .await
+                        .map_err(|fallback_err| format!("{update_err}; {fallback_err}")),
+                    None => Err(update_err),
+                },
+            }
+        } else {
+            match driver_install_command(platform) {
+                Some(command) => run_driver_command(&command).await,
+                None => Err(format!(
+                    "there is no documented driver installer for {}",
+                    platform.as_str()
+                )),
+            }
+        };
+
+        let state = match upgrade_outcome {
+            Ok(()) => self.finalize_driver_after_install().await,
+            Err(detail) => {
+                if endpoint_was_running
+                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
+                {
+                    self.start_engine(inputs.sidecar_command).await;
+                }
+                DriverState::InstallFailed { detail }
+            }
+        };
+        *self.driver.lock().await = state.clone();
+        state
+    }
+
+    async fn finalize_driver_after_install(self: &Arc<Self>) -> DriverState {
+        let detected = self.detect_driver().await;
+        match detected {
+            DriverState::Installed {
+                responsive: true, ..
+            } => {
+                if self.endpoint_url.lock().await.is_some()
+                    && let Some(inputs) = self.launch.read().ok().and_then(|slot| slot.clone())
+                {
+                    self.service.shutdown_engine().await;
+                    *self.helper.lock().await = None;
+                    self.start_engine(inputs.sidecar_command).await;
+                }
+                detected
+            }
+            DriverState::Installed { .. } => DriverState::InstallFailed {
+                detail: "the installer finished, but the driver it left behind does not \
+                         answer"
+                    .to_string(),
+            },
+            _ => DriverState::InstallFailed {
+                detail: "the installer finished but no driver was found on this machine"
+                    .to_string(),
+            },
+        }
+    }
+}
+
+async fn run_driver_command(command: &DriverInstallCommand) -> Result<(), String> {
+    let mut installer = tokio::process::Command::new(&command.program);
+    installer
+        .args(&command.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // The vendor script downloads and installs a host binary, so the mount
+    // it would otherwise inherit is not part of the install: the packages
+    // and the `python` it may use are the machine's own.
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(
+        installer.as_std_mut(),
+    );
+    // The installer is a console program and Vibex is a GUI one, so without
+    // this the whole install — minutes of it — runs behind a black window
+    // on the reader's desktop.
+    vibex_core::process_environment::apply_windows_no_window(installer.as_std_mut());
+    let runtime_handle = tokio::runtime::Handle::try_current().ok();
+    let spawned = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
+        let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
+        vibex_core::process_environment::attach_parent_death_signal(installer.as_std_mut());
+        installer.spawn()
+    });
+    let outcome = match spawned {
+        Ok(child) => {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(DRIVER_INSTALL_TIMEOUT_SECS),
+                child.wait_with_output(),
+            )
+            .await
+        }
+        Err(error) => Ok(Err(error)),
+    };
+    match outcome {
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(bounded_output(&output.stderr, &output.stdout)),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!(
+            "the installer did not finish within {DRIVER_INSTALL_TIMEOUT_SECS}s"
+        )),
+    }
+}
+
+/// Builds the fixed in-place self-upgrade command (`cua-driver update --apply`)
+/// for an already-discovered driver binary.
+pub fn driver_upgrade_command(driver_executable: &std::path::Path) -> DriverInstallCommand {
+    DriverInstallCommand {
+        program: driver_executable.to_string_lossy().to_string(),
+        args: vec!["update".to_string(), "--apply".to_string()],
     }
 }
 
@@ -1292,6 +1385,56 @@ impl vibex_computer::ComputerEngine for HelperEngineHandle {
 
     async fn kill_app(&self, app_id: &str) -> vibex_computer::ComputerResult<()> {
         self.0.kill_app(app_id).await
+    }
+
+    async fn capabilities(&self) -> vibex_computer::EngineCapabilities {
+        self.0.capabilities().await
+    }
+
+    async fn drag(
+        &self,
+        request: vibex_computer::EngineDrag,
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineActionResult> {
+        self.0.drag(request).await
+    }
+
+    async fn zoom_region(
+        &self,
+        request: vibex_computer::EngineZoomRequest,
+    ) -> vibex_computer::ComputerResult<Option<vibex_core::ComputerScreenshot>> {
+        self.0.zoom_region(request).await
+    }
+
+    async fn observe_diff(
+        &self,
+        request: vibex_computer::EngineDiffRequest,
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineDiffObservation> {
+        self.0.observe_diff(request).await
+    }
+
+    async fn cursor_position(&self) -> vibex_computer::ComputerResult<Option<(f64, f64)>> {
+        self.0.cursor_position().await
+    }
+
+    async fn ax_hit_test(
+        &self,
+        point: (f64, f64),
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineCursorHit> {
+        self.0.ax_hit_test(point).await
+    }
+
+    async fn set_agent_cursor(
+        &self,
+        command: vibex_computer::EngineAgentCursorCommand,
+    ) -> vibex_computer::ComputerResult<()> {
+        self.0.set_agent_cursor(command).await
+    }
+
+    async fn verify_state(
+        &self,
+        request: vibex_computer::EngineVerifyRequest,
+    ) -> vibex_computer::ComputerResult<vibex_computer::EngineVerifyResult> {
+        self.0.verify_state(request).await
     }
 }
 
@@ -1759,6 +1902,10 @@ mod tests {
         // script we do not own.
         assert!(windows.args.join(" ").contains("-ExecutionPolicy Bypass"));
         assert!(driver_install_command(ComputerPlatform::Unknown).is_none());
+
+        let upgrade = driver_upgrade_command(std::path::Path::new("/usr/local/bin/cua-driver"));
+        assert_eq!(upgrade.program, "/usr/local/bin/cua-driver");
+        assert_eq!(upgrade.args, vec!["update", "--apply"]);
     }
 
     #[test]

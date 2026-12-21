@@ -22,8 +22,8 @@ use vibex_core::{
     GroupPresentationReply, HumanAgentMessageRequest, MessageAttachment, MessageProvenance,
     ProjectRecord, RemoteSidebarOrganizationMutation, RemoteSidebarOrganizationSnapshot, RequestId,
     SendAgentMessageRequest, SessionGroupId, SessionRuntimeSelection, SteerAgentMessageRequest,
-    SteerMessageOutcome, UserMessageDelivery, VibexError, VibexResult, VibexSessionId,
-    VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceRecord,
+    SteerMessageOutcome, TimelinePayload, UserMessageDelivery, VibexError, VibexResult,
+    VibexSessionId, VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceRecord,
     latest_timeline_turn_ended_normally, unix_timestamp_ms,
 };
 use vibex_desktop_model::{
@@ -104,9 +104,20 @@ struct HeadlessQueueState {
     manual_session_ids: BTreeSet<String>,
     paused_session_ids: BTreeSet<String>,
     unread_session_ids: BTreeSet<String>,
+    completion_watermarks: BTreeMap<String, i64>,
     in_flight_sessions: BTreeSet<String>,
     steering_dispatches: BTreeMap<String, u64>,
     interrupting_for_steer: BTreeSet<String>,
+}
+
+fn session_display_state_suppresses_unread(state: AgentSessionState) -> bool {
+    matches!(
+        state,
+        AgentSessionState::Running
+            | AgentSessionState::Initializing
+            | AgentSessionState::NeedsInput
+            | AgentSessionState::Error
+    )
 }
 
 impl HeadlessQueueState {
@@ -612,6 +623,7 @@ fn dispatch_headless_queue_entry(
     tokio::spawn(async move {
         let request = HumanAgentMessageRequest {
             mentions: entry.mentions,
+            side_chat_parent_session_id: None,
             message: SendAgentMessageRequest {
                 session_id: session_id.clone(),
                 message_idempotency_key: idempotency_key,
@@ -861,13 +873,11 @@ async fn evaluate_headless_queue(
                 ) {
                     return;
                 }
-                if !is_scheduled
-                    && matches!(
-                        session.state,
-                        AgentSessionState::Idle | AgentSessionState::Error
-                    )
-                {
-                    let ended_normally = agent
+                if matches!(
+                    session.state,
+                    AgentSessionState::Idle | AgentSessionState::Error
+                ) {
+                    let Ok(page) = agent
                         .fetch_timeline(FetchTimelineRequest {
                             session_id: session_id.clone(),
                             after_sequence: None,
@@ -877,9 +887,16 @@ async fn evaluate_headless_queue(
                             max_bytes: None,
                         })
                         .await
-                        .ok()
-                        .and_then(|page| latest_timeline_turn_ended_normally(&page.items));
-                    if ended_normally == Some(false) {
+                    else {
+                        return;
+                    };
+                    let ended_normally = latest_timeline_turn_ended_normally(&page.items);
+                    let blocked = match ended_normally {
+                        Some(true) => false,
+                        Some(false) => true,
+                        None => session.state == AgentSessionState::Error || page.has_older,
+                    };
+                    if blocked {
                         return;
                     }
                 }
@@ -933,11 +950,13 @@ fn next_headless_schedule_delay(ui_state_path: &Path) -> Option<Duration> {
 /// keeps remote Desktop, mobile, and TUI clients aligned with the host's real
 /// folder tree, project ordering, and pre-send message queue — and automatically
 /// dispatches queued and scheduled messages as turns settle.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_headless_sidebar_organization_bridge(
     bridge: Arc<SidebarOrganizationBridge>,
     ui_state_path: PathBuf,
     agent: crate::AgentHandle,
     workspace: crate::WorkspaceHandle,
+    bot: crate::BotHandle,
     vibex_use: Arc<VibexUseService>,
     gateway: RemoteGateway,
     mut events: broadcast::Receiver<DesktopEvent>,
@@ -946,6 +965,21 @@ pub(crate) fn spawn_headless_sidebar_organization_bridge(
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<String>();
     tokio::spawn(async move {
         let mut queue_state = HeadlessQueueState::default();
+        if let Ok(existing_sessions) = agent.list_sessions(false).await {
+            for session in existing_sessions {
+                if session.is_terminal()
+                    && let Some(completed_at_ms) = session
+                        .terminal
+                        .as_deref()
+                        .and_then(|facts| facts.completed_at_ms)
+                    && completed_at_ms > 0
+                {
+                    queue_state
+                        .completion_watermarks
+                        .insert(session.id.as_str().to_string(), completed_at_ms);
+                }
+            }
+        }
         loop {
             let schedule_delay = next_headless_schedule_delay(&ui_state_path);
             let schedule_sleep = async {
@@ -1044,11 +1078,65 @@ pub(crate) fn spawn_headless_sidebar_organization_bridge(
                                 }
                             }
                         }
+                        Ok(DesktopEvent::Timeline(event)) => {
+                            if !event.item.id.as_str().is_empty()
+                                && matches!(
+                                    &event.item.payload,
+                                    TimelinePayload::AgentMessage(message) if message.is_final
+                                )
+                                && bot
+                                    .get_bot_session_link(&event.session_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                            {
+                                let sid = event.session_id.as_str();
+                                let already_seen = queue_state
+                                    .completion_watermarks
+                                    .get(sid)
+                                    .is_some_and(|watermark| event.sequence <= *watermark);
+                                if !already_seen {
+                                    queue_state
+                                        .completion_watermarks
+                                        .insert(sid.to_string(), event.sequence);
+                                    if queue_state.unread_session_ids.insert(sid.to_string()) {
+                                        let _ = gateway.publish_sidebar_invalidation();
+                                    }
+                                }
+                            }
+                        }
                         Ok(DesktopEvent::SessionUpdated(session)) => {
-                            if session.display_state() == AgentSessionState::Running
+                            let display_state = session.display_state();
+                            if display_state == AgentSessionState::Running
                                 && queue_state.unread_session_ids.remove(session.id.as_str())
                             {
                                 let _ = gateway.publish_sidebar_invalidation();
+                            } else if session.is_terminal()
+                                && let Some(completed_at_ms) = session
+                                    .terminal
+                                    .as_deref()
+                                    .and_then(|facts| facts.completed_at_ms)
+                                && completed_at_ms > 0
+                                && !session_display_state_suppresses_unread(display_state)
+                                && bot
+                                    .get_bot_session_link(&session.id)
+                                    .ok()
+                                    .flatten()
+                                    .is_none()
+                            {
+                                let sid = session.id.as_str();
+                                let already_seen = queue_state
+                                    .completion_watermarks
+                                    .get(sid)
+                                    .is_some_and(|watermark| completed_at_ms <= *watermark);
+                                if !already_seen {
+                                    queue_state
+                                        .completion_watermarks
+                                        .insert(sid.to_string(), completed_at_ms);
+                                    if queue_state.unread_session_ids.insert(sid.to_string()) {
+                                        let _ = gateway.publish_sidebar_invalidation();
+                                    }
+                                }
                             }
                             if !matches!(
                                 session.state,
@@ -1068,6 +1156,9 @@ pub(crate) fn spawn_headless_sidebar_organization_bridge(
                         Ok(DesktopEvent::SessionsRemoved(session_ids)) => {
                             let mut removed_any = false;
                             for session_id in session_ids {
+                                queue_state
+                                    .completion_watermarks
+                                    .remove(session_id.as_str());
                                 if queue_state.unread_session_ids.remove(session_id.as_str()) {
                                     removed_any = true;
                                 }
@@ -1161,8 +1252,8 @@ impl SidebarOrganizationBridge {
         if let Some(ui_state_path) = &self.ui_state_path
             && let Ok(loaded) = UiStateStore::new(ui_state_path).load_read_only()
         {
-            snapshot.vibex_bot_enabled = loaded.state.developer.vibex_bot_beta;
-            snapshot.repo_hub_enabled = loaded.state.developer.repo_hub_beta;
+            snapshot.vibex_bot_enabled = loaded.state.bot_sidebar.enabled;
+            snapshot.repo_hub_enabled = true;
         }
         Ok(snapshot)
     }
@@ -1453,6 +1544,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn headless_bridge_marks_unread_on_agent_and_terminal_completions() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let mut config = crate::DesktopRuntimeConfig::isolated_test(temp_dir.path().join("home"));
+        config.remote_gateway.service.enabled = false;
+        let runtime = crate::DesktopRuntime::start(config)
+            .await
+            .expect("test runtime should start");
+
+        let bridge = SidebarOrganizationBridge::new();
+        let (event_tx, event_rx) = broadcast::channel::<DesktopEvent>(16);
+        let handle = spawn_headless_sidebar_organization_bridge(
+            bridge.clone(),
+            runtime.ui_state_path(),
+            runtime.agent(),
+            runtime.workspace(),
+            runtime.bots(),
+            runtime.vibex_use(),
+            runtime.remote().gateway(),
+            event_rx,
+        );
+
+        let acp_sid = VibexSessionId::parse("session_headless_acp").expect("sid");
+        let terminal_sid = VibexSessionId::parse("session_headless_term").expect("sid");
+
+        // Final ACP reply marks the session unread and advances the watermark.
+        let make_reply = |seq: i64, is_final: bool| {
+            DesktopEvent::Timeline(vibex_core::TimelineLiveEvent {
+                session_id: acp_sid.clone(),
+                sequence: seq,
+                item: vibex_core::TimelineItem {
+                    id: vibex_core::TimelineItemId::new(),
+                    session_id: acp_sid.clone(),
+                    sequence: seq,
+                    timestamp_ms: 1_000 + seq,
+                    source: vibex_core::TimelineSource::Provider,
+                    kind: vibex_core::TimelineItemKind::AgentMessage,
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: vibex_core::TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+                    payload: TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                        text: "done".to_string(),
+                        is_final,
+                    }),
+                },
+            })
+        };
+
+        // Non-final chunk must not mark unread.
+        let _ = event_tx.send(make_reply(1, false));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap0 = bridge.sidebar_organization().await.expect("snap0");
+        assert!(snap0.unread_session_ids.is_empty());
+
+        // Final reply marks unread.
+        let _ = event_tx.send(make_reply(2, true));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap1 = bridge.sidebar_organization().await.expect("snap1");
+        assert_eq!(snap1.unread_session_ids, vec![acp_sid.as_str().to_string()]);
+
+        // Marking read clears unread without resetting the watermark, so a
+        // replayed final event at sequence <= 2 does not resurrect unread.
+        let _ = bridge
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::SetSessionsUnread {
+                    session_ids: vec![acp_sid.as_str().to_string()],
+                    unread: false,
+                },
+                None,
+            )
+            .await
+            .expect("clear unread");
+        let _ = event_tx.send(make_reply(2, true));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap2 = bridge.sidebar_organization().await.expect("snap2");
+        assert!(snap2.unread_session_ids.is_empty());
+
+        // A newer final reply at sequence 3 raises unread again.
+        let _ = event_tx.send(make_reply(3, true));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap3 = bridge.sidebar_organization().await.expect("snap3");
+        assert_eq!(snap3.unread_session_ids, vec![acp_sid.as_str().to_string()]);
+
+        // Terminal session completion raises unread on SessionUpdated.
+        let terminal_session = vibex_core::AgentSession {
+            id: terminal_sid.clone(),
+            title: "Term".to_string(),
+            project_id: vibex_core::ProjectId::parse("project_term").expect("pid"),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/tmp/term".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: vibex_core::AgentId::parse("codex").expect("agent"),
+            state: AgentSessionState::Idle,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 500,
+            last_message_at_ms: 500,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Terminal,
+            terminal: Some(Box::new(vibex_core::TerminalSessionFacts {
+                activity: vibex_core::TerminalActivity::Idle,
+                completed_at_ms: Some(500),
+                ..Default::default()
+            })),
+        };
+        let _ = event_tx.send(DesktopEvent::SessionUpdated(terminal_session));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let snap4 = bridge.sidebar_organization().await.expect("snap4");
+        assert!(
+            snap4
+                .unread_session_ids
+                .contains(&terminal_sid.as_str().to_string()),
+            "terminal completion must mark unread on headless server"
+        );
+
+        handle.abort();
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn headless_bridge_auto_dispatches_queued_sends_and_respects_holds() {
         let temp_dir = tempfile::tempdir().expect("temp dir should create");
         let repo = temp_dir.path().join("repo");
@@ -1621,6 +1835,182 @@ mod tests {
         assert!(
             drained_after_auto,
             "switching from Manual back to Auto should automatically dispatch the waiting head"
+        );
+
+        let _ = runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn headless_bridge_holds_queued_and_scheduled_sends_after_restart_interruption() {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let repo = temp_dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+
+        let mut config = crate::DesktopRuntimeConfig::isolated_test(temp_dir.path().join("home"));
+        config.remote_gateway.service.enabled = false;
+        let runtime = crate::DesktopRuntime::start(config)
+            .await
+            .expect("test runtime should start");
+
+        let (project, workspace) = runtime
+            .workspace()
+            .open(&vibex_core::OpenWorkspaceRequest {
+                root_path: repo.to_string_lossy().to_string(),
+                mode: None,
+            })
+            .expect("open repo");
+
+        let now = unix_timestamp_ms();
+        let mut session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "Interrupted Headless Session".to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").expect("codex agent id"),
+            state: AgentSessionState::Error,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        {
+            let mut conn = vibex_db::open_database(&runtime.config().database_path)
+                .expect("open test database");
+            vibex_db::SessionRepository::insert(&conn, &session).expect("insert test session");
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::User,
+                TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                    text: "previous interrupted turn".to_string(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .expect("append user message");
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::Provider,
+                TimelinePayload::Error(vibex_core::TimelineErrorPayload {
+                    code: "agent_turn_recovered_after_restart".to_string(),
+                    message: "Agent session was interrupted before the provider turn completed"
+                        .to_string(),
+                    recoverable: true,
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .expect("append restart error");
+        }
+
+        runtime.start_headless_sidebar_organization_bridge();
+        let bridge = runtime.sidebar_organization_bridge();
+
+        // 1. Ordinary queued message must stay held on the interrupted Error session.
+        let queued = bridge
+            .mutate_sidebar_organization(
+                RemoteSidebarOrganizationMutation::EnqueueQueuedSend {
+                    session_id: session.id.as_str().to_string(),
+                    text: "Wait for previous turn recovery".to_string(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
+                    desired_runtime: None,
+                },
+                None,
+            )
+            .await
+            .expect("enqueue on interrupted session");
+        assert_eq!(queued.queued_sends.len(), 1);
+        let message_id = queued.queued_sends[0].message_id;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_held = bridge
+            .sidebar_organization()
+            .await
+            .expect("snapshot while interrupted");
+        assert_eq!(
+            still_held.queued_sends.len(),
+            1,
+            "queued message must stay held while previous turn is interrupted"
+        );
+
+        // 2. A due scheduled send persisted across a restart on the interrupted
+        // Error session must also wait behind recovery rather than firing.
+        {
+            let store = UiStateStore::new(runtime.ui_state_path());
+            let mut loaded = store.load_read_only().expect("load persisted ui state");
+            assert_eq!(loaded.state.composer.queue.len(), 1);
+            assert_eq!(loaded.state.composer.queue[0].id, message_id);
+            loaded.state.composer.queue[0].scheduled_at_ms = Some(unix_timestamp_ms() - 1_000);
+            store
+                .save(&loaded.state)
+                .expect("save due scheduled queue entry");
+        }
+        let _ = runtime
+            .events
+            .send(DesktopEvent::SessionUpdated(session.clone()));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_held_scheduled = bridge
+            .sidebar_organization()
+            .await
+            .expect("snapshot while scheduled on interrupted session");
+        assert_eq!(
+            still_held_scheduled.queued_sends.len(),
+            1,
+            "due scheduled message must also wait behind an interrupted Error turn"
+        );
+
+        // 3. Once the previous turn finishes normally (`Idle` + final Agent message),
+        // the queued message automatically dispatches.
+        {
+            let mut conn = vibex_db::open_database(&runtime.config().database_path)
+                .expect("open test database");
+            vibex_db::TimelineRepository::append(
+                &mut conn,
+                &session.id,
+                vibex_core::TimelineSource::Agent,
+                TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: "previous turn completed".to_string(),
+                    is_final: true,
+                }),
+                None,
+                None,
+                vibex_core::TimelineRedactionState::None,
+            )
+            .expect("append final agent answer");
+            vibex_db::SessionRepository::update_state(&conn, &session.id, AgentSessionState::Idle)
+                .expect("set session idle");
+        }
+        session.state = AgentSessionState::Idle;
+        session.updated_at_ms = unix_timestamp_ms();
+        let _ = runtime
+            .events
+            .send(DesktopEvent::SessionUpdated(session.clone()));
+
+        let mut drained = false;
+        for _ in 0..40 {
+            let snap = bridge.sidebar_organization().await.expect("poll snapshot");
+            if snap.queued_sends.is_empty() {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            drained,
+            "queued message should dispatch once the recovered turn completes normally"
         );
 
         let _ = runtime.shutdown().await;

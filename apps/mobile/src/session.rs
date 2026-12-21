@@ -518,12 +518,17 @@ pub struct SessionService {
     sidebar_backend: Arc<dyn SidebarBackend>,
     bots: crate::bot::BotController,
     forge: crate::forge::ForgeController,
+    management: crate::management::ManagementController,
+    usage: crate::usage::UsageController,
     sidebar_sync: Rc<futures_util::lock::Mutex<()>>,
     sidebar_snapshot: Rc<RefCell<RemoteSidebarOrganizationSnapshot>>,
     sidebar_collapsed: Rc<RefCell<sidebar::LocalSidebarCollapseState>>,
     sidebar_session_filters: Signal<SidebarSessionFilters>,
     sidebar_session_sort: Signal<SidebarSessionSortMode>,
     sidebar_view: Signal<SidebarOrganizationView>,
+    /// Side-chat `side_chat_id -> parent_session_id` links discovered from `@`
+    /// mention queries before or alongside sidebar organization snapshots.
+    discovered_side_chat_parents: Rc<RefCell<BTreeMap<String, String>>>,
     sidebar_detailed: Signal<bool>,
     sidebar_mode_pending: Rc<Cell<Option<bool>>>,
     sidebar_mode_request: Rc<Cell<u64>>,
@@ -1012,7 +1017,15 @@ impl SessionService {
             session_records,
             unread,
         );
+        let runtime_signal: Signal<Option<SharedString>> = signal(Some(runtime.into()));
         let forge = crate::forge::ForgeController::new(web.clone(), bot_backend, alive.clone());
+        let management = crate::management::ManagementController::new(
+            web.clone(),
+            runtime_signal,
+            alive.clone(),
+        );
+        let usage =
+            crate::usage::UsageController::new(backend.clone(), runtime_signal, alive.clone());
         let service = Self {
             bundle_host_id: Rc::new(host_id),
             web,
@@ -1024,6 +1037,8 @@ impl SessionService {
             sidebar_backend,
             bots,
             forge,
+            management,
+            usage,
             sidebar_sync: Rc::new(futures_util::lock::Mutex::new(())),
             sidebar_snapshot: Rc::new(RefCell::new(Default::default())),
             sidebar_collapsed: Rc::new(RefCell::new(sidebar_collapsed)),
@@ -1050,7 +1065,7 @@ impl SessionService {
             draft: signal(String::new()),
             sending: signal(false),
             error: signal(None),
-            runtime: signal(Some(runtime.into())),
+            runtime: runtime_signal,
             pending: signal(None),
             question: signal(None),
             question_request: Rc::new(RefCell::new(None)),
@@ -1069,6 +1084,7 @@ impl SessionService {
             mentions_in_flight: Rc::new(RefCell::new(None)),
             mentions_generation: Rc::new(Cell::new(0)),
             mentions_catalog: Rc::new(RefCell::new(Vec::new())),
+            discovered_side_chat_parents: Rc::new(RefCell::new(BTreeMap::new())),
             skills: signal(Vec::new()),
             skills_status: signal(PaletteStatus::Idle),
             skills_scope: Rc::new(RefCell::new(None)),
@@ -1329,6 +1345,8 @@ impl SessionService {
         self.alive.set(false);
         self.bots.reset();
         self.forge.reset();
+        self.management.reset();
+        self.usage.reset();
         self.connection_wake.notify_one();
         self.refresh_wake.notify_one();
         self.live_scope_wake.notify_one();
@@ -2390,6 +2408,15 @@ impl SessionService {
                         service.open_git();
                     })
                 },
+                on_reload_sessions: {
+                    let service = self.clone();
+                    Rc::new(move || {
+                        let service = service.clone();
+                        detach(async move {
+                            let _ = service.reload_sessions_with_options(false).await;
+                        });
+                    })
+                },
                 on_reload_and_open_session: {
                     let service = self.clone();
                     Rc::new(move |id: String| {
@@ -2452,19 +2479,13 @@ impl SessionService {
                         })
                     })
                 },
-                on_start_prompt: {
-                    let service = self.clone();
-                    Rc::new(move |title: String, prompt: String| {
-                        service.open_new_session();
-                        service.new_title.set(title);
-                        service.new_prompt.set(prompt);
-                    })
-                },
                 on_open_session: {
                     let service = self.clone();
                     Rc::new(move |id: String| service.open(&id))
                 },
             }),
+            management: self.management.host(),
+            usage: self.usage.host(),
         }
     }
 
@@ -2802,6 +2823,7 @@ impl SessionService {
                 refusal_strikes = 0;
                 continue;
             };
+            self.bots.on_connected();
             let listed = listed_result.is_ok();
             if let Err(reload_error) = listed_result
                 && self.connection.get_untracked() == ConnectionState::Offline
@@ -3144,7 +3166,8 @@ impl SessionService {
                 (result, fetched_spaces, true, None)
             };
         match result {
-            Ok(Ok(sessions)) => {
+            Ok(Ok(mut sessions)) => {
+                sessions.retain(|session| !self.is_side_chat_session(session.id.as_str()));
                 let spaces = if let Some(spaces) = fetched_spaces {
                     self.workspaces_stale.set(false);
                     self.workspace_records.set(spaces.clone());
@@ -3213,6 +3236,7 @@ impl SessionService {
                         || pending_created
                             .as_ref()
                             .is_some_and(|created| created.id == active)
+                        || self.bots.is_known_direct_topic(&active)
                 });
                 self.sessions.set(rows);
                 {
@@ -3376,6 +3400,10 @@ impl SessionService {
         self.workspaces_stale.set(false);
         self.workspace_records.set(persisted.workspaces.clone());
         self.apply_sidebar(persisted.sidebar);
+        let sessions: Vec<AgentSession> = sessions
+            .into_iter()
+            .filter(|session| !self.is_side_chat_session(session.id.as_str()))
+            .collect();
         self.sessions.set(
             sessions
                 .iter()
@@ -3589,6 +3617,28 @@ impl SessionService {
         })
     }
 
+    fn is_side_chat_session(&self, session_id: &str) -> bool {
+        self.sidebar_view.with_untracked(|view| {
+            view.side_chat_session_ids.contains(session_id)
+                || view.side_chat_parents.contains_key(session_id)
+        }) || self
+            .discovered_side_chat_parents
+            .borrow()
+            .contains_key(session_id)
+    }
+
+    fn side_chat_parent_session_id(&self, session_id: &str) -> Option<String> {
+        self.sidebar_view
+            .with_untracked(|view| view.side_chat_parents.get(session_id).cloned())
+            .or_else(|| {
+                self.discovered_side_chat_parents
+                    .borrow()
+                    .get(session_id)
+                    .cloned()
+            })
+            .filter(|parent| parent != session_id && !self.is_side_chat_session(parent))
+    }
+
     /// Presents a notification and keeps its session for a later tap.
     fn present_notification(&self, intent: vibex_core::AgentNotificationIntent) {
         let kind = match intent.kind {
@@ -3768,6 +3818,9 @@ impl SessionService {
             }
             BackendEvent::SessionUpdated(session) => {
                 self.note_online();
+                if self.is_side_chat_session(session.id.as_str()) {
+                    return;
+                }
                 let previous_state = self
                     .session_states
                     .borrow_mut()
@@ -3922,6 +3975,7 @@ impl SessionService {
             BackendEvent::AgentQuotaUpdated(quota) => {
                 self.note_online();
                 let quota = *quota;
+                self.usage.apply_quota_update(quota.clone());
                 self.agent_quotas
                     .borrow_mut()
                     .insert(quota.agent_id.as_str().to_owned(), quota);
@@ -3965,6 +4019,7 @@ impl SessionService {
                 // Provider/model availability changed: mark the catalogue
                 // stale and only fetch now if a runtime picker or the
                 // new-session sheet is currently visible.
+                self.management.mark_stale();
                 self.runtime_catalog_stale.set(true);
                 let runtime_visible = self.runtime_open.get_untracked();
                 let new_session_visible = self.new_session_open.get_untracked();
@@ -3984,8 +4039,7 @@ impl SessionService {
                 }
             }
             BackendProjection::Usage => {
-                // Mobile does not render the usage-analytics screen; avoid
-                // triggering a full session/workspace reload after every turn.
+                self.usage.mark_stale();
             }
         }
     }
@@ -4292,6 +4346,18 @@ impl SessionService {
             ));
             return;
         };
+        // Side-chat sessions belong to their parent main chat and must never
+        // open as a standalone conversation on mobile (where there is no side-
+        // chat drawer). Route to the parent main session when known; otherwise
+        // stay on the current conversation.
+        if self.is_side_chat_session(session_id.as_str()) {
+            if let Some(parent_id) = self.side_chat_parent_session_id(session_id.as_str())
+                && self.active.get_untracked().as_deref() != Some(parent_id.as_str())
+            {
+                self.open_session_marking(&parent_id, fetch_from_backend, mark_read);
+            }
+            return;
+        }
         if mark_read {
             self.mark_read(id);
         }
@@ -6068,6 +6134,9 @@ impl SessionService {
         let Some(active) = self.active.get_untracked() else {
             return;
         };
+        if self.bots.is_archived_direct_topic(&active) {
+            return;
+        }
         let text = text.trim().to_owned();
         let attachments = self.attachments.get_untracked();
         if text.is_empty() && attachments.is_empty() {
@@ -9685,6 +9754,29 @@ impl SessionService {
                     discovery
                         .session_entries
                         .retain(|entry| !is_bot_session_entry(entry));
+                    {
+                        let mut parents = service.discovered_side_chat_parents.borrow_mut();
+                        for entry in &discovery.session_entries {
+                            let side_id = entry
+                                .metadata
+                                .iter()
+                                .find(|m| m.key == COMPOSER_SESSION_REFERENCE_KEY)
+                                .and_then(|m| VibexUseRef::parse(&m.value))
+                                .and_then(|r| r.session_id())
+                                .map(|id| id.as_str().to_string());
+                            let parent_id = entry
+                                .metadata
+                                .iter()
+                                .find(|m| m.key == COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY)
+                                .map(|m| m.value.trim().to_string())
+                                .filter(|id| !id.is_empty());
+                            if let (Some(side_id), Some(parent_id)) = (side_id, parent_id)
+                                && side_id != parent_id
+                            {
+                                parents.insert(side_id, parent_id);
+                            }
+                        }
+                    }
                     service.remember_entries(&discovery);
                     let entries = command_entries(discovery);
                     *service.mentions_scope.borrow_mut() = Some((scope, trimmed));
@@ -9942,6 +10034,7 @@ impl SessionService {
                 session_id: Some(session_id.clone()),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             };
             let request_for_rpc = request.clone();
             let key_for_rpc = idempotency_key.clone();
@@ -10296,7 +10389,40 @@ impl SessionService {
             })
             .collect::<BTreeMap<_, _>>();
         let filing_choices = filing_choices_from_organization(&view.organization);
+        let side_chat_ids = view.side_chat_session_ids.clone();
+        let side_chat_parents = view.side_chat_parents.clone();
         self.sidebar_view.set(view);
+        if !side_chat_ids.is_empty() || !side_chat_parents.is_empty() {
+            self.sessions.update(|sessions| {
+                sessions.retain(|session| {
+                    !side_chat_ids.contains(&session.id)
+                        && !side_chat_parents.contains_key(&session.id)
+                });
+            });
+            self.session_records.update(|sessions| {
+                sessions.retain(|session| {
+                    !side_chat_ids.contains(session.id.as_str())
+                        && !side_chat_parents.contains_key(session.id.as_str())
+                });
+            });
+            if let Some(active) = self.active.get_untracked()
+                && (side_chat_ids.contains(&active) || side_chat_parents.contains_key(&active))
+            {
+                if let Some(parent_id) = side_chat_parents
+                    .get(&active)
+                    .filter(|parent| {
+                        parent.as_str() != active.as_str()
+                            && !side_chat_ids.contains(parent.as_str())
+                            && !side_chat_parents.contains_key(parent.as_str())
+                    })
+                    .cloned()
+                {
+                    self.open_session_marking(&parent_id, true, false);
+                } else {
+                    self.active.set(None);
+                }
+            }
+        }
         self.new_filing_choices.set(filing_choices);
         self.pinned.set(snapshot.pinned_session_ids.clone());
         self.unread.set(snapshot.unread_session_ids.clone());
@@ -10569,6 +10695,9 @@ impl SessionService {
                                     .filter(|session| {
                                         session.deleted_at_ms.is_none()
                                             && session.project_id.as_str() == row.id
+                                            && !view
+                                                .side_chat_session_ids
+                                                .contains(session.id.as_str())
                                     })
                                     .map(|session| session.id.as_str().to_owned())
                                     .collect(),
@@ -10637,7 +10766,10 @@ impl SessionService {
                     .collect();
                 let visible_sessions: Vec<AgentSession> = sessions
                     .iter()
-                    .filter(|session| !excluded.is_bot_session(session))
+                    .filter(|session| {
+                        !excluded.is_bot_session(session)
+                            && !view.side_chat_session_ids.contains(session.id.as_str())
+                    })
                     .cloned()
                     .collect();
                 sidebar::project_rows(
@@ -10836,7 +10968,10 @@ impl SessionService {
                     .collect();
                 let visible_sessions: Vec<AgentSession> = sessions
                     .iter()
-                    .filter(|session| !excluded.is_bot_session(session))
+                    .filter(|session| {
+                        !excluded.is_bot_session(session)
+                            && !self.is_side_chat_session(session.id.as_str())
+                    })
                     .cloned()
                     .collect();
                 sidebar::projects(&visible_workspaces, &visible_sessions)
@@ -11572,6 +11707,7 @@ impl SessionService {
                 session_id: Some(request_id),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             };
             let request_for_rpc = request.clone();
             let key_for_rpc = idempotency_key.clone();
@@ -12864,6 +13000,7 @@ impl SessionService {
                 session_id: Some(session_id.clone()),
                 defer_runtime_materialization: draft.command.is_none(),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             };
             let request_for_rpc = request.clone();
             let key_for_rpc = idempotency_key.clone();
@@ -16561,6 +16698,7 @@ fn build_human_message_request(
 ) -> vibex_core::HumanAgentMessageRequest {
     vibex_core::HumanAgentMessageRequest {
         mentions,
+        side_chat_parent_session_id: None,
         message: build_send_agent_message_request(
             session_id,
             selection,
@@ -16993,6 +17131,8 @@ fn change_letter(kind: GitChangeKind) -> &'static str {
 const COMPOSER_AGENT_REFERENCE_KEY: &str = "vibexUseAgentReference";
 const COMPOSER_SELECTION_REFERENCE_KEY: &str = "vibexUseSelectionReference";
 const COMPOSER_SESSION_REFERENCE_KEY: &str = "vibexUseSessionReference";
+const COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY: &str = "vibexUseSideChatParentSessionId";
+const COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY: &str = "vibexUseSideChatParentTitle";
 const COMPOSER_DELEGATE_NOW_KEY: &str = "vibexUseDelegateNow";
 
 fn mention_for_entry(entry: &AgentCommandEntry) -> Option<VibexUseMention> {
@@ -17087,13 +17227,27 @@ fn command_entries(discovery: vibex_core::AgentCommandDiscovery) -> Vec<CommandE
             continue;
         }
         if seen.insert(entry.id.clone()) {
+            let side_chat_parent_title = entry
+                .metadata
+                .iter()
+                .find(|metadata| metadata.key == COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY)
+                .map(|metadata| metadata.value.trim())
+                .filter(|value| !value.is_empty());
+            let base_description = entry
+                .description
+                .or(entry.reference_path)
+                .unwrap_or_default();
+            let description = match side_chat_parent_title {
+                Some(parent_title) if !base_description.trim().is_empty() => {
+                    format!("{parent_title} · {}", base_description.trim())
+                }
+                Some(parent_title) => parent_title.to_string(),
+                None => base_description,
+            };
             entries.push(CommandEntry {
                 id: entry.id,
                 label: entry.label,
-                description: entry
-                    .description
-                    .or(entry.reference_path)
-                    .unwrap_or_default(),
+                description,
                 insertion: entry.insertion_text,
             });
         }
@@ -22885,6 +23039,59 @@ mod terminal_lifecycle_tests {
         assert_eq!(entries[0].label, "@lib.rs");
         assert_eq!(entries[0].description, "crates/vibex-mobile-ui/src/lib.rs");
         assert_eq!(entries[0].insertion, "@crates/vibex-mobile-ui/src/lib.rs ");
+    }
+
+    #[test]
+    fn command_entries_enrich_side_chat_description_with_parent_title() {
+        let side_chat = vibex_core::AgentCommandEntry {
+            id: "reference:session:session_side_1".into(),
+            trigger: vibex_core::AgentCommandTrigger::Mention,
+            source_kind: vibex_core::AgentCommandSourceKind::Reference,
+            label: "@侧聊 · 修复打开侧聊时…".into(),
+            description: Some("antigravity".into()),
+            insertion_text: "@侧聊 · 修复打开侧聊时… ".into(),
+            command_name: None,
+            provider_kind: Some(vibex_core::ProviderKind::Acp),
+            prompt_id: None,
+            skill_id: None,
+            reference_path: None,
+            selection_behavior: vibex_core::AgentCommandSelectionBehavior::Insert,
+            execution_behavior: vibex_core::AgentCommandExecutionBehavior::None,
+            destructive: false,
+            metadata: vec![
+                vibex_core::ProviderBindingMetadata {
+                    key: super::COMPOSER_SESSION_REFERENCE_KEY.into(),
+                    value: "vibex://session/session_side_1".into(),
+                },
+                vibex_core::ProviderBindingMetadata {
+                    key: super::COMPOSER_SESSION_SIDE_CHAT_PARENT_ID_KEY.into(),
+                    value: "session_parent_1".into(),
+                },
+                vibex_core::ProviderBindingMetadata {
+                    key: super::COMPOSER_SESSION_SIDE_CHAT_PARENT_TITLE_KEY.into(),
+                    value: "修复打开侧聊时轮次预览条抽搐问题".into(),
+                },
+            ],
+        };
+        let discovery = vibex_core::AgentCommandDiscovery {
+            response: vibex_core::AgentCommandDiscoverResponse {
+                entries: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            slash_commands: false,
+            skills: false,
+            quick_phrases: Vec::new(),
+            delegation_entries: Vec::new(),
+            session_entries: vec![side_chat],
+        };
+
+        let entries = super::command_entries(discovery);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "@侧聊 · 修复打开侧聊时…");
+        assert_eq!(
+            entries[0].description,
+            "修复打开侧聊时轮次预览条抽搐问题 · antigravity"
+        );
     }
 
     #[test]

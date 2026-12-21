@@ -16,13 +16,16 @@ use gpui::{
     EntityInputHandler as _, ExternalPaths, Image, InteractiveElement as _, IntoElement as _,
     KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
 };
+use gpui_component::button::ButtonVariants as _;
 use gpui_component::{ActiveTheme as _, WindowExt as _};
+use vibex_backend::BackendFacade;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
     BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
     BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
-    BotRoutinePreset, BotSidebarGroup, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
+    BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
+    BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
@@ -36,7 +39,7 @@ use vibex_core::{
     TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
 };
 
-use super::bot_wiring::BotSpaceTarget;
+use super::bot_wiring::{BotSpaceTarget, format_bot_backend_error};
 use super::{VibexWorkbench, attachment_preview_image_format, unix_timestamp_ms};
 
 fn current_bot_locale() -> BotSpaceLocale {
@@ -271,6 +274,12 @@ impl VibexWorkbench {
     /// locale, and theme mode.
     fn ensure_bot_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.maybe_drain_bot_composer_queue(cx);
+        if self.bot_shell.live_platform_capabilities.is_none()
+            && !self.bot_shell.live_capabilities_probing
+            && self.backend.is_some()
+        {
+            self.refresh_bot_live_capabilities_from_ui(cx);
+        }
         // Keep the active Direct Bot preview aligned with the loaded session timeline.
         if let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() {
             let active_sid = self.bot_shell.active_session_id_for_bot(&bot_id);
@@ -517,7 +526,7 @@ impl VibexWorkbench {
     }
 
     /// Stops and tears down the embedded NSH Bot Space views (used when
-    /// disabling `vibex_bot_beta` or refreshing system fonts).
+    /// disabling Bot workspace or refreshing system fonts).
     pub(super) fn stop_bot_nsh_host(&mut self, cx: &mut Context<Self>) {
         if let Some(host) = self.bot_shell.nsh_host.take() {
             // Preserve any synchronous draft edits cached in the bridge before
@@ -553,7 +562,7 @@ impl VibexWorkbench {
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().sidebar)
-            .child(sidebar_view)
+            .child(sidebar_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
 
@@ -616,7 +625,7 @@ impl VibexWorkbench {
                     }
                 }
             }))
-            .child(main_view)
+            .child(main_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
 
@@ -673,7 +682,16 @@ impl VibexWorkbench {
                     .iter()
                     .find(|opt| opt.availability == RuntimeOptionAvailability::Available)
                     .or_else(|| catalog.options.first())
-                    .map(|opt| opt.selection.clone())
+                    .map(|opt| {
+                        vibex_bot_ui::runtime_picker::build_selection_for_option_with_agent_default(
+                            opt,
+                            None,
+                            self.ui_state
+                                .composer
+                                .runtime_selections_by_agent
+                                .get(&opt.selection.agent_id),
+                        )
+                    })
             })
         })
     }
@@ -980,10 +998,7 @@ impl VibexWorkbench {
                 .projected_home_sessions_for(&bot.id, bot.home_session_id.as_ref());
             for topic in &mut topics {
                 if let Some(session) = self.registered_session(topic.session_id.as_str()) {
-                    topic.state = session.state;
-                    topic.updated_at_ms = topic
-                        .updated_at_ms
-                        .max(session.last_message_at_ms.max(session.updated_at_ms));
+                    sync_bot_topic_projection_from_session(topic, session);
                 }
                 topic.unread_count = self
                     .bot_shell
@@ -1107,6 +1122,50 @@ impl VibexWorkbench {
             .collect();
         composer_queue_paused.sort();
 
+        let bot_live_configs: HashMap<BotId, vibex_core::BotLiveCoPilotConfig> = self
+            .bot_shell
+            .bots
+            .iter()
+            .map(|bot| {
+                (
+                    bot.id.clone(),
+                    self.ui_state
+                        .bot_live_config_for(&bot.id, bot.autonomy_preset),
+                )
+            })
+            .collect();
+        let live_provider_profiles: Vec<(String, String)> = self
+            .runtime_provider_profiles
+            .iter()
+            .map(|p| (p.id.as_str().to_string(), p.display_name.clone()))
+            .collect();
+
+        let (speech_dictation_scope, speech_dictation_transcribing, speech_dictation_elapsed_ms) =
+            match &self.speech_state.snapshot.dictation {
+                vibex_speech::SpeechDictationPhase::Recording {
+                    target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                    ..
+                } => (Some(scope_key.clone()), false, self.speech_state.elapsed_ms),
+                vibex_speech::SpeechDictationPhase::Transcribing {
+                    target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                }
+                | vibex_speech::SpeechDictationPhase::PreparingModel {
+                    target: vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                    ..
+                } => (Some(scope_key.clone()), true, 0),
+                _ => (None, false, 0),
+            };
+        let speech_download_percent = self.speech_state.snapshot.download.as_ref().map(|d| {
+            d.downloaded_bytes
+                .saturating_mul(100)
+                .checked_div(d.total_bytes)
+                .unwrap_or(0)
+                .min(100) as u8
+        });
+
+        let (multi_instance_mode, selected_runtime_id, runtime_sections) =
+            self.build_bot_sidebar_multi_instance_state();
+
         BotSpaceSnapshot {
             revision: 0,
             locale,
@@ -1128,6 +1187,7 @@ impl VibexWorkbench {
             direct_session_running,
             creating_bot: self.bot_shell.creating_bot.clone(),
             action_error: self.bot_shell.action_error.clone(),
+            action_error_revision: self.bot_shell.action_error_revision,
             copy_notice: self.bot_shell.copy_notice.clone(),
             export_notice: self.bot_shell.export_notice.clone(),
             statuses,
@@ -1164,6 +1224,11 @@ impl VibexWorkbench {
             idle_review_open: self.bot_shell.nsh_idle_review_open,
             doc_editor,
             runtime_catalog,
+            saved_runtime_selections_by_agent: self
+                .ui_state
+                .composer
+                .runtime_selections_by_agent
+                .clone(),
             default_new_bot_runtime,
             active_bot_runtime,
             active_bot_runtime_state,
@@ -1187,7 +1252,128 @@ impl VibexWorkbench {
             remote_peer_bots: self.bot_shell.remote_peer_bots.clone(),
             remote_peer_workspaces: self.bot_shell.remote_peer_workspaces.clone(),
             room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
+            active_live_copilot: self.bot_shell.active_live_copilot.clone(),
+            bot_live_configs,
+            live_platform_capabilities: self.bot_shell.live_platform_capabilities.clone(),
+            live_provider_profiles,
+            global_speech_stt: self.ui_state.speech.to_bot_live_stt_config(),
+            speech_dictation_scope,
+            speech_dictation_transcribing,
+            speech_dictation_elapsed_ms,
+            speech_download_percent,
+            speech_dictation_insert: self.bot_shell.pending_dictation_insert.clone(),
+            multi_instance_mode,
+            selected_runtime_id,
+            runtime_sections,
         }
+    }
+
+    /// Projects the unified multi-instance sidebar mode (`Single`, `Tabs`, or
+    /// `Grouped`) and ordered per-instance Bot sections for [`BotSidebarRoot`].
+    fn build_bot_sidebar_multi_instance_state(
+        &self,
+    ) -> (
+        BotSidebarMultiInstanceMode,
+        Option<String>,
+        Vec<BotRuntimeSectionSnapshot>,
+    ) {
+        let is_aggregated = !self.runtime_registry.runtimes.is_empty()
+            && self.ui_state.sidebar.runtime_scope.is_aggregated();
+        if !is_aggregated {
+            return (BotSidebarMultiInstanceMode::Single, None, Vec::new());
+        }
+
+        let mode = if self.ui_state.sidebar.multi_instance_layout.is_tabs() {
+            BotSidebarMultiInstanceMode::Tabs
+        } else {
+            BotSidebarMultiInstanceMode::Grouped
+        };
+        let agg_model = self.build_aggregated_sidebar_model_for_render();
+        let active_id = self.runtime_registry.active_runtime_id();
+        let selected_runtime_id = if mode == BotSidebarMultiInstanceMode::Tabs {
+            self.sidebar_multi_instance_selected_tab_id
+                .as_ref()
+                .filter(|id| agg_model.sections.iter().any(|s| s.runtime_id == **id))
+                .cloned()
+                .or_else(|| {
+                    agg_model
+                        .sections
+                        .iter()
+                        .find(|s| s.runtime_id == active_id)
+                        .map(|s| s.runtime_id.clone())
+                })
+                .or_else(|| agg_model.sections.first().map(|s| s.runtime_id.clone()))
+        } else {
+            None
+        };
+
+        let mut sections = Vec::with_capacity(agg_model.sections.len());
+        for sec in agg_model.sections {
+            let is_focal = sec.runtime_id == active_id;
+            let state = if sec.is_local {
+                self.runtime_state(super::RuntimeTarget::Local)
+            } else {
+                self.runtime_state(super::RuntimeTarget::Remote(&sec.runtime_id))
+            };
+            let health_tone = if sec.needs_attention_home_conflict || sec.is_connecting {
+                BotRuntimeHealthTone::Warning
+            } else {
+                match state {
+                    super::RuntimeStatePresentation::Ready => BotRuntimeHealthTone::Ready,
+                    super::RuntimeStatePresentation::Connecting
+                    | super::RuntimeStatePresentation::Degraded
+                    | super::RuntimeStatePresentation::Reconnecting
+                    | super::RuntimeStatePresentation::NeedsAttention
+                    | super::RuntimeStatePresentation::Incompatible => {
+                        BotRuntimeHealthTone::Warning
+                    }
+                    super::RuntimeStatePresentation::Offline
+                    | super::RuntimeStatePresentation::Revoked
+                    | super::RuntimeStatePresentation::Failed => BotRuntimeHealthTone::Danger,
+                    super::RuntimeStatePresentation::Stopped
+                    | super::RuntimeStatePresentation::Paused => BotRuntimeHealthTone::Muted,
+                }
+            };
+            let route_label = if sec.is_local {
+                crate::locale::text("Local", "本机", "本機").to_string()
+            } else {
+                sec.route_badge
+                    .clone()
+                    .unwrap_or_else(|| crate::locale::text("Remote", "远程", "遠端").to_string())
+            };
+            let mirror = if is_focal && !self.bot_shell.snapshot_stale_after_switch {
+                self.snapshot_focal_bot_mirror()
+            } else {
+                self.bot_shell
+                    .runtime_mirrors
+                    .get(&sec.runtime_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            sections.push(BotRuntimeSectionSnapshot {
+                runtime_id: sec.runtime_id,
+                display_name: sec.display_name,
+                is_local: sec.is_local,
+                is_focal,
+                is_online: sec.is_online,
+                is_connecting: sec.is_connecting,
+                needs_attention_home_conflict: sec.needs_attention_home_conflict,
+                health_tone,
+                route_label,
+                offline_relative_label: sec.offline_relative_label,
+                collapsed: sec.collapsed,
+                statuses: mirror.statuses,
+                rooms: mirror.rooms,
+                bot_topics: mirror.bot_topics,
+                bot_previews: mirror.bot_previews,
+                bot_last_activity_ms: mirror.bot_last_activity_ms,
+                room_previews: mirror.room_previews,
+                room_unread_counts: mirror.room_unread_counts,
+                selected_session_by_bot: mirror.selected_session_by_bot,
+            });
+        }
+
+        (mode, selected_runtime_id, sections)
     }
 
     fn collect_bot_runtime_brand_icons(
@@ -1298,7 +1484,7 @@ impl VibexWorkbench {
 
     /// Opens the Create Bot studio home page inside the Bots workbench.
     pub(super) fn open_create_bot_home(&mut self, cx: &mut Context<Self>) {
-        if !self.ui_state.developer.vibex_bot_beta {
+        if !self.ui_state.bot_sidebar.enabled {
             return;
         }
         self.dismiss_sidebar_for_navigation();
@@ -1326,6 +1512,96 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::SelectBotTopic { bot_id, session_id } => {
                 self.select_bot_space_topic(bot_id, session_id, cx);
+            }
+            BotSpaceCommand::SelectScopedBot { runtime_id, bot_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::Bot(bot_id),
+                    cx,
+                );
+            }
+            BotSpaceCommand::SelectScopedBotTopic {
+                runtime_id,
+                bot_id,
+                session_id,
+            } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::BotTopic { bot_id, session_id },
+                    cx,
+                );
+            }
+            BotSpaceCommand::SelectScopedRoom {
+                runtime_id,
+                room_id,
+            } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::Room(room_id),
+                    cx,
+                );
+            }
+            BotSpaceCommand::OpenCreateBotForRuntime { runtime_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::CreateBot,
+                    cx,
+                );
+            }
+            BotSpaceCommand::OpenNewGroupForRuntime { runtime_id } => {
+                self.select_scoped_bot_target(
+                    runtime_id,
+                    super::bot_wiring::PendingScopedBotTarget::NewGroup,
+                    cx,
+                );
+            }
+            BotSpaceCommand::ToggleRuntimeSectionCollapsed { runtime_id } => {
+                self.ui_state.sidebar.toggle_runtime_collapsed(&runtime_id);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+                cx.notify();
+            }
+            BotSpaceCommand::ConnectRuntime { runtime_id } => {
+                self.switch_to_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::FocusRuntime { runtime_id } => {
+                self.select_single_runtime_scope(runtime_id, cx);
+            }
+            BotSpaceCommand::OpenRuntimeDetails { runtime_id } => {
+                self.open_runtime_manager(cx);
+                self.open_runtime_detail(runtime_id, cx);
+            }
+            BotSpaceCommand::ReconnectRuntime { runtime_id } => {
+                self.reconnect_pooled_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::DisconnectRuntime { runtime_id } => {
+                self.disconnect_pooled_runtime(runtime_id, cx);
+            }
+            BotSpaceCommand::MoveRuntimeSectionToTop { runtime_id } => {
+                let avail = self.all_registered_runtime_ids();
+                self.ui_state
+                    .sidebar
+                    .move_runtime_to_front(&runtime_id, &avail);
+                self.queue_ui_state();
+                self.publish_sidebar_invalidation();
+                cx.notify();
+            }
+            BotSpaceCommand::ReorderRuntimeSection {
+                runtime_id,
+                target_runtime_id,
+                after,
+            } => {
+                let avail = self.all_registered_runtime_ids();
+                if self.ui_state.sidebar.reorder_runtime_relative(
+                    &runtime_id,
+                    &target_runtime_id,
+                    after,
+                    &avail,
+                ) {
+                    self.queue_ui_state();
+                    self.publish_sidebar_invalidation();
+                }
+                cx.notify();
             }
             BotSpaceCommand::CreateDirectTopic { bot_id, title } => {
                 self.create_direct_topic_from_ui(bot_id, title, cx);
@@ -1472,7 +1748,7 @@ impl VibexWorkbench {
                 self.cancel_direct_context_reset_from_ui(bot_id, session_id, cx);
             }
             BotSpaceCommand::ShowActionError { message } => {
-                self.bot_shell.action_error = Some(message);
+                self.bot_shell.set_action_error(message);
                 cx.notify();
             }
             BotSpaceCommand::StartFreshChat(bot_id) => {
@@ -1599,6 +1875,54 @@ impl VibexWorkbench {
             BotSpaceCommand::OpenPathExternal(path) => {
                 self.open_bot_path_external(&path, cx);
             }
+            BotSpaceCommand::OpenLiveCoPilot { bot_id } => {
+                self.open_bot_live_copilot_from_ui(bot_id, false, cx);
+            }
+            BotSpaceCommand::StartLiveCoPilot {
+                bot_id,
+                force_handover,
+            } => {
+                self.open_bot_live_copilot_from_ui(bot_id, force_handover, cx);
+            }
+            BotSpaceCommand::StopLiveCoPilot => {
+                self.stop_bot_live_copilot_from_ui(cx);
+            }
+            BotSpaceCommand::UpdateBotLiveConfig { bot_id, config } => {
+                self.ui_state.set_bot_live_config(&bot_id, config);
+                self.queue_ui_state();
+                cx.notify();
+            }
+            BotSpaceCommand::RefreshBotLiveCapabilities => {
+                self.refresh_bot_live_capabilities_from_ui(cx);
+            }
+            BotSpaceCommand::OpenComputerPanel => {
+                self.open_computer_panel(cx);
+            }
+            BotSpaceCommand::OpenSpeechSettings => {
+                if let Some(window_handle) = self.window_handle {
+                    let entity = cx.entity().downgrade();
+                    let _ = window_handle.update(cx, |_, window, cx| {
+                        let _ = entity.update(cx, |wb, cx| {
+                            wb.open_settings_section(super::SettingsSection::Speech, window, cx);
+                        });
+                    });
+                }
+            }
+            BotSpaceCommand::ToggleBotDictation { scope_key } => {
+                self.toggle_speech_dictation(
+                    vibex_speech::SpeechDictationTarget::BotComposer { scope_key },
+                    cx,
+                );
+            }
+            BotSpaceCommand::StopBotDictation { auto_send } => {
+                self.stop_speech_dictation(auto_send, cx);
+            }
+            BotSpaceCommand::CancelBotDictation => {
+                self.cancel_speech_dictation(cx);
+            }
+            BotSpaceCommand::PrepareSpeechModel => {
+                self.hover_prepare_speech_model(cx);
+            }
             BotSpaceCommand::CreateBot {
                 name,
                 description,
@@ -1701,6 +2025,31 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::DismissNeedsYou { bot_id, item_id } => {
                 self.dismiss_bot_item_from_ui(bot_id, item_id, cx);
+            }
+            BotSpaceCommand::ReplyNeedsYouItem {
+                bot_id,
+                item_id,
+                session_id,
+                item_title,
+                reply_text,
+            } => {
+                let formatted = format!("> {item_title}\n{reply_text}");
+                self.update_bot_item_status_from_ui(
+                    bot_id.clone(),
+                    item_id,
+                    vibex_core::BotItemStatus::Working,
+                    cx,
+                );
+                self.dispatch_direct_bot_nsh_message(
+                    bot_id,
+                    Some(session_id),
+                    formatted,
+                    Vec::new(),
+                    None,
+                    false,
+                    true,
+                    cx,
+                );
             }
             BotSpaceCommand::ResolvePermission {
                 bot_id,
@@ -2107,6 +2456,12 @@ impl VibexWorkbench {
         self.bot_shell.action_error = None;
         cx.notify();
 
+        let submitted_text = trimmed.clone();
+        let submitted_attachments = attachments.clone();
+        let persisted_user_count_before = target_session_id
+            .as_ref()
+            .map(|sid| self.count_persisted_user_messages(sid))
+            .unwrap_or(0);
         let request = SendBotMessageRequest {
             bot_id: bot_id.clone(),
             session_id: target_session_id.clone(),
@@ -2154,10 +2509,33 @@ impl VibexWorkbench {
                         this.refresh_bot_detail(task_bot_id, cx);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell.action_error = Some(err.message);
+                        this.bot_shell
+                            .set_action_error(format_bot_backend_error(&err));
+                        let persisted_now = task_sid
+                            .as_ref()
+                            .map(|sid| this.count_persisted_user_messages(sid))
+                            .unwrap_or(0);
+                        if persisted_now <= persisted_user_count_before {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                     }
                     Err(err) => {
-                        this.bot_shell.action_error = Some(err.to_string());
+                        this.bot_shell.set_action_error(err.to_string());
+                        let persisted_now = task_sid
+                            .as_ref()
+                            .map(|sid| this.count_persisted_user_messages(sid))
+                            .unwrap_or(0);
+                        if persisted_now <= persisted_user_count_before {
+                            this.restore_unsent_bot_draft_if_inactive(
+                                &scope_key,
+                                &submitted_text,
+                                &submitted_attachments,
+                            );
+                        }
                     }
                 }
                 this.maybe_drain_bot_composer_queue(cx);
@@ -2215,6 +2593,8 @@ impl VibexWorkbench {
         };
         self.bot_shell.sending_room_ids.insert(room_id.clone());
         self.bot_shell.action_error = None;
+        let submitted_text = trimmed.clone();
+        let submitted_attachments = attachments.clone();
         let preview_line = if !trimmed.is_empty() {
             trimmed
         } else {
@@ -2260,10 +2640,21 @@ impl VibexWorkbench {
                         this.refresh_bot_room_messages(rid, cx);
                     }
                     Ok(Err(err)) => {
-                        this.bot_shell.action_error = Some(err.message);
+                        this.bot_shell
+                            .set_action_error(format_bot_backend_error(&err));
+                        this.restore_unsent_bot_draft_if_inactive(
+                            &scope_key,
+                            &submitted_text,
+                            &submitted_attachments,
+                        );
                     }
                     Err(err) => {
-                        this.bot_shell.action_error = Some(err.to_string());
+                        this.bot_shell.set_action_error(err.to_string());
+                        this.restore_unsent_bot_draft_if_inactive(
+                            &scope_key,
+                            &submitted_text,
+                            &submitted_attachments,
+                        );
                     }
                 }
                 this.maybe_drain_bot_composer_queue(cx);
@@ -2271,6 +2662,65 @@ impl VibexWorkbench {
             });
         });
         self.bot_shell.room_send_tasks.insert(map_rid, task);
+    }
+
+    pub(super) fn count_persisted_user_messages(&self, session_id: &VibexSessionId) -> usize {
+        let items = if self.view_session_id.as_ref() == Some(session_id) {
+            &self.timeline.items
+        } else if let Some(view) = self.session_views.get(session_id.as_str()) {
+            &view.timeline.items
+        } else {
+            return 0;
+        };
+        items
+            .iter()
+            .filter(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
+            .count()
+    }
+
+    /// Restores an unsent Bot message into the host draft cache when the user
+    /// already navigated away from `scope_key` before a pre-dispatch send
+    /// failure settled. When `scope_key` is still mounted, the NSH composer
+    /// restores directly from `PendingOutgoingState::reconcile_*`.
+    pub(super) fn restore_unsent_bot_draft_if_inactive(
+        &mut self,
+        scope_key: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+    ) {
+        if self.active_bot_composer_scope_key().as_deref() == Some(scope_key) {
+            return;
+        }
+        let has_draft = self
+            .bot_shell
+            .composer_drafts
+            .get(scope_key)
+            .is_some_and(|draft| !draft.trim().is_empty());
+        let has_attachments = self
+            .bot_shell
+            .composer_attachments
+            .get(scope_key)
+            .is_some_and(|list| !list.is_empty());
+        if has_draft || has_attachments {
+            return;
+        }
+        if !text.trim().is_empty() {
+            self.bot_shell
+                .composer_drafts
+                .insert(scope_key.to_string(), text.to_string());
+            if let Some(host) = self.bot_shell.nsh_host.as_mut() {
+                if let Some(last) = host.last_snapshot.as_mut() {
+                    last.composer_drafts
+                        .insert(scope_key.to_string(), text.to_string());
+                }
+                host.bridge.update_latest_composer_draft(scope_key, text);
+            }
+        }
+        if !attachments.is_empty() {
+            self.bot_shell
+                .composer_attachments
+                .insert(scope_key.to_string(), attachments.to_vec());
+        }
     }
 
     fn active_bot_composer_scope_key(&self) -> Option<String> {
@@ -2601,22 +3051,8 @@ impl VibexWorkbench {
         }
     }
 
-    fn sync_bot_topic_session_state(&mut self, bot_id: &BotId, session: &AgentSession) {
-        if let Some(topics) = self.bot_shell.home_sessions_by_bot.get_mut(bot_id)
-            && let Some(topic) = topics.iter_mut().find(|t| t.session_id == session.id)
-        {
-            topic.state = session.state;
-            topic.updated_at_ms = session.updated_at_ms;
-        }
-        if let Some(topic) = self
-            .bot_shell
-            .selected_home_sessions
-            .iter_mut()
-            .find(|t| t.session_id == session.id)
-        {
-            topic.state = session.state;
-            topic.updated_at_ms = session.updated_at_ms;
-        }
+    fn sync_bot_topic_session_state(&mut self, _bot_id: &BotId, session: &AgentSession) {
+        self.bot_shell.sync_home_session_snapshot(session);
         if self.view_session_id.as_ref() == Some(&session.id)
             && !matches!(
                 session.state,
@@ -3730,6 +4166,38 @@ impl VibexWorkbench {
             self.optimistic_runtime_selections
                 .insert(sid.as_str().to_string(), selection.clone());
         }
+        self.runtime_preference_write_fence
+            .begin(&selection.agent_id);
+        let prev_agent_defaults = self
+            .ui_state
+            .composer
+            .runtime_selections_by_agent
+            .get(&selection.agent_id)
+            .map(|existing| (existing.mode_id.clone(), existing.reasoning_effort.clone()));
+        // Persist the actual model selection cleanly so `runtime_selections_by_model`
+        // is never polluted with modes/efforts unsupported by this model, while
+        // preserving saved per-agent mode/effort defaults when `selection` leaves them unset.
+        self.persist_runtime_selection(&selection);
+        if let Some((prev_mode, prev_effort)) = prev_agent_defaults
+            && let Some(saved_agent) = self
+                .ui_state
+                .composer
+                .runtime_selections_by_agent
+                .get_mut(&selection.agent_id)
+        {
+            let mut preserved = false;
+            if saved_agent.mode_id.is_none() && prev_mode.is_some() {
+                saved_agent.mode_id = prev_mode;
+                preserved = true;
+            }
+            if saved_agent.reasoning_effort.is_none() && prev_effort.is_some() {
+                saved_agent.reasoning_effort = prev_effort;
+                preserved = true;
+            }
+            if preserved {
+                self.queue_ui_state();
+            }
+        }
         self.bot_shell.action_error = None;
         cx.notify();
 
@@ -4428,6 +4896,7 @@ impl VibexWorkbench {
         }));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toggle_bot_remote_instance_grant_from_nsh(
         &mut self,
         bot_id: BotId,
@@ -5311,6 +5780,638 @@ fn resolve_active_direct_bot_id(
 /// inline in the current viewport and expanded by the user.
 fn resolve_bot_left_sidebar_visible(sidebar_docked: bool, sidebar_visible: bool) -> bool {
     sidebar_docked && sidebar_visible
+}
+
+impl VibexWorkbench {
+    /// Opens or focuses the Floating Bot Companion Pill for `bot_id`, offering a
+    /// compact handover confirmation dialog if another Bot currently holds the
+    /// single-Bot desktop lease.
+    pub(super) fn open_bot_live_copilot_from_ui(
+        &mut self,
+        bot_id: BotId,
+        force_handover: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Some(bot) = self.bot_shell.bots.iter().find(|b| b.id == bot_id).cloned() else {
+            return;
+        };
+
+        // Already active on this Bot: reveal or reopen the floating Companion Pill.
+        if let Some(active) = self.bot_shell.active_live_copilot.clone() {
+            if active.bot_id == bot_id {
+                if let Some(handle) = self.bot_live_pill_window {
+                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                    return;
+                }
+                self.open_bot_live_pill_window(backend, bot, Some(active), None, cx);
+                return;
+            }
+            if !force_handover {
+                self.prompt_bot_live_handover_dialog(active.bot_name, bot, cx);
+                return;
+            }
+        }
+
+        // Read persisted per-Bot Live Co-Pilot preferences before falling back
+        // to BotDefault (reusing this Bot's own configured Agent/Provider) +
+        // global Speech STT settings.
+        let saved_cfg = self
+            .ui_state
+            .bot_live_config_for(&bot.id, bot.autonomy_preset);
+        let idle_timeout_secs = saved_cfg.clamped_idle_timeout_secs();
+        let pointer_copilot_enabled = saved_cfg.pointer_copilot_enabled;
+        let global_stt = self.ui_state.speech.to_bot_live_stt_config();
+        let backend_selection = match saved_cfg.backend {
+            None | Some(vibex_core::BotLiveBackendSelection::BotDefault { .. }) => {
+                self.default_bot_live_backend_selection()
+            }
+            Some(vibex_core::BotLiveBackendSelection::Composed {
+                brain_source, stt, ..
+            }) => {
+                let effective_stt = if matches!(stt, vibex_core::BotLiveSttConfig::Off) {
+                    global_stt
+                } else {
+                    stt
+                };
+                Some(vibex_core::BotLiveBackendSelection::Composed {
+                    brain_source,
+                    stt: effective_stt,
+                    tts: vibex_core::BotLiveTtsConfig::Off,
+                })
+            }
+            Some(native @ vibex_core::BotLiveBackendSelection::NativeRealtime { .. }) => {
+                Some(native)
+            }
+        };
+        let speak_replies = matches!(
+            backend_selection,
+            Some(vibex_core::BotLiveBackendSelection::NativeRealtime { .. })
+        ) && saved_cfg.speak_replies;
+        let request = vibex_core::StartBotLiveCoPilotRequest {
+            bot_id: bot.id.clone(),
+            mode: Some(saved_cfg.default_mode),
+            capture_scope: Some(saved_cfg.default_capture_scope),
+            backend: backend_selection,
+            idle_timeout_secs: Some(idle_timeout_secs),
+            speak_replies: Some(speak_replies),
+            pointer_copilot_enabled: Some(pointer_copilot_enabled),
+            force_handover,
+        };
+
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let start_backend = backend.clone();
+        let join =
+            tokio.spawn(async move { start_backend.bot().start_bot_live_copilot(request).await });
+
+        // Close any previous Bot's floating pill & overlay before opening the new ones.
+        if let Some(prev) = self.bot_live_pill_window.take() {
+            let _ = prev.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(prev_ov) = self.bot_live_overlay_window.take() {
+            let _ = prev_ov.update(cx, |_, window, _| window.remove_window());
+        }
+
+        let bot_for_open = bot.clone();
+        let backend_for_open = backend.clone();
+        self.bot_live_pill_open_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = match join.await {
+                Ok(Ok(live)) => Ok(live),
+                Ok(Err(err)) => Err(format_bot_backend_error(&err)),
+                Err(_) => Err("Live co-pilot start task was interrupted".to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.bot_live_pill_open_task = None;
+                match outcome {
+                    Ok(live) => {
+                        this.bot_shell.active_live_copilot = Some(live.clone());
+                        this.bot_shell.live_platform_capabilities = Some(live.capabilities.clone());
+                        // Open the click-through overlay first and the interactive
+                        // Companion Pill second so the Pill stays above the overlay
+                        // in topmost Z-order.
+                        this.open_bot_live_overlay_window(
+                            backend_for_open.clone(),
+                            bot_for_open.clone(),
+                            Some(live.clone()),
+                            cx,
+                        );
+                        this.open_bot_live_pill_window(
+                            backend_for_open,
+                            bot_for_open,
+                            Some(live),
+                            None,
+                            cx,
+                        );
+                    }
+                    Err(message) => {
+                        // Never silently drop the click: open the Companion Pill expanded
+                        // with the actionable readiness/provider message.
+                        this.open_bot_live_pill_window(
+                            backend_for_open,
+                            bot_for_open,
+                            None,
+                            Some(message),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn refresh_bot_live_capabilities_from_ui(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.bot_shell.live_capabilities_probing = true;
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let join = tokio.spawn(async move { backend.bot().probe_bot_live_capabilities().await });
+        self.bot_shell.live_capabilities_task = Some(cx.spawn(async move |this, cx| {
+            let probed = join.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |this, cx| {
+                this.bot_shell.live_capabilities_probing = false;
+                this.bot_shell.live_capabilities_task = None;
+                if let Some(caps) = probed {
+                    this.bot_shell.live_platform_capabilities = Some(caps);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn stop_bot_live_copilot_from_ui(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.bot_live_pill_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(handle) = self.bot_live_overlay_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.bot_shell.active_live_copilot = None;
+        cx.notify();
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        tokio.spawn(async move {
+            let _ = backend
+                .bot()
+                .stop_bot_live_copilot(Some("owner_closed".to_string()))
+                .await;
+        });
+    }
+
+    pub(crate) fn toggle_bot_live_copilot_shortcut(&mut self, cx: &mut Context<Self>) {
+        if self.bot_shell.active_live_copilot.is_some() {
+            self.stop_bot_live_copilot_from_ui(cx);
+            return;
+        }
+        let target_bot_id = resolve_active_direct_bot_id(
+            self.bot_shell.space_target.as_ref(),
+            self.bot_shell.selected_bot_id.as_ref(),
+        )
+        .or_else(|| {
+            self.bot_shell
+                .bots
+                .iter()
+                .find(|bot| !bot.paused)
+                .or_else(|| self.bot_shell.bots.first())
+                .map(|bot| bot.id.clone())
+        });
+        if let Some(bot_id) = target_bot_id {
+            self.open_bot_live_copilot_from_ui(bot_id, false, cx);
+        }
+    }
+
+    pub(crate) fn toggle_bot_live_mute_shortcut(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.bot_shell.active_live_copilot.as_ref() else {
+            return;
+        };
+        let next_muted = !active.muted;
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let join = tokio.spawn(async move { backend.bot().set_bot_live_muted(next_muted).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(updated)) = join.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.bot_shell.active_live_copilot = Some(updated);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn default_bot_live_backend_selection(&self) -> Option<vibex_core::BotLiveBackendSelection> {
+        let env_ws = std::env::var("VIBEX_BOT_LIVE_REALTIME_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(endpoint_url) = env_ws {
+            let protocol = std::env::var("VIBEX_BOT_LIVE_REALTIME_PROTOCOL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "openai_realtime_compat".to_string());
+            let model = std::env::var("VIBEX_BOT_LIVE_REALTIME_MODEL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "gpt-realtime".to_string());
+            return Some(vibex_core::BotLiveBackendSelection::NativeRealtime {
+                protocol,
+                provider_profile_id: None,
+                endpoint_url: Some(endpoint_url),
+                model,
+            });
+        }
+        Some(vibex_core::BotLiveBackendSelection::BotDefault {
+            stt: self.ui_state.speech.to_bot_live_stt_config(),
+        })
+    }
+
+    fn prompt_bot_live_handover_dialog(
+        &mut self,
+        holder_name: String,
+        target_bot: BotRecord,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(window_handle) = self.window_handle else {
+            return;
+        };
+        let entity = cx.entity().downgrade();
+        let target_id = target_bot.id.clone();
+        let target_name = target_bot.name.clone();
+        let locale = current_bot_locale();
+        let title = locale.tr_fmt(
+            "Switch live co-pilot to \"{target}\"?",
+            "切换实时协同给「{target}」？",
+            "切換即時協同給「{target}」？",
+            &[("target", target_name)],
+        );
+        let body = locale.tr_fmt(
+            "The active session for \"{holder}\" will end and save a summary to its home chat.",
+            "「{holder}」的当前实时协同将结束，并把摘要保存到其主对话。",
+            "「{holder}」的目前即時協同將結束，並把摘要儲存到其主對話。",
+            &[("holder", holder_name)],
+        );
+        let cancel_label = locale.tr("Cancel", "取消", "取消").to_string();
+        let switch_label = locale
+            .tr("Switch control", "切换控制权", "切換控制權")
+            .to_string();
+
+        let _ = window_handle.update(cx, |_, window, cx| {
+            window.open_dialog(cx, move |dialog, _, _| {
+                let accept_entity = entity.clone();
+                let accept_id = target_id.clone();
+                dialog
+                    .entrance(gpui_component::dialog::DialogEntrance::FadeSlide)
+                    .title(title.clone())
+                    .child(div().child(body.clone()))
+                    .footer(
+                        gpui_component::dialog::DialogFooter::new()
+                            .child(
+                                gpui_component::dialog::DialogClose::new().child(
+                                    gpui_component::button::Button::new("cancel-bot-live-handover")
+                                        .secondary()
+                                        .label(cancel_label.clone()),
+                                ),
+                            )
+                            .child(
+                                gpui_component::dialog::DialogAction::new().child(
+                                    gpui_component::button::Button::new(
+                                        "confirm-bot-live-handover",
+                                    )
+                                    .primary()
+                                    .label(switch_label.clone()),
+                                ),
+                            ),
+                    )
+                    .on_ok(move |_, _, cx| {
+                        let _ = accept_entity.update(cx, |this, cx| {
+                            this.open_bot_live_copilot_from_ui(accept_id.clone(), true, cx);
+                        });
+                        true
+                    })
+            });
+        });
+    }
+
+    fn open_bot_live_pill_window(
+        &mut self,
+        backend: BackendFacade,
+        bot: BotRecord,
+        initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
+        initial_error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_bot_live_pill_window_with_mode(
+            backend,
+            bot,
+            initial_live,
+            initial_error,
+            true,
+            cx,
+        );
+    }
+
+    fn open_bot_live_pill_window_with_mode(
+        &mut self,
+        backend: BackendFacade,
+        bot: BotRecord,
+        initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
+        initial_error: Option<String>,
+        prefer_wayland_layer_shell: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let use_wayland_layer_shell =
+            prefer_wayland_layer_shell && crate::bot_live_overlay::is_wayland_session();
+        let fixed_region_mode = cfg!(target_os = "windows") || use_wayland_layer_shell;
+        let canvas_overlay_mode = use_wayland_layer_shell;
+
+        if use_wayland_layer_shell {
+            crate::bot_live_overlay::ensure_hyprland_layer_rules();
+        }
+
+        // On Linux Wayland LayerShell, use a full-display transparent overlay
+        // canvas (`size(0, 0)` per `zwlr_layer_shell_v1` so the compositor
+        // matches landscape/portrait/HiDPI monitor geometry accurately) shaped
+        // via `wl_surface::set_input_region`. On Windows, keep a fixed
+        // `352 × 486` frameless `WS_POPUP` shaped via `SetWindowRgn`.
+        let initial_bounds = if canvas_overlay_mode {
+            gpui::Bounds::new(
+                gpui::point(gpui::px(0.0), gpui::px(0.0)),
+                gpui::size(gpui::px(0.0), gpui::px(0.0)),
+            )
+        } else {
+            let initial_size = if fixed_region_mode || initial_error.is_some() {
+                gpui::size(
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_WIDTH_PX),
+                    gpui::px(vibex_bot_ui::PILL_EXPANDED_HEIGHT_PX),
+                )
+            } else {
+                gpui::size(
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
+                    gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+                )
+            };
+            cx.primary_display()
+                .map(|display| {
+                    let bounds = display.bounds();
+                    let x = bounds.origin.x + (bounds.size.width - initial_size.width) * 0.5;
+                    let y = bounds.origin.y + gpui::px(24.0);
+                    gpui::Bounds::new(gpui::point(x, y), initial_size)
+                })
+                .unwrap_or_else(|| gpui::Bounds::centered(None, initial_size, cx))
+        };
+
+        #[cfg(target_os = "windows")]
+        let kind = gpui::WindowKind::PopUp;
+        #[cfg(target_os = "linux")]
+        let kind = if use_wayland_layer_shell {
+            gpui::WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+                namespace: "vibex-bot-live-pill".to_string(),
+                layer: gpui::layer_shell::Layer::Overlay,
+                anchor: gpui::layer_shell::Anchor::TOP
+                    | gpui::layer_shell::Anchor::BOTTOM
+                    | gpui::layer_shell::Anchor::LEFT
+                    | gpui::layer_shell::Anchor::RIGHT,
+                exclusive_zone: None,
+                exclusive_edge: None,
+                margin: None,
+                keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::OnDemand,
+            })
+        } else {
+            gpui::WindowKind::Floating
+        };
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        let kind = gpui::WindowKind::Floating;
+
+        let options = gpui::WindowOptions {
+            window_bounds: Some(gpui::WindowBounds::Windowed(initial_bounds)),
+            kind,
+            titlebar: None,
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
+            focus: false,
+            is_movable: !use_wayland_layer_shell,
+            is_resizable: false,
+            is_minimizable: false,
+            window_min_size: Some(gpui::size(
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_WIDTH_PX),
+                gpui::px(vibex_bot_ui::PILL_COLLAPSED_HEIGHT_PX),
+            )),
+            app_id: super::release_application_id().ok().map(str::to_string),
+            icon: super::window_icon().ok(),
+            ..Default::default()
+        };
+
+        let appearance_state = self.ui_state.appearance.clone();
+        let backdrop = self.backdrop();
+        let theme_palette = build_bot_theme_palette(cx);
+        let bot_appearance = self.build_bot_space_appearance(cx);
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let workbench = cx.weak_entity();
+        let fallback_backend = backend.clone();
+        let fallback_bot = bot.clone();
+        let fallback_live = initial_live.clone();
+        let fallback_error = initial_error.clone();
+
+        let open_window = cx.open_window(options, move |window, cx| {
+            crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+            window.set_rem_size(cx.theme().font_size);
+            let surface = cx.new(|cx| {
+                crate::bot_live_pill::BotLivePillSurface::new(
+                    backend,
+                    tokio,
+                    bot.id.clone(),
+                    bot.name.clone(),
+                    bot.avatar.clone(),
+                    initial_live,
+                    initial_error,
+                    theme_palette,
+                    bot_appearance,
+                    fixed_region_mode,
+                    canvas_overlay_mode,
+                    window,
+                    cx,
+                )
+            });
+
+            let surface_events = surface.clone();
+            cx.subscribe(
+                &surface_events,
+                move |_, event: &crate::bot_live_pill::BotLivePillSurfaceEvent, cx| {
+                    let workbench = workbench.clone();
+                    match event {
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::SnapshotUpdated(next) => {
+                            let next = next.as_deref().cloned();
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.bot_shell.active_live_copilot = next;
+                                cx.notify();
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::OpenWorkerSession(sid) => {
+                            let sid = sid.clone();
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.bot_shell.nsh_subview = None;
+                                this.exit_bot_mode(cx);
+                                if this.ui_state.workbench.active_tab != "agent" {
+                                    this.ui_state.workbench.active_tab = "agent".to_string();
+                                }
+                                this.select_session(sid, cx);
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::Closed => {
+                            let _ = workbench.update(cx, |this, cx| {
+                                if let Some(handle) = this.bot_live_pill_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                                if let Some(handle) = this.bot_live_overlay_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                },
+            )
+            .detach();
+            // Return `BotLivePillSurface` directly without `gpui_component::Root`
+            // so the kit host never paints an opaque rectangular background plate
+            // or window border around the rounded transparent capsule.
+            surface
+        });
+
+        self.bot_live_pill_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_live_pill_open_task = None;
+                match opened {
+                    Ok(handle) => {
+                        this.bot_live_pill_window = Some(handle.into());
+                        cx.notify();
+                    }
+                    Err(err) if use_wayland_layer_shell => {
+                        // Stock Wayland compositors lacking `zwlr_layer_shell_v1`
+                        // (such as GNOME Mutter) fall back cleanly to Floating.
+                        tracing::info!(
+                            "live co-pilot layer-shell pill unavailable on this compositor, falling back to floating window: {err}"
+                        );
+                        this.open_bot_live_pill_window_with_mode(
+                            fallback_backend,
+                            fallback_bot,
+                            fallback_live,
+                            fallback_error,
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to open live co-pilot companion pill window: {err}");
+                    }
+                }
+            });
+        }));
+    }
+
+    fn open_bot_live_overlay_window(
+        &mut self,
+        backend: BackendFacade,
+        bot: BotRecord,
+        initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.bot_live_overlay_window.take() {
+            let _ = prev.update(cx, |_, window, _| window.remove_window());
+        }
+
+        let app_id = super::release_application_id().ok().map(str::to_string);
+        let options = crate::bot_live_overlay::overlay_window_options(app_id, cx);
+        let appearance_state = self.ui_state.appearance.clone();
+        let backdrop = self.backdrop();
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        let workbench = cx.weak_entity();
+
+        let open_window = cx.open_window(options, move |window, cx| {
+            crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
+            window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+            window.set_rem_size(cx.theme().font_size);
+            let surface = cx.new(|cx| {
+                crate::bot_live_overlay::BotLiveOverlaySurface::new(
+                    backend,
+                    tokio,
+                    bot.id.clone(),
+                    bot.name.clone(),
+                    bot.avatar.tile_color,
+                    initial_live,
+                    window,
+                    cx,
+                )
+            });
+
+            let surface_events = surface.clone();
+            cx.subscribe(
+                &surface_events,
+                move |_, event: &crate::bot_live_overlay::BotLiveOverlaySurfaceEvent, cx| {
+                    let workbench = workbench.clone();
+                    match event {
+                        crate::bot_live_overlay::BotLiveOverlaySurfaceEvent::Closed => {
+                            let _ = workbench.update(cx, |this, cx| {
+                                if let Some(handle) = this.bot_live_overlay_window.take() {
+                                    let _ =
+                                        handle.update(cx, |_, window, _| window.remove_window());
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }
+                },
+            )
+            .detach();
+            // Return `BotLiveOverlaySurface` directly without `gpui_component::Root`
+            // so the full-screen click-through overlay stays truly transparent
+            // instead of painting an opaque background plate across the display.
+            surface
+        });
+
+        self.bot_live_overlay_open_task = Some(cx.spawn(async move |this, cx| {
+            let opened = open_window.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bot_live_overlay_open_task = None;
+                match opened {
+                    Ok(handle) => {
+                        this.bot_live_overlay_window = Some(handle.into());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        // Honest Wayland/compositor degradation (e.g. stock GNOME lacking
+                        // zwlr_layer_shell_v1): log once and continue using Companion Pill.
+                        tracing::info!(
+                            "live co-pilot click-through overlay unavailable on this compositor: {err}"
+                        );
+                    }
+                }
+            });
+        }));
+    }
+}
+
+fn sync_bot_topic_projection_from_session(
+    topic: &mut vibex_core::BotHomeSessionSummary,
+    session: &AgentSession,
+) {
+    let session_ts = session.last_message_at_ms.max(session.updated_at_ms);
+    if session_ts >= topic.updated_at_ms && !session.title.is_empty() {
+        topic.title = session.title.clone();
+    }
+    topic.state = session.state;
+    topic.updated_at_ms = topic.updated_at_ms.max(session_ts);
 }
 
 #[cfg(test)]
@@ -6504,5 +7605,58 @@ mod tests {
             .as_deref(),
             Some(expected_win_localhost)
         );
+    }
+
+    #[test]
+    fn sync_bot_topic_projection_from_session_updates_title_state_and_timestamp() {
+        let session_id = VibexSessionId::new();
+        let mut topic = vibex_core::BotHomeSessionSummary {
+            bot_id: BotId::new(),
+            session_id: session_id.clone(),
+            title: "Nova Topic".to_string(),
+            is_home: false,
+            state: AgentSessionState::Idle,
+            unread_count: 0,
+            pending_attention_count: 0,
+            message_count: 0,
+            preview: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+            archived_at_ms: None,
+            pending_context_reset_at_ms: None,
+        };
+        let session = AgentSession {
+            id: session_id,
+            project_id: vibex_core::ProjectId::new(),
+            workspace_id: vibex_core::WorkspaceId::new(),
+            workspace_root: "/tmp/bot-home".to_string(),
+            workspace_mode: vibex_core::WorkspaceMode::CurrentCheckout,
+            agent_id: vibex_core::AgentId::parse("claude").unwrap(),
+            title: "Fix retry backoff".to_string(),
+            state: AgentSessionState::Running,
+            safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: vibex_core::SessionToolSettings::default(),
+            created_at_ms: 100,
+            updated_at_ms: 200,
+            last_message_at_ms: 240,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        sync_bot_topic_projection_from_session(&mut topic, &session);
+        assert_eq!(topic.title, "Fix retry backoff");
+        assert_eq!(topic.state, AgentSessionState::Running);
+        assert_eq!(topic.updated_at_ms, 240);
+
+        // A stale registered_session snapshot must not clobber a fresher topic title.
+        let mut stale_session = session;
+        stale_session.title = "Old Stale Title".to_string();
+        stale_session.updated_at_ms = 180;
+        stale_session.last_message_at_ms = 180;
+        sync_bot_topic_projection_from_session(&mut topic, &stale_session);
+        assert_eq!(topic.title, "Fix retry backoff");
+        assert_eq!(topic.updated_at_ms, 240);
     }
 }

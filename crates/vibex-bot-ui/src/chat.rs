@@ -10,19 +10,22 @@ use std::{
 };
 
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
-use vibex_bot::{BotRoomDraftAudience, BotRoomMember, preview_room_draft_audience};
+use nsh_core::{LineHeight, prelude::*};
+use vibex_bot::{
+    BotRoomDraftAudience, BotRoomMember, build_smart_snooze_presets, preview_room_draft_audience,
+};
 use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarColor, BotAvatarKind, BotBtwResponse,
-    BotExpressionState, BotId, BotInboxMarkState, BotManagedSessionState, BotNeedsYouEntry,
-    BotOfferCard, BotRoomMessage, BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution,
-    BotStatusSnapshot, BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary,
-    CommandStatus, ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
+    BotExpressionState, BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotLiveCoPilotMode,
+    BotLiveSummary, BotManagedSessionState, BotNeedsYouEntry, BotOfferCard, BotRoomMessage,
+    BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
+    BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, CommandStatus,
+    ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
     PlanStepPayload, PlanStepStatus, ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus,
     TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, is_bot_quiet_reply,
-    is_hidden_system_user_message, is_potential_bot_quiet_prefix, split_bot_message_bubbles,
-    split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, bot_live_codes, is_bot_quiet_reply,
+    is_hidden_system_user_message, is_potential_bot_quiet_prefix, parse_live_summary_notice,
+    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
 };
 
 use vibex_ui::{
@@ -43,10 +46,13 @@ use crate::{
     },
     composer_extras::{
         BotComposerInlineAttachmentState, BotMentionCandidate, BotSlashCommandKind,
-        ComposerHistoryState, ComposerPopoverMode, apply_mention_insertion,
-        composer_attachment_key, detect_composer_popover, filter_mention_candidates,
-        filter_slash_commands, render_composer_action_buttons, render_composer_queue_tray,
-        render_mention_popover_card, render_slash_popover_card, render_staged_attachments_strip,
+        ComposerHistoryState, ComposerPopoverMode, INLINE_ATTACHMENT_MAX_PILL_WIDTH,
+        INLINE_ATTACHMENT_MIN_PILL_WIDTH, INLINE_ATTACHMENT_OVERLAY_BLEED_X,
+        apply_mention_insertion, composer_attachment_key, detect_composer_popover,
+        filter_mention_candidates, filter_slash_commands, layout_inline_composer_attachments,
+        render_composer_action_buttons, render_composer_queue_tray,
+        render_inline_composer_attachments_overlay, render_mention_popover_card,
+        render_slash_popover_card,
     },
     controls::{
         badge_pill, direct_topic_display_title, format_message_count, format_session_timestamp,
@@ -59,10 +65,10 @@ use crate::{
     },
     icons,
     inline_token::{
-        BotTokenVisual, build_bot_token_visuals, build_known_inline_entities,
-        extract_room_user_message_attachments, render_bot_markdown_with_tokens,
-        render_user_message_thumbnail_strip, render_user_message_with_tokens_and_attachments,
-        shift_inline_attachment_offsets, trim_message_preserving_inline_offsets,
+        BotTokenVisual, build_referenced_inline_context, extract_room_user_message_attachments,
+        render_bot_markdown_with_tokens, render_user_message_thumbnail_strip,
+        render_user_message_with_tokens_and_attachments, shift_inline_attachment_offsets,
+        trim_message_preserving_inline_offsets,
     },
     runtime_picker::{
         BotRuntimePickerSignals, BotRuntimeSummary, render_brand_icon, render_runtime_popover_card,
@@ -388,6 +394,12 @@ const BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT: f32 = 34.0;
 const BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT: f32 = 80.0;
 const BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT: f32 = 220.0;
 const BOT_COMPOSER_INPUT_HORIZONTAL_PADDING: f32 = 6.0;
+const BOT_COMPOSER_SLIM_INPUT_VERTICAL_PADDING: f32 = 6.0;
+const BOT_COMPOSER_FULL_INPUT_VERTICAL_PADDING: f32 = 3.0;
+/// Explicit line-height multiple used in Full mode so wrapped lines and
+/// overlaid inline attachment pills share identical, font-independent vertical
+/// geometry (`13.5 * 1.6 = 21.6pt` at 1.0 font scale, matching project sessions).
+const BOT_COMPOSER_FULL_LINE_HEIGHT_MULTIPLE: f32 = 1.6;
 /// Horizontal text inset subtracted from the `input()` frame width before
 /// measuring single-line fit: left + right padding (`2 * 6px`) plus a 2px
 /// caret and subpixel rounding safety margin.
@@ -595,6 +607,297 @@ fn bot_composer_font_spec_hash(font_spec: &str) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     font_spec.hash(&mut hasher);
     hasher.finish()
+}
+
+fn bot_composer_clamped_font_scale(active_font_scale: f32) -> f32 {
+    if active_font_scale.is_finite() && active_font_scale > 0.0 {
+        active_font_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn bot_composer_full_line_height(active_font_scale: f32) -> f32 {
+    BOT_COMPOSER_FULL_LINE_HEIGHT_MULTIPLE
+        * BOT_COMPOSER_INPUT_FONT_SIZE
+        * bot_composer_clamped_font_scale(active_font_scale)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_composer_sync_inline_attachments(
+    scope_key: &str,
+    atts: &[vibex_core::MessageAttachment],
+    snapshot: Signal<BotSpaceSnapshot>,
+    composer_text: Signal<String>,
+    inline_attachments: Stored<BotComposerInlineAttachmentState>,
+    inline_bindings_version: Signal<u64>,
+    composer_caret_utf16: Stored<std::cell::Cell<u32>>,
+    composer_last_selection: Stored<std::cell::Cell<(u32, u32)>>,
+    composer_overlay_selection: Signal<(u32, u32)>,
+    composer_geometry: Signal<BotComposerGeometry>,
+    composer_input_viewport: Signal<(f32, f32)>,
+    composer_input_ref: ElementRef,
+) {
+    let cur_text = composer_text.get_untracked();
+    let caret = composer_caret_utf16.with(|c| c.get());
+    let (font_weight, interface_font_family) = snapshot.with_untracked(|snap| {
+        (
+            snap.appearance.clamped_interface_font_weight(),
+            snap.appearance.interface_font_family.clone(),
+        )
+    });
+    let active_font_scale = font_scale();
+    let input_font_spec = bot_composer_measure_font_spec(
+        font_weight,
+        active_font_scale,
+        interface_font_family.as_deref(),
+    );
+    let label_font_spec = bot_composer_measure_font_spec(
+        font_weight.max(500),
+        active_font_scale,
+        interface_font_family.as_deref(),
+    );
+    // Attachments always switch the composer to Full density, so prefer the
+    // Full input width over a narrower Slim measurement captured prior to staging.
+    let surface_w = composer_geometry.get_untracked().surface_width;
+    let vp_w = composer_input_viewport.get_untracked().0;
+    let estimated_full_w = if surface_w > 42.0 {
+        (surface_w - 42.0).max(vp_w)
+    } else {
+        vp_w
+    };
+    let max_pill_width = if estimated_full_w > 1.0 {
+        (estimated_full_w - 8.0).clamp(
+            INLINE_ATTACHMENT_MIN_PILL_WIDTH,
+            INLINE_ATTACHMENT_MAX_PILL_WIDTH,
+        )
+    } else {
+        INLINE_ATTACHMENT_MAX_PILL_WIDTH
+    };
+    let (sync, rev) = inline_attachments.with(|state| {
+        let sync = state.sync_from_host_attachments_with(
+            scope_key,
+            &cur_text,
+            caret,
+            atts,
+            max_pill_width,
+            |s| measure_text(&input_font_spec, s).0,
+            |s| measure_text(&label_font_spec, s).0,
+        );
+        (sync, state.revision())
+    });
+    if inline_bindings_version.get_untracked() != rev {
+        inline_bindings_version.set(rev);
+    }
+    if let Some(res) = sync {
+        composer_caret_utf16.with(|c| c.set(res.next_caret_utf16));
+        composer_last_selection.with(|c| c.set((res.next_caret_utf16, res.next_caret_utf16)));
+        if composer_overlay_selection.get_untracked()
+            != (res.next_caret_utf16, res.next_caret_utf16)
+        {
+            composer_overlay_selection.set((res.next_caret_utf16, res.next_caret_utf16));
+        }
+        composer_text.set(res.next_text);
+        composer_input_ref.set_selection(res.next_caret_utf16, res.next_caret_utf16);
+        if res.inserted_new {
+            composer_input_ref.focus();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_composer_handle_selection_change(
+    sel: &Selection,
+    composer_text: Signal<String>,
+    inline_attachments: Stored<BotComposerInlineAttachmentState>,
+    composer_caret_utf16: Stored<std::cell::Cell<u32>>,
+    composer_last_selection: Stored<std::cell::Cell<(u32, u32)>>,
+    composer_overlay_selection: Signal<(u32, u32)>,
+    composer_input_ref: ElementRef,
+) {
+    let prev = composer_last_selection.with(|c| c.get());
+    let next = (sel.start, sel.end);
+    let has_bindings = inline_attachments.with(|state| !state.bindings().is_empty());
+    let resolved = if has_bindings {
+        let cur_text = composer_text.get_untracked();
+        if let Some(snapped) = inline_attachments
+            .with(|state| state.snap_selection_around_placeholders(&cur_text, prev, next))
+        {
+            composer_input_ref.set_selection(snapped.0, snapped.1);
+            snapped
+        } else {
+            next
+        }
+    } else {
+        next
+    };
+    composer_last_selection.with(|c| c.set(resolved));
+    composer_caret_utf16.with(|c| c.set(resolved.1));
+    if has_bindings {
+        if composer_overlay_selection.get_untracked() != resolved {
+            composer_overlay_selection.set(resolved);
+        }
+    } else if composer_overlay_selection.get_untracked() != (0, 0) {
+        composer_overlay_selection.set((0, 0));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_composer_apply_inline_text_edit(
+    scope_key: &str,
+    prev: &str,
+    next: &str,
+    snapshot: Signal<BotSpaceSnapshot>,
+    composer_text: Signal<String>,
+    inline_attachments: Stored<BotComposerInlineAttachmentState>,
+    inline_bindings_version: Signal<u64>,
+    composer_caret_utf16: Stored<std::cell::Cell<u32>>,
+    composer_last_selection: Stored<std::cell::Cell<(u32, u32)>>,
+    composer_overlay_selection: Signal<(u32, u32)>,
+    composer_input_ref: ElementRef,
+    bridge: &Arc<BotSpaceBridge>,
+) {
+    let (edit_sync, rev) = inline_attachments.with(|state| {
+        let sync = state.on_user_text_edit(prev, next);
+        (sync, state.revision())
+    });
+    if inline_bindings_version.get_untracked() != rev {
+        inline_bindings_version.set(rev);
+    }
+    if !edit_sync.removed_attachment_keys.is_empty() {
+        let mut indices: Vec<usize> = snapshot.with_untracked(|snap| {
+            snap.staged_attachments_for(scope_key)
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, att)| {
+                    let key = composer_attachment_key(att);
+                    edit_sync
+                        .removed_attachment_keys
+                        .contains(&key)
+                        .then_some(idx)
+                })
+                .collect()
+        });
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in indices {
+            bridge.send(BotSpaceCommand::RemoveComposerAttachment {
+                scope_key: scope_key.to_string(),
+                index: idx,
+            });
+        }
+    }
+    composer_text.set(edit_sync.next_text);
+    if let Some(caret) = edit_sync.next_caret_utf16 {
+        composer_caret_utf16.with(|c| c.set(caret));
+        composer_last_selection.with(|c| c.set((caret, caret)));
+        if composer_overlay_selection.get_untracked() != (caret, caret) {
+            composer_overlay_selection.set((caret, caret));
+        }
+        composer_input_ref.set_selection(caret, caret);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_composer_inline_attachments_overlay_slot(
+    scope_key_fn: impl Fn() -> String + 'static,
+    staged_attachments_memo: Memo<Vec<vibex_core::MessageAttachment>>,
+    inline_attachments: Stored<BotComposerInlineAttachmentState>,
+    inline_bindings_version: Signal<u64>,
+    composer_text: Signal<String>,
+    composer_composing_text: Signal<String>,
+    composer_caret_utf16: Stored<std::cell::Cell<u32>>,
+    composer_overlay_selection: Signal<(u32, u32)>,
+    composer_input_scroll_y: Signal<f32>,
+    composer_input_viewport: Signal<(f32, f32)>,
+    is_slim_memo: Memo<bool>,
+    theme_memo: Memo<SpaceTheme>,
+    snapshot: Signal<BotSpaceSnapshot>,
+    bridge: Arc<BotSpaceBridge>,
+) -> impl IntoElement {
+    let overlay_content = dynamic(move || {
+        let atts = staged_attachments_memo.get();
+        let _rev = inline_bindings_version.get();
+        if atts.is_empty() {
+            return view().pointer_events(PointerEvents::None).into_element();
+        }
+        let bindings = inline_attachments.with(|state| state.bindings().to_vec());
+        if bindings.is_empty() {
+            return view().pointer_events(PointerEvents::None).into_element();
+        }
+        let scope_key = scope_key_fn();
+        let raw_text = composer_text.get();
+        let composing_text = composer_composing_text.get();
+        let caret_utf16 = composer_caret_utf16.with(|c| c.get());
+        let selection_utf16 = composer_overlay_selection.get();
+        let scroll_y = composer_input_scroll_y.get();
+        let (vp_w, vp_h) = composer_input_viewport.get();
+        let theme = theme_memo.get();
+        let (locale, font_weight, interface_font_family) = snapshot.with(|snap| {
+            (
+                snap.locale,
+                snap.appearance.clamped_interface_font_weight(),
+                snap.appearance.interface_font_family.clone(),
+            )
+        });
+        let active_font_scale = font_scale();
+        let font_spec = bot_composer_measure_font_spec(
+            font_weight,
+            active_font_scale,
+            interface_font_family.as_deref(),
+        );
+        let line_height = bot_composer_full_line_height(active_font_scale);
+        let items = layout_inline_composer_attachments(
+            &raw_text,
+            &composing_text,
+            caret_utf16,
+            selection_utf16,
+            &bindings,
+            vp_w,
+            vp_h,
+            scroll_y,
+            line_height,
+            |s| measure_text(&font_spec, s).0,
+        );
+        if items.is_empty() {
+            return view().pointer_events(PointerEvents::None).into_element();
+        }
+        render_inline_composer_attachments_overlay(
+            &scope_key,
+            &items,
+            &atts,
+            locale,
+            theme,
+            BOT_COMPOSER_INPUT_FONT_SIZE,
+            bridge.clone(),
+        )
+        .into_element()
+    });
+
+    view()
+        .absolute()
+        .left(px(
+            BOT_COMPOSER_INPUT_HORIZONTAL_PADDING - INLINE_ATTACHMENT_OVERLAY_BLEED_X
+        ))
+        .right(px(
+            BOT_COMPOSER_INPUT_HORIZONTAL_PADDING - INLINE_ATTACHMENT_OVERLAY_BLEED_X
+        ))
+        .top(move || {
+            px(if is_slim_memo.get() {
+                BOT_COMPOSER_SLIM_INPUT_VERTICAL_PADDING
+            } else {
+                BOT_COMPOSER_FULL_INPUT_VERTICAL_PADDING
+            })
+        })
+        .bottom(move || {
+            px(if is_slim_memo.get() {
+                BOT_COMPOSER_SLIM_INPUT_VERTICAL_PADDING
+            } else {
+                BOT_COMPOSER_FULL_INPUT_VERTICAL_PADDING
+            })
+        })
+        .overflow_hidden()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(overlay_content)
 }
 
 /// Ground-truth safety net fed by `input().on_content_size_change`: when the
@@ -2005,25 +2308,27 @@ fn render_bot_tool_activity_bar(
     let pill_bg = with_alpha(theme.surface_elevated, 0.96);
     let pill_hover = theme.surface_hover;
 
-    let mut pill_content = view()
-        .flex_row()
-        .items_center()
-        .gap(px(7.0))
+    let avatar_el = view().flex_shrink_0().child(bot_avatar_live_passive_motion(
+        bot_id.as_str(),
+        avatar,
+        expression,
+        mini_motion,
+        AvatarMood::Neutral,
+        None,
+        22.0,
+        theme.dark,
+        false,
+        avatar_clock,
+    ));
+    let headline_el = view()
+        .flex_col()
+        .flex_shrink(1.0)
         .min_w(px(0.0))
-        .child(bot_avatar_live_passive_motion(
-            bot_id.as_str(),
-            avatar,
-            expression,
-            mini_motion,
-            AvatarMood::Neutral,
-            None,
-            22.0,
-            theme.dark,
-            false,
-            avatar_clock,
-        ))
+        .max_w(px(320.0))
+        .overflow_hidden()
         .child(
             text(headline)
+                .min_w(px(0.0))
                 .max_w(px(320.0))
                 .text_size(px(12.0))
                 .font_weight(if is_running {
@@ -2039,7 +2344,7 @@ fn render_bot_tool_activity_bar(
                 .truncate(),
         );
 
-    if has_items {
+    let pill: AnyElement = if has_items {
         let count_text = if activity.running_count > 0 {
             format!(
                 "{}/{}",
@@ -2049,9 +2354,39 @@ fn render_bot_tool_activity_bar(
         } else {
             activity.items.len().to_string()
         };
-        pill_content = pill_content
+        button()
+            .pointer_events(PointerEvents::Auto)
+            .on_press(move || {
+                let next = !tool_drawer_open.get_untracked();
+                if next {
+                    on_open_drawer();
+                }
+                tool_drawer_open.set(next);
+            })
+            .h(px(30.0))
+            .max_w(max_w)
+            .min_w(px(0.0))
+            .pl(px(5.0))
+            .pr(px(10.0))
+            .rounded_full()
+            .bg(pill_bg)
+            .border(px(1.0))
+            .border_color(pill_border)
+            .shadow_sm()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .cursor_pointer()
+            .transition_all()
+            .duration(130.0)
+            .ease_out()
+            .hover(move |s| s.bg(pill_hover))
+            .active(|s| s.scale(0.98))
+            .child(avatar_el)
+            .child(headline_el)
             .child(
                 view()
+                    .flex_shrink_0()
                     .px(px(6.0))
                     .py(px(1.5))
                     .rounded_full()
@@ -2077,43 +2412,17 @@ fn render_bot_tool_activity_bar(
                 } else {
                     icons::chevron_up()
                 })
+                .flex_shrink_0()
                 .size(px(11.5))
                 .text_color(theme.fg_muted),
-            );
-    }
-
-    let pill: AnyElement = if has_items {
-        button()
-            .pointer_events(PointerEvents::Auto)
-            .on_press(move || {
-                let next = !tool_drawer_open.get_untracked();
-                if next {
-                    on_open_drawer();
-                }
-                tool_drawer_open.set(next);
-            })
-            .h(px(30.0))
-            .pl(px(5.0))
-            .pr(px(10.0))
-            .rounded_full()
-            .bg(pill_bg)
-            .border(px(1.0))
-            .border_color(pill_border)
-            .shadow_sm()
-            .flex_row()
-            .items_center()
-            .cursor_pointer()
-            .transition_all()
-            .duration(130.0)
-            .ease_out()
-            .hover(move |s| s.bg(pill_hover))
-            .active(|s| s.scale(0.98))
-            .child(pill_content)
+            )
             .into_element()
     } else {
         view()
             .pointer_events(PointerEvents::None)
             .h(px(30.0))
+            .max_w(max_w)
+            .min_w(px(0.0))
             .pl(px(5.0))
             .pr(px(11.0))
             .rounded_full()
@@ -2123,7 +2432,9 @@ fn render_bot_tool_activity_bar(
             .shadow_sm()
             .flex_row()
             .items_center()
-            .child(pill_content)
+            .gap(px(7.0))
+            .child(avatar_el)
+            .child(headline_el)
             .into_element()
     };
 
@@ -2446,7 +2757,7 @@ impl AutoScrollState {
                 self.programmatic_target_y = None;
                 self.pinned_to_bottom = true;
             }
-        } else {
+        } else if offset_y > prev_offset_y + 0.5 || !near_bottom {
             self.pinned_to_bottom = near_bottom;
         }
 
@@ -2534,12 +2845,23 @@ struct PendingOutgoingState {
     saw_backend_activity: bool,
     saw_bot_working: bool,
     baseline_error: Option<String>,
+    baseline_error_revision: u64,
+    suppressed_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct EffectivePendingView {
     optimistic_messages: Vec<OptimisticUserMessage>,
     awaiting_reply: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PendingReconcileOutcome {
+    changed: bool,
+    /// Unsent optimistic user messages rejected before they were persisted to
+    /// the timeline, so the composer can restore them instead of swallowing
+    /// user input.
+    rejected_messages: Vec<OptimisticUserMessage>,
 }
 
 impl PendingOutgoingState {
@@ -2550,6 +2872,7 @@ impl PendingOutgoingState {
         persisted_user_count: usize,
         persisted_reply_count: usize,
         action_error: Option<&str>,
+        action_error_revision: u64,
     ) {
         let expected_user_count = persisted_user_count + self.pending_messages.len() + 1;
         self.pending_messages.push((
@@ -2561,6 +2884,12 @@ impl PendingOutgoingState {
         self.saw_backend_activity = false;
         self.saw_bot_working = false;
         self.baseline_error = action_error.map(str::to_string);
+        self.baseline_error_revision = action_error_revision;
+        self.suppressed_error = None;
+    }
+
+    fn suppress_action_error(&mut self, message: String) {
+        self.suppressed_error = Some(message);
     }
 
     fn clear(&mut self) {
@@ -2570,6 +2899,33 @@ impl PendingOutgoingState {
         self.saw_backend_activity = false;
         self.saw_bot_working = false;
         self.baseline_error = None;
+        self.baseline_error_revision = 0;
+        self.suppressed_error = None;
+    }
+
+    fn detect_new_error(
+        &mut self,
+        action_error: Option<&str>,
+        action_error_revision: u64,
+        saw_activity: bool,
+    ) -> bool {
+        if let Some(err) = action_error
+            && self.suppressed_error.as_deref() == Some(err)
+        {
+            self.baseline_error = self.suppressed_error.take();
+            self.baseline_error_revision = action_error_revision;
+            return false;
+        }
+        if action_error.is_none() && saw_activity {
+            // Once the host clears the previous error toast after accepting the
+            // new send, a subsequent identical error string is a fresh failure.
+            self.baseline_error = None;
+            self.baseline_error_revision = action_error_revision;
+            return false;
+        }
+        action_error.is_some()
+            && (action_error_revision != self.baseline_error_revision
+                || action_error != self.baseline_error.as_deref())
     }
 
     fn effective_direct(
@@ -2579,6 +2935,7 @@ impl PendingOutgoingState {
         has_active_streaming: bool,
         backend_busy: bool,
         action_error: Option<&str>,
+        action_error_revision: u64,
     ) -> EffectivePendingView {
         let mut next = self.clone();
         next.reconcile_direct(
@@ -2587,6 +2944,7 @@ impl PendingOutgoingState {
             has_active_streaming,
             backend_busy,
             action_error,
+            action_error_revision,
         );
         EffectivePendingView {
             optimistic_messages: next
@@ -2605,19 +2963,28 @@ impl PendingOutgoingState {
         has_active_streaming: bool,
         backend_busy: bool,
         action_error: Option<&str>,
-    ) -> bool {
+        action_error_revision: u64,
+    ) -> PendingReconcileOutcome {
         let before = self.clone();
         self.pending_messages
             .retain(|(_, expected)| persisted_user_count < *expected);
+        let mut rejected_messages = Vec::new();
 
         if self.awaiting_reply {
-            let new_error =
-                action_error.is_some() && action_error != self.baseline_error.as_deref();
             if backend_busy || has_active_streaming {
                 self.saw_backend_activity = true;
             }
+            let new_error = self.detect_new_error(
+                action_error,
+                action_error_revision,
+                self.saw_backend_activity,
+            );
             if new_error {
-                self.pending_messages.clear();
+                rejected_messages = self
+                    .pending_messages
+                    .drain(..)
+                    .map(|(msg, _)| msg)
+                    .collect();
             }
             if has_active_streaming
                 || persisted_reply_count > self.baseline_reply_count
@@ -2629,7 +2996,10 @@ impl PendingOutgoingState {
             }
         }
 
-        *self != before
+        PendingReconcileOutcome {
+            changed: *self != before,
+            rejected_messages,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2642,6 +3012,7 @@ impl PendingOutgoingState {
         working_count: usize,
         is_sending: bool,
         action_error: Option<&str>,
+        action_error_revision: u64,
     ) -> EffectivePendingView {
         let mut next = self.clone();
         next.reconcile_room(
@@ -2652,6 +3023,7 @@ impl PendingOutgoingState {
             working_count,
             is_sending,
             action_error,
+            action_error_revision,
         );
         EffectivePendingView {
             optimistic_messages: next
@@ -2673,22 +3045,31 @@ impl PendingOutgoingState {
         working_count: usize,
         is_sending: bool,
         action_error: Option<&str>,
-    ) -> bool {
+        action_error_revision: u64,
+    ) -> PendingReconcileOutcome {
         let before = self.clone();
         self.pending_messages
             .retain(|(_, expected)| persisted_user_count < *expected);
+        let mut rejected_messages = Vec::new();
 
         if self.awaiting_reply {
-            let new_error =
-                action_error.is_some() && action_error != self.baseline_error.as_deref();
             if is_sending || working_count > 0 || has_active_streaming {
                 self.saw_backend_activity = true;
             }
             if working_count > 0 {
                 self.saw_bot_working = true;
             }
+            let new_error = self.detect_new_error(
+                action_error,
+                action_error_revision,
+                self.saw_backend_activity,
+            );
             if new_error {
-                self.pending_messages.clear();
+                rejected_messages = self
+                    .pending_messages
+                    .drain(..)
+                    .map(|(msg, _)| msg)
+                    .collect();
             }
             let unrouted_done =
                 self.pending_messages.is_empty() && !is_sending && latest_user_routed_empty;
@@ -2707,7 +3088,72 @@ impl PendingOutgoingState {
             }
         }
 
-        *self != before
+        PendingReconcileOutcome {
+            changed: *self != before,
+            rejected_messages,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_rejected_bot_messages_to_composer(
+    scope_key: &str,
+    mut rejected_messages: Vec<OptimisticUserMessage>,
+    staged_attachments_empty: bool,
+    composer_text: Signal<String>,
+    inline_attachments: Stored<BotComposerInlineAttachmentState>,
+    composer_caret_utf16: Stored<std::cell::Cell<u32>>,
+    composer_input_ref: ElementRef,
+    bridge: &Arc<BotSpaceBridge>,
+) {
+    if rejected_messages.is_empty()
+        || !staged_attachments_empty
+        || !composer_text.with_untracked(|t| t.trim().is_empty())
+    {
+        return;
+    }
+    let (restored_text, attachments) = if rejected_messages.len() == 1 {
+        let msg = rejected_messages.remove(0);
+        let restored = inline_attachments.with(|state| {
+            state.rehydrate_from_queued_message(scope_key, &msg.text, &msg.attachments)
+        });
+        (restored, msg.attachments)
+    } else {
+        let mut combined_text = String::new();
+        let mut combined_attachments = Vec::new();
+        for msg in rejected_messages {
+            if !msg.text.trim().is_empty() {
+                if !combined_text.is_empty() {
+                    combined_text.push('\n');
+                }
+                combined_text.push_str(&msg.text);
+            }
+            for mut att in msg.attachments {
+                att.inline_text_offset = None;
+                combined_attachments.push(att);
+            }
+        }
+        let restored = inline_attachments.with(|state| {
+            state.rehydrate_from_queued_message(scope_key, &combined_text, &combined_attachments)
+        });
+        (restored, combined_attachments)
+    };
+    if restored_text.trim().is_empty() && attachments.is_empty() {
+        return;
+    }
+    let caret_end = u32::try_from(restored_text.encode_utf16().count()).unwrap_or(u32::MAX);
+    composer_caret_utf16.with(|c| c.set(caret_end));
+    composer_text.set(restored_text.clone());
+    composer_input_ref.set_selection(caret_end, caret_end);
+    bridge.send(BotSpaceCommand::SetComposerDraft {
+        scope_key: scope_key.to_string(),
+        text: restored_text,
+    });
+    if !attachments.is_empty() {
+        bridge.send(BotSpaceCommand::RestoreComposerAttachments {
+            scope_key: scope_key.to_string(),
+            attachments,
+        });
     }
 }
 
@@ -2902,6 +3348,16 @@ fn render_optimistic_user_row(
 
 /// Derives the Direct Bot header avatar's animated behavioral state, mood, and
 /// optional gaze override from the live conversation state.
+fn worker_belongs_to_direct_topic(
+    worker: &BotWorkerSummary,
+    active_session_id: Option<&VibexSessionId>,
+) -> bool {
+    match (active_session_id, worker.parent_session_id.as_ref()) {
+        (Some(active_sid), Some(parent_sid)) => parent_sid == active_sid,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn derive_direct_avatar_behavior(
@@ -2924,6 +3380,7 @@ fn derive_direct_avatar_behavior(
         has_action_error,
         user_is_typing,
         None,
+        None,
         &[],
     )
 }
@@ -2938,6 +3395,7 @@ fn derive_direct_avatar_behavior_with_session_state(
     has_soul_drift: bool,
     has_action_error: bool,
     user_is_typing: bool,
+    active_session_id: Option<&VibexSessionId>,
     direct_session_running: Option<bool>,
     suppressed_permission_ids: &[String],
 ) -> (AvatarMotionState, AvatarMood, Option<GazeTarget>) {
@@ -3014,9 +3472,13 @@ fn derive_direct_avatar_behavior_with_session_state(
         direct_session_running.unwrap_or(matches!(status.expression, BotExpressionState::Working));
     let active_turn_in_flight =
         !turn_has_final_answer && (is_sending || awaiting_reply || backend_working);
+    let has_topic_active_workers = status
+        .active_workers
+        .iter()
+        .any(|worker| worker_belongs_to_direct_topic(worker, active_session_id));
 
     if has_active_streaming
-        || !status.active_workers.is_empty()
+        || has_topic_active_workers
         || (active_turn_in_flight && turn_has_tool_activity)
     {
         return (AvatarMotionState::Working, AvatarMood::Neutral, None);
@@ -3029,7 +3491,13 @@ fn derive_direct_avatar_behavior_with_session_state(
         return (AvatarMotionState::Thinking, AvatarMood::Neutral, None);
     }
 
-    if matches!(status.expression, BotExpressionState::Waiting) || !status.pending_waits.is_empty()
+    let has_topic_pending_waits = status
+        .pending_waits
+        .iter()
+        .any(|wait| active_session_id.is_none_or(|sid| &wait.session_id == sid));
+    if has_topic_pending_waits
+        || (matches!(status.expression, BotExpressionState::Waiting)
+            && (active_session_id.is_none() || status.pending_waits.is_empty()))
     {
         return (AvatarMotionState::Waiting, AvatarMood::Neutral, None);
     }
@@ -3070,6 +3538,8 @@ struct DirectHeaderMemo {
     active_topic_is_home: bool,
     active_topic_is_archived: bool,
     left_sidebar_visible: bool,
+    live_active_here: bool,
+    live_active_other_bot: Option<String>,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
@@ -3216,6 +3686,11 @@ enum DirectStreamEntry {
         target_visual: Option<BotVisualRef>,
         ts_ms: i64,
     },
+    LiveCoPilotSummary {
+        item_id: String,
+        summary: Box<BotLiveSummary>,
+        ts_ms: i64,
+    },
     Elicitation {
         request: ElicitationRequest,
         resolution: Option<ElicitationResolution>,
@@ -3235,9 +3710,10 @@ impl DirectStreamEntry {
                 DirectEntryKind::Bot
             }
             Self::UiSurface { .. } | Self::Elicitation { .. } => DirectEntryKind::Form,
-            Self::BotEvent { .. } | Self::AvatarUpdated { .. } | Self::Error { .. } => {
-                DirectEntryKind::System
-            }
+            Self::BotEvent { .. }
+            | Self::AvatarUpdated { .. }
+            | Self::LiveCoPilotSummary { .. }
+            | Self::Error { .. } => DirectEntryKind::System,
         }
     }
 
@@ -3250,6 +3726,7 @@ impl DirectStreamEntry {
             | Self::UiSurface { ts_ms, .. }
             | Self::BotEvent { ts_ms, .. }
             | Self::AvatarUpdated { ts_ms, .. }
+            | Self::LiveCoPilotSummary { ts_ms, .. }
             | Self::Elicitation { ts_ms, .. }
             | Self::Error { ts_ms, .. } => *ts_ms,
         }
@@ -3270,18 +3747,133 @@ struct DirectEmptyHeroMemo {
 }
 
 #[derive(Clone, PartialEq)]
+struct DirectBannersMemo {
+    bot_id: BotId,
+    tile_color: BotAvatarColor,
+    fresh_chat_undo: Option<(VibexSessionId, usize)>,
+    paused: bool,
+    has_soul_drift: bool,
+    active_worker_links: Vec<(VibexSessionId, String)>,
+    is_initial_empty: bool,
+    content_max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+fn direct_banners_memo(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    is_initial_empty: bool,
+    theme: SpaceTheme,
+) -> Option<DirectBannersMemo> {
+    let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
+    let bot = &status.bot;
+    let active_session_id = snap.active_session_id_for(bot_id);
+    let has_soul_drift = snap
+        .direct_memory
+        .as_ref()
+        .is_some_and(|m| m.soul_drift.is_some());
+
+    let fresh_chat_undo = snap
+        .direct_undo_previous_home_session_id
+        .as_ref()
+        .filter(|sid| bot.home_session_id.as_ref() != Some(*sid))
+        .map(|prev_sid| {
+            let prev_msg_count = snap
+                .direct_home_sessions
+                .iter()
+                .find(|s| s.bot_id == bot.id && &s.session_id == prev_sid)
+                .map(|s| s.message_count)
+                .unwrap_or(0);
+            (prev_sid.clone(), prev_msg_count)
+        });
+
+    let active_worker_links: Vec<(VibexSessionId, String)> = status
+        .active_workers
+        .iter()
+        .filter(|worker| worker_belongs_to_direct_topic(worker, active_session_id.as_ref()))
+        .filter_map(|worker| {
+            worker
+                .child_session_id
+                .clone()
+                .map(|sid| (sid, worker.title.clone()))
+        })
+        .collect();
+
+    Some(DirectBannersMemo {
+        bot_id: bot.id.clone(),
+        tile_color: bot.avatar.tile_color,
+        fresh_chat_undo,
+        paused: bot.paused,
+        has_soul_drift,
+        active_worker_links,
+        is_initial_empty,
+        content_max_w: content_max_w_length(&snap.appearance),
+        locale: snap.locale,
+        theme,
+    })
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectNeedsYouMemo {
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    needs_you: Vec<DirectNeedsYouCardMemo>,
+    content_max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+fn direct_needs_you_memo(
+    snap: &BotSpaceSnapshot,
+    bot_id: &BotId,
+    theme: SpaceTheme,
+) -> Option<DirectNeedsYouMemo> {
+    let status = snap.statuses.iter().find(|s| s.bot.id == *bot_id)?;
+    let bot = &status.bot;
+    let active_session_id = snap.active_session_id_for(bot_id);
+    let topics_for_bot = if status.needs_you.is_empty() {
+        &[][..]
+    } else {
+        snap.topics_for_bot(&bot.id)
+    };
+    let needs_you: Vec<DirectNeedsYouCardMemo> = status
+        .needs_you
+        .iter()
+        .map(|entry| {
+            let is_other_topic = active_session_id
+                .as_ref()
+                .is_some_and(|cur| cur != &entry.session_id)
+                && topics_for_bot
+                    .iter()
+                    .any(|t| t.session_id == entry.session_id);
+            DirectNeedsYouCardMemo {
+                entry: entry.clone(),
+                is_other_topic,
+            }
+        })
+        .collect();
+
+    Some(DirectNeedsYouMemo {
+        bot_id: bot.id.clone(),
+        bot_name: bot.name.clone(),
+        tile_color: bot.avatar.tile_color,
+        needs_you,
+        content_max_w: content_max_w_length(&snap.appearance),
+        locale: snap.locale,
+        theme,
+    })
+}
+
+#[derive(Clone, PartialEq)]
 struct DirectStreamMemo {
     bot_id: BotId,
     bot_name: String,
     tile_color: BotAvatarColor,
     active_session_id: Option<VibexSessionId>,
-    fresh_chat_undo: Option<(VibexSessionId, usize)>,
-    paused: bool,
-    has_soul_drift: bool,
-    active_worker_links: Vec<(VibexSessionId, String)>,
     entries: Vec<DirectStreamEntry>,
     optimistic_messages: Vec<OptimisticUserMessage>,
-    needs_you: Vec<DirectNeedsYouCardMemo>,
     btw: Option<BotBtwResponse>,
     show_pending_reset_divider: bool,
     can_undo_pending_reset: bool,
@@ -3305,35 +3897,6 @@ fn direct_stream_memo(
     let bot = &status.bot;
     let active_session_id = snap.active_session_id_for(bot_id);
     let is_working = snap.is_direct_session_generating(bot_id, active_session_id.as_ref(), status);
-    let has_soul_drift = snap
-        .direct_memory
-        .as_ref()
-        .is_some_and(|m| m.soul_drift.is_some());
-
-    let fresh_chat_undo = snap
-        .direct_undo_previous_home_session_id
-        .as_ref()
-        .filter(|sid| bot.home_session_id.as_ref() != Some(*sid))
-        .map(|prev_sid| {
-            let prev_msg_count = snap
-                .direct_home_sessions
-                .iter()
-                .find(|s| s.bot_id == bot.id && &s.session_id == prev_sid)
-                .map(|s| s.message_count)
-                .unwrap_or(0);
-            (prev_sid.clone(), prev_msg_count)
-        });
-
-    let active_worker_links: Vec<(VibexSessionId, String)> = status
-        .active_workers
-        .iter()
-        .filter_map(|worker| {
-            worker
-                .child_session_id
-                .clone()
-                .map(|sid| (sid, worker.title.clone()))
-        })
-        .collect();
 
     let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
         snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
@@ -3348,6 +3911,7 @@ fn direct_stream_memo(
         has_active_streaming,
         is_working,
         snap.action_error.as_deref(),
+        snap.action_error_revision,
     );
     let user_reactions = if snap.appearance.message_reactions_enabled {
         collect_user_message_reactions(&snap.direct_timeline)
@@ -3447,6 +4011,14 @@ fn direct_stream_memo(
                                     ts_ms,
                                 });
                             }
+                        } else if let Some(summary) =
+                            parse_live_summary_notice(correlation, &notice.message)
+                        {
+                            entries.push(DirectStreamEntry::LiveCoPilotSummary {
+                                item_id: item.id.as_str().to_string(),
+                                summary: Box::new(summary),
+                                ts_ms,
+                            });
                         }
                     }
                     TimelinePayload::ElicitationRequest(req) => {
@@ -3470,28 +4042,6 @@ fn direct_stream_memo(
             }
         }
     }
-
-    let topics_for_bot = if status.needs_you.is_empty() {
-        &[][..]
-    } else {
-        snap.topics_for_bot(&bot.id)
-    };
-    let needs_you: Vec<DirectNeedsYouCardMemo> = status
-        .needs_you
-        .iter()
-        .map(|entry| {
-            let is_other_topic = active_session_id
-                .as_ref()
-                .is_some_and(|cur| cur != &entry.session_id)
-                && topics_for_bot
-                    .iter()
-                    .any(|t| t.session_id == entry.session_id);
-            DirectNeedsYouCardMemo {
-                entry: entry.clone(),
-                is_other_topic,
-            }
-        })
-        .collect();
 
     let btw = snap
         .direct_btw
@@ -3527,12 +4077,17 @@ fn direct_stream_memo(
         && !effective_pending.awaiting_reply
         && active_session_id.is_some();
 
-    let has_pending_approval = needs_you.iter().any(|card| {
-        card.entry.approval_request_id.is_some()
+    let is_direct_topic_needs_you = |entry: &BotNeedsYouEntry| -> bool {
+        entry.worker_session_id.is_none()
             && active_session_id
                 .as_ref()
-                .is_none_or(|sid| &card.entry.session_id == sid)
-    });
+                .is_none_or(|sid| &entry.session_id == sid)
+    };
+    let has_direct_topic_needs_you = status.needs_you.iter().any(is_direct_topic_needs_you);
+    let has_pending_approval = status
+        .needs_you
+        .iter()
+        .any(|entry| entry.approval_request_id.is_some() && is_direct_topic_needs_you(entry));
     let show_typing = (is_working || effective_pending.awaiting_reply)
         && !has_active_streaming
         && !has_pending_approval
@@ -3543,12 +4098,12 @@ fn direct_stream_memo(
         && effective_pending.optimistic_messages.is_empty()
         && !has_active_streaming
         && !show_typing
-        && needs_you.is_empty()
+        && !has_direct_topic_needs_you
         && !has_blocking_form;
 
     let is_initial_empty = entries.is_empty()
         && effective_pending.optimistic_messages.is_empty()
-        && needs_you.is_empty()
+        && !has_direct_topic_needs_you
         && !show_typing
         && !show_pending_reset_divider;
     let empty_hero = is_initial_empty.then(|| DirectEmptyHeroMemo {
@@ -3557,36 +4112,32 @@ fn direct_stream_memo(
         description: bot.description.clone(),
     });
 
-    let has_token_text_entries = entries.iter().any(|entry| {
-        matches!(
-            entry,
-            DirectStreamEntry::UserMessage { .. }
-                | DirectStreamEntry::AgentMessage { .. }
-                | DirectStreamEntry::BotBubble { .. }
-                | DirectStreamEntry::StreamingBot { .. }
-        )
-    });
-    let (known_entities, bot_visuals) = if has_token_text_entries {
-        (
-            build_known_inline_entities(snap),
-            build_bot_token_visuals(&snap.statuses),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                DirectStreamEntry::UserMessage { text, .. }
+                | DirectStreamEntry::AgentMessage { text, .. }
+                | DirectStreamEntry::BotBubble { text, .. }
+                | DirectStreamEntry::StreamingBot { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .chain(
+                effective_pending
+                    .optimistic_messages
+                    .iter()
+                    .map(|msg| msg.text.as_str()),
+            ),
+    );
 
     Some(DirectStreamMemo {
         bot_id: bot.id.clone(),
         bot_name: bot.name.clone(),
         tile_color: bot.avatar.tile_color,
         active_session_id,
-        fresh_chat_undo,
-        paused: bot.paused,
-        has_soul_drift,
-        active_worker_links,
         entries,
         optimistic_messages: effective_pending.optimistic_messages,
-        needs_you,
         btw,
         show_pending_reset_divider,
         can_undo_pending_reset,
@@ -3676,8 +4227,14 @@ fn direct_activity_pill_memo(
                 .as_ref()
                 .is_none_or(|sid| &entry.session_id == sid)
     });
+    let topic_active_workers: Vec<BotWorkerSummary> = status
+        .active_workers
+        .iter()
+        .filter(|worker| worker_belongs_to_direct_topic(worker, active_session_id.as_ref()))
+        .cloned()
+        .collect();
     let activity =
-        collect_turn_tool_activities(&snap.direct_timeline, &status.active_workers, locale);
+        collect_turn_tool_activities(&snap.direct_timeline, &topic_active_workers, locale);
     let show_activity_bar = !activity.items.is_empty()
         || activity.running_count > 0
         || (is_working && !has_active_streaming && !has_pending_approval);
@@ -3796,6 +4353,7 @@ fn room_stream_memo(
         working_count,
         is_sending_room,
         snap.action_error.as_deref(),
+        snap.action_error_revision,
     );
 
     let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
@@ -3835,16 +4393,20 @@ fn room_stream_memo(
         }
     }
 
-    let has_token_text =
-        !snap.room_messages.is_empty() || streaming.iter().any(|r| !r.text.trim().is_empty());
-    let (known_entities, bot_visuals) = if has_token_text {
-        (
-            build_known_inline_entities(snap),
-            build_bot_token_visuals(&snap.statuses),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        snap.room_messages
+            .iter()
+            .filter(|msg| msg.sender_kind != BotRoomSenderKind::System)
+            .map(|msg| msg.text.as_str())
+            .chain(
+                effective_pending
+                    .optimistic_messages
+                    .iter()
+                    .map(|msg| msg.text.as_str()),
+            )
+            .chain(streaming.iter().map(|reply| reply.text.as_str())),
+    );
 
     Some(RoomStreamMemo {
         messages: snap.room_messages.clone(),
@@ -4032,12 +4594,36 @@ pub fn render_direct_chat_stage(
     let tool_drawer_open = signal(false);
     let last_user_send_ms = signal(0i64);
     let plan_collapsed_override = signal(Option::<(String, bool)>::None);
+    let live_summary_collapsed = signal(HashSet::<String>::new());
     let dismissed_plan_key = signal(Option::<String>::None);
     let expanded_approval_tech = signal(HashSet::<String>::new());
+    let reply_quote_item = signal(Option::<(BotId, BotItemId, VibexSessionId)>::None);
+    let needs_you_work_expanded = signal(Option::<bool>::None);
+    let expanded_needs_you_more = signal(Option::<String>::None);
+    let needs_you_tray_height = signal(0.0f32);
     let composer_history = stored(ComposerHistoryState::default());
     let inline_attachments = stored(BotComposerInlineAttachmentState::default());
+    let inline_bindings_version = signal(0u64);
     let composer_caret_utf16 = stored(std::cell::Cell::new(0u32));
+    let composer_last_selection = stored(std::cell::Cell::new((0u32, 0u32)));
+    let composer_overlay_selection = signal((0u32, 0u32));
+    let composer_input_scroll_y = signal(0.0f32);
+    let composer_input_viewport = signal((0.0f32, 0.0f32));
     let composer_input_ref = element_ref();
+    watch_scroll(
+        move || composer_input_ref.node(),
+        move |ev: &ScrollEvent| {
+            let next_y = ev.offset.y.0;
+            let next_vp = (ev.size.width.0, ev.size.height.0);
+            if (composer_input_scroll_y.get_untracked() - next_y).abs() > 0.25 {
+                composer_input_scroll_y.set(next_y);
+            }
+            let cur_vp = composer_input_viewport.get_untracked();
+            if (cur_vp.0 - next_vp.0).abs() > 0.25 || (cur_vp.1 - next_vp.1).abs() > 0.25 {
+                composer_input_viewport.set(next_vp);
+            }
+        },
+    );
     let popover_selected_idx = signal(0usize);
     let popover_dismissed_text = signal(Option::<String>::None);
     let renaming_topic_draft = signal(String::new());
@@ -4067,6 +4653,8 @@ pub fn render_direct_chat_stage(
             if changed {
                 pending_outgoing.set(PendingOutgoingState::default());
                 reply_quote.set(None);
+                reply_quote_item.set(None);
+                expanded_needs_you_more.set(None);
                 bubble_context_menu.set(None);
                 bubble_selections.with(|map| map.clear());
                 bridge.clear_active_bubble_selection();
@@ -4093,6 +4681,7 @@ pub fn render_direct_chat_stage(
     // newly completed assistant replies with a brief joyful avatar hop.
     {
         let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
         let reply_tracker = Rc::new(RefCell::new((
             Option::<VibexSessionId>::None,
             false,
@@ -4112,24 +4701,44 @@ pub fn render_direct_chat_stage(
                 snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
-                probe.reconcile_direct(
-                    persisted_user_count,
-                    persisted_reply_count,
-                    has_active_streaming,
-                    backend_busy,
-                    snap.action_error.as_deref(),
-                )
-            });
-            if changed {
-                pending_outgoing.update(|state| {
-                    state.reconcile_direct(
+                probe
+                    .reconcile_direct(
                         persisted_user_count,
                         persisted_reply_count,
                         has_active_streaming,
                         backend_busy,
                         snap.action_error.as_deref(),
-                    );
+                        snap.action_error_revision,
+                    )
+                    .changed
+            });
+            if changed {
+                let mut rejected_messages = Vec::new();
+                pending_outgoing.update(|state| {
+                    rejected_messages = state
+                        .reconcile_direct(
+                            persisted_user_count,
+                            persisted_reply_count,
+                            has_active_streaming,
+                            backend_busy,
+                            snap.action_error.as_deref(),
+                            snap.action_error_revision,
+                        )
+                        .rejected_messages;
                 });
+                if !rejected_messages.is_empty() {
+                    let scope_key = snap.direct_scope_key_for(&bot_id);
+                    restore_rejected_bot_messages_to_composer(
+                        &scope_key,
+                        rejected_messages,
+                        snap.staged_attachments_for(&scope_key).is_empty(),
+                        composer_text,
+                        inline_attachments,
+                        composer_caret_utf16,
+                        composer_input_ref,
+                        &bridge,
+                    );
+                }
             }
 
             let awaiting_now = pending_outgoing.with_untracked(|s| s.awaiting_reply);
@@ -4204,7 +4813,7 @@ pub fn render_direct_chat_stage(
                     if is_busy {
                         let message = direct_reset_busy_error_message(locale).to_string();
                         pending_outgoing.update(|state| {
-                            state.baseline_error = Some(message.clone());
+                            state.suppress_action_error(message.clone());
                         });
                         bridge.send(BotSpaceCommand::ShowActionError { message });
                     } else if let Some(session_id) = active_session_id {
@@ -4320,6 +4929,11 @@ pub fn render_direct_chat_stage(
             } else {
                 None
             };
+            let active_quote_item = if active_quote.is_some() {
+                reply_quote_item.get_untracked()
+            } else {
+                None
+            };
             let is_btw = is_btw_command(trimmed) && active_quote.is_none();
             let full_text =
                 compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
@@ -4328,6 +4942,7 @@ pub fn render_direct_chat_stage(
                 persisted_reply_count,
                 desired_runtime,
                 action_error,
+                action_error_revision,
                 is_generating,
             ) = snapshot.with_untracked(|snap| {
                 let (u, r) = direct_timeline_counts(&snap.direct_timeline);
@@ -4342,7 +4957,14 @@ pub fn render_direct_chat_stage(
                     snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), st)
                 }) || has_streaming
                     || pending_outgoing.with_untracked(|p| p.awaiting_reply);
-                (u, r, rt, snap.action_error.clone(), busy)
+                (
+                    u,
+                    r,
+                    rt,
+                    snap.action_error.clone(),
+                    snap.action_error_revision,
+                    busy,
+                )
             });
 
             if !trimmed.is_empty() {
@@ -4351,10 +4973,22 @@ pub fn render_direct_chat_stage(
             composer_caret_utf16.with(|c| c.set(0));
             composer_text.set(String::new());
             reply_quote.set(None);
+            reply_quote_item.set(None);
             quick_menu_open.set(false);
             runtime_menu_open.set(false);
             popover_dismissed_text.set(None);
             popover_selected_idx.set(0);
+
+            if let Some((q_bot_id, q_item_id, _)) = active_quote_item
+                && q_bot_id == bot_id
+                && !is_btw
+            {
+                bridge.send(BotSpaceCommand::UpdateItemStatus {
+                    bot_id: q_bot_id,
+                    item_id: q_item_id,
+                    status: BotItemStatus::Working,
+                });
+            }
 
             if is_generating && !is_btw {
                 bridge.send(BotSpaceCommand::EnqueueComposerMessage {
@@ -4378,6 +5012,7 @@ pub fn render_direct_chat_stage(
                         persisted_user_count,
                         persisted_reply_count,
                         action_error.as_deref(),
+                        action_error_revision,
                     );
                 });
             }
@@ -4446,9 +5081,13 @@ pub fn render_direct_chat_stage(
                         has_soul_drift,
                         snap.action_error.is_some(),
                         user_is_typing,
+                        active_session_id.as_ref(),
                         snap.direct_session_running,
                         &snap.suppressed_permission_request_ids,
                     );
+                let has_topic_active_workers = status.active_workers.iter().any(|worker| {
+                    worker_belongs_to_direct_topic(worker, active_session_id.as_ref())
+                });
                 let is_busy = matches!(
                     motion_state,
                     AvatarMotionState::Working | AvatarMotionState::Thinking
@@ -4471,6 +5110,14 @@ pub fn render_direct_chat_stage(
                     .count();
                 let home_session_count =
                     topics.iter().filter(|t| t.archived_at_ms.is_none()).count();
+                let live_active_here = snap
+                    .active_live_copilot
+                    .as_ref()
+                    .is_some_and(|live| live.bot_id == status.bot.id);
+                let live_active_other_bot = snap
+                    .active_live_copilot
+                    .as_ref()
+                    .and_then(|live| (live.bot_id != status.bot.id).then(|| live.bot_name.clone()));
                 Some(DirectHeaderMemo {
                     bot_id: status.bot.id.clone(),
                     name: status.bot.name.clone(),
@@ -4480,7 +5127,7 @@ pub fn render_direct_chat_stage(
                     base_mood,
                     gaze,
                     is_busy,
-                    has_active_workers: !status.active_workers.is_empty(),
+                    has_active_workers: has_topic_active_workers,
                     has_soul_drift,
                     managed_count,
                     managed_controlled_count,
@@ -4491,6 +5138,8 @@ pub fn render_direct_chat_stage(
                     active_topic_is_home,
                     active_topic_is_archived,
                     left_sidebar_visible: snap.left_sidebar_visible,
+                    live_active_here,
+                    live_active_other_bot,
                     locale: snap.locale,
                     theme,
                 })
@@ -4519,6 +5168,7 @@ pub fn render_direct_chat_stage(
                     has_active_streaming,
                     is_working,
                     snap.action_error.as_deref(),
+                    snap.action_error_revision,
                 );
                 let show_typing =
                     (is_working || effective_pending.awaiting_reply) && !has_active_streaming;
@@ -4921,6 +5571,82 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let bridge_live = bridge_top_right.clone();
+                let bid_live = bid_top_right.clone();
+                let live_here = hdr.live_active_here;
+                let live_other = hdr.live_active_other_bot.is_some();
+                let live_pill_bg = if live_here {
+                    with_alpha(theme.success, 0.14)
+                } else {
+                    with_alpha(theme.surface_elevated, 0.94)
+                };
+                let live_pill_border = if live_here {
+                    with_alpha(theme.success, 0.34)
+                } else {
+                    theme.border_subtle
+                };
+                let live_pill_fg = if live_here {
+                    theme.success
+                } else {
+                    theme.fg_secondary
+                };
+                let live_label = if live_here {
+                    hdr.locale.tr("Live", "协同中", "協同中")
+                } else if live_other {
+                    hdr.locale.tr("Switch co-pilot", "切换协同", "切換協同")
+                } else {
+                    hdr.locale
+                        .tr("Start co-pilot", "开启实时协同", "開啟即時協同")
+                };
+                let mut live_btn = button()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || {
+                        history_menu_open.set(false);
+                        quick_menu_open.set(false);
+                        runtime_menu_open.set(false);
+                        bridge_live.send(BotSpaceCommand::OpenLiveCoPilot {
+                            bot_id: bid_live.clone(),
+                        });
+                    })
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(live_pill_bg)
+                    .border_1()
+                    .border_color(live_pill_border)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| {
+                        s.bg(if live_here {
+                            with_alpha(theme.success, 0.20)
+                        } else {
+                            theme.surface_hover
+                        })
+                    })
+                    .active(|s| s.scale(0.97));
+                if live_here {
+                    let mut live_dot = view().size(px(6.0)).rounded_full().bg(theme.success);
+                    if !crate::effective_reduce_motion() {
+                        live_dot = live_dot.animate_pulse();
+                    }
+                    live_btn = live_btn.child(live_dot);
+                }
+                row = row.child(
+                    live_btn
+                        .child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg))
+                        .child(
+                            text(live_label)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(live_pill_fg),
+                        ),
+                );
+
                 let bridge_new_topic = bridge_top_right.clone();
                 let bid_new_topic = bid_top_right.clone();
                 row = row.child(
@@ -5297,9 +6023,9 @@ pub fn render_direct_chat_stage(
     };
 
     // 2. Scrollable conversation stream (kept inside a permanently mounted `scroll()`).
-    //    Isolated behind a fine-grained PartialEq memo so updates to unrelated Bots,
-    //    background routines, sibling topics, or current-turn tool calls never rebuild
-    //    the active conversation DOM.
+    //    Isolated behind fine-grained PartialEq memos so updates to unrelated Bots,
+    //    background routines, background workers, sibling topics, or current-turn
+    //    tool calls never rebuild the active conversation DOM.
     let direct_stream_memo_sig = {
         let bot_id = bot_id.clone();
         computed(move || {
@@ -5308,20 +6034,30 @@ pub fn render_direct_chat_stage(
             snapshot.with(|snap| direct_stream_memo(snap, &bot_id, &pending, theme))
         })
     };
-    let stream_view = {
+
+    // 2a. Top clearance & optional banners (Fresh-chat Undo / Paused / SOUL drift /
+    //     Active workers) isolated above `stream_view` so worker start/rename/finish
+    //     updates never unmount historical message bubbles or clear text selection.
+    let direct_banners_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let is_initial_empty = direct_stream_memo_sig
+                .with(|memo| memo.as_ref().is_some_and(|m| m.empty_hero.is_some()));
+            snapshot.with(|snap| direct_banners_memo(snap, &bot_id, is_initial_empty, theme))
+        })
+    };
+    let direct_banners_view = {
         let bridge = bridge.clone();
-        let dispatch_starter = dispatch_direct_send.clone();
         dynamic(move || {
-            let Some(memo) = direct_stream_memo_sig.get() else {
+            let Some(memo) = direct_banners_memo_sig.get() else {
                 return view().into_element();
             };
 
             let theme = memo.theme;
             let locale = memo.locale;
             let pal = bot_palette(memo.tile_color, theme.dark);
-            let active_session_id = &memo.active_session_id;
 
-            // Optional banners (Fresh-chat Undo / Paused / SOUL drift / Active workers)
             let mut banners = view().w_full().min_w(px(0.0)).gap(px(6.0));
             let mut has_banners = false;
 
@@ -5588,30 +6324,46 @@ pub fn render_direct_chat_stage(
                 banners = banners.child(strip);
             }
 
+            let top_pad = if memo.is_initial_empty {
+                if has_banners { px(56.0) } else { px(48.0) }
+            } else {
+                px(108.0)
+            };
+            let mut wrap = view()
+                .w_full()
+                .min_w(px(0.0))
+                .max_w(memo.content_max_w)
+                .px(px(24.0))
+                .pt(top_pad);
+            if has_banners {
+                wrap = wrap.pb(px(10.0)).child(banners);
+            }
+            wrap.into_element()
+        })
+    };
+
+    let stream_view = {
+        let bridge = bridge.clone();
+        let dispatch_starter = dispatch_direct_send.clone();
+        dynamic(move || {
+            let Some(memo) = direct_stream_memo_sig.get() else {
+                return view().into_element();
+            };
+
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let active_session_id = &memo.active_session_id;
+
             let content_max_w = content_max_w_length(&memo.appearance);
             let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
             let user_max_w = user_bubble_max_w_length(&memo.appearance);
 
-            let is_initial_empty = memo.empty_hero.is_some();
             let mut stream = view()
                 .w_full()
                 .min_w(px(0.0))
                 .max_w(content_max_w)
-                .px(px(24.0))
-                .pt(if is_initial_empty {
-                    if has_banners { px(56.0) } else { px(48.0) }
-                } else {
-                    px(108.0)
-                })
-                .pb(if is_initial_empty {
-                    px(18.0)
-                } else {
-                    px(DIRECT_STREAM_BOTTOM_PADDING_PX)
-                });
-
-            if has_banners {
-                stream = stream.child(view().w_full().min_w(px(0.0)).pb(px(10.0)).child(banners));
-            }
+                .px(px(24.0));
 
             let rendered_count = memo.entries.len();
             let known_entities = &memo.known_entities;
@@ -6156,6 +6908,23 @@ pub fn render_direct_chat_stage(
                             ),
                         ));
                     }
+                    DirectStreamEntry::LiveCoPilotSummary {
+                        item_id, summary, ..
+                    } => {
+                        stream = stream.child(view().w_full().min_w(px(0.0)).pt(px(10.0)).child(
+                            render_live_copilot_summary_card(
+                                item_id,
+                                summary,
+                                &memo.bot_id,
+                                pal,
+                                bot_max_w,
+                                locale,
+                                theme,
+                                bridge.clone(),
+                                live_summary_collapsed,
+                            ),
+                        ));
+                    }
                     DirectStreamEntry::BotEvent {
                         event,
                         target_visual,
@@ -6295,370 +7064,10 @@ pub fn render_direct_chat_stage(
                 ));
             }
 
-            // Inline Needs-You cards (both Bot inbox items and pending tool approvals)
-            let expanded_tech = if memo.needs_you.is_empty() {
-                HashSet::new()
-            } else {
-                expanded_approval_tech.get()
-            };
-            for card_memo in &memo.needs_you {
-                let entry = &card_memo.entry;
-                let item_id = entry.item_id.clone();
-                let approval_request_id = entry.approval_request_id.clone();
-                let approval_session_id = entry
-                    .worker_session_id
-                    .clone()
-                    .unwrap_or_else(|| entry.session_id.clone());
-                let (display_title, detail_text, tech_ref) = if approval_request_id.is_some() {
-                    humanize_permission_card(&memo.bot_name, &entry.title, &entry.detail, locale)
-                } else {
-                    (entry.title.clone(), entry.detail.clone(), None)
-                };
-                let tech_key = approval_request_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_string())
-                    .unwrap_or_else(|| entry.title.clone());
-                let show_tech = expanded_tech.contains(&tech_key);
-
-                let mut card = view()
-                    .flex_shrink(1.0)
-                    .w_full()
-                    .min_w(px(0.0))
-                    .max_w(px(540.0))
-                    .p(px(14.0))
-                    .rounded(px(18.0))
-                    .bg(theme.surface_card)
-                    .border(px(1.0))
-                    .border_color(with_alpha(pal.accent, 0.28))
-                    .gap(px(9.0))
-                    .child(
-                        view()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        view()
-                                            .size(px(22.0))
-                                            .rounded(px(7.0))
-                                            .bg(pal.soft_tint)
-                                            .items_center()
-                                            .justify_center()
-                                            .flex_shrink_0()
-                                            .child(
-                                                svg(icons::shield_alert())
-                                                    .size(px(12.5))
-                                                    .text_color(pal.accent),
-                                            ),
-                                    )
-                                    .child(
-                                        text(display_title)
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.fg)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child({
-                                let mut right = view()
-                                    .flex_shrink_0()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(5.0));
-                                if card_memo.is_other_topic {
-                                    let b_jump = bridge.clone();
-                                    let bid_jump = memo.bot_id.clone();
-                                    let sid_jump = entry.session_id.clone();
-                                    right = right.child(pill_button(
-                                        locale.tr("Open topic", "跳转原话题", "跳轉原話題"),
-                                        None,
-                                        theme.surface_subtle,
-                                        theme.surface_hover,
-                                        theme.fg_secondary,
-                                        None,
-                                        move || {
-                                            b_jump.send(BotSpaceCommand::SelectBotTopic {
-                                                bot_id: bid_jump.clone(),
-                                                session_id: sid_jump.clone(),
-                                            });
-                                        },
-                                    ));
-                                }
-                                if let Some(ref instance_label) = entry
-                                    .source_instance_label
-                                    .as_ref()
-                                    .or(entry.source_instance_id.as_ref())
-                                {
-                                    right = right.child(badge_pill(
-                                        &format!("@{instance_label}"),
-                                        theme.surface_subtle,
-                                        theme.fg_secondary,
-                                    ));
-                                }
-                                right.child(badge_pill(
-                                    locale.tr("Quick check", "请你确认", "請你確認"),
-                                    pal.soft_tint,
-                                    pal.accent,
-                                ))
-                            }),
-                    );
-
-                if !detail_text.trim().is_empty() {
-                    card = card.child(
-                        text(detail_text)
-                            .text_size(px(12.5))
-                            .text_color(theme.fg_secondary),
-                    );
-                }
-
-                if let Some(tech) = tech_ref {
-                    let toggle_key = tech_key.clone();
-                    let label = if show_tech {
-                        locale.tr("Hide tool details", "收起技术详情", "收起技術詳情")
-                    } else {
-                        locale.tr("Tool details", "查看工具详情", "檢視工具詳情")
-                    };
-                    card = card.child(
-                        view()
-                            .w_full()
-                            .gap(px(4.0))
-                            .child(
-                                button()
-                                    .on_press(move || {
-                                        expanded_approval_tech.update(|set| {
-                                            if !set.remove(&toggle_key) {
-                                                set.insert(toggle_key.clone());
-                                            }
-                                        });
-                                    })
-                                    .self_start()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .cursor_pointer()
-                                    .child(
-                                        text(label).text_size(px(11.0)).text_color(theme.fg_muted),
-                                    )
-                                    .child(
-                                        svg(if show_tech {
-                                            icons::chevron_up()
-                                        } else {
-                                            icons::chevron_down()
-                                        })
-                                        .size(px(10.5))
-                                        .text_color(theme.fg_muted),
-                                    ),
-                            )
-                            .child(if show_tech {
-                                view()
-                                    .w_full()
-                                    .px(px(9.0))
-                                    .py(px(5.5))
-                                    .rounded(px(8.0))
-                                    .bg(theme.surface_subtle)
-                                    .child(
-                                        text(tech).text_size(px(11.0)).text_color(theme.fg_muted),
-                                    )
-                                    .into_element()
-                            } else {
-                                view().into_element()
-                            }),
-                    );
-                }
-
-                if let Some(req_id) = approval_request_id {
-                    let is_remote = entry.source_instance_id.is_some();
-
-                    let b_deny = bridge.clone();
-                    let bid_deny = memo.bot_id.clone();
-                    let sid_deny = approval_session_id.clone();
-                    let rid_deny = req_id.clone();
-
-                    let b_always = bridge.clone();
-                    let bid_always = memo.bot_id.clone();
-                    let sid_always = approval_session_id.clone();
-                    let rid_always = req_id.clone();
-
-                    let b_allow = bridge.clone();
-                    let bid_allow = memo.bot_id.clone();
-                    let sid_allow = approval_session_id;
-                    let rid_allow = req_id;
-
-                    card = card.child(
-                        view()
-                            .w_full()
-                            .pt(px(2.0))
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.0))
-                            .child(pill_button(
-                                locale.tr("Not now", "暂时不用", "暫時不用"),
-                                Some(icons::x_mark()),
-                                theme.surface_subtle,
-                                theme.surface_hover,
-                                theme.fg_secondary,
-                                None,
-                                move || {
-                                    if is_remote {
-                                        b_deny.send(BotSpaceCommand::ResolveRemoteApproval {
-                                            bot_id: bid_deny.clone(),
-                                            local_approval_id: rid_deny.clone(),
-                                            response: vibex_core::PermissionResponseKind::Deny,
-                                        });
-                                    } else {
-                                        b_deny.send(BotSpaceCommand::ResolvePermission {
-                                            bot_id: bid_deny.clone(),
-                                            session_id: sid_deny.clone(),
-                                            request_id: rid_deny.clone(),
-                                            response: vibex_core::PermissionResponseKind::Deny,
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(pill_button(
-                                locale.tr("Always in this chat", "本对话始终允许", "本對話始終允許"),
-                                None,
-                                theme.surface_subtle,
-                                theme.surface_hover,
-                                theme.fg_secondary,
-                                None,
-                                move || {
-                                    if is_remote {
-                                        b_always.send(BotSpaceCommand::ResolveRemoteApproval {
-                                            bot_id: bid_always.clone(),
-                                            local_approval_id: rid_always.clone(),
-                                            response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
-                                        });
-                                    } else {
-                                        b_always.send(BotSpaceCommand::ResolvePermission {
-                                            bot_id: bid_always.clone(),
-                                            session_id: sid_always.clone(),
-                                            request_id: rid_always.clone(),
-                                            response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
-                                        });
-                                    }
-                                },
-                            ))
-                            .child(gradient_button(
-                                locale.tr("Allow", "好的，允许", "好的，允許"),
-                                Some(icons::check()),
-                                pal.grad_from,
-                                pal.grad_to,
-                                pal.bubble_fg,
-                                false,
-                                move || {
-                                    if is_remote {
-                                        b_allow.send(BotSpaceCommand::ResolveRemoteApproval {
-                                            bot_id: bid_allow.clone(),
-                                            local_approval_id: rid_allow.clone(),
-                                            response: vibex_core::PermissionResponseKind::Approve,
-                                        });
-                                    } else {
-                                        b_allow.send(BotSpaceCommand::ResolvePermission {
-                                            bot_id: bid_allow.clone(),
-                                            session_id: sid_allow.clone(),
-                                            request_id: rid_allow.clone(),
-                                            response: vibex_core::PermissionResponseKind::Approve,
-                                        });
-                                    }
-                                },
-                            )),
-                    );
-                } else {
-                    let mut action_bar = view()
-                        .w_full()
-                        .pt(px(2.0))
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(6.0));
-                    if entry.unread {
-                        let b_read = bridge.clone();
-                        let bid_read = memo.bot_id.clone();
-                        let key_read = entry.id.clone();
-                        action_bar = action_bar.child(pill_button(
-                            locale.tr("Mark read", "标记已读", "標記已讀"),
-                            None,
-                            theme.surface_subtle,
-                            theme.surface_hover,
-                            theme.fg_secondary,
-                            None,
-                            move || {
-                                b_read.send(BotSpaceCommand::MarkInboxState {
-                                    bot_id: bid_read.clone(),
-                                    item_key: key_read.clone(),
-                                    state: BotInboxMarkState::Read,
-                                })
-                            },
-                        ));
-                    }
-                    if let Some(iid) = item_id {
-                        let b_dismiss = bridge.clone();
-                        let bid = memo.bot_id.clone();
-                        action_bar = action_bar.child(pill_button(
-                            locale.tr("Mark resolved", "标记已处理", "標記已處理"),
-                            Some(icons::check()),
-                            theme.surface_subtle,
-                            theme.surface_hover,
-                            theme.fg,
-                            None,
-                            move || {
-                                b_dismiss.send(BotSpaceCommand::DismissNeedsYou {
-                                    bot_id: bid.clone(),
-                                    item_id: iid.clone(),
-                                })
-                            },
-                        ));
-                    } else {
-                        let b_clear = bridge.clone();
-                        let bid_clear = memo.bot_id.clone();
-                        let key_clear = entry.id.clone();
-                        action_bar = action_bar.child(pill_button(
-                            locale.tr("Clear", "清除", "清除"),
-                            Some(icons::check()),
-                            pal.soft_tint,
-                            theme.surface_hover,
-                            pal.accent,
-                            None,
-                            move || {
-                                b_clear.send(BotSpaceCommand::MarkInboxState {
-                                    bot_id: bid_clear.clone(),
-                                    item_key: key_clear.clone(),
-                                    state: BotInboxMarkState::Cleared,
-                                })
-                            },
-                        ));
-                    }
-                    card = card.child(action_bar);
-                }
-
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .pt(px(12.0))
-                        .flex_row()
-                        .justify_start()
-                        .child(card),
-                );
-            }
-
-            // Inline Offer cards are rendered outside `stream_view` in `direct_offers_view`
-            // (backed by a streaming-isolated memo) so accept/dismiss clicks never drop mid-stream.
+            // Inline Needs-You cards and Offer cards are rendered outside `stream_view`
+            // in `direct_needs_you_view` and `direct_offers_view` (backed by isolated
+            // memos) so cross-topic/worker approvals and streaming updates never
+            // rebuild historical message bubbles or drop button clicks mid-stream.
 
             // Ephemeral zero-pollution `/btw` side question response card
             if let Some(btw) = memo.btw.as_ref() {
@@ -6949,7 +7358,8 @@ pub fn render_direct_chat_stage(
                 stream = stream.child(
                     view()
                         .w_full()
-                        .py(px(44.0))
+                        .pt(px(44.0))
+                        .pb(px(14.0))
                         .items_center()
                         .gap(px(12.0))
                         .child(
@@ -7009,7 +7419,892 @@ pub fn render_direct_chat_stage(
         })
     };
 
-    // 2b. Streaming-isolated inline offer cards mounted directly below `stream_view`
+    // 2a. Isolated Needs-You tray (security approvals pinned expanded at top;
+    //     work-item input prompts grouped in a collapsible sticky dock above the
+    //     composer). Decoupled from `DirectStreamMemo` and mounted as a floating
+    //     overlay above `composer` so worker/cross-topic approval churn never
+    //     unmounts historical bubbles or shifts the scroll viewport height.
+    let direct_needs_you_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| direct_needs_you_memo(snap, &bot_id, theme))
+        })
+    };
+
+    effect(move || {
+        let has_cards = direct_needs_you_memo_sig
+            .get()
+            .is_some_and(|memo| !memo.needs_you.is_empty());
+        if !has_cards && needs_you_tray_height.get_untracked() > 0.0 {
+            needs_you_tray_height.set(0.0);
+        }
+    });
+
+    let direct_needs_you_view = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(memo) = direct_needs_you_memo_sig.get() else {
+                return view().into_element();
+            };
+            if memo.needs_you.is_empty() {
+                return view().into_element();
+            }
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let expanded_tech = expanded_approval_tech.get();
+            let more_open_id = expanded_needs_you_more.get();
+
+            let mut approvals: Vec<&DirectNeedsYouCardMemo> = Vec::new();
+            let mut work_items: Vec<&DirectNeedsYouCardMemo> = Vec::new();
+            for card_memo in &memo.needs_you {
+                if card_memo.entry.approval_request_id.is_some() {
+                    approvals.push(card_memo);
+                } else {
+                    work_items.push(card_memo);
+                }
+            }
+
+            let mut tray = view()
+                .w_full()
+                .min_w(px(0.0))
+                .max_w(memo.content_max_w)
+                .gap(px(8.0))
+                .pointer_events(PointerEvents::Auto);
+
+            // A. Security / tool permission approval cards — always visible on top, never collapsed.
+            for card_memo in approvals {
+                let entry = &card_memo.entry;
+                let Some(req_id) = entry.approval_request_id.clone() else {
+                    continue;
+                };
+                let approval_session_id = entry
+                    .worker_session_id
+                    .clone()
+                    .unwrap_or_else(|| entry.session_id.clone());
+                let (display_title, detail_text, tech_ref) =
+                    humanize_permission_card(&memo.bot_name, &entry.title, &entry.detail, locale);
+                let tech_key = req_id.clone();
+                let show_tech = expanded_tech.contains(&tech_key);
+                let is_remote = entry.source_instance_id.is_some();
+
+                let b_deny = bridge.clone();
+                let bid_deny = memo.bot_id.clone();
+                let sid_deny = approval_session_id.clone();
+                let rid_deny = req_id.clone();
+
+                let b_always = bridge.clone();
+                let bid_always = memo.bot_id.clone();
+                let sid_always = approval_session_id.clone();
+                let rid_always = req_id.clone();
+
+                let b_allow = bridge.clone();
+                let bid_allow = memo.bot_id.clone();
+                let sid_allow = approval_session_id;
+                let rid_allow = req_id;
+
+                let mut card = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .p(px(12.0))
+                    .rounded(px(16.0))
+                    .bg(with_alpha(theme.surface_elevated, 0.98))
+                    .border(px(1.0))
+                    .border_color(with_alpha(theme.danger, 0.34))
+                    .shadow_md()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .size(px(22.0))
+                                            .rounded(px(7.0))
+                                            .bg(with_alpha(theme.danger, 0.13))
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                svg(icons::shield_alert())
+                                                    .size(px(12.5))
+                                                    .text_color(theme.danger),
+                                            ),
+                                    )
+                                    .child(
+                                        text(display_title)
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.fg)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child({
+                                let mut right = view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0));
+                                if card_memo.is_other_topic {
+                                    let b_jump = bridge.clone();
+                                    let bid_jump = memo.bot_id.clone();
+                                    let sid_jump = entry.session_id.clone();
+                                    right = right.child(pill_button(
+                                        locale.tr("Open topic", "跳转原话题", "跳轉原話題"),
+                                        None,
+                                        theme.surface_subtle,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            b_jump.send(BotSpaceCommand::SelectBotTopic {
+                                                bot_id: bid_jump.clone(),
+                                                session_id: sid_jump.clone(),
+                                            });
+                                        },
+                                    ));
+                                }
+                                if let Some(ref instance_label) = entry
+                                    .source_instance_label
+                                    .as_ref()
+                                    .or(entry.source_instance_id.as_ref())
+                                {
+                                    right = right.child(badge_pill(
+                                        &format!("@{instance_label}"),
+                                        theme.surface_subtle,
+                                        theme.fg_secondary,
+                                    ));
+                                }
+                                right.child(badge_pill(
+                                    locale.tr("Approval needed", "需要授权", "需要授權"),
+                                    with_alpha(theme.danger, 0.13),
+                                    theme.danger,
+                                ))
+                            }),
+                    );
+
+                if !detail_text.trim().is_empty() {
+                    card = card.child(
+                        text(detail_text)
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    );
+                }
+
+                if let Some(tech) = tech_ref {
+                    let toggle_key = tech_key.clone();
+                    let label = if show_tech {
+                        locale.tr("Hide tool details", "收起技术详情", "收起技術詳情")
+                    } else {
+                        locale.tr("Tool details", "查看工具详情", "檢視工具詳情")
+                    };
+                    card = card.child(
+                        view()
+                            .w_full()
+                            .gap(px(4.0))
+                            .child(
+                                button()
+                                    .on_press(move || {
+                                        expanded_approval_tech.update(|set| {
+                                            if !set.remove(&toggle_key) {
+                                                set.insert(toggle_key.clone());
+                                            }
+                                        });
+                                    })
+                                    .self_start()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .child(
+                                        text(label).text_size(px(11.0)).text_color(theme.fg_muted),
+                                    )
+                                    .child(
+                                        svg(if show_tech {
+                                            icons::chevron_up()
+                                        } else {
+                                            icons::chevron_down()
+                                        })
+                                        .size(px(10.5))
+                                        .text_color(theme.fg_muted),
+                                    ),
+                            )
+                            .child(if show_tech {
+                                view()
+                                    .w_full()
+                                    .px(px(9.0))
+                                    .py(px(5.5))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface_subtle)
+                                    .child(
+                                        text(tech).text_size(px(11.0)).text_color(theme.fg_muted),
+                                    )
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            }),
+                    );
+                }
+
+                card = card.child(
+                    view()
+                        .w_full()
+                        .pt(px(2.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(pill_button(
+                            locale.tr("Deny", "拒绝", "拒絕"),
+                            Some(icons::x_mark()),
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                if is_remote {
+                                    b_deny.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_deny.clone(),
+                                        local_approval_id: rid_deny.clone(),
+                                        response: vibex_core::PermissionResponseKind::Deny,
+                                    });
+                                } else {
+                                    b_deny.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_deny.clone(),
+                                        session_id: sid_deny.clone(),
+                                        request_id: rid_deny.clone(),
+                                        response: vibex_core::PermissionResponseKind::Deny,
+                                    });
+                                }
+                            },
+                        ))
+                        .child(pill_button(
+                            locale.tr("Always in this chat", "本对话始终允许", "本對話始終允許"),
+                            None,
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                if is_remote {
+                                    b_always.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_always.clone(),
+                                        local_approval_id: rid_always.clone(),
+                                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                                    });
+                                } else {
+                                    b_always.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_always.clone(),
+                                        session_id: sid_always.clone(),
+                                        request_id: rid_always.clone(),
+                                        response: vibex_core::PermissionResponseKind::AlwaysAllowForSession,
+                                    });
+                                }
+                            },
+                        ))
+                        .child(gradient_button(
+                            locale.tr("Allow", "允许执行", "允許執行"),
+                            Some(icons::check()),
+                            pal.grad_from,
+                            pal.grad_to,
+                            pal.bubble_fg,
+                            false,
+                            move || {
+                                if is_remote {
+                                    b_allow.send(BotSpaceCommand::ResolveRemoteApproval {
+                                        bot_id: bid_allow.clone(),
+                                        local_approval_id: rid_allow.clone(),
+                                        response: vibex_core::PermissionResponseKind::Approve,
+                                    });
+                                } else {
+                                    b_allow.send(BotSpaceCommand::ResolvePermission {
+                                        bot_id: bid_allow.clone(),
+                                        session_id: sid_allow.clone(),
+                                        request_id: rid_allow.clone(),
+                                        response: vibex_core::PermissionResponseKind::Approve,
+                                    });
+                                }
+                            },
+                        )),
+                );
+
+                tray = tray.child(card);
+            }
+
+            // B. Work-item input prompts — collapsible sticky dock above composer.
+            if !work_items.is_empty() {
+                let multi = work_items.len() >= 2;
+                let expanded = needs_you_work_expanded.get().unwrap_or(!multi);
+                let now_ms = unix_timestamp_ms();
+                let default_snooze_ms = build_smart_snooze_presets(now_ms, 0)
+                    .first()
+                    .map(|preset| preset.until_ms)
+                    .unwrap_or(now_ms + 2 * 60 * 60 * 1000);
+
+                let mut dock = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .rounded(px(16.0))
+                    .bg(with_alpha(theme.surface_elevated, 0.98))
+                    .border(px(1.0))
+                    .border_color(with_alpha(pal.accent, 0.28))
+                    .shadow_md()
+                    .overflow_hidden();
+
+                if multi || !expanded {
+                    let count_str = work_items.len().to_string();
+                    let header_title = if work_items.len() == 1 {
+                        work_items[0].entry.title.clone()
+                    } else {
+                        locale.tr_fmt(
+                            "{count} items need your input",
+                            "{count} 项工作待你回复",
+                            "{count} 項工作待你回覆",
+                            &[("count", count_str)],
+                        )
+                    };
+                    let nums_preview: String = work_items
+                        .iter()
+                        .filter_map(|c| c.entry.item_number.map(|n| format!("#{n}")))
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let toggle_label = if expanded {
+                        locale.tr("Collapse", "收起", "收起")
+                    } else {
+                        locale.tr("Expand", "展开", "展開")
+                    };
+                    let next_expanded = !expanded;
+
+                    let mut left = view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .size(px(20.0))
+                                .rounded(px(6.0))
+                                .bg(pal.soft_tint)
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(
+                                    svg(icons::message_circle())
+                                        .size(px(11.5))
+                                        .text_color(pal.accent),
+                                ),
+                        )
+                        .child(
+                            text(header_title)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        );
+                    if multi && !nums_preview.is_empty() {
+                        left = left.child(badge_pill(
+                            nums_preview,
+                            theme.surface_subtle,
+                            theme.fg_muted,
+                        ));
+                    }
+
+                    dock = dock.child(
+                        button()
+                            .on_press(move || needs_you_work_expanded.set(Some(next_expanded)))
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(12.0))
+                            .py(px(8.5))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(left)
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(toggle_label)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.fg_secondary),
+                                    )
+                                    .child(
+                                        svg(if expanded {
+                                            icons::chevron_down()
+                                        } else {
+                                            icons::chevron_up()
+                                        })
+                                        .size(px(11.0))
+                                        .text_color(theme.fg_muted),
+                                    ),
+                            ),
+                    );
+                }
+
+                if expanded {
+                    if multi {
+                        dock = dock.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
+                    }
+                    let mut list = view().w_full().min_w(px(0.0));
+                    for (idx, card_memo) in work_items.iter().enumerate() {
+                        let entry = &card_memo.entry;
+                        if idx > 0 {
+                            list = list.child(view().w_full().h(px(1.0)).bg(theme.border_subtle));
+                        }
+                        let item_id = entry.item_id.clone();
+                        let is_more_open = more_open_id.as_deref() == Some(entry.id.as_str());
+
+                        let mut title_row_left = view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0));
+                        if !multi {
+                            title_row_left = title_row_left.child(
+                                view()
+                                    .size(px(20.0))
+                                    .rounded(px(6.0))
+                                    .bg(pal.soft_tint)
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        svg(icons::message_circle())
+                                            .size(px(11.5))
+                                            .text_color(pal.accent),
+                                    ),
+                            );
+                        }
+                        title_row_left = title_row_left.child(
+                            button()
+                                .on_press(move || {
+                                    inspector_tab.set(0);
+                                    inspector_open.set(true);
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .cursor_pointer()
+                                .child(
+                                    text(entry.title.clone())
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.fg)
+                                        .truncate(),
+                                ),
+                        );
+
+                        let mut title_row_right = view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0));
+                        if card_memo.is_other_topic {
+                            let b_jump = bridge.clone();
+                            let bid_jump = memo.bot_id.clone();
+                            let sid_jump = entry.session_id.clone();
+                            title_row_right = title_row_right.child(pill_button(
+                                locale.tr("Open topic", "跳转原话题", "跳轉原話題"),
+                                None,
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    b_jump.send(BotSpaceCommand::SelectBotTopic {
+                                        bot_id: bid_jump.clone(),
+                                        session_id: sid_jump.clone(),
+                                    });
+                                },
+                            ));
+                        }
+                        if let Some(ref instance_label) = entry
+                            .source_instance_label
+                            .as_ref()
+                            .or(entry.source_instance_id.as_ref())
+                        {
+                            title_row_right = title_row_right.child(badge_pill(
+                                &format!("@{instance_label}"),
+                                theme.surface_subtle,
+                                theme.fg_secondary,
+                            ));
+                        }
+                        title_row_right = title_row_right.child(badge_pill(
+                            locale.tr("Needs input", "待你回复", "待你回覆"),
+                            pal.soft_tint,
+                            pal.accent,
+                        ));
+                        if !multi {
+                            title_row_right = title_row_right.child(icon_btn(
+                                icons::chevron_down(),
+                                22.0,
+                                11.0,
+                                theme.fg_muted,
+                                theme.surface_hover,
+                                None,
+                                move || needs_you_work_expanded.set(Some(false)),
+                            ));
+                        }
+
+                        let mut item_box = view()
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .gap(px(7.0))
+                            .child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(title_row_left)
+                                    .child(title_row_right),
+                            );
+
+                        if !entry.detail.trim().is_empty() {
+                            item_box = item_box.child(
+                                text(entry.detail.clone())
+                                    .text_size(px(12.0))
+                                    .text_color(theme.fg_secondary),
+                            );
+                        }
+
+                        // Primary reply actions (left) + honest lifecycle controls (right).
+                        let mut primary_group =
+                            view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                        let quote_title = entry.title.clone();
+                        let quote_excerpt = make_quote_excerpt(&entry.detail);
+                        let quote_bot_id = memo.bot_id.clone();
+                        let quote_item_id = item_id.clone();
+                        let quote_session_id = entry.session_id.clone();
+                        let quote_is_other_topic = card_memo.is_other_topic;
+                        let quote_bridge = bridge.clone();
+                        let quote_input_ref = composer_input_ref;
+
+                        if !entry.options.is_empty()
+                            && let Some(ref iid) = item_id
+                        {
+                            for (opt_idx, opt) in entry.options.iter().take(4).enumerate() {
+                                let b_opt = bridge.clone();
+                                let bid_opt = memo.bot_id.clone();
+                                let iid_opt = iid.clone();
+                                let sid_opt = entry.session_id.clone();
+                                let title_opt = entry.title.clone();
+                                let reply_opt = opt.clone();
+                                let (bg, hover_bg, fg) = if opt_idx == 0 {
+                                    (pal.soft_tint, theme.surface_hover, pal.accent)
+                                } else {
+                                    (theme.surface_subtle, theme.surface_hover, theme.fg)
+                                };
+                                primary_group = primary_group.child(pill_button(
+                                    opt.clone(),
+                                    None,
+                                    bg,
+                                    hover_bg,
+                                    fg,
+                                    None,
+                                    move || {
+                                        expanded_needs_you_more.set(None);
+                                        b_opt.send(BotSpaceCommand::ReplyNeedsYouItem {
+                                            bot_id: bid_opt.clone(),
+                                            item_id: iid_opt.clone(),
+                                            session_id: sid_opt.clone(),
+                                            item_title: title_opt.clone(),
+                                            reply_text: reply_opt.clone(),
+                                        });
+                                    },
+                                ));
+                            }
+                            primary_group = primary_group.child(pill_button(
+                                locale.tr("Custom reply", "自定义回复", "自訂回覆"),
+                                Some(icons::reply()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    if quote_is_other_topic {
+                                        quote_bridge.send(BotSpaceCommand::SelectBotTopic {
+                                            bot_id: quote_bot_id.clone(),
+                                            session_id: quote_session_id.clone(),
+                                        });
+                                    }
+                                    reply_quote
+                                        .set(Some((quote_title.clone(), quote_excerpt.clone())));
+                                    reply_quote_item.set(quote_item_id.clone().map(|iid| {
+                                        (quote_bot_id.clone(), iid, quote_session_id.clone())
+                                    }));
+                                    quote_input_ref.focus();
+                                },
+                            ));
+                        } else {
+                            primary_group = primary_group.child(pill_button(
+                                locale.tr("Reply", "回复此项", "回覆此項"),
+                                Some(icons::reply()),
+                                pal.soft_tint,
+                                theme.surface_hover,
+                                pal.accent,
+                                None,
+                                move || {
+                                    if quote_is_other_topic {
+                                        quote_bridge.send(BotSpaceCommand::SelectBotTopic {
+                                            bot_id: quote_bot_id.clone(),
+                                            session_id: quote_session_id.clone(),
+                                        });
+                                    }
+                                    reply_quote
+                                        .set(Some((quote_title.clone(), quote_excerpt.clone())));
+                                    reply_quote_item.set(quote_item_id.clone().map(|iid| {
+                                        (quote_bot_id.clone(), iid, quote_session_id.clone())
+                                    }));
+                                    quote_input_ref.focus();
+                                },
+                            ));
+                        }
+
+                        let mut secondary_group =
+                            view().flex_row().flex_wrap().items_center().gap(px(5.0));
+                        if let Some(ref iid) = item_id {
+                            let b_snz = bridge.clone();
+                            let bid_snz = memo.bot_id.clone();
+                            let iid_snz = iid.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Snooze", "稍后提醒", "稍後提醒"),
+                                Some(icons::clock()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    expanded_needs_you_more.set(None);
+                                    b_snz.send(BotSpaceCommand::SnoozeItem {
+                                        bot_id: bid_snz.clone(),
+                                        item_id: iid_snz.clone(),
+                                        until_ms: default_snooze_ms,
+                                    });
+                                },
+                            ));
+
+                            let b_done = bridge.clone();
+                            let bid_done = memo.bot_id.clone();
+                            let iid_done = iid.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Done", "完成任务", "完成任務"),
+                                Some(icons::check()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg,
+                                None,
+                                move || {
+                                    expanded_needs_you_more.set(None);
+                                    b_done.send(BotSpaceCommand::UpdateItemStatus {
+                                        bot_id: bid_done.clone(),
+                                        item_id: iid_done.clone(),
+                                        status: BotItemStatus::Done,
+                                    });
+                                },
+                            ));
+
+                            let entry_id_toggle = entry.id.clone();
+                            secondary_group = secondary_group.child(icon_btn(
+                                icons::more_horizontal(),
+                                28.0,
+                                13.0,
+                                if is_more_open {
+                                    pal.accent
+                                } else {
+                                    theme.fg_muted
+                                },
+                                theme.surface_hover,
+                                if is_more_open {
+                                    Some(pal.soft_tint)
+                                } else {
+                                    Some(theme.surface_subtle)
+                                },
+                                move || {
+                                    expanded_needs_you_more.update(|cur| {
+                                        if cur.as_deref() == Some(entry_id_toggle.as_str()) {
+                                            *cur = None;
+                                        } else {
+                                            *cur = Some(entry_id_toggle.clone());
+                                        }
+                                    });
+                                },
+                            ));
+                        } else {
+                            let b_clear = bridge.clone();
+                            let bid_clear = memo.bot_id.clone();
+                            let key_clear = entry.id.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Clear", "清除", "清除"),
+                                Some(icons::check()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    b_clear.send(BotSpaceCommand::MarkInboxState {
+                                        bot_id: bid_clear.clone(),
+                                        item_key: key_clear.clone(),
+                                        state: BotInboxMarkState::Cleared,
+                                    });
+                                },
+                            ));
+                        }
+
+                        item_box = item_box.child(
+                            view()
+                                .w_full()
+                                .pt(px(2.0))
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(primary_group)
+                                .child(secondary_group),
+                        );
+
+                        if is_more_open && let Some(ref iid) = item_id {
+                            let b_cancel = bridge.clone();
+                            let bid_cancel = memo.bot_id.clone();
+                            let iid_cancel = iid.clone();
+                            let b_hide = bridge.clone();
+                            let bid_hide = memo.bot_id.clone();
+                            let iid_hide = iid.clone();
+                            item_box = item_box.child(
+                                view()
+                                    .w_full()
+                                    .pt(px(4.0))
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(6.0))
+                                    .child(pill_button(
+                                        locale.tr("View in inspector", "在侧栏查看", "在側欄檢視"),
+                                        Some(icons::panel_right()),
+                                        theme.surface_subtle,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            expanded_needs_you_more.set(None);
+                                            inspector_tab.set(0);
+                                            inspector_open.set(true);
+                                        },
+                                    ))
+                                    .child(pill_button(
+                                        locale.tr("Hide reminder", "仅隐藏提醒", "僅隱藏提醒"),
+                                        None,
+                                        theme.surface_subtle,
+                                        theme.surface_hover,
+                                        theme.fg_secondary,
+                                        None,
+                                        move || {
+                                            expanded_needs_you_more.set(None);
+                                            b_hide.send(BotSpaceCommand::DismissNeedsYou {
+                                                bot_id: bid_hide.clone(),
+                                                item_id: iid_hide.clone(),
+                                            });
+                                        },
+                                    ))
+                                    .child(pill_button(
+                                        locale.tr("Cancel item", "取消任务", "取消任務"),
+                                        Some(icons::x_mark()),
+                                        with_alpha(theme.danger, 0.11),
+                                        with_alpha(theme.danger, 0.19),
+                                        theme.danger,
+                                        None,
+                                        move || {
+                                            expanded_needs_you_more.set(None);
+                                            b_cancel.send(BotSpaceCommand::UpdateItemStatus {
+                                                bot_id: bid_cancel.clone(),
+                                                item_id: iid_cancel.clone(),
+                                                status: BotItemStatus::Canceled,
+                                            });
+                                        },
+                                    )),
+                            );
+                        }
+
+                        list = list.child(item_box);
+                    }
+                    if multi {
+                        dock = dock.child(
+                            scroll()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .max_h(px(230.0))
+                                .child(list),
+                        );
+                    } else {
+                        dock = dock.child(list);
+                    }
+                }
+
+                tray = tray.child(dock);
+            }
+
+            tray.into_element()
+        })
+    };
+
+    let direct_needs_you_tray_overlay = view()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .bottom(move || px(composer_height.get() + 6.0))
+        .z_index(9)
+        .px(px(24.0))
+        .items_center()
+        .pointer_events(PointerEvents::None)
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = if bounds.size.height.0 > 1.0 {
+                bounds.size.height.0 + 6.0
+            } else {
+                0.0
+            };
+            if (needs_you_tray_height.get_untracked() - h).abs() > 0.5 {
+                needs_you_tray_height.set(h);
+            }
+        })
+        .child(direct_needs_you_view);
+
+    // 2b. Streaming-isolated inline offer cards mounted directly below `direct_needs_you_view`
     //     inside the scroll container. Keyed on a memo that omits streaming text deltas
     //     so accept & close/dismiss buttons never unmount between MouseDown and MouseUp.
     let direct_offers_memo = {
@@ -7054,7 +8349,7 @@ pub fn render_direct_chat_stage(
                 .min_w(px(0.0))
                 .max_w(memo.content_max_w)
                 .px(px(24.0))
-                .pb(px(18.0))
+                .pt(px(12.0))
                 .gap(px(10.0));
 
             for offer in memo.offers {
@@ -7257,18 +8552,55 @@ pub fn render_direct_chat_stage(
                     tray.theme,
                     bridge.clone(),
                     move |item: BotComposerQueueItem| {
-                        let restored_text = inline_attachments.with(|state| {
-                            state.rehydrate_from_queued_message(
+                        let (font_weight, interface_font_family) =
+                            snapshot.with_untracked(|snap| {
+                                (
+                                    snap.appearance.clamped_interface_font_weight(),
+                                    snap.appearance.interface_font_family.clone(),
+                                )
+                            });
+                        let active_font_scale = font_scale();
+                        let input_font_spec = bot_composer_measure_font_spec(
+                            font_weight,
+                            active_font_scale,
+                            interface_font_family.as_deref(),
+                        );
+                        let label_font_spec = bot_composer_measure_font_spec(
+                            font_weight.max(500),
+                            active_font_scale,
+                            interface_font_family.as_deref(),
+                        );
+                        let vp_w = composer_input_viewport.get_untracked().0;
+                        let max_pill_width = if vp_w > 1.0 {
+                            (vp_w - 8.0).clamp(
+                                INLINE_ATTACHMENT_MIN_PILL_WIDTH,
+                                INLINE_ATTACHMENT_MAX_PILL_WIDTH,
+                            )
+                        } else {
+                            INLINE_ATTACHMENT_MAX_PILL_WIDTH
+                        };
+                        let (restored_text, rev) = inline_attachments.with(|state| {
+                            let text = state.rehydrate_from_queued_message_with(
                                 &sk_edit,
                                 &item.text,
                                 &item.attachments,
-                            )
+                                max_pill_width,
+                                |s| measure_text(&input_font_spec, s).0,
+                                |s| measure_text(&label_font_spec, s).0,
+                            );
+                            (text, state.revision())
                         });
+                        if inline_bindings_version.get_untracked() != rev {
+                            inline_bindings_version.set(rev);
+                        }
                         let caret_end =
                             u32::try_from(restored_text.encode_utf16().count()).unwrap_or(u32::MAX);
                         composer_caret_utf16.with(|c| c.set(caret_end));
+                        composer_last_selection.with(|c| c.set((caret_end, caret_end)));
+                        composer_overlay_selection.set((caret_end, caret_end));
                         composer_text.set(restored_text);
                         composer_input_ref.set_selection(caret_end, caret_end);
+                        composer_input_ref.focus();
                         if !item.attachments.is_empty() {
                             b_edit.send(BotSpaceCommand::RestoreComposerAttachments {
                                 scope_key: sk_edit.clone(),
@@ -7318,7 +8650,10 @@ pub fn render_direct_chat_stage(
                 memo.content_max_w,
                 memo.locale,
                 memo.theme,
-                move || reply_quote.set(None),
+                move || {
+                    reply_quote.set(None);
+                    reply_quote_item.set(None);
+                },
             ))
             .into_element()
     });
@@ -7370,15 +8705,20 @@ pub fn render_direct_chat_stage(
     effect(move || {
         let scope_key = direct_scope_key_memo.get();
         let atts = staged_attachments_memo.get();
-        let cur_text = composer_text.get_untracked();
-        let caret = composer_caret_utf16.with(|c| c.get());
-        let sync = inline_attachments
-            .with(|state| state.sync_from_host_attachments(&scope_key, &cur_text, caret, &atts));
-        if let Some(res) = sync {
-            composer_caret_utf16.with(|c| c.set(res.next_caret_utf16));
-            composer_text.set(res.next_text);
-            composer_input_ref.set_selection(res.next_caret_utf16, res.next_caret_utf16);
-        }
+        bot_composer_sync_inline_attachments(
+            &scope_key,
+            &atts,
+            snapshot,
+            composer_text,
+            inline_attachments,
+            inline_bindings_version,
+            composer_caret_utf16,
+            composer_last_selection,
+            composer_overlay_selection,
+            composer_geometry,
+            composer_input_viewport,
+            composer_input_ref,
+        );
     });
     let has_draft_memo = computed(move || {
         !composer_text.with(|t| t.trim().is_empty())
@@ -7502,7 +8842,9 @@ pub fn render_direct_chat_stage(
         .absolute()
         .left(px(0.0))
         .right(px(0.0))
-        .bottom(move || px(composer_height.get() + ACTIVITY_PILL_COMPOSER_GAP_PX))
+        .bottom(move || {
+            px(composer_height.get() + needs_you_tray_height.get() + ACTIVITY_PILL_COMPOSER_GAP_PX)
+        })
         .z_index(8)
         .px(px(24.0))
         .items_center()
@@ -7724,7 +9066,7 @@ pub fn render_direct_chat_stage(
     let dispatch_sub = dispatch_direct_send.clone();
     let confirm_sub = confirm_active_popover.clone();
     let dispatch_btn_top = dispatch_direct_send.clone();
-    let dispatch_btn_bottom = dispatch_direct_send;
+    let dispatch_btn_bottom = dispatch_direct_send.clone();
     let stop_btn_top = stop_direct_bot.clone();
     let stop_btn_bottom = stop_direct_bot.clone();
     let stop_key_escape = stop_direct_bot;
@@ -7813,46 +9155,73 @@ pub fn render_direct_chat_stage(
         (rt_chip, runtime_status)
     };
 
-    // Permanently mounted at tree position [0] above the input row so `input()` stays fixed
-    // at [1, 1] across Slim <-> Full and attachment staging transitions without dropping focus.
-    let staged_attachments_slot = {
-        let bridge = bridge.clone();
-        dynamic(move || {
-            let atts = staged_attachments_memo.get();
-            if atts.is_empty() {
-                return view().into_element();
-            }
-            let scope_key = direct_scope_key_memo.get();
-            let theme = theme_memo.get();
-            let sk_rm = scope_key.clone();
-            let atts_rm = atts.clone();
-            let b_rm = bridge.clone();
-            view()
-                .w_full()
-                .pb(px(8.0))
-                .child(render_staged_attachments_strip(
-                    &scope_key,
-                    &atts,
-                    theme,
-                    bridge.clone(),
-                    move |idx| {
-                        let cur = composer_text.get_untracked();
-                        if let Some(next_text) = inline_attachments
-                            .with(|state| state.remove_attachment_by_index(&cur, &atts_rm, idx))
-                        {
-                            composer_text.set(next_text);
-                        }
-                        b_rm.send(BotSpaceCommand::RemoveComposerAttachment {
-                            scope_key: sk_rm.clone(),
-                            index: idx,
-                        });
-                    },
-                ))
-                .into_element()
-        })
-    };
+    // Permanently mounted inline attachment overlay painted directly over
+    // non-breaking markers inside `input()`, aligned with project sessions
+    // (no separate top thumbnail strip).
+    let inline_attachments_overlay_slot = bot_composer_inline_attachments_overlay_slot(
+        move || direct_scope_key_memo.get(),
+        staged_attachments_memo,
+        inline_attachments,
+        inline_bindings_version,
+        composer_text,
+        composer_composing_text,
+        composer_caret_utf16,
+        composer_overlay_selection,
+        composer_input_scroll_y,
+        composer_input_viewport,
+        is_slim_memo,
+        theme_memo,
+        snapshot,
+        bridge.clone(),
+    );
 
-    // Permanently mounted at tree position [1, 0] so `input()` stays fixed at [1, 1]
+    // Consume completed speech dictation transcripts for the current Bot direct scope.
+    let last_speech_insert_seq = signal(0u64);
+    {
+        let dispatch_speech = dispatch_direct_send.clone();
+        effect(move || {
+            let payload = snapshot.with(|snap| snap.speech_dictation_insert.clone());
+            let Some((seq, scope_key, transcript, auto_send)) = payload else {
+                return;
+            };
+            if seq == 0 || seq == last_speech_insert_seq.get_untracked() {
+                return;
+            }
+            if scope_key != direct_scope_key_memo.get_untracked() {
+                return;
+            }
+            last_speech_insert_seq.set(seq);
+            let trimmed = transcript.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            let current = composer_text.get_untracked();
+            let next = if current.trim().is_empty() {
+                trimmed.to_string()
+            } else {
+                let needs_space = !current.ends_with(char::is_whitespace)
+                    && current
+                        .chars()
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric())
+                    && trimmed
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric());
+                if needs_space {
+                    format!("{current} {trimmed}")
+                } else {
+                    format!("{current}{trimmed}")
+                }
+            };
+            composer_text.set(next.clone());
+            if auto_send {
+                dispatch_speech(&next, true);
+            }
+        });
+    }
+
+    // Permanently mounted at tree position [0, 0] so `input()` stays fixed at [0, 1, 0]
     // across Slim <-> Full auto-grow transitions without dropping focus.
     let top_leading_slot = {
         let bridge = bridge.clone();
@@ -7865,6 +9234,92 @@ pub fn render_direct_chat_stage(
             let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
             let b_attach = bridge.clone();
             let sk_attach = direct_scope_key_memo.get();
+            let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
+                snapshot.with(|snap| {
+                    (
+                        snap.speech_dictation_scope.clone(),
+                        snap.speech_dictation_transcribing,
+                        snap.speech_dictation_elapsed_ms,
+                        snap.speech_download_percent,
+                        snap.locale,
+                    )
+                });
+            let is_rec_here =
+                !speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let is_transcribing_here =
+                speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let b_mic = bridge.clone();
+            let sk_mic = sk_attach.clone();
+            let mic_control: AnyElement = if is_rec_here {
+                let secs = speech_elapsed_ms / 1000;
+                let timer = format!("{}:{:02}", secs / 60, secs % 60);
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::StopBotDictation { auto_send: false });
+                    })
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .bg(with_alpha(
+                        theme.danger,
+                        if theme.dark { 0.22 } else { 0.14 },
+                    ))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .child(
+                        svg(icons::stop_square())
+                            .size(px(11.0))
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(timer)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger),
+                    )
+                    .into_element()
+            } else if is_transcribing_here {
+                badge_pill(
+                    locale.tr("Transcribing", "转写中", "轉寫中"),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                )
+                .into_element()
+            } else if let Some(pct) = speech_dl_pct {
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::OpenSpeechSettings);
+                    })
+                    .h(px(26.0))
+                    .px(px(7.0))
+                    .rounded_full()
+                    .bg(theme.surface_subtle)
+                    .cursor_pointer()
+                    .child(
+                        text(format!("{pct}%"))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary),
+                    )
+                    .into_element()
+            } else {
+                icon_btn(
+                    icons::mic(),
+                    28.0,
+                    14.5,
+                    theme.fg_secondary,
+                    hover_bg,
+                    None,
+                    move || {
+                        b_mic.send(BotSpaceCommand::ToggleBotDictation {
+                            scope_key: sk_mic.clone(),
+                        });
+                    },
+                )
+                .into_element()
+            };
 
             view()
                 .flex_shrink_0()
@@ -7913,82 +9368,97 @@ pub fn render_direct_chat_stage(
                         });
                     },
                 ))
+                .child(mic_control)
                 .into_element()
         })
     };
 
     let build_runtime_chip_top = build_runtime_chip;
-    let top_trailing_slot = dynamic(move || {
-        if !is_slim_memo.get() {
-            return view().into_element();
-        }
-        let style = composer_style_memo.get();
-        let theme = style.theme;
-        let (rt_chip, runtime_status) =
-            build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
-        let dispatch = dispatch_btn_top.clone();
-        let stop_fn = stop_btn_top.clone();
-        let is_generating = is_generating_memo.get();
-        let has_draft = has_draft_memo.get();
-        let predicted = predicted_input_memo.get();
-        let empty_draft =
-            composer_text.with(|t| t.is_empty()) && composer_composing_text.with(|c| c.is_empty());
+    let top_trailing_slot = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            if !is_slim_memo.get() {
+                return view().into_element();
+            }
+            let style = composer_style_memo.get();
+            let theme = style.theme;
+            let (rt_chip, runtime_status) =
+                build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
+            let dispatch = dispatch_btn_top.clone();
+            let stop_fn = stop_btn_top.clone();
+            let is_generating = is_generating_memo.get();
+            let has_draft = has_draft_memo.get();
+            let predicted = predicted_input_memo.get();
+            let empty_draft = composer_text.with(|t| t.is_empty())
+                && composer_composing_text.with(|c| c.is_empty());
 
-        let mut row = view()
-            .flex_shrink_0()
-            .h(px(32.0))
-            .flex_row()
-            .items_center()
-            .gap(px(4.0));
+            let mut row = view()
+                .flex_shrink_0()
+                .h(px(32.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0));
 
-        if empty_draft && let Some(pred) = predicted {
-            let pred_text = pred.text.clone();
-            row = row.child(
-                button()
-                    .on_press(move || {
-                        composer_text.set(pred_text.clone());
-                    })
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(2.5))
-                    .rounded(px(6.0))
-                    .bg(theme.surface_subtle)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(theme.surface_hover))
-                    .child(
-                        text("Tab")
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
-                    ),
-            );
-        }
+            if empty_draft && let Some(pred) = predicted {
+                let pred_text = pred.text.clone();
+                row = row.child(
+                    button()
+                        .on_press(move || {
+                            composer_text.set(pred_text.clone());
+                        })
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(2.5))
+                        .rounded(px(6.0))
+                        .bg(theme.surface_subtle)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text("Tab")
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_muted),
+                        ),
+                );
+            }
 
-        if let Some((status_txt, status_bg, status_fg)) = runtime_status {
-            row = row.child(
-                view()
-                    .flex_shrink_0()
-                    .child(badge_pill(status_txt, status_bg, status_fg)),
-            );
-        }
+            if let Some((status_txt, status_bg, status_fg)) = runtime_status {
+                row = row.child(
+                    view()
+                        .flex_shrink_0()
+                        .child(badge_pill(status_txt, status_bg, status_fg)),
+                );
+            }
 
-        row.child(rt_chip)
-            .child(render_composer_action_buttons(
-                theme,
-                is_generating,
-                has_draft,
-                move || {
-                    let raw = composer_text.get_untracked();
-                    dispatch(&raw, true);
-                },
-                move || {
-                    stop_fn();
-                },
-            ))
-            .into_element()
-    });
+            let b_send_top = bridge.clone();
+            let sk_send_top = direct_scope_key_memo.get();
+            let recording_here_top = snapshot.with(|snap| {
+                !snap.speech_dictation_transcribing
+                    && snap.speech_dictation_scope.as_deref() == Some(sk_send_top.as_str())
+            });
+
+            row.child(rt_chip)
+                .child(render_composer_action_buttons(
+                    theme,
+                    is_generating,
+                    has_draft || recording_here_top,
+                    move || {
+                        if recording_here_top {
+                            b_send_top.send(BotSpaceCommand::StopBotDictation { auto_send: true });
+                        } else {
+                            let raw = composer_text.get_untracked();
+                            dispatch(&raw, true);
+                        }
+                    },
+                    move || {
+                        stop_fn();
+                    },
+                ))
+                .into_element()
+        })
+    };
 
     let bottom_toolbar_slot = {
         let bridge = bridge.clone();
@@ -8048,20 +9518,113 @@ pub fn render_direct_chat_stage(
                         .child(badge_pill(status_txt, status_bg, status_fg)),
                 );
             }
+            let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
+                snapshot.with(|snap| {
+                    (
+                        snap.speech_dictation_scope.clone(),
+                        snap.speech_dictation_transcribing,
+                        snap.speech_dictation_elapsed_ms,
+                        snap.speech_download_percent,
+                        snap.locale,
+                    )
+                });
+            let is_rec_here =
+                !speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let is_transcribing_here =
+                speech_transcribing && speech_rec_scope.as_deref() == Some(sk_attach.as_str());
+            let b_send_bottom = bridge.clone();
             right_cluster = right_cluster
                 .child(rt_chip)
                 .child(render_composer_action_buttons(
                     theme,
                     is_generating,
-                    has_draft,
+                    has_draft || is_rec_here,
                     move || {
-                        let raw = composer_text.get_untracked();
-                        dispatch(&raw, true);
+                        if is_rec_here {
+                            b_send_bottom
+                                .send(BotSpaceCommand::StopBotDictation { auto_send: true });
+                        } else {
+                            let raw = composer_text.get_untracked();
+                            dispatch(&raw, true);
+                        }
                     },
                     move || {
                         stop_fn();
                     },
                 ));
+
+            let b_mic = bridge.clone();
+            let sk_mic = sk_attach.clone();
+            let mic_control: AnyElement = if is_rec_here {
+                let secs = speech_elapsed_ms / 1000;
+                let timer = format!("{}:{:02}", secs / 60, secs % 60);
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::StopBotDictation { auto_send: false });
+                    })
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded_full()
+                    .bg(with_alpha(
+                        theme.danger,
+                        if theme.dark { 0.22 } else { 0.14 },
+                    ))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .child(
+                        svg(icons::stop_square())
+                            .size(px(11.0))
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(timer)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.danger),
+                    )
+                    .into_element()
+            } else if is_transcribing_here {
+                badge_pill(
+                    locale.tr("Transcribing", "转写中", "轉寫中"),
+                    theme.surface_subtle,
+                    theme.fg_secondary,
+                )
+                .into_element()
+            } else if let Some(pct) = speech_dl_pct {
+                button()
+                    .on_press(move || {
+                        b_mic.send(BotSpaceCommand::OpenSpeechSettings);
+                    })
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded_full()
+                    .bg(theme.surface_subtle)
+                    .cursor_pointer()
+                    .child(
+                        text(format!("{pct}%"))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.primary),
+                    )
+                    .into_element()
+            } else {
+                icon_btn(
+                    icons::mic(),
+                    30.0,
+                    15.0,
+                    theme.fg_secondary,
+                    hover_bg,
+                    None,
+                    move || {
+                        b_mic.send(BotSpaceCommand::ToggleBotDictation {
+                            scope_key: sk_mic.clone(),
+                        });
+                    },
+                )
+                .into_element()
+            };
 
             view()
                 .w_full()
@@ -8116,7 +9679,8 @@ pub fn render_direct_chat_stage(
                                     scope_key: sk_attach.clone(),
                                 });
                             },
-                        )),
+                        ))
+                        .child(mic_control),
                 )
                 .child(right_cluster)
                 .into_element()
@@ -8178,9 +9742,7 @@ pub fn render_direct_chat_stage(
         .ease_out()
         .shadow_md()
         .flex_col()
-        // [0]: Permanently mounted staged attachments slot (zero-size when empty).
-        .child(staged_attachments_slot)
-        // [1]: Input row (`input()` permanently at [1, 1]).
+        // [0]: Input row (`input()` permanently at [0, 1, 0]).
         .child(
             view()
                 .w_full()
@@ -8200,203 +9762,244 @@ pub fn render_direct_chat_stage(
                         px(0.0)
                     }
                 })
-                // [1, 0]: Leading `+` & attachment button in Slim mode.
+                // [0, 0]: Leading `+` & attachment button in Slim mode.
                 .child(top_leading_slot)
-                // [1, 1]: Permanently mounted `input()` across Slim <-> Full transitions.
+                // [0, 1]: Permanently mounted `input()` + inline attachment overlay wrapper.
                 .child(
-                    input()
-                        .element_ref(&composer_input_ref)
+                    view()
+                        .relative()
                         .flex_1()
                         .min_w(px(0.0))
-                        .min_h(move || {
-                            if is_slim_memo.get() {
-                                px(BOT_COMPOSER_SLIM_INPUT_MIN_HEIGHT)
-                            } else {
-                                px(BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT)
-                            }
-                        })
-                        .max_h(move || {
-                            if is_slim_memo.get() {
-                                px(BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT)
-                            } else {
-                                px(BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT)
-                            }
-                        })
-                        .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
-                        .px(px(BOT_COMPOSER_INPUT_HORIZONTAL_PADDING))
-                        .multiline(true)
-                        .on_layout(move |bounds: &Bounds<Points>| {
-                            // Only measurements painted while the input is in Slim mode
-                            // (`min_h 32..max_h 34`) feed `slim_input_width`; Full mode
-                            // (`min_h 80`) is ignored so the probe never oscillates.
-                            let laid_out_as_slim = bounds.size.height.0 > 0.0
-                                && bounds.size.height.0 <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
-                            composer_input_laid_out_slim.with(|flag| flag.set(laid_out_as_slim));
-                            if !laid_out_as_slim {
-                                return;
-                            }
-                            let w = bounds.size.width.0;
-                            let changed = composer_geometry.with_untracked(|g| {
-                                let mut probe = *g;
-                                probe.record_slim_input_width(w)
-                            });
-                            if changed {
-                                composer_geometry.update(|g| {
-                                    g.record_slim_input_width(w);
-                                });
-                            }
-                        })
-                        .on_content_size_change(move |size: &Size<Points>| {
-                            let laid_out_as_slim =
-                                composer_input_laid_out_slim.with(|flag| flag.get());
-                            let is_slim = is_slim_memo.get_untracked();
-                            let (font_weight, interface_font_family) =
-                                snapshot.with_untracked(|snap| {
-                                    (
-                                        snap.appearance.clamped_interface_font_weight(),
-                                        snap.appearance.interface_font_family.clone(),
+                        .flex_row()
+                        // [0, 1, 0]: Permanently mounted `input()` across Slim <-> Full transitions.
+                        .child(
+                            input()
+                                .element_ref(&composer_input_ref)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(move || {
+                                    if is_slim_memo.get() {
+                                        px(BOT_COMPOSER_SLIM_INPUT_MIN_HEIGHT)
+                                    } else {
+                                        px(BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT)
+                                    }
+                                })
+                                .max_h(move || {
+                                    if is_slim_memo.get() {
+                                        px(BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT)
+                                    } else {
+                                        px(BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT)
+                                    }
+                                })
+                                .py(move || {
+                                    if is_slim_memo.get() {
+                                        px(BOT_COMPOSER_SLIM_INPUT_VERTICAL_PADDING)
+                                    } else {
+                                        px(BOT_COMPOSER_FULL_INPUT_VERTICAL_PADDING)
+                                    }
+                                })
+                                .px(px(BOT_COMPOSER_INPUT_HORIZONTAL_PADDING))
+                                .line_height(move || {
+                                    if is_slim_memo.get() {
+                                        LineHeight::Normal
+                                    } else {
+                                        LineHeight::Multiple(BOT_COMPOSER_FULL_LINE_HEIGHT_MULTIPLE)
+                                    }
+                                })
+                                .multiline(true)
+                                .on_layout(move |bounds: &Bounds<Points>| {
+                                    let pad_y = if is_slim_memo.get_untracked() {
+                                        BOT_COMPOSER_SLIM_INPUT_VERTICAL_PADDING
+                                    } else {
+                                        BOT_COMPOSER_FULL_INPUT_VERTICAL_PADDING
+                                    };
+                                    let content_w = (bounds.size.width.0
+                                        - 2.0 * BOT_COMPOSER_INPUT_HORIZONTAL_PADDING)
+                                        .max(0.0);
+                                    let content_h = (bounds.size.height.0 - 2.0 * pad_y).max(0.0);
+                                    let cur_vp = composer_input_viewport.get_untracked();
+                                    if (cur_vp.0 - content_w).abs() > 0.5
+                                        || (cur_vp.1 - content_h).abs() > 0.5
+                                    {
+                                        composer_input_viewport.set((content_w, content_h));
+                                    }
+                                    // Only measurements painted while the input is in Slim mode
+                                    // (`min_h 32..max_h 34`) feed `slim_input_width`; Full mode
+                                    // (`min_h 80`) is ignored so the probe never oscillates.
+                                    let laid_out_as_slim = bounds.size.height.0 > 0.0
+                                        && bounds.size.height.0
+                                            <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
+                                    composer_input_laid_out_slim
+                                        .with(|flag| flag.set(laid_out_as_slim));
+                                    if !laid_out_as_slim {
+                                        return;
+                                    }
+                                    let w = bounds.size.width.0;
+                                    let changed = composer_geometry.with_untracked(|g| {
+                                        let mut probe = *g;
+                                        probe.record_slim_input_width(w)
+                                    });
+                                    if changed {
+                                        composer_geometry.update(|g| {
+                                            g.record_slim_input_width(w);
+                                        });
+                                    }
+                                })
+                                .on_content_size_change(move |size: &Size<Points>| {
+                                    let laid_out_as_slim =
+                                        composer_input_laid_out_slim.with(|flag| flag.get());
+                                    let is_slim = is_slim_memo.get_untracked();
+                                    let (font_weight, interface_font_family) = snapshot
+                                        .with_untracked(|snap| {
+                                            (
+                                                snap.appearance.clamped_interface_font_weight(),
+                                                snap.appearance.interface_font_family.clone(),
+                                            )
+                                        });
+                                    let active_font_scale = font_scale();
+                                    composer_text.with_untracked(|draft| {
+                                        composer_composing_text.with_untracked(|composing| {
+                                            composer_slim_line_height.with(|line_h| {
+                                                bot_composer_handle_content_size_change(
+                                                    *size,
+                                                    laid_out_as_slim,
+                                                    is_slim,
+                                                    draft,
+                                                    composing,
+                                                    font_weight,
+                                                    active_font_scale,
+                                                    interface_font_family.as_deref(),
+                                                    line_h,
+                                                    composer_geometry,
+                                                );
+                                            });
+                                        });
+                                    });
+                                })
+                                .submit_behavior(move || {
+                                    if command_enter_memo.get() {
+                                        SubmitBehavior::Newline
+                                    } else {
+                                        SubmitBehavior::Submit
+                                    }
+                                })
+                                .value(move || composer_text.get())
+                                .placeholder(move || {
+                                    if let Some(pred) = predicted_input_memo.get() {
+                                        return pred.text;
+                                    }
+                                    let st = composer_style_memo.get();
+                                    st.locale.tr_fmt(
+                                        "Message {name}… (/ commands, @ mention)",
+                                        "给 {name} 发消息…（/ 命令、@ 引用）",
+                                        "傳訊息給 {name}…（/ 指令、@ 引用）",
+                                        &[("name", st.bot_name)],
                                     )
-                                });
-                            let active_font_scale = font_scale();
-                            composer_text.with_untracked(|draft| {
-                                composer_composing_text.with_untracked(|composing| {
-                                    composer_slim_line_height.with(|line_h| {
-                                        bot_composer_handle_content_size_change(
-                                            *size,
-                                            laid_out_as_slim,
-                                            is_slim,
-                                            draft,
-                                            composing,
-                                            font_weight,
-                                            active_font_scale,
-                                            interface_font_family.as_deref(),
-                                            line_h,
-                                            composer_geometry,
-                                        );
-                                    });
-                                });
-                            });
-                        })
-                        .submit_behavior(move || {
-                            if command_enter_memo.get() {
-                                SubmitBehavior::Newline
-                            } else {
-                                SubmitBehavior::Submit
-                            }
-                        })
-                        .value(move || composer_text.get())
-                        .placeholder(move || {
-                            if let Some(pred) = predicted_input_memo.get() {
-                                return pred.text;
-                            }
-                            let st = composer_style_memo.get();
-                            st.locale.tr_fmt(
-                                "Message {name}… (/ commands, @ mention)",
-                                "给 {name} 发消息…（/ 命令、@ 引用）",
-                                "傳訊息給 {name}…（/ 指令、@ 引用）",
-                                &[("name", st.bot_name)],
-                            )
-                        })
-                        .placeholder_color(move || theme_memo.get().fg_muted)
-                        .caret_color(move || theme_memo.get().fg)
-                        .text_size(px(BOT_COMPOSER_INPUT_FONT_SIZE))
-                        .text_color(move || theme_memo.get().fg)
-                        .on_focus(move || composer_focused.set(true))
-                        .on_blur(move || {
-                            composer_focused.set(false);
-                            if composer_composing_text.with_untracked(|cur| !cur.is_empty()) {
-                                composer_composing_text.set(String::new());
-                            }
-                        })
-                        .on_selection_change(move |sel: &Selection| {
-                            composer_caret_utf16.with(|c| c.set(sel.end));
-                        })
-                        .on_composition_change(move |ev: &Composition| {
-                            let next = if ev.composing { ev.text.as_str() } else { "" };
-                            if composer_composing_text.with_untracked(|cur| cur.as_str() != next) {
-                                composer_composing_text.set(next.to_string());
-                            }
-                        })
-                        .on_change(move |v: &str| {
-                            composer_history.with(|h| h.reset_cursor());
-                            popover_selected_idx.set(0);
-                            popover_dismissed_text.set(None);
-                            let prev = composer_text.get_untracked();
-                            let edit_sync =
-                                inline_attachments.with(|state| state.on_user_text_edit(&prev, v));
-                            if !edit_sync.removed_attachment_keys.is_empty() {
-                                let scope_key = direct_scope_key_memo.get_untracked();
-                                let mut indices: Vec<usize> = snapshot.with_untracked(|snap| {
-                                    snap.staged_attachments_for(&scope_key)
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(idx, att)| {
-                                            let key = composer_attachment_key(att);
-                                            edit_sync
-                                                .removed_attachment_keys
-                                                .contains(&key)
-                                                .then_some(idx)
-                                        })
-                                        .collect()
-                                });
-                                indices.sort_unstable_by(|a, b| b.cmp(a));
-                                for idx in indices {
-                                    b_inline_edit.send(BotSpaceCommand::RemoveComposerAttachment {
-                                        scope_key: scope_key.clone(),
-                                        index: idx,
-                                    });
-                                }
-                            }
-                            composer_text.set(edit_sync.next_text);
-                        })
-                        .on_key_press(move |key: &str| match key {
-                            "Backspace" => {
-                                if composer_text.with_untracked(|t| t.is_empty())
-                                    && let Some(pred) = predicted_input_memo.get_untracked()
-                                {
-                                    b_key_dismiss
-                                        .send(BotSpaceCommand::DismissPredictedInput(pred.item_id));
-                                }
-                            }
-                            "Escape" => {
-                                if runtime_menu_open.get_untracked()
-                                    || quick_menu_open.get_untracked()
-                                {
-                                    runtime_menu_open.set(false);
-                                    quick_menu_open.set(false);
-                                    return;
-                                }
-                                if active_popover_memo.get_untracked().is_some() {
-                                    popover_dismissed_text.set(Some(composer_text.get_untracked()));
-                                    return;
-                                }
-                                if tool_drawer_open.get_untracked()
-                                    && !history_menu_open.get_untracked()
-                                    && bubble_context_menu.with_untracked(|m| m.is_none())
-                                    && !renaming_topic.get_untracked()
-                                {
-                                    tool_drawer_open.set(false);
-                                    return;
-                                }
-                                if composer_text.with_untracked(|t| t.is_empty())
-                                    && let Some(pred) = predicted_input_memo.get_untracked()
-                                {
-                                    b_key_dismiss
-                                        .send(BotSpaceCommand::DismissPredictedInput(pred.item_id));
-                                    return;
-                                }
-                                if is_generating_memo.get_untracked() {
-                                    stop_key_escape();
-                                }
-                            }
-                            _ => {}
-                        })
-                        .on_submit(move |v: &str| {
-                            if confirm_sub() {
-                                return;
-                            }
-                            dispatch_sub(v, true);
-                        }),
+                                })
+                                .placeholder_color(move || theme_memo.get().fg_muted)
+                                .caret_color(move || theme_memo.get().fg)
+                                .text_size(px(BOT_COMPOSER_INPUT_FONT_SIZE))
+                                .text_color(move || theme_memo.get().fg)
+                                .on_focus(move || composer_focused.set(true))
+                                .on_blur(move || {
+                                    composer_focused.set(false);
+                                    if composer_composing_text.with_untracked(|cur| !cur.is_empty())
+                                    {
+                                        composer_composing_text.set(String::new());
+                                    }
+                                })
+                                .on_selection_change(move |sel: &Selection| {
+                                    bot_composer_handle_selection_change(
+                                        sel,
+                                        composer_text,
+                                        inline_attachments,
+                                        composer_caret_utf16,
+                                        composer_last_selection,
+                                        composer_overlay_selection,
+                                        composer_input_ref,
+                                    );
+                                })
+                                .on_composition_change(move |ev: &Composition| {
+                                    let next = if ev.composing { ev.text.as_str() } else { "" };
+                                    if composer_composing_text
+                                        .with_untracked(|cur| cur.as_str() != next)
+                                    {
+                                        composer_composing_text.set(next.to_string());
+                                    }
+                                })
+                                .on_change(move |v: &str| {
+                                    composer_history.with(|h| h.reset_cursor());
+                                    popover_selected_idx.set(0);
+                                    popover_dismissed_text.set(None);
+                                    let prev = composer_text.get_untracked();
+                                    let scope_key = direct_scope_key_memo.get_untracked();
+                                    bot_composer_apply_inline_text_edit(
+                                        &scope_key,
+                                        &prev,
+                                        v,
+                                        snapshot,
+                                        composer_text,
+                                        inline_attachments,
+                                        inline_bindings_version,
+                                        composer_caret_utf16,
+                                        composer_last_selection,
+                                        composer_overlay_selection,
+                                        composer_input_ref,
+                                        &b_inline_edit,
+                                    );
+                                })
+                                .on_key_press(move |key: &str| {
+                                    if key == "Escape" {
+                                        if runtime_menu_open.get_untracked()
+                                            || quick_menu_open.get_untracked()
+                                        {
+                                            runtime_menu_open.set(false);
+                                            quick_menu_open.set(false);
+                                            return;
+                                        }
+                                        if active_popover_memo.get_untracked().is_some() {
+                                            popover_dismissed_text
+                                                .set(Some(composer_text.get_untracked()));
+                                            return;
+                                        }
+                                        if expanded_needs_you_more.with_untracked(Option::is_some) {
+                                            expanded_needs_you_more.set(None);
+                                            return;
+                                        }
+                                        if tool_drawer_open.get_untracked()
+                                            && !history_menu_open.get_untracked()
+                                            && bubble_context_menu.with_untracked(|m| m.is_none())
+                                            && !renaming_topic.get_untracked()
+                                        {
+                                            tool_drawer_open.set(false);
+                                            return;
+                                        }
+                                        if composer_text.with_untracked(|t| t.is_empty())
+                                            && composer_composing_text
+                                                .with_untracked(|c| c.is_empty())
+                                            && let Some(pred) = predicted_input_memo.get_untracked()
+                                        {
+                                            b_key_dismiss.send(
+                                                BotSpaceCommand::DismissPredictedInput(
+                                                    pred.item_id,
+                                                ),
+                                            );
+                                            return;
+                                        }
+                                        if is_generating_memo.get_untracked() {
+                                            stop_key_escape();
+                                        }
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    if confirm_sub() {
+                                        return;
+                                    }
+                                    dispatch_sub(v, true);
+                                }),
+                        )
+                        // [0, 1, 1]: Inline attachment pills overlay (transparent to input clicks).
+                        .child(inline_attachments_overlay_slot),
                 )
                 .child(top_trailing_slot),
         )
@@ -8742,6 +10345,7 @@ pub fn render_direct_chat_stage(
                             .child(render_runtime_popover_card(
                                 snap.runtime_catalog.as_ref(),
                                 effective_runtime.as_ref(),
+                                &snap.saved_runtime_selections_by_agent,
                                 &snap.runtime_agent_icons,
                                 &snap.runtime_model_icons,
                                 &snap.runtime_source_icons,
@@ -8928,6 +10532,7 @@ pub fn render_direct_chat_stage(
                                         move || {
                                             quick_menu_open.set(false);
                                             reply_quote.set(None);
+                                            reply_quote_item.set(None);
                                             pending_outgoing.update(PendingOutgoingState::clear);
                                             b_fresh.send(BotSpaceCommand::CreateDirectTopic {
                                                 bot_id: bid_fresh.clone(),
@@ -9029,6 +10634,10 @@ pub fn render_direct_chat_stage(
                         .w_full()
                         .min_w(px(0.0))
                         .items_center()
+                        .pb(move || {
+                            px(DIRECT_STREAM_BOTTOM_PADDING_PX + needs_you_tray_height.get())
+                        })
+                        .child(direct_banners_view)
                         .child(stream_view)
                         .child(direct_offers_view),
                 ),
@@ -9039,6 +10648,7 @@ pub fn render_direct_chat_stage(
         .child(top_right_controls)
         .child(composer)
         .child(predicted_tab_binding)
+        .child(direct_needs_you_tray_overlay)
         .child(activity_pill_overlay)
         .child(composer_overlay)
         .child(history_popover_overlay)
@@ -9090,8 +10700,27 @@ pub fn render_room_chat_stage(
     let composer_composing_text = signal(String::new());
     let composer_history = stored(ComposerHistoryState::default());
     let inline_attachments = stored(BotComposerInlineAttachmentState::default());
+    let inline_bindings_version = signal(0u64);
     let composer_caret_utf16 = stored(std::cell::Cell::new(0u32));
+    let composer_last_selection = stored(std::cell::Cell::new((0u32, 0u32)));
+    let composer_overlay_selection = signal((0u32, 0u32));
+    let composer_input_scroll_y = signal(0.0f32);
+    let composer_input_viewport = signal((0.0f32, 0.0f32));
     let composer_input_ref = element_ref();
+    watch_scroll(
+        move || composer_input_ref.node(),
+        move |ev: &ScrollEvent| {
+            let next_y = ev.offset.y.0;
+            let next_vp = (ev.size.width.0, ev.size.height.0);
+            if (composer_input_scroll_y.get_untracked() - next_y).abs() > 0.25 {
+                composer_input_scroll_y.set(next_y);
+            }
+            let cur_vp = composer_input_viewport.get_untracked();
+            if (cur_vp.0 - next_vp.0).abs() > 0.25 || (cur_vp.1 - next_vp.1).abs() > 0.25 {
+                composer_input_viewport.set(next_vp);
+            }
+        },
+    );
     let popover_selected_idx = signal(0usize);
     let popover_dismissed_text = signal(Option::<String>::None);
     let room_scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
@@ -9099,6 +10728,8 @@ pub fn render_room_chat_stage(
     // Reconcile optimistic user messages and awaiting-reply indicator as snapshots arrive.
     {
         let room_id = room_id.clone();
+        let scope_key = room_scope_key.clone();
+        let bridge = bridge.clone();
         effect(move || {
             let snap = snapshot.get();
             let Some(room) = snap.rooms.iter().find(|r| r.id == room_id) else {
@@ -9124,19 +10755,8 @@ pub fn render_room_chat_stage(
                 room_message_counts(&snap.room_messages);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
-                probe.reconcile_room(
-                    persisted_user_count,
-                    persisted_reply_count,
-                    latest_user_routed_empty,
-                    has_active_streaming,
-                    working_count,
-                    is_sending_room,
-                    snap.action_error.as_deref(),
-                )
-            });
-            if changed {
-                pending_outgoing.update(|state| {
-                    state.reconcile_room(
+                probe
+                    .reconcile_room(
                         persisted_user_count,
                         persisted_reply_count,
                         latest_user_routed_empty,
@@ -9144,8 +10764,38 @@ pub fn render_room_chat_stage(
                         working_count,
                         is_sending_room,
                         snap.action_error.as_deref(),
-                    );
+                        snap.action_error_revision,
+                    )
+                    .changed
+            });
+            if changed {
+                let mut rejected_messages = Vec::new();
+                pending_outgoing.update(|state| {
+                    rejected_messages = state
+                        .reconcile_room(
+                            persisted_user_count,
+                            persisted_reply_count,
+                            latest_user_routed_empty,
+                            has_active_streaming,
+                            working_count,
+                            is_sending_room,
+                            snap.action_error.as_deref(),
+                            snap.action_error_revision,
+                        )
+                        .rejected_messages;
                 });
+                if !rejected_messages.is_empty() {
+                    restore_rejected_bot_messages_to_composer(
+                        &scope_key,
+                        rejected_messages,
+                        snap.staged_attachments_for(&scope_key).is_empty(),
+                        composer_text,
+                        inline_attachments,
+                        composer_caret_utf16,
+                        composer_input_ref,
+                        &bridge,
+                    );
+                }
             }
         });
     }
@@ -9192,7 +10842,7 @@ pub fn render_room_chat_stage(
                 popover_dismissed_text.set(None);
                 popover_selected_idx.set(0);
                 pending_outgoing.update(|state| {
-                    state.baseline_error = Some(message.clone());
+                    state.suppress_action_error(message.clone());
                 });
                 bridge.send(BotSpaceCommand::ShowActionError { message });
                 return;
@@ -9210,13 +10860,24 @@ pub fn render_room_chat_stage(
             };
             let full_text =
                 compose_with_quote_and_attachments(&clean_text, active_quote, &mut attachments);
-            let (persisted_user_count, persisted_reply_count, action_error, is_generating) =
-                snapshot.with_untracked(|snap| {
-                    let (u, r, _) = room_message_counts(&snap.room_messages);
-                    let busy = snap.is_room_generating(&room_id)
-                        || pending_outgoing.with_untracked(|p| p.awaiting_reply);
-                    (u, r, snap.action_error.clone(), busy)
-                });
+            let (
+                persisted_user_count,
+                persisted_reply_count,
+                action_error,
+                action_error_revision,
+                is_generating,
+            ) = snapshot.with_untracked(|snap| {
+                let (u, r, _) = room_message_counts(&snap.room_messages);
+                let busy = snap.is_room_generating(&room_id)
+                    || pending_outgoing.with_untracked(|p| p.awaiting_reply);
+                (
+                    u,
+                    r,
+                    snap.action_error.clone(),
+                    snap.action_error_revision,
+                    busy,
+                )
+            });
             if !trimmed.is_empty() {
                 composer_history.with(|h| h.record(trimmed));
             }
@@ -9243,6 +10904,7 @@ pub fn render_room_chat_stage(
                         persisted_user_count,
                         persisted_reply_count,
                         action_error.as_deref(),
+                        action_error_revision,
                     );
                 });
             }
@@ -9903,18 +11565,55 @@ pub fn render_room_chat_stage(
                     tray.theme,
                     bridge.clone(),
                     move |item: BotComposerQueueItem| {
-                        let restored_text = inline_attachments.with(|state| {
-                            state.rehydrate_from_queued_message(
+                        let (font_weight, interface_font_family) =
+                            snapshot.with_untracked(|snap| {
+                                (
+                                    snap.appearance.clamped_interface_font_weight(),
+                                    snap.appearance.interface_font_family.clone(),
+                                )
+                            });
+                        let active_font_scale = font_scale();
+                        let input_font_spec = bot_composer_measure_font_spec(
+                            font_weight,
+                            active_font_scale,
+                            interface_font_family.as_deref(),
+                        );
+                        let label_font_spec = bot_composer_measure_font_spec(
+                            font_weight.max(500),
+                            active_font_scale,
+                            interface_font_family.as_deref(),
+                        );
+                        let vp_w = composer_input_viewport.get_untracked().0;
+                        let max_pill_width = if vp_w > 1.0 {
+                            (vp_w - 8.0).clamp(
+                                INLINE_ATTACHMENT_MIN_PILL_WIDTH,
+                                INLINE_ATTACHMENT_MAX_PILL_WIDTH,
+                            )
+                        } else {
+                            INLINE_ATTACHMENT_MAX_PILL_WIDTH
+                        };
+                        let (restored_text, rev) = inline_attachments.with(|state| {
+                            let text = state.rehydrate_from_queued_message_with(
                                 &sk_edit,
                                 &item.text,
                                 &item.attachments,
-                            )
+                                max_pill_width,
+                                |s| measure_text(&input_font_spec, s).0,
+                                |s| measure_text(&label_font_spec, s).0,
+                            );
+                            (text, state.revision())
                         });
+                        if inline_bindings_version.get_untracked() != rev {
+                            inline_bindings_version.set(rev);
+                        }
                         let caret_end =
                             u32::try_from(restored_text.encode_utf16().count()).unwrap_or(u32::MAX);
                         composer_caret_utf16.with(|c| c.set(caret_end));
+                        composer_last_selection.with(|c| c.set((caret_end, caret_end)));
+                        composer_overlay_selection.set((caret_end, caret_end));
                         composer_text.set(restored_text);
                         composer_input_ref.set_selection(caret_end, caret_end);
+                        composer_input_ref.focus();
                         if !item.attachments.is_empty() {
                             b_edit.send(BotSpaceCommand::RestoreComposerAttachments {
                                 scope_key: sk_edit.clone(),
@@ -9986,16 +11685,20 @@ pub fn render_room_chat_stage(
         let scope_key = room_scope_key.clone();
         effect(move || {
             let atts = staged_attachments_memo.get();
-            let cur_text = composer_text.get_untracked();
-            let caret = composer_caret_utf16.with(|c| c.get());
-            let sync = inline_attachments.with(|state| {
-                state.sync_from_host_attachments(&scope_key, &cur_text, caret, &atts)
-            });
-            if let Some(res) = sync {
-                composer_caret_utf16.with(|c| c.set(res.next_caret_utf16));
-                composer_text.set(res.next_text);
-                composer_input_ref.set_selection(res.next_caret_utf16, res.next_caret_utf16);
-            }
+            bot_composer_sync_inline_attachments(
+                &scope_key,
+                &atts,
+                snapshot,
+                composer_text,
+                inline_attachments,
+                inline_bindings_version,
+                composer_caret_utf16,
+                composer_last_selection,
+                composer_overlay_selection,
+                composer_geometry,
+                composer_input_viewport,
+                composer_input_ref,
+            );
         });
     }
     let has_draft_memo = computed(move || {
@@ -10202,41 +11905,24 @@ pub fn render_room_chat_stage(
     let stop_btn_bottom = stop_room.clone();
     let stop_key_escape = stop_room.clone();
 
-    let staged_attachments_slot = {
+    let inline_attachments_overlay_slot = {
         let scope_key = room_scope_key.clone();
-        let bridge = bridge.clone();
-        dynamic(move || {
-            let atts = staged_attachments_memo.get();
-            if atts.is_empty() {
-                return view().into_element();
-            }
-            let theme = theme_memo.get();
-            let sk_rm = scope_key.clone();
-            let atts_rm = atts.clone();
-            let b_rm = bridge.clone();
-            view()
-                .w_full()
-                .pb(px(8.0))
-                .child(render_staged_attachments_strip(
-                    &scope_key,
-                    &atts,
-                    theme,
-                    bridge.clone(),
-                    move |idx| {
-                        let cur = composer_text.get_untracked();
-                        if let Some(next_text) = inline_attachments
-                            .with(|state| state.remove_attachment_by_index(&cur, &atts_rm, idx))
-                        {
-                            composer_text.set(next_text);
-                        }
-                        b_rm.send(BotSpaceCommand::RemoveComposerAttachment {
-                            scope_key: sk_rm.clone(),
-                            index: idx,
-                        });
-                    },
-                ))
-                .into_element()
-        })
+        bot_composer_inline_attachments_overlay_slot(
+            move || scope_key.clone(),
+            staged_attachments_memo,
+            inline_attachments,
+            inline_bindings_version,
+            composer_text,
+            composer_composing_text,
+            composer_caret_utf16,
+            composer_overlay_selection,
+            composer_input_scroll_y,
+            composer_input_viewport,
+            is_slim_memo,
+            theme_memo,
+            snapshot,
+            bridge.clone(),
+        )
     };
 
     let top_leading_slot = {
@@ -10409,9 +12095,7 @@ pub fn render_room_chat_stage(
         .ease_out()
         .shadow_md()
         .flex_col()
-        // [0]: Permanently mounted staged attachments slot (zero-size when empty).
-        .child(staged_attachments_slot)
-        // [1]: Input row (`input()` permanently at [1, 1]).
+        // [0]: Input row (`input()` permanently at [0, 1, 0]).
         .child(
             view()
                 .w_full()
@@ -10433,165 +12117,204 @@ pub fn render_room_chat_stage(
                 })
                 .child(top_leading_slot)
                 .child(
-                    input()
-                        .element_ref(&composer_input_ref)
+                    view()
+                        .relative()
                         .flex_1()
                         .min_w(px(0.0))
-                        .min_h(move || {
-                            if is_slim_memo.get() {
-                                px(BOT_COMPOSER_SLIM_INPUT_MIN_HEIGHT)
-                            } else {
-                                px(BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT)
-                            }
-                        })
-                        .max_h(move || {
-                            if is_slim_memo.get() {
-                                px(BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT)
-                            } else {
-                                px(BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT)
-                            }
-                        })
-                        .py(move || if is_slim_memo.get() { px(6.0) } else { px(3.0) })
-                        .px(px(BOT_COMPOSER_INPUT_HORIZONTAL_PADDING))
-                        .multiline(true)
-                        .on_layout(move |bounds: &Bounds<Points>| {
-                            // Only measurements painted while the input is in Slim mode
-                            // (`min_h 32..max_h 34`) feed `slim_input_width`; Full mode
-                            // (`min_h 80`) is ignored so the probe never oscillates.
-                            let laid_out_as_slim = bounds.size.height.0 > 0.0
-                                && bounds.size.height.0 <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
-                            composer_input_laid_out_slim.with(|flag| flag.set(laid_out_as_slim));
-                            if !laid_out_as_slim {
-                                return;
-                            }
-                            let w = bounds.size.width.0;
-                            let changed = composer_geometry.with_untracked(|g| {
-                                let mut probe = *g;
-                                probe.record_slim_input_width(w)
-                            });
-                            if changed {
-                                composer_geometry.update(|g| {
-                                    g.record_slim_input_width(w);
-                                });
-                            }
-                        })
-                        .on_content_size_change(move |size: &Size<Points>| {
-                            let laid_out_as_slim =
-                                composer_input_laid_out_slim.with(|flag| flag.get());
-                            let is_slim = is_slim_memo.get_untracked();
-                            let (font_weight, interface_font_family) =
-                                snapshot.with_untracked(|snap| {
-                                    (
-                                        snap.appearance.clamped_interface_font_weight(),
-                                        snap.appearance.interface_font_family.clone(),
-                                    )
-                                });
-                            let active_font_scale = font_scale();
-                            composer_text.with_untracked(|draft| {
-                                composer_composing_text.with_untracked(|composing| {
-                                    composer_slim_line_height.with(|line_h| {
-                                        bot_composer_handle_content_size_change(
-                                            *size,
-                                            laid_out_as_slim,
-                                            is_slim,
-                                            draft,
-                                            composing,
-                                            font_weight,
-                                            active_font_scale,
-                                            interface_font_family.as_deref(),
-                                            line_h,
-                                            composer_geometry,
-                                        );
+                        .flex_row()
+                        .child(
+                            input()
+                                .element_ref(&composer_input_ref)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(move || {
+                                    if is_slim_memo.get() {
+                                        px(BOT_COMPOSER_SLIM_INPUT_MIN_HEIGHT)
+                                    } else {
+                                        px(BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT)
+                                    }
+                                })
+                                .max_h(move || {
+                                    if is_slim_memo.get() {
+                                        px(BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT)
+                                    } else {
+                                        px(BOT_COMPOSER_FULL_INPUT_MAX_HEIGHT)
+                                    }
+                                })
+                                .py(move || {
+                                    if is_slim_memo.get() {
+                                        px(BOT_COMPOSER_SLIM_INPUT_VERTICAL_PADDING)
+                                    } else {
+                                        px(BOT_COMPOSER_FULL_INPUT_VERTICAL_PADDING)
+                                    }
+                                })
+                                .px(px(BOT_COMPOSER_INPUT_HORIZONTAL_PADDING))
+                                .line_height(move || {
+                                    if is_slim_memo.get() {
+                                        LineHeight::Normal
+                                    } else {
+                                        LineHeight::Multiple(BOT_COMPOSER_FULL_LINE_HEIGHT_MULTIPLE)
+                                    }
+                                })
+                                .multiline(true)
+                                .on_layout(move |bounds: &Bounds<Points>| {
+                                    let pad_y = if is_slim_memo.get_untracked() {
+                                        BOT_COMPOSER_SLIM_INPUT_VERTICAL_PADDING
+                                    } else {
+                                        BOT_COMPOSER_FULL_INPUT_VERTICAL_PADDING
+                                    };
+                                    let content_w = (bounds.size.width.0
+                                        - 2.0 * BOT_COMPOSER_INPUT_HORIZONTAL_PADDING)
+                                        .max(0.0);
+                                    let content_h = (bounds.size.height.0 - 2.0 * pad_y).max(0.0);
+                                    let cur_vp = composer_input_viewport.get_untracked();
+                                    if (cur_vp.0 - content_w).abs() > 0.5
+                                        || (cur_vp.1 - content_h).abs() > 0.5
+                                    {
+                                        composer_input_viewport.set((content_w, content_h));
+                                    }
+                                    // Only measurements painted while the input is in Slim mode
+                                    // (`min_h 32..max_h 34`) feed `slim_input_width`; Full mode
+                                    // (`min_h 80`) is ignored so the probe never oscillates.
+                                    let laid_out_as_slim = bounds.size.height.0 > 0.0
+                                        && bounds.size.height.0
+                                            <= BOT_COMPOSER_SLIM_INPUT_MAX_HEIGHT + 1.0;
+                                    composer_input_laid_out_slim
+                                        .with(|flag| flag.set(laid_out_as_slim));
+                                    if !laid_out_as_slim {
+                                        return;
+                                    }
+                                    let w = bounds.size.width.0;
+                                    let changed = composer_geometry.with_untracked(|g| {
+                                        let mut probe = *g;
+                                        probe.record_slim_input_width(w)
                                     });
-                                });
-                            });
-                        })
-                        .submit_behavior(move || {
-                            if command_enter_memo.get() {
-                                SubmitBehavior::Newline
-                            } else {
-                                SubmitBehavior::Submit
-                            }
-                        })
-                        .value(move || composer_text.get())
-                        .placeholder(move || {
-                            locale_memo
-                                .get()
-                                .tr(
-                                    "Message group (@Bot, @everyone, or attach files)…",
-                                    "在群聊中发消息（支持 @Bot、@everyone 或附件）…",
-                                    "在群聊中傳訊息（支援 @Bot、@everyone 或附件）…",
-                                )
-                                .to_string()
-                        })
-                        .placeholder_color(move || theme_memo.get().fg_muted)
-                        .caret_color(move || theme_memo.get().fg)
-                        .text_size(px(BOT_COMPOSER_INPUT_FONT_SIZE))
-                        .text_color(move || theme_memo.get().fg)
-                        .on_focus(move || composer_focused.set(true))
-                        .on_blur(move || {
-                            composer_focused.set(false);
-                            if composer_composing_text.with_untracked(|cur| !cur.is_empty()) {
-                                composer_composing_text.set(String::new());
-                            }
-                        })
-                        .on_selection_change(move |sel: &Selection| {
-                            composer_caret_utf16.with(|c| c.set(sel.end));
-                        })
-                        .on_composition_change(move |ev: &Composition| {
-                            let next = if ev.composing { ev.text.as_str() } else { "" };
-                            if composer_composing_text.with_untracked(|cur| cur.as_str() != next) {
-                                composer_composing_text.set(next.to_string());
-                            }
-                        })
-                        .on_change(move |v: &str| {
-                            composer_history.with(|h| h.reset_cursor());
-                            popover_selected_idx.set(0);
-                            popover_dismissed_text.set(None);
-                            let prev = composer_text.get_untracked();
-                            let edit_sync =
-                                inline_attachments.with(|state| state.on_user_text_edit(&prev, v));
-                            if !edit_sync.removed_attachment_keys.is_empty() {
-                                let mut indices: Vec<usize> = snapshot.with_untracked(|snap| {
-                                    snap.staged_attachments_for(&sk_inline_edit)
-                                        .iter()
-                                        .enumerate()
-                                        .filter_map(|(idx, att)| {
-                                            let key = composer_attachment_key(att);
-                                            edit_sync
-                                                .removed_attachment_keys
-                                                .contains(&key)
-                                                .then_some(idx)
-                                        })
-                                        .collect()
-                                });
-                                indices.sort_unstable_by(|a, b| b.cmp(a));
-                                for idx in indices {
-                                    b_inline_edit.send(BotSpaceCommand::RemoveComposerAttachment {
-                                        scope_key: sk_inline_edit.clone(),
-                                        index: idx,
+                                    if changed {
+                                        composer_geometry.update(|g| {
+                                            g.record_slim_input_width(w);
+                                        });
+                                    }
+                                })
+                                .on_content_size_change(move |size: &Size<Points>| {
+                                    let laid_out_as_slim =
+                                        composer_input_laid_out_slim.with(|flag| flag.get());
+                                    let is_slim = is_slim_memo.get_untracked();
+                                    let (font_weight, interface_font_family) = snapshot
+                                        .with_untracked(|snap| {
+                                            (
+                                                snap.appearance.clamped_interface_font_weight(),
+                                                snap.appearance.interface_font_family.clone(),
+                                            )
+                                        });
+                                    let active_font_scale = font_scale();
+                                    composer_text.with_untracked(|draft| {
+                                        composer_composing_text.with_untracked(|composing| {
+                                            composer_slim_line_height.with(|line_h| {
+                                                bot_composer_handle_content_size_change(
+                                                    *size,
+                                                    laid_out_as_slim,
+                                                    is_slim,
+                                                    draft,
+                                                    composing,
+                                                    font_weight,
+                                                    active_font_scale,
+                                                    interface_font_family.as_deref(),
+                                                    line_h,
+                                                    composer_geometry,
+                                                );
+                                            });
+                                        });
                                     });
-                                }
-                            }
-                            composer_text.set(edit_sync.next_text);
-                        })
-                        .on_key_press(move |key: &str| {
-                            if key == "Escape" {
-                                if active_popover_memo.get_untracked().is_some() {
-                                    popover_dismissed_text.set(Some(composer_text.get_untracked()));
-                                    return;
-                                }
-                                if is_generating_memo.get_untracked() {
-                                    stop_key_escape();
-                                }
-                            }
-                        })
-                        .on_submit(move |v: &str| {
-                            if confirm_sub() {
-                                return;
-                            }
-                            dispatch_sub(v);
-                        }),
+                                })
+                                .submit_behavior(move || {
+                                    if command_enter_memo.get() {
+                                        SubmitBehavior::Newline
+                                    } else {
+                                        SubmitBehavior::Submit
+                                    }
+                                })
+                                .value(move || composer_text.get())
+                                .placeholder(move || {
+                                    locale_memo
+                                        .get()
+                                        .tr(
+                                            "Message group (@Bot, @everyone, or attach files)…",
+                                            "在群聊中发消息（支持 @Bot、@everyone 或附件）…",
+                                            "在群聊中傳訊息（支援 @Bot、@everyone 或附件）…",
+                                        )
+                                        .to_string()
+                                })
+                                .placeholder_color(move || theme_memo.get().fg_muted)
+                                .caret_color(move || theme_memo.get().fg)
+                                .text_size(px(BOT_COMPOSER_INPUT_FONT_SIZE))
+                                .text_color(move || theme_memo.get().fg)
+                                .on_focus(move || composer_focused.set(true))
+                                .on_blur(move || {
+                                    composer_focused.set(false);
+                                    if composer_composing_text.with_untracked(|cur| !cur.is_empty())
+                                    {
+                                        composer_composing_text.set(String::new());
+                                    }
+                                })
+                                .on_selection_change(move |sel: &Selection| {
+                                    bot_composer_handle_selection_change(
+                                        sel,
+                                        composer_text,
+                                        inline_attachments,
+                                        composer_caret_utf16,
+                                        composer_last_selection,
+                                        composer_overlay_selection,
+                                        composer_input_ref,
+                                    );
+                                })
+                                .on_composition_change(move |ev: &Composition| {
+                                    let next = if ev.composing { ev.text.as_str() } else { "" };
+                                    if composer_composing_text
+                                        .with_untracked(|cur| cur.as_str() != next)
+                                    {
+                                        composer_composing_text.set(next.to_string());
+                                    }
+                                })
+                                .on_change(move |v: &str| {
+                                    composer_history.with(|h| h.reset_cursor());
+                                    popover_selected_idx.set(0);
+                                    popover_dismissed_text.set(None);
+                                    let prev = composer_text.get_untracked();
+                                    bot_composer_apply_inline_text_edit(
+                                        &sk_inline_edit,
+                                        &prev,
+                                        v,
+                                        snapshot,
+                                        composer_text,
+                                        inline_attachments,
+                                        inline_bindings_version,
+                                        composer_caret_utf16,
+                                        composer_last_selection,
+                                        composer_overlay_selection,
+                                        composer_input_ref,
+                                        &b_inline_edit,
+                                    );
+                                })
+                                .on_key_press(move |key: &str| {
+                                    if key == "Escape" {
+                                        if active_popover_memo.get_untracked().is_some() {
+                                            popover_dismissed_text
+                                                .set(Some(composer_text.get_untracked()));
+                                            return;
+                                        }
+                                        if is_generating_memo.get_untracked() {
+                                            stop_key_escape();
+                                        }
+                                    }
+                                })
+                                .on_submit(move |v: &str| {
+                                    if confirm_sub() {
+                                        return;
+                                    }
+                                    dispatch_sub(v);
+                                }),
+                        )
+                        .child(inline_attachments_overlay_slot),
                 )
                 .child(top_trailing_slot),
         )
@@ -12522,6 +14245,317 @@ fn render_context_reset_divider(
         .child(view().flex_1().h(px(1.0)).bg(line_color))
 }
 
+fn format_live_summary_duration(duration_ms: u64) -> String {
+    let total_secs = duration_ms / 1_000;
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3_600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m {secs:02}s")
+        }
+    } else {
+        let hrs = total_secs / 3_600;
+        let mins = (total_secs % 3_600) / 60;
+        format!("{hrs}h {mins:02}m")
+    }
+}
+
+fn live_summary_mode_label(mode: BotLiveCoPilotMode, locale: BotSpaceLocale) -> &'static str {
+    match mode {
+        BotLiveCoPilotMode::Guide => locale.tr("Guide", "指导", "指導"),
+        BotLiveCoPilotMode::CoOp => locale.tr("Co-op", "协同", "協同"),
+        BotLiveCoPilotMode::Demonstrate => locale.tr("Demonstrate", "示范", "示範"),
+    }
+}
+
+fn live_summary_end_reason_label(end_reason: &str, locale: BotSpaceLocale) -> Option<&'static str> {
+    if end_reason == bot_live_codes::IDLE_TIMEOUT {
+        Some(locale.tr("Idle timeout", "空闲断开", "閒置中斷"))
+    } else if end_reason == "handover" {
+        Some(locale.tr("Handed over", "已移交", "已移交"))
+    } else if end_reason == bot_live_codes::HARD_STOPPED {
+        Some(locale.tr("Stopped", "已急停", "已急停"))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_live_copilot_summary_card(
+    item_id: &str,
+    summary: &BotLiveSummary,
+    current_bot_id: &BotId,
+    pal: BotPalette,
+    max_w: Length,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+    bridge: Arc<BotSpaceBridge>,
+    collapsed_set: Signal<HashSet<String>>,
+) -> impl IntoElement {
+    let is_collapsed = collapsed_set.with(|set| set.contains(item_id));
+    let toggle_id = item_id.to_string();
+    let title = locale.tr("Live co-pilot summary", "实时协同摘要", "即時協同摘要");
+    let mode_label = live_summary_mode_label(summary.mode, locale);
+    let duration_label = format_live_summary_duration(summary.duration_ms);
+    let actions_label = locale.tr_fmt(
+        "{count} actions",
+        "{count} 步操作",
+        "{count} 步操作",
+        &[("count", summary.action_count.to_string())],
+    );
+    let end_reason_badge = live_summary_end_reason_label(&summary.end_reason, locale);
+
+    let mut header_meta = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .child(badge_pill(mode_label, pal.accent, pal.soft_tint))
+        .child(badge_pill(
+            duration_label,
+            theme.fg_secondary,
+            theme.surface_subtle,
+        ))
+        .child(badge_pill(
+            actions_label,
+            theme.fg_secondary,
+            theme.surface_subtle,
+        ));
+    if let Some(reason_text) = end_reason_badge {
+        header_meta = header_meta.child(badge_pill(
+            reason_text,
+            theme.warning,
+            with_alpha(theme.warning, 0.14),
+        ));
+    }
+
+    let header = button()
+        .on_press(move || {
+            let key = toggle_id.clone();
+            collapsed_set.update(move |set| {
+                if !set.remove(&key) {
+                    set.insert(key);
+                }
+            });
+        })
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    svg(icons::laptop())
+                        .size(px(13.0))
+                        .flex_shrink_0()
+                        .text_color(pal.accent),
+                )
+                .child(
+                    text(title)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.fg),
+                )
+                .child(header_meta),
+        )
+        .child(
+            svg(if is_collapsed {
+                icons::chevron_down()
+            } else {
+                icons::chevron_up()
+            })
+            .size(px(13.0))
+            .flex_shrink_0()
+            .text_color(theme.fg_muted),
+        );
+
+    let mut content_col = view().flex_1().min_w(px(0.0)).child(header);
+
+    if !is_collapsed {
+        let mut body = view()
+            .w_full()
+            .min_w(px(0.0))
+            .px(px(12.0))
+            .pb(px(10.0))
+            .gap(px(5.0))
+            .border_t(px(1.0))
+            .border_color(theme.border_subtle)
+            .pt(px(8.0));
+
+        for bullet in summary.bullets.iter().take(5) {
+            body = body.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_start()
+                    .gap(px(7.0))
+                    .child(
+                        view()
+                            .mt(px(6.0))
+                            .size(px(4.5))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(pal.accent),
+                    )
+                    .child(
+                        text(bullet.clone())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(12.5))
+                            .line_height(LineHeight::Multiple(1.45))
+                            .text_color(theme.fg_secondary),
+                    ),
+            );
+        }
+
+        let action_btn = |icon_src: nsh_core::element::ImageSrc,
+                          label: &'static str,
+                          accent_fg: Hsla,
+                          bg: Hsla,
+                          hover_bg: Hsla,
+                          on_press: Box<dyn Fn() + 'static>| {
+            button()
+                .on_press(on_press)
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(bg)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .child(
+                    svg(icon_src)
+                        .size(px(11.5))
+                        .flex_shrink_0()
+                        .text_color(accent_fg),
+                )
+                .child(
+                    text(label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg),
+                )
+        };
+
+        let mut footer = view()
+            .w_full()
+            .pt(px(6.0))
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+
+        // 1. View desktop action audit ledger (Computer Panel).
+        {
+            let b = bridge.clone();
+            footer = footer.child(action_btn(
+                icons::clipboard_list(),
+                locale.tr("View ledger", "查看账本", "檢視帳本"),
+                theme.fg_secondary,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || b.send(BotSpaceCommand::OpenComputerPanel)),
+            ));
+        }
+
+        // 2. Open linked Worker session when delegated work exists.
+        if let Some(worker_sid) = summary.linked_worker_sessions.first().cloned() {
+            let b = bridge.clone();
+            footer = footer.child(action_btn(
+                icons::terminal(),
+                locale.tr("Open Worker", "打开 Worker", "開啟 Worker"),
+                pal.accent,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || b.send(BotSpaceCommand::OpenWorkerSession(worker_sid.clone()))),
+            ));
+        }
+
+        // 3. Undo owner-confirmed memory saved during this live session.
+        if let Some(journal_id) = summary.memory_journal_ids.first().cloned() {
+            let b = bridge.clone();
+            let bid = current_bot_id.clone();
+            footer = footer.child(action_btn(
+                icons::undo_ccw(),
+                locale.tr("Undo memory", "撤销记忆", "撤銷記憶"),
+                theme.warning,
+                theme.surface_subtle,
+                theme.surface_hover,
+                Box::new(move || {
+                    b.send(BotSpaceCommand::UndoMemory {
+                        bot_id: bid.clone(),
+                        journal_id: journal_id.clone(),
+                    });
+                }),
+            ));
+        }
+
+        // 4. Resume Live Co-Pilot session with this Bot.
+        {
+            let b = bridge.clone();
+            let bid = current_bot_id.clone();
+            footer = footer.child(action_btn(
+                icons::mic(),
+                locale.tr("Resume live", "继续协同", "繼續協同"),
+                pal.accent,
+                pal.soft_tint,
+                with_alpha(pal.accent, 0.22),
+                Box::new(move || {
+                    b.send(BotSpaceCommand::OpenLiveCoPilot {
+                        bot_id: bid.clone(),
+                    });
+                }),
+            ));
+        }
+
+        body = body.child(footer);
+        content_col = content_col.child(body);
+    }
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .justify_start()
+        .child(
+            view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .w_full()
+                .max_w(max_w)
+                .flex_row()
+                .items_stretch()
+                .rounded(px(14.0))
+                .bg(theme.surface_card)
+                .border_1()
+                .border_color(theme.border_subtle)
+                .overflow_hidden()
+                .child(view().w(px(2.0)).flex_shrink_0().bg(pal.accent))
+                .child(content_col),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_inline_avatar_updated_card(
     item_id: &str,
@@ -13474,11 +15508,11 @@ mod tests {
         let mut pending = PendingOutgoingState::default();
 
         // User sends message when snapshot has 1 user msg & 1 bot reply.
-        pending.record_send("hi there".into(), Vec::new(), 1, 1, None);
+        pending.record_send("hi there".into(), Vec::new(), 1, 1, None, 0);
 
         // 0ms after send (before backend even marks busy): optimistic bubble + typing dots both show.
         assert_eq!(
-            pending.effective_direct(1, 1, false, false, None),
+            pending.effective_direct(1, 1, false, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: vec![OptimisticUserMessage {
                     text: "hi there".into(),
@@ -13490,9 +15524,9 @@ mod tests {
 
         // Backend marks busy and persists the UserMessage (user_count = 2):
         // optimistic bubble deduplicates seamlessly while typing dots stay visible.
-        assert!(pending.reconcile_direct(2, 1, false, true, None));
+        assert!(pending.reconcile_direct(2, 1, false, true, None, 0).changed);
         assert_eq!(
-            pending.effective_direct(2, 1, false, true, None),
+            pending.effective_direct(2, 1, false, true, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: true,
@@ -13500,25 +15534,87 @@ mod tests {
         );
 
         // First streamed FinalAnswer token arrives -> typing dots hand off to streaming bubble.
-        assert!(pending.reconcile_direct(2, 1, true, true, None));
+        assert!(pending.reconcile_direct(2, 1, true, true, None, 0).changed);
         assert_eq!(
-            pending.effective_direct(2, 1, true, true, None),
+            pending.effective_direct(2, 1, true, true, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: false,
             }
         );
 
-        // Second send where backend fails with a new action error -> clears both optimistic bubble & dots.
-        pending.record_send("retry".into(), Vec::new(), 2, 2, None);
-        assert!(pending.reconcile_direct(2, 2, false, false, Some("network timeout")));
+        // Second send where backend fails before persisting -> clears optimistic bubble & dots
+        // and returns the rejected message so the composer can restore it.
+        pending.record_send("retry".into(), Vec::new(), 2, 2, None, 0);
+        let failed = pending.reconcile_direct(2, 2, false, false, Some("network timeout"), 1);
+        assert!(failed.changed);
         assert_eq!(
-            pending.effective_direct(2, 2, false, false, Some("network timeout")),
+            failed.rejected_messages,
+            vec![OptimisticUserMessage {
+                text: "retry".into(),
+                attachments: Vec::new(),
+            }]
+        );
+        assert_eq!(
+            pending.effective_direct(2, 2, false, false, Some("network timeout"), 1),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: false,
             }
         );
+    }
+
+    #[test]
+    fn pending_outgoing_direct_repeated_identical_error_clears_optimistic_and_returns_draft() {
+        use super::{EffectivePendingView, OptimisticUserMessage, PendingOutgoingState};
+
+        let mut pending = PendingOutgoingState::default();
+        let err = "message submission could not be prepared for dispatch";
+
+        // User sends a second message while the previous identical error toast is still open.
+        pending.record_send("hi".into(), Vec::new(), 2, 2, Some(err), 1);
+
+        // Before the host processes the send, the stale error at revision 1 must not cancel it.
+        let stale = pending.reconcile_direct(2, 2, false, false, Some(err), 1);
+        assert!(!stale.changed);
+        assert!(stale.rejected_messages.is_empty());
+        assert!(pending.awaiting_reply);
+
+        // Even if the intermediate `action_error = None` frame is coalesced, a bumped
+        // revision with the identical error text must clear `hi` + typing dots and hand
+        // the unsent message back for composer restoration.
+        let failed = pending.reconcile_direct(2, 2, false, false, Some(err), 2);
+        assert!(failed.changed);
+        assert_eq!(
+            failed.rejected_messages,
+            vec![OptimisticUserMessage {
+                text: "hi".into(),
+                attachments: Vec::new(),
+            }]
+        );
+        assert_eq!(
+            pending.effective_direct(2, 2, false, false, Some(err), 2),
+            EffectivePendingView {
+                optimistic_messages: Vec::new(),
+                awaiting_reply: false,
+            }
+        );
+
+        // A failure AFTER the user message persisted must NOT return it for draft restoration.
+        pending.record_send("persisted".into(), Vec::new(), 2, 2, Some(err), 2);
+        assert!(pending.reconcile_direct(3, 2, false, true, None, 2).changed);
+        let post_persist_fail = pending.reconcile_direct(3, 2, false, false, Some(err), 3);
+        assert!(post_persist_fail.changed);
+        assert!(post_persist_fail.rejected_messages.is_empty());
+        assert!(!pending.awaiting_reply);
+
+        // A suppressed local warning (like `/reset` while busy) must not cancel an active send.
+        pending.record_send("active".into(), Vec::new(), 3, 2, None, 3);
+        pending.suppress_action_error("wait for turn".into());
+        let suppressed = pending.reconcile_direct(3, 2, false, true, Some("wait for turn"), 4);
+        assert!(suppressed.changed);
+        assert!(suppressed.rejected_messages.is_empty());
+        assert!(pending.awaiting_reply);
     }
 
     #[test]
@@ -13535,9 +15631,9 @@ mod tests {
         };
 
         // Image-only send (empty text) still produces an optimistic bubble with thumbnail & chip.
-        pending.record_send(String::new(), vec![img.clone()], 0, 0, None);
+        pending.record_send(String::new(), vec![img.clone()], 0, 0, None, 0);
         assert_eq!(
-            pending.effective_direct(0, 0, false, false, None),
+            pending.effective_direct(0, 0, false, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: vec![OptimisticUserMessage {
                     text: String::new(),
@@ -13547,10 +15643,10 @@ mod tests {
             }
         );
         // Persisted user message deduplicates seamlessly once saved.
-        assert!(pending.reconcile_direct(1, 0, false, true, None));
+        assert!(pending.reconcile_direct(1, 0, false, true, None, 0).changed);
         assert!(
             pending
-                .effective_direct(1, 0, false, true, None)
+                .effective_direct(1, 0, false, true, None, 0)
                 .optimistic_messages
                 .is_empty()
         );
@@ -13587,9 +15683,9 @@ mod tests {
         let mut pending = PendingOutgoingState::default();
 
         // Send a routed message in a group room.
-        pending.record_send("@alpha check status".into(), Vec::new(), 2, 3, None);
+        pending.record_send("@alpha check status".into(), Vec::new(), 2, 3, None, 0);
         assert_eq!(
-            pending.effective_room(2, 3, false, false, 0, false, None),
+            pending.effective_room(2, 3, false, false, 0, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: vec![OptimisticUserMessage {
                     text: "@alpha check status".into(),
@@ -13600,9 +15696,13 @@ mod tests {
         );
 
         // Persisted user message lands (count = 3) and 1 bot starts working.
-        assert!(pending.reconcile_room(3, 3, false, false, 1, false, None));
+        assert!(
+            pending
+                .reconcile_room(3, 3, false, false, 1, false, None, 0)
+                .changed
+        );
         assert_eq!(
-            pending.effective_room(3, 3, false, false, 1, false, None),
+            pending.effective_room(3, 3, false, false, 1, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: true,
@@ -13610,14 +15710,22 @@ mod tests {
         );
 
         // Bot posts reply (reply_count = 4) -> typing dots clear.
-        assert!(pending.reconcile_room(3, 4, false, false, 0, false, None));
+        assert!(
+            pending
+                .reconcile_room(3, 4, false, false, 0, false, None, 0)
+                .changed
+        );
         assert!(!pending.awaiting_reply);
 
         // Send an unrouted message (no @mention and no default responder) -> clears once persisted.
-        pending.record_send("just a note".into(), Vec::new(), 3, 4, None);
-        assert!(pending.reconcile_room(4, 4, true, false, 0, false, None));
+        pending.record_send("just a note".into(), Vec::new(), 3, 4, None, 0);
+        assert!(
+            pending
+                .reconcile_room(4, 4, true, false, 0, false, None, 0)
+                .changed
+        );
         assert_eq!(
-            pending.effective_room(4, 4, true, false, 0, false, None),
+            pending.effective_room(4, 4, true, false, 0, false, None, 0),
             EffectivePendingView {
                 optimistic_messages: Vec::new(),
                 awaiting_reply: false,
@@ -15492,6 +17600,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(false),
             &[],
         );
@@ -15509,6 +17618,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(true),
             &[],
         );
@@ -15559,6 +17669,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(true),
             &[],
         );
@@ -15577,6 +17688,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             Some(true),
             &suppressed,
         );
@@ -15806,6 +17918,7 @@ mod tests {
         let workers = vec![BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: BotId::new(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: None,
@@ -18218,6 +20331,7 @@ mod tests {
         snap.statuses[1].active_workers.push(BotWorkerSummary {
             delegation_id: AgentDelegationId::new(),
             bot_id: bot_b.clone(),
+            parent_session_id: None,
             item_id: None,
             item_number: None,
             child_session_id: Some(VibexSessionId::new()),
@@ -18239,6 +20353,7 @@ mod tests {
             worker_session_id: None,
             title: "Needs approval on Beta".into(),
             detail: "Unrelated".into(),
+            options: Vec::new(),
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
@@ -18296,7 +20411,10 @@ mod tests {
             .expect("direct stream memo after reply");
         assert!(after_reply != after_unrelated);
 
-        // 4. Adding a needs_you entry on the active Bot MUST invalidate the stream memo.
+        // 4. Adding a needs_you entry on the active Bot updates the isolated
+        //    DirectNeedsYouMemo without rebuilding historical messages in DirectStreamMemo.
+        let needs_you_before =
+            super::direct_needs_you_memo(&snap, &bot_a, theme).expect("needs_you memo before");
         snap.statuses[0].needs_you.push(BotNeedsYouEntry {
             id: "ny-alpha".into(),
             bot_id: bot_a.clone(),
@@ -18307,6 +20425,7 @@ mod tests {
             worker_session_id: None,
             title: "Approve push".into(),
             detail: "Waiting for confirmation".into(),
+            options: Vec::new(),
             approval_request_id: Some("req-1".into()),
             source_instance_id: None,
             source_instance_label: None,
@@ -18315,7 +20434,13 @@ mod tests {
         });
         let after_needs_you = super::direct_stream_memo(&snap, &bot_a, &pending, theme)
             .expect("direct stream memo after needs_you");
-        assert!(after_needs_you != after_reply);
+        assert!(
+            after_needs_you == after_reply,
+            "adding needs_you on idle chat must not rebuild DirectStreamMemo"
+        );
+        let needs_you_after =
+            super::direct_needs_you_memo(&snap, &bot_a, theme).expect("needs_you memo after");
+        assert!(needs_you_after != needs_you_before);
 
         // 5. Switching active topic MUST invalidate the stream memo.
         snap.selected_session_by_bot
@@ -20017,5 +22142,2469 @@ mod tests {
                 "closing activity drawer via Escape must not stop the active bot turn"
             );
         }
+    }
+
+    #[test]
+    fn direct_chat_composer_renders_inline_attachment_pill_overlay_without_top_strip() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, MessageAttachment, SessionToolSettings,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        struct InlineTestTextEngine;
+        impl TextEngine for InlineTestTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::new();
+        let home_sid = VibexSessionId::new();
+        let mut initial_snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        initial_snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "inline-test".into(),
+                name: "Inline Bot".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(home_sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        initial_snap
+            .selected_session_by_bot
+            .insert(bot_id.clone(), home_sid);
+
+        let scope_key = initial_snap.direct_scope_key_for(&bot_id);
+        let img = MessageAttachment {
+            label: "粘贴的图片.png".into(),
+            uri: Some("file:///tmp/bot-inline-test.png".into()),
+            mime_type: Some("image/png".into()),
+            inline_text_offset: None,
+        };
+        initial_snap
+            .composer_attachments
+            .insert(scope_key.clone(), vec![img]);
+
+        let (bridge, mut rx) = BotSpaceBridge::new(initial_snap.clone());
+
+        type InlineStageSetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static INLINE_STAGE_SETUP: RefCell<Option<InlineStageSetup>> =
+                const { RefCell::new(None) };
+        }
+        INLINE_STAGE_SETUP
+            .with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), initial_snap, bridge)));
+
+        #[component]
+        fn StageWithAttachment() -> impl IntoElement {
+            let (bot_id, snap, bridge) = INLINE_STAGE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("inline stage setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            let composer_text = signal("这是图片".to_string());
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            InlineTestTextEngine,
+            Size {
+                width: Points(760.0),
+                height: Points(640.0),
+            },
+        );
+        let root = Root::new::<StageWithAttachment>(|| ());
+        core.mount_root(&root);
+
+        let mut input_id: Option<NodeId> = None;
+        let mut input_value = String::new();
+        let mut input_frame: Option<Bounds<Points>> = None;
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+
+        for _ in 0..8 {
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            let had_events = !events.is_empty();
+            for ev in events {
+                match ev {
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    JsEvent::Event(id, kind, payload) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        } => {
+                            if let Some(existing) = input_id {
+                                assert_eq!(
+                                    id, existing,
+                                    "composer input must remain mounted when staging attachments"
+                                );
+                            }
+                            input_id = Some(id);
+                        }
+                        MountItem::InputValue { id, text, .. } if Some(id) == input_id => {
+                            input_value = text;
+                        }
+                        MountItem::Frame { id, frame } if Some(id) == input_id => {
+                            input_frame = Some(frame);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                        }
+                        MountItem::Delete { id } => {
+                            parents.remove(&id);
+                            texts.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if !had_events {
+                break;
+            }
+        }
+
+        let input_frame = input_frame.expect("composer input should lay out");
+        assert!(
+            input_frame.size.height.0 >= super::BOT_COMPOSER_FULL_INPUT_MIN_HEIGHT - 0.5,
+            "staged attachment must switch composer to Full mode, got height {}",
+            input_frame.size.height.0
+        );
+        assert!(
+            input_value.contains("vbx_") && input_value.contains("这是图片"),
+            "input buffer should hold non-breaking vbx_ marker alongside user text, got `{input_value}`"
+        );
+        assert!(
+            !input_value.contains("[粘贴的图片.png]"),
+            "input buffer must not expose raw `[粘贴的图片.png]` text, got `{input_value}`"
+        );
+
+        // Exactly ONE clean inline chip label (`粘贴的图片.png`) must be rendered (no duplicate top strip!).
+        let label_nodes: Vec<NodeId> = texts
+            .iter()
+            .filter_map(|(&id, text)| (text == "粘贴的图片.png").then_some(id))
+            .collect();
+        assert_eq!(
+            label_nodes.len(),
+            1,
+            "expected exactly one inline attachment pill label (no separate top strip), found {label_nodes:?}; input_frame={input_frame:?}; input_value={input_value:?}"
+        );
+
+        // Clicking the inline pill button must dispatch `PreviewComposerAttachment`.
+        let mut cursor = Some(label_nodes[0]);
+        let mut pill_btn = None;
+        while let Some(id) = cursor {
+            if pressable.contains(&id) {
+                pill_btn = Some(id);
+                break;
+            }
+            cursor = parents.get(&id).copied();
+        }
+        let pill_btn = pill_btn.expect("inline attachment pill must be clickable");
+        core.component_event(pill_btn, EventKind::Press, &EventPayload::None);
+        let _ = core.commit();
+
+        let mut previewed = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(
+                cmd,
+                BotSpaceCommand::PreviewComposerAttachment {
+                    scope_key: ref sk,
+                    index: 0,
+                } if sk == &scope_key
+            ) {
+                previewed = true;
+            }
+        }
+        assert!(
+            previewed,
+            "clicking inline attachment pill must dispatch PreviewComposerAttachment"
+        );
+    }
+
+    #[test]
+    fn direct_chat_predicted_input_dismisses_on_escape_only_not_backspace() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Points,
+            Size, TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotPredictedInput, BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot = BotRecord {
+            id: BotId::new(),
+            slug: "bot-predict-dismiss".into(),
+            name: "PredictBot".into(),
+            description: "Test Bot".into(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: None,
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+        let bot_id = bot.id.clone();
+        let mut snap = BotSpaceSnapshot::default();
+        snap.statuses.push(BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        snap.direct_predicted_input = Some(BotPredictedInput {
+            item_id: "pred-bot-1".into(),
+            text: "Run clippy on vibex-bot-ui".into(),
+        });
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        type PredictedDismissSetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static PREDICTED_DISMISS_SETUP: RefCell<Option<PredictedDismissSetup>> =
+                const { RefCell::new(None) };
+        }
+        PREDICTED_DISMISS_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id, snap, bridge)));
+
+        #[component]
+        fn PredictedDismissStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = PREDICTED_DISMISS_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("predicted dismiss setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let pump = |core: &mut Core<SimpleTextEngine>, input_id: &mut Option<NodeId>| {
+            for _ in 0..8 {
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                let had_events = !events.is_empty();
+                for ev in events {
+                    match ev {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => core.component_layout(host, id, &listener, frame),
+                        JsEvent::Event(id, kind, payload) => {
+                            core.component_event(id, kind, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        if let MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        } = item
+                        {
+                            *input_id = Some(id);
+                        }
+                    }
+                } else if !had_events {
+                    break;
+                }
+            }
+        };
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(720.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<PredictedDismissStage>(|| ());
+        core.mount_root(&root);
+        let mut input_id = None;
+        pump(&mut core, &mut input_id);
+        let input_id = input_id.expect("composer input mounted");
+
+        // Drain any initial mount commands unrelated to dismissal.
+        while rx.try_recv().is_ok() {}
+
+        // 1. Backspace in an empty composer must not dismiss predicted input.
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, BotSpaceCommand::DismissPredictedInput(_)),
+                "Backspace on empty composer must not dismiss predicted input"
+            );
+        }
+
+        // 2. Typing a character and deleting it down to empty (where on_change clears text
+        //    before on_key_press("Backspace") fires) must not dismiss predicted input.
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "x".into(),
+                count: 1,
+            },
+        );
+        pump(&mut core, &mut Some(input_id));
+        core.component_event(
+            input_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: String::new(),
+                count: 2,
+            },
+        );
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Backspace".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, BotSpaceCommand::DismissPredictedInput(_)),
+                "deleting the last character with Backspace must not dismiss predicted input"
+            );
+        }
+
+        // 3. Escape during active IME composition must not dismiss predicted input.
+        core.component_event(
+            input_id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(true)),
+                ("text", PayloadValue::Str("ni".into())),
+            ]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, BotSpaceCommand::DismissPredictedInput(_)),
+                "Escape while composing must not dismiss predicted input"
+            );
+        }
+
+        // 4. Ending IME composition and pressing Escape in an empty composer dismisses it.
+        core.component_event(
+            input_id,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(false)),
+                ("text", PayloadValue::Str(String::new())),
+            ]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        core.component_event(
+            input_id,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
+        );
+        pump(&mut core, &mut Some(input_id));
+        let mut dismissed_ids = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let BotSpaceCommand::DismissPredictedInput(id) = cmd {
+                dismissed_ids.push(id);
+            }
+        }
+        assert_eq!(
+            dismissed_ids,
+            vec!["pred-bot-1".to_string()],
+            "Escape in an empty uncomposed composer must dismiss predicted input"
+        );
+    }
+
+    #[test]
+    fn direct_topic_isolates_active_workers_activity_pill_links_and_avatar_state() {
+        use vibex_core::{
+            AgentDelegationId, AgentSessionSafety, BotAutonomyPreset, BotAvatar,
+            BotExecutionPolicy, BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, BotWait, BotWaitId, BotWaitKind,
+            BotWaitStatus, BotWorkerSummary, SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+        use vibex_ui::bot_avatar::AvatarMotionState;
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        let bot_id = BotId::new();
+        let home_sid = VibexSessionId::new();
+        let topic_a_sid = VibexSessionId::new();
+        let topic_b_sid = VibexSessionId::new();
+        let worker_a_child_sid = VibexSessionId::new();
+        let legacy_worker_child_sid = VibexSessionId::new();
+
+        let bot = BotRecord {
+            id: bot_id.clone(),
+            slug: "alpha".into(),
+            name: "Alpha".into(),
+            description: "Helper".into(),
+            template_id: None,
+            avatar: BotAvatar::default(),
+            reply_style: BotReplyStyle::default(),
+            soul: String::new(),
+            soul_sha256: String::new(),
+            paused: false,
+            first_look_completed: true,
+            default_runtime: None,
+            autonomy_preset: BotAutonomyPreset::default(),
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            tools: SessionToolSettings::default(),
+            execution_policy: BotExecutionPolicy::default(),
+            allowed_project_ids: Vec::new(),
+            skill_project_ids: Vec::new(),
+            home_workspace_id: WorkspaceId::new(),
+            home_session_id: Some(home_sid.clone()),
+            accepted_offers: Vec::new(),
+            memory_config: BotMemoryConfig::default(),
+            look_around: BotLookAroundConfig::default(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            archived_at_ms: None,
+        };
+
+        let worker_a = BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_id.clone(),
+            parent_session_id: Some(topic_a_sid.clone()),
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(worker_a_child_sid.clone()),
+            project_id: None,
+            workspace_id: None,
+            title: "Topic A Worker".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 2_000,
+        };
+
+        let status = BotStatusSnapshot {
+            bot,
+            expression: BotExpressionState::Working,
+            active_workers: vec![worker_a],
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![status],
+            direct_session_running: Some(false),
+            ..Default::default()
+        };
+        let theme = SpaceTheme::for_mode(true);
+
+        // 1. In Topic A, Topic A's worker appears in the activity pill, worker links,
+        //    and puts the direct avatar into Working state.
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_a_sid.clone());
+        let pill_a = super::direct_activity_pill_memo(&snap, &bot_id, theme)
+            .expect("Topic A should show its active worker pill");
+        assert_eq!(pill_a.activity.running_count, 1);
+        assert_eq!(pill_a.activity.items.len(), 1);
+        let banners_a =
+            super::direct_banners_memo(&snap, &bot_id, false, theme).expect("Topic A banners memo");
+        assert_eq!(
+            banners_a.active_worker_links,
+            vec![(worker_a_child_sid.clone(), "Topic A Worker".to_string())]
+        );
+        let (motion_a, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &snap.statuses[0],
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(&topic_a_sid),
+            Some(false),
+            &[],
+        );
+        assert_eq!(motion_a, AvatarMotionState::Working);
+
+        // 2. In Main chat and Topic B, Topic A's worker must NOT leak into the activity pill,
+        //    worker links, or avatar Working state.
+        for other_sid in [&home_sid, &topic_b_sid] {
+            snap.selected_session_by_bot
+                .insert(bot_id.clone(), other_sid.clone());
+            assert!(
+                super::direct_activity_pill_memo(&snap, &bot_id, theme).is_none(),
+                "worker from Topic A must not appear in other topic activity pill"
+            );
+            let banners_other = super::direct_banners_memo(&snap, &bot_id, false, theme)
+                .expect("other topic banners memo");
+            assert!(
+                banners_other.active_worker_links.is_empty(),
+                "worker from Topic A must not appear in other topic worker links"
+            );
+            let (motion_other, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+                &snap.statuses[0],
+                &[],
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                Some(other_sid),
+                Some(false),
+                &[],
+            );
+            assert_eq!(motion_other, AvatarMotionState::Idle);
+        }
+
+        // 3. A legacy worker without `parent_session_id` falls back to visible for compatibility.
+        snap.statuses[0].active_workers.push(BotWorkerSummary {
+            delegation_id: AgentDelegationId::new(),
+            bot_id: bot_id.clone(),
+            parent_session_id: None,
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(legacy_worker_child_sid.clone()),
+            project_id: None,
+            workspace_id: None,
+            title: "Legacy Worker".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 2_500,
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), topic_b_sid.clone());
+        let pill_b_legacy = super::direct_activity_pill_memo(&snap, &bot_id, theme)
+            .expect("legacy worker without parent_session_id should remain visible");
+        assert_eq!(pill_b_legacy.activity.running_count, 1);
+        let banners_b_legacy =
+            super::direct_banners_memo(&snap, &bot_id, false, theme).expect("Topic B banners memo");
+        assert_eq!(
+            banners_b_legacy.active_worker_links,
+            vec![(legacy_worker_child_sid, "Legacy Worker".to_string())]
+        );
+
+        // 4. Pending waits on Topic A must not leak Waiting avatar state into Topic B.
+        snap.statuses[0].active_workers.clear();
+        snap.statuses[0].expression = BotExpressionState::Waiting;
+        snap.statuses[0].pending_waits.push(BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot_id.clone(),
+            session_id: topic_a_sid.clone(),
+            item_id: None,
+            kind: BotWaitKind::CheckBack,
+            trigger: serde_json::Value::Null,
+            prompt: "Check back on Topic A".into(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: 5_000,
+            status: BotWaitStatus::Pending,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        let (wait_a, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &snap.statuses[0],
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(&topic_a_sid),
+            Some(false),
+            &[],
+        );
+        assert_eq!(wait_a, AvatarMotionState::Waiting);
+        let (wait_b, _, _) = super::derive_direct_avatar_behavior_with_session_state(
+            &snap.statuses[0],
+            &[],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            Some(&topic_b_sid),
+            Some(false),
+            &[],
+        );
+        assert_eq!(wait_b, AvatarMotionState::Idle);
+    }
+
+    #[test]
+    fn stream_memos_isolate_mentions_workers_and_needs_you_and_track_refs() {
+        use vibex_core::{
+            AgentDelegationId, AgentId, AgentMessagePayload, AgentSessionSafety, AgentSessionState,
+            BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy, BotExpressionState,
+            BotId, BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotRecord,
+            BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind,
+            BotStatusSnapshot, BotWorkerSummary, RuntimeAgentSummary, SessionRuntimeOptionCatalog,
+            SessionToolSettings, TimelinePayload, UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+        use vibex_ui::inline_token::InlineTokenKind;
+
+        use crate::{
+            bridge::{BotMentionSessionChoice, BotSpaceSnapshot},
+            theme::SpaceTheme,
+        };
+
+        fn make_bot_status(
+            id: BotId,
+            name: &str,
+            color: BotAvatarColor,
+            home_sid: VibexSessionId,
+        ) -> BotStatusSnapshot {
+            BotStatusSnapshot {
+                bot: BotRecord {
+                    id,
+                    slug: name.to_lowercase(),
+                    name: name.to_string(),
+                    description: String::new(),
+                    template_id: None,
+                    avatar: BotAvatar {
+                        tile_color: color,
+                        ..Default::default()
+                    },
+                    reply_style: BotReplyStyle::default(),
+                    soul: String::new(),
+                    soul_sha256: String::new(),
+                    paused: false,
+                    first_look_completed: true,
+                    default_runtime: None,
+                    autonomy_preset: BotAutonomyPreset::default(),
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    tools: SessionToolSettings::default(),
+                    execution_policy: BotExecutionPolicy::default(),
+                    allowed_project_ids: Vec::new(),
+                    skill_project_ids: Vec::new(),
+                    home_workspace_id: WorkspaceId::new(),
+                    home_session_id: Some(home_sid),
+                    accepted_offers: Vec::new(),
+                    memory_config: BotMemoryConfig::default(),
+                    look_around: BotLookAroundConfig::default(),
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                    archived_at_ms: None,
+                },
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            }
+        }
+
+        let bot_main = BotId::parse("bot_main").unwrap();
+        let bot_ref = BotId::parse("bot_reviewer").unwrap();
+        let bot_other = BotId::parse("bot_other").unwrap();
+        let sid_main = VibexSessionId::parse("session_main").unwrap();
+        let sid_side = VibexSessionId::parse("session_side").unwrap();
+        let sid_ref = VibexSessionId::parse("session_ref_doc").unwrap();
+        let sid_worker_1 = VibexSessionId::parse("session_worker_1").unwrap();
+        let sid_worker_2 = VibexSessionId::parse("session_worker_2").unwrap();
+        let sid_worker_3 = VibexSessionId::parse("session_worker_3").unwrap();
+        let sid_ref_bot = VibexSessionId::parse("session_bot_ref").unwrap();
+        let sid_other_bot = VibexSessionId::parse("session_bot_other").unwrap();
+        let claude_id = AgentId::parse("claude").unwrap();
+        let codex_id = AgentId::parse("codex").unwrap();
+
+        let mut snap = BotSpaceSnapshot {
+            statuses: vec![
+                make_bot_status(
+                    bot_main.clone(),
+                    "Alpha",
+                    BotAvatarColor::Sky,
+                    sid_main.clone(),
+                ),
+                make_bot_status(
+                    bot_ref.clone(),
+                    "Reviewer",
+                    BotAvatarColor::Emerald,
+                    sid_ref_bot,
+                ),
+                make_bot_status(
+                    bot_other.clone(),
+                    "UnrelatedBot",
+                    BotAvatarColor::Coral,
+                    sid_other_bot,
+                ),
+            ],
+            ..Default::default()
+        };
+        snap.selected_session_by_bot
+            .insert(bot_main.clone(), sid_main.clone());
+        snap.direct_session_running = Some(true);
+        snap.mention_sessions = vec![
+            BotMentionSessionChoice {
+                id: sid_worker_1.clone(),
+                title: "Worker One".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 5_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_ref.clone(),
+                title: "Release Checklist".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Idle,
+                updated_at_ms: 4_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_worker_2.clone(),
+                title: "Worker Two".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 3_000,
+            },
+        ];
+        snap.runtime_catalog = Some(SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: vec![
+                RuntimeAgentSummary {
+                    agent_id: claude_id.clone(),
+                    label: "Claude Code".into(),
+                },
+                RuntimeAgentSummary {
+                    agent_id: codex_id.clone(),
+                    label: "Codex".into(),
+                },
+            ],
+            auth_sources: Vec::new(),
+            options: Vec::new(),
+        });
+
+        let msg_with_tokens = "Check vibex://session/session_ref_doc with @Reviewer and @Codex";
+        snap.direct_timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: msg_with_tokens.into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                1_500,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "Working on it.".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+
+        snap.rooms.push(BotRoomRecord {
+            id: "room_1".into(),
+            group_id: None,
+            title: "Eng Room".into(),
+            member_bot_ids: vec![bot_main.clone(), bot_ref.clone()],
+            member_refs: Vec::new(),
+            lead_bot_id: bot_main.clone(),
+            reply_mode: BotRoomReplyMode::default(),
+            last_addressed_bot_id: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        snap.room_messages.push(BotRoomMessage {
+            id: "rm_1".into(),
+            room_id: "room_1".into(),
+            sender_kind: BotRoomSenderKind::User,
+            sender_bot_id: None,
+            sender_instance_id: None,
+            sender_label: "You".into(),
+            text: msg_with_tokens.into(),
+            routed_bot_ids: vec![bot_main.clone()],
+            created_at_ms: 1_200,
+        });
+
+        let pending = super::PendingOutgoingState::default();
+        let theme = SpaceTheme::from_snapshot(&snap);
+        let direct_base =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_base =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        let needs_you_base =
+            super::direct_needs_you_memo(&snap, &bot_main, theme).expect("needs_you memo");
+        let room_base =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+
+        // Verify referenced tokens were captured accurately.
+        assert!(direct_base.known_entities.iter().any(|e| {
+            e.kind == InlineTokenKind::Session
+                && e.target == "vibex://session/session_ref_doc"
+                && e.name == "Release Checklist"
+        }));
+        assert!(
+            direct_base
+                .known_entities
+                .iter()
+                .any(|e| e.kind == InlineTokenKind::Bot && e.target == "vibex://bot/bot_reviewer")
+        );
+        assert!(
+            direct_base
+                .known_entities
+                .iter()
+                .any(|e| e.kind == InlineTokenKind::Agent && e.target == "vibex://agent/codex")
+        );
+        assert_eq!(direct_base.known_entities, room_base.known_entities);
+        assert_eq!(direct_base.bot_visuals, room_base.bot_visuals);
+
+        // 1. Reordering, adding, removing, and renaming unreferenced mention_sessions,
+        //    plus editing unreferenced Bot & Agent metadata must NOT invalidate either stream memo.
+        snap.mention_sessions.swap(0, 2);
+        snap.mention_sessions[0].title = "Worker Two Updated".into();
+        snap.mention_sessions[0].updated_at_ms = 6_000;
+        snap.mention_sessions.remove(2); // remove unreferenced worker_1
+        snap.mention_sessions.push(BotMentionSessionChoice {
+            id: sid_worker_3,
+            title: "Working on it.".into(), // matches message prose, not referenced by vibex:// URI
+            project_name: "vibex".into(),
+            state: AgentSessionState::Running,
+            updated_at_ms: 7_000,
+        });
+        snap.statuses[2].bot.name = "UnrelatedBotRenamed".into();
+        snap.statuses[2].bot.avatar.tile_color = BotAvatarColor::Amber;
+        snap.runtime_catalog.as_mut().unwrap().agents[0].label = "Claude Code v2".into();
+
+        let direct_after_mentions =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let room_after_mentions =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+        assert!(
+            direct_after_mentions == direct_base,
+            "unreferenced mention_sessions churn must not invalidate DirectStreamMemo"
+        );
+        assert!(
+            room_after_mentions == room_base,
+            "unreferenced mention_sessions churn must not invalidate RoomStreamMemo"
+        );
+
+        // 2. Starting, renaming, and finishing active_workers updates DirectBannersMemo
+        //    without invalidating DirectStreamMemo.
+        let worker_deleg_1 = AgentDelegationId::new();
+        snap.statuses[0].active_workers.push(BotWorkerSummary {
+            delegation_id: worker_deleg_1,
+            bot_id: bot_main.clone(),
+            parent_session_id: None,
+            item_id: None,
+            item_number: None,
+            child_session_id: Some(sid_worker_1.clone()),
+            project_id: None,
+            workspace_id: None,
+            title: "Build crate".into(),
+            status: "running".into(),
+            needs_attention: false,
+            human_controlled: false,
+            updated_at_ms: 8_000,
+        });
+        let direct_after_worker_start =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_after_worker_start =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        assert!(direct_after_worker_start == direct_base);
+        assert!(banners_after_worker_start != banners_base);
+
+        snap.statuses[0].active_workers[0].title = "Build & test crate".into();
+        let direct_after_worker_rename =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_after_worker_rename =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        assert!(direct_after_worker_rename == direct_base);
+        assert!(banners_after_worker_rename != banners_after_worker_start);
+
+        snap.statuses[0].active_workers.clear();
+        let direct_after_worker_finish =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let banners_after_worker_finish =
+            super::direct_banners_memo(&snap, &bot_main, false, theme).expect("banners memo");
+        assert!(direct_after_worker_finish == direct_base);
+        assert!(banners_after_worker_finish == banners_base);
+
+        // 3. Cross-topic and worker-scoped needs_you updates (even while direct session
+        //    is running!) update DirectNeedsYouMemo without invalidating DirectStreamMemo.
+        snap.statuses[0].needs_you.push(BotNeedsYouEntry {
+            id: "ny-worker".into(),
+            bot_id: bot_main.clone(),
+            bot_name: "Alpha".into(),
+            item_id: None,
+            item_number: None,
+            session_id: sid_main.clone(),
+            worker_session_id: Some(sid_worker_1),
+            title: "Worker wants shell access".into(),
+            detail: "cargo test".into(),
+            options: Vec::new(),
+            approval_request_id: Some("req-worker-1".into()),
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 8_500,
+        });
+        snap.statuses[0].needs_you.push(BotNeedsYouEntry {
+            id: "ny-other-topic".into(),
+            bot_id: bot_main.clone(),
+            bot_name: "Alpha".into(),
+            item_id: None,
+            item_number: None,
+            session_id: sid_side,
+            worker_session_id: None,
+            title: "Side topic check".into(),
+            detail: "Please review".into(),
+            options: Vec::new(),
+            approval_request_id: Some("req-side-1".into()),
+            source_instance_id: None,
+            source_instance_label: None,
+            unread: true,
+            created_at_ms: 8_600,
+        });
+        let direct_after_needs_you =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let needs_you_after =
+            super::direct_needs_you_memo(&snap, &bot_main, theme).expect("needs_you memo");
+        assert!(
+            direct_after_needs_you == direct_base,
+            "worker and cross-topic needs_you updates must not invalidate DirectStreamMemo"
+        );
+        assert!(needs_you_after != needs_you_base);
+        assert_eq!(needs_you_after.needs_you.len(), 2);
+
+        // 4. Updating a referenced session title, referenced Bot, or referenced Agent
+        //    MUST invalidate and refresh both DirectStreamMemo and RoomStreamMemo.
+        snap.mention_sessions
+            .iter_mut()
+            .find(|s| s.id == sid_ref)
+            .unwrap()
+            .title = "Release Checklist v2".into();
+        let direct_after_ref_rename =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let room_after_ref_rename =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+        assert!(direct_after_ref_rename != direct_base);
+        assert!(room_after_ref_rename != room_base);
+        assert!(direct_after_ref_rename.known_entities.iter().any(|e| {
+            e.kind == InlineTokenKind::Session
+                && e.target == "vibex://session/session_ref_doc"
+                && e.name == "Release Checklist v2"
+        }));
+
+        snap.statuses[1].bot.avatar.tile_color = BotAvatarColor::Rose;
+        let direct_after_bot_edit =
+            super::direct_stream_memo(&snap, &bot_main, &pending, theme).expect("direct memo");
+        let room_after_bot_edit =
+            super::room_stream_memo(&snap, "room_1", &pending, theme).expect("room memo");
+        assert!(direct_after_bot_edit != direct_after_ref_rename);
+        assert!(room_after_bot_edit != room_after_ref_rename);
+    }
+
+    #[test]
+    fn autoscroll_stays_stable_when_top_banner_or_needs_you_changes_height() {
+        use super::{AutoScrollAction, AutoScrollState};
+
+        let mut st = AutoScrollState::new();
+        // Mount at bottom: viewport=500, content=1200 (overflow=700).
+        assert_eq!(
+            st.on_geometry_or_scroll(700.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 1. Pinned user: top worker banner appears (+40px) -> smoothly tracks bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(700.0, 500.0, 1240.0),
+            AutoScrollAction::ScrollToEnd { animated: false }
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(740.0, 500.0, 1240.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 2. Pinned user: top worker banner disappears (-40px) with deferred clamp -> stays pinned.
+        assert_eq!(
+            st.on_geometry_or_scroll(740.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(700.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert!(st.pinned_to_bottom);
+
+        // 3. Unpinned user reading slightly above bottom (offset=660, overflow=700):
+        //    must stay unpinned when a banner/needs_you card shrinks content and clamps offset,
+        //    even if a stationary scroll event arrives afterwards near the new bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(660.0, 500.0, 1200.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.pinned_to_bottom);
+
+        // Banner/card shrinks by 50px -> overflow drops to 650, platform clamps offset 660 -> 650.
+        assert_eq!(
+            st.on_geometry_or_scroll(660.0, 500.0, 1150.0),
+            AutoScrollAction::None
+        );
+        assert_eq!(
+            st.on_geometry_or_scroll(650.0, 500.0, 1150.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.pinned_to_bottom);
+
+        // Stationary follow-up event at offset=650 must NOT spuriously re-pin.
+        assert_eq!(
+            st.on_geometry_or_scroll(650.0, 500.0, 1150.0),
+            AutoScrollAction::None
+        );
+        assert!(
+            !st.pinned_to_bottom,
+            "stationary scroll event after banner/card shrink must not re-pin an unpinned user"
+        );
+
+        // Next banner growth (+40px) while unpinned must NOT snap user to bottom.
+        assert_eq!(
+            st.on_geometry_or_scroll(650.0, 500.0, 1190.0),
+            AutoScrollAction::None
+        );
+        assert!(!st.pinned_to_bottom);
+    }
+
+    #[test]
+    fn direct_chat_preserves_bubble_node_ids_across_worker_and_mention_session_churn() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentDelegationId, AgentMessagePayload, AgentSessionSafety, AgentSessionState,
+            BotAutonomyPreset, BotAvatar, BotExecutionPolicy, BotExpressionState, BotId,
+            BotLookAroundConfig, BotMemoryConfig, BotNeedsYouEntry, BotRecord, BotReplyStyle,
+            BotStatusSnapshot, BotWorkerSummary, SessionToolSettings, TimelinePayload,
+            UserMessagePayload, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{
+                BotMentionSessionChoice, BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget,
+            },
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_stable").unwrap();
+        let sid_main = VibexSessionId::parse("session_stable_main").unwrap();
+        let sid_side = VibexSessionId::parse("session_stable_side").unwrap();
+        let sid_ref = VibexSessionId::parse("session_stable_ref").unwrap();
+        let sid_w1 = VibexSessionId::parse("session_worker_alpha").unwrap();
+        let sid_w2 = VibexSessionId::parse("session_worker_beta").unwrap();
+        let sid_w3 = VibexSessionId::parse("session_worker_gamma").unwrap();
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "stable-bot".into(),
+                name: "StableBot".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main.clone());
+        snap.mention_sessions = vec![
+            BotMentionSessionChoice {
+                id: sid_w1.clone(),
+                title: "Worker Alpha".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 5_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_ref.clone(),
+                title: "RefSessionV1".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Idle,
+                updated_at_ms: 4_000,
+            },
+            BotMentionSessionChoice {
+                id: sid_w2.clone(),
+                title: "Worker Beta".into(),
+                project_name: "vibex".into(),
+                state: AgentSessionState::Running,
+                updated_at_ms: 3_000,
+            },
+        ];
+        snap.direct_timeline = vec![
+            make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "USER_HISTORY_SENTINEL inspect vibex://session/session_stable_ref".into(),
+                    ..Default::default()
+                }),
+            ),
+            make_item(
+                2,
+                1_200,
+                TimelinePayload::AgentMessage(AgentMessagePayload {
+                    text: "BOT_HISTORY_SENTINEL all set".into(),
+                    is_final: true,
+                }),
+            ),
+        ];
+
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+
+        type StabilitySetup = (
+            BotId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            VibexSessionId,
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+        );
+        thread_local! {
+            static STABILITY_SETUP: RefCell<Option<StabilitySetup>> = const { RefCell::new(None) };
+        }
+        STABILITY_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((
+                bot_id.clone(),
+                sid_main,
+                sid_side,
+                sid_ref,
+                sid_w1,
+                sid_w2,
+                sid_w3,
+                snap,
+                bridge,
+            ));
+        });
+
+        #[component]
+        fn StreamStabilityStage() -> impl IntoElement {
+            let (bot_id, sid_main, sid_side, sid_ref, sid_w1, sid_w2, sid_w3, snap, bridge) =
+                STABILITY_SETUP
+                    .with(|slot| slot.borrow_mut().take())
+                    .expect("stability setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+
+            let sid_w3_btn = sid_w3.clone();
+            let bot_id_w = bot_id.clone();
+            let sid_w1_w = sid_w1.clone();
+            let sid_w2_w = sid_w2.clone();
+            let bot_id_ny = bot_id.clone();
+            let sid_main_ny = sid_main.clone();
+            let sid_side_ny = sid_side.clone();
+            let sid_w1_ny = sid_w1.clone();
+            let sid_ref_rename = sid_ref.clone();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    view()
+                        .w(px(120.0))
+                        .flex_shrink_0()
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.mention_sessions.swap(0, 2);
+                                        s.mention_sessions[0].title = "Worker Beta Ticked".into();
+                                        s.mention_sessions[0].updated_at_ms += 100;
+                                        s.mention_sessions.push(BotMentionSessionChoice {
+                                            id: sid_w3_btn.clone(),
+                                            title: "Worker Gamma".into(),
+                                            project_name: "vibex".into(),
+                                            state: AgentSessionState::Running,
+                                            updated_at_ms: 9_000,
+                                        });
+                                    });
+                                })
+                                .child(text("__churn_mentions__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].active_workers = vec![
+                                            BotWorkerSummary {
+                                                delegation_id: AgentDelegationId::new(),
+                                                bot_id: bot_id_w.clone(),
+                                                parent_session_id: None,
+                                                item_id: None,
+                                                item_number: None,
+                                                child_session_id: Some(sid_w1_w.clone()),
+                                                project_id: None,
+                                                workspace_id: None,
+                                                title: "WORKER_PILL_V1".into(),
+                                                status: "running".into(),
+                                                needs_attention: false,
+                                                human_controlled: false,
+                                                updated_at_ms: 6_000,
+                                            },
+                                            BotWorkerSummary {
+                                                delegation_id: AgentDelegationId::new(),
+                                                bot_id: bot_id_w.clone(),
+                                                parent_session_id: None,
+                                                item_id: None,
+                                                item_number: None,
+                                                child_session_id: Some(sid_w2_w.clone()),
+                                                project_id: None,
+                                                workspace_id: None,
+                                                title: "WORKER_PILL_TWO".into(),
+                                                status: "running".into(),
+                                                needs_attention: false,
+                                                human_controlled: false,
+                                                updated_at_ms: 6_100,
+                                            },
+                                        ];
+                                    });
+                                })
+                                .child(text("__start_workers__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        if let Some(first) =
+                                            s.statuses[0].active_workers.first_mut()
+                                        {
+                                            first.title = "WORKER_PILL_V2".into();
+                                        }
+                                    });
+                                })
+                                .child(text("__rename_worker__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].active_workers.clear();
+                                    });
+                                })
+                                .child(text("__finish_workers__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].needs_you = vec![
+                                            BotNeedsYouEntry {
+                                                id: "ny-worker-mounted".into(),
+                                                bot_id: bot_id_ny.clone(),
+                                                bot_name: "StableBot".into(),
+                                                item_id: None,
+                                                item_number: None,
+                                                session_id: sid_main_ny.clone(),
+                                                worker_session_id: Some(sid_w1_ny.clone()),
+                                                title: "Approve worker tool".into(),
+                                                detail: "Run tests in worktree".into(),
+                                                options: Vec::new(),
+                                                approval_request_id: Some("req-mounted-1".into()),
+                                                source_instance_id: None,
+                                                source_instance_label: None,
+                                                unread: true,
+                                                created_at_ms: 7_000,
+                                            },
+                                            BotNeedsYouEntry {
+                                                id: "ny-side-mounted".into(),
+                                                bot_id: bot_id_ny.clone(),
+                                                bot_name: "StableBot".into(),
+                                                item_id: None,
+                                                item_number: None,
+                                                session_id: sid_side_ny.clone(),
+                                                worker_session_id: None,
+                                                title: "CROSS_TOPIC_NEEDS_YOU".into(),
+                                                detail: "Waiting in another topic".into(),
+                                                options: Vec::new(),
+                                                approval_request_id: None,
+                                                source_instance_id: None,
+                                                source_instance_label: None,
+                                                unread: true,
+                                                created_at_ms: 7_100,
+                                            },
+                                        ];
+                                    });
+                                })
+                                .child(text("__add_needs_you__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        s.statuses[0].needs_you.clear();
+                                    });
+                                })
+                                .child(text("__clear_needs_you__")),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    snapshot.update(|s| {
+                                        s.revision += 1;
+                                        if let Some(entry) = s
+                                            .mention_sessions
+                                            .iter_mut()
+                                            .find(|m| m.id == sid_ref_rename)
+                                        {
+                                            entry.title = "RefSessionV2".into();
+                                        }
+                                    });
+                                })
+                                .child(text("__rename_ref_session__")),
+                        ),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[derive(Default)]
+        struct MountedTree {
+            root: Option<NodeId>,
+            parents: HashMap<NodeId, NodeId>,
+            children: HashMap<NodeId, Vec<NodeId>>,
+            kinds: HashMap<NodeId, ViewKind>,
+            frame_heights: HashMap<NodeId, f32>,
+            texts: HashMap<NodeId, String>,
+            pressable: HashSet<NodeId>,
+        }
+
+        impl MountedTree {
+            fn pump(&mut self, core: &mut Core<SimpleTextEngine>) {
+                for _ in 0..8 {
+                    let mut events = Vec::new();
+                    core.take_events(&mut events);
+                    let mut had_layout = false;
+                    for ev in events {
+                        if let JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } = ev
+                        {
+                            core.component_layout(host, id, &listener, frame);
+                            had_layout = true;
+                        }
+                    }
+                    let Some(batch) = core.commit() else {
+                        if !had_layout {
+                            break;
+                        }
+                        continue;
+                    };
+                    for item in batch.items {
+                        match item {
+                            MountItem::Create { id, kind } => {
+                                self.kinds.insert(id, kind);
+                            }
+                            MountItem::Insert { parent, child, .. } => {
+                                if (self.root.is_none() && !self.parents.contains_key(&parent))
+                                    || self.root == Some(child)
+                                {
+                                    self.root = Some(parent);
+                                }
+                                if let Some(prev_parent) = self.parents.insert(child, parent)
+                                    && let Some(siblings) = self.children.get_mut(&prev_parent)
+                                {
+                                    siblings.retain(|&id| id != child);
+                                }
+                                let siblings = self.children.entry(parent).or_default();
+                                if !siblings.contains(&child) {
+                                    siblings.push(child);
+                                }
+                            }
+                            MountItem::Remove { id } => {
+                                if let Some(parent) = self.parents.remove(&id)
+                                    && let Some(siblings) = self.children.get_mut(&parent)
+                                {
+                                    siblings.retain(|&child| child != id);
+                                }
+                            }
+                            MountItem::Delete { id } => {
+                                if let Some(parent) = self.parents.remove(&id)
+                                    && let Some(siblings) = self.children.get_mut(&parent)
+                                {
+                                    siblings.retain(|&child| child != id);
+                                }
+                                self.children.remove(&id);
+                                self.kinds.remove(&id);
+                                self.frame_heights.remove(&id);
+                                self.texts.remove(&id);
+                                self.pressable.remove(&id);
+                            }
+                            MountItem::Frame { id, frame } => {
+                                self.frame_heights.insert(id, frame.size.height.0);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.texts.insert(id, text.text.to_string());
+                            }
+                            MountItem::Events { id, events } => {
+                                if events.contains(EventKind::Press) {
+                                    self.pressable.insert(id);
+                                } else {
+                                    self.pressable.remove(&id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            fn is_mounted(&self, id: NodeId) -> bool {
+                let Some(root) = self.root else {
+                    return false;
+                };
+                let mut cur = id;
+                for _ in 0..128 {
+                    if cur == root {
+                        return true;
+                    }
+                    let Some(&parent) = self.parents.get(&cur) else {
+                        return false;
+                    };
+                    cur = parent;
+                }
+                false
+            }
+
+            fn text_node(&self, needle: &str) -> Option<NodeId> {
+                self.texts
+                    .iter()
+                    .find(|&(&id, txt)| self.is_mounted(id) && txt.contains(needle))
+                    .map(|(&id, _)| id)
+            }
+
+            fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                let mut cur = self.text_node(needle)?;
+                for _ in 0..32 {
+                    if self.pressable.contains(&cur) {
+                        return Some(cur);
+                    }
+                    cur = *self.parents.get(&cur)?;
+                }
+                None
+            }
+
+            fn scroll_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                let mut cur = self.text_node(needle)?;
+                for _ in 0..64 {
+                    if self.kinds.get(&cur) == Some(&ViewKind::Scroll) {
+                        return Some(cur);
+                    }
+                    cur = *self.parents.get(&cur)?;
+                }
+                None
+            }
+
+            fn ancestor_chain_to_scroll(&self, start: NodeId, scroll_id: NodeId) -> Vec<NodeId> {
+                let mut chain = vec![start];
+                let mut cur = start;
+                for _ in 0..64 {
+                    if cur == scroll_id {
+                        break;
+                    }
+                    let Some(&parent) = self.parents.get(&cur) else {
+                        break;
+                    };
+                    chain.push(parent);
+                    cur = parent;
+                }
+                chain
+            }
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<StreamStabilityStage>(|| ());
+        core.mount_root(&root);
+        let mut tree = MountedTree::default();
+        tree.pump(&mut core);
+
+        let main_scroll = tree
+            .scroll_ancestor_of_text("BOT_HISTORY_SENTINEL")
+            .expect("main scroll container");
+        let baseline_scroll_h = *tree
+            .frame_heights
+            .get(&main_scroll)
+            .expect("baseline scroll height");
+        let user_node = tree
+            .text_node("USER_HISTORY_SENTINEL")
+            .expect("user message bubble mounted");
+        let bot_node = tree
+            .text_node("BOT_HISTORY_SENTINEL")
+            .expect("bot message bubble mounted");
+        let ref_token_v1 = tree
+            .text_node("RefSessionV1")
+            .expect("referenced session token mounted");
+        let baseline_user_chain = tree.ancestor_chain_to_scroll(user_node, main_scroll);
+        let baseline_bot_chain = tree.ancestor_chain_to_scroll(bot_node, main_scroll);
+        let baseline_ref_chain = tree.ancestor_chain_to_scroll(ref_token_v1, main_scroll);
+
+        let assert_bubbles_preserved = |tree: &MountedTree, phase: &str| {
+            assert_eq!(
+                tree.text_node("USER_HISTORY_SENTINEL"),
+                Some(user_node),
+                "user bubble text NodeId changed during {phase}"
+            );
+            assert_eq!(
+                tree.text_node("BOT_HISTORY_SENTINEL"),
+                Some(bot_node),
+                "bot bubble text NodeId changed during {phase}"
+            );
+            assert_eq!(
+                tree.text_node("RefSessionV1"),
+                Some(ref_token_v1),
+                "referenced session token NodeId changed during {phase}"
+            );
+            assert_eq!(
+                tree.ancestor_chain_to_scroll(user_node, main_scroll),
+                baseline_user_chain,
+                "user bubble ancestor chain (including selectable view) changed during {phase}"
+            );
+            assert_eq!(
+                tree.ancestor_chain_to_scroll(bot_node, main_scroll),
+                baseline_bot_chain,
+                "bot bubble ancestor chain (including selectable view) changed during {phase}"
+            );
+            assert_eq!(
+                tree.ancestor_chain_to_scroll(ref_token_v1, main_scroll),
+                baseline_ref_chain,
+                "referenced session token ancestor chain changed during {phase}"
+            );
+            let current_h = *tree.frame_heights.get(&main_scroll).expect("scroll height");
+            assert!(
+                (current_h - baseline_scroll_h).abs() < 0.5,
+                "scroll viewport height shifted during {phase}: {baseline_scroll_h} -> {current_h}"
+            );
+        };
+
+        let churn_mentions_btn = tree
+            .pressable_ancestor_of_text("__churn_mentions__")
+            .expect("churn mentions button");
+        let start_workers_btn = tree
+            .pressable_ancestor_of_text("__start_workers__")
+            .expect("start workers button");
+        let rename_worker_btn = tree
+            .pressable_ancestor_of_text("__rename_worker__")
+            .expect("rename worker button");
+        let finish_workers_btn = tree
+            .pressable_ancestor_of_text("__finish_workers__")
+            .expect("finish workers button");
+        let add_needs_you_btn = tree
+            .pressable_ancestor_of_text("__add_needs_you__")
+            .expect("add needs_you button");
+        let clear_needs_you_btn = tree
+            .pressable_ancestor_of_text("__clear_needs_you__")
+            .expect("clear needs_you button");
+        let rename_ref_session_btn = tree
+            .pressable_ancestor_of_text("__rename_ref_session__")
+            .expect("rename ref session button");
+
+        // 1. Alternating mention_sessions order + adding/renaming unreferenced worker sessions.
+        core.component_event(churn_mentions_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert_bubbles_preserved(&tree, "mention_sessions churn");
+
+        // 2. Starting background workers mounts the isolated worker banner without rebuilding bubbles.
+        core.component_event(start_workers_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("WORKER_PILL_V1").is_some());
+        assert!(tree.text_node("WORKER_PILL_TWO").is_some());
+        assert_bubbles_preserved(&tree, "active_workers start");
+
+        // 3. Renaming an active worker updates the banner without rebuilding bubbles.
+        core.component_event(rename_worker_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("WORKER_PILL_V2").is_some());
+        assert!(tree.text_node("WORKER_PILL_V1").is_none());
+        assert_bubbles_preserved(&tree, "active_workers rename");
+
+        // 4. Finishing all workers removes the banner without rebuilding bubbles.
+        core.component_event(finish_workers_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("WORKER_PILL_V2").is_none());
+        assert_bubbles_preserved(&tree, "active_workers finish");
+
+        // 5. Adding worker + cross-topic needs_you cards and toggling tool details preserves bubbles.
+        core.component_event(add_needs_you_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("CROSS_TOPIC_NEEDS_YOU").is_some());
+        assert_bubbles_preserved(&tree, "needs_you appear");
+
+        if let Some(details_btn) = tree.pressable_ancestor_of_text("Tool details") {
+            core.component_event(details_btn, EventKind::Press, &EventPayload::None);
+            tree.pump(&mut core);
+            assert_bubbles_preserved(&tree, "needs_you toggle tool details");
+        }
+
+        core.component_event(clear_needs_you_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("CROSS_TOPIC_NEEDS_YOU").is_none());
+        assert_bubbles_preserved(&tree, "needs_you clear");
+
+        // 6. Renaming the *referenced* session MUST refresh its inline token label.
+        core.component_event(
+            rename_ref_session_btn,
+            EventKind::Press,
+            &EventPayload::None,
+        );
+        tree.pump(&mut core);
+        assert!(
+            tree.text_node("RefSessionV2").is_some(),
+            "renaming a referenced session must update its rendered inline token"
+        );
+    }
+
+    #[test]
+    fn live_copilot_summary_helpers_format_duration_and_avoid_trailing_ellipses() {
+        use super::{
+            BotLiveCoPilotMode, BotSpaceLocale, bot_live_codes, format_live_summary_duration,
+            live_summary_end_reason_label, live_summary_mode_label,
+        };
+        assert_eq!(format_live_summary_duration(0), "0s");
+        assert_eq!(format_live_summary_duration(42_500), "42s");
+        assert_eq!(format_live_summary_duration(120_000), "2m");
+        assert_eq!(format_live_summary_duration(135_000), "2m 15s");
+        assert_eq!(format_live_summary_duration(3_840_000), "1h 04m");
+
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for mode in [
+                BotLiveCoPilotMode::Guide,
+                BotLiveCoPilotMode::CoOp,
+                BotLiveCoPilotMode::Demonstrate,
+            ] {
+                let label = live_summary_mode_label(mode, locale);
+                assert!(!label.ends_with('…') && !label.ends_with("..."));
+            }
+            for reason in [
+                bot_live_codes::IDLE_TIMEOUT,
+                "handover",
+                bot_live_codes::HARD_STOPPED,
+            ] {
+                let badge = live_summary_end_reason_label(reason, locale).unwrap();
+                assert!(!badge.ends_with('…') && !badge.ends_with("..."));
+            }
+            assert!(live_summary_end_reason_label("owner_closed", locale).is_none());
+        }
+    }
+
+    #[test]
+    fn activity_pill_has_no_trailing_phantom_gap_when_headline_truncates() {
+        use std::{collections::HashMap, sync::Arc};
+
+        use nsh_core::{
+            AttributedText, Bounds, Core, MountItem, NodeId, Points, Size, TextEngine, TextLayout,
+            ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{BotAvatar, BotExpressionState, BotId};
+
+        use super::{
+            BotSpaceLocale, BotToolActivityRow, BotToolActivityState, TurnToolActivitySummary,
+            render_bot_tool_activity_bar,
+        };
+        use crate::{
+            avatar::use_avatar_clock,
+            theme::{SpaceTheme, bot_palette},
+        };
+
+        #[derive(Default)]
+        struct MonoTextEngine;
+
+        impl TextEngine for MonoTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points(18.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[component]
+        fn PillStage() -> impl IntoElement {
+            let bot_id = BotId::parse("bot_pill").unwrap();
+            let avatar = BotAvatar::default();
+            let theme = SpaceTheme::from_snapshot(&crate::bridge::BotSpaceSnapshot::default());
+            let pal = bot_palette(avatar.tile_color, theme.dark);
+            let clock = use_avatar_clock();
+            let activity = TurnToolActivitySummary {
+                turn_key: 1,
+                items: vec![
+                    BotToolActivityRow {
+                        key: "worker:1".into(),
+                        label: "后台 Agent 处理中：Fix 3 Bot UI bugs: sidebar close, card layout, composer height, and trailing width".into(),
+                        detail: None,
+                        state: BotToolActivityState::Running,
+                    },
+                    BotToolActivityRow {
+                        key: "tool:2".into(),
+                        label: "Checked status".into(),
+                        detail: None,
+                        state: BotToolActivityState::Completed,
+                    },
+                ],
+                running_count: 1,
+                failed_count: 0,
+            };
+            let drawer = signal(false);
+            view().size_full().child(render_bot_tool_activity_bar(
+                &bot_id,
+                &avatar,
+                BotExpressionState::Working,
+                &activity,
+                true,
+                pal,
+                theme,
+                BotSpaceLocale::ZhCn,
+                px(760.0).into(),
+                drawer,
+                || {},
+                clock,
+            ))
+        }
+
+        let mut core = Core::new(
+            MonoTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(400.0),
+            },
+        );
+        let root = Root::new::<PillStage>(|| ());
+        core.mount_root(&root);
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut kinds: HashMap<NodeId, ViewKind> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::Create { id, kind } => {
+                        kinds.insert(id, kind);
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                        children.entry(parent).or_default().push(child);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let badge_text = texts
+            .iter()
+            .find(|(_, txt)| txt.as_str() == "1/2")
+            .map(|(&id, _)| id)
+            .expect("count badge mounted");
+        let badge_box = *parents.get(&badge_text).expect("badge container");
+        let pill_id = *parents.get(&badge_box).expect("pill button");
+        let pill_frame = *frames.get(&pill_id).expect("pill frame");
+        let pill_children = children.get(&pill_id).expect("pill children");
+        let chevron_id = *pill_children.last().expect("trailing chevron");
+        let chevron_frame = *frames.get(&chevron_id).expect("chevron frame");
+        let chevron_right = chevron_frame.origin.x.0 + chevron_frame.size.width.0;
+        let trailing_space = pill_frame.size.width.0 - chevron_right;
+        assert!(
+            trailing_space <= 16.0,
+            "activity pill has phantom trailing gap ({trailing_space:.1}px): pill_w={}, chevron_right={chevron_right}",
+            pill_frame.size.width.0,
+        );
+    }
+
+    #[test]
+    fn needs_you_tray_separates_approvals_collapses_multi_items_and_dispatches_option_replies() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotItemId, BotItemStatus, BotLookAroundConfig,
+            BotMemoryConfig, BotNeedsYouEntry, BotRecord, BotReplyStyle, BotStatusSnapshot,
+            SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32 * 8.0).min(max_width.map_or(f32::INFINITY, |m| m.0));
+                Size {
+                    width: Points(w),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_tray").unwrap();
+        let sid_main = VibexSessionId::parse("session_tray_main").unwrap();
+        let item_32 = BotItemId::new();
+        let item_30 = BotItemId::new();
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![
+                BotNeedsYouEntry {
+                    id: "perm:req-push".into(),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: None,
+                    item_number: None,
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "Run git push".into(),
+                    detail: "Approval required".into(),
+                    options: Vec::new(),
+                    approval_request_id: Some("req-push".into()),
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 3_000,
+                },
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_32.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_32.clone()),
+                    item_number: Some(32),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#32 Issue #46 roadmap".into(),
+                    detail: "Pick Plan A or Plan B".into(),
+                    options: vec!["Plan A".into(), "Plan B".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 2_000,
+                },
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_30.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_30.clone()),
+                    item_number: Some(30),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#30 Issue #101 rebase".into(),
+                    detail: "Should I dispatch the worker?".into(),
+                    options: Vec::new(),
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 1_500,
+                },
+            ],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main.clone());
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        thread_local! {
+            static TRAY_SETUP: RefCell<Option<(BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+        TRAY_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge)));
+
+        #[component]
+        fn TrayStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = TRAY_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("tray setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                signal(String::new()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<TrayStage>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        let mut mounted: HashSet<NodeId> = HashSet::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    mounted: &mut HashSet<NodeId>| {
+            for _ in 0..6 {
+                let mut evs = Vec::new();
+                core.take_events(&mut evs);
+                for ev in evs {
+                    if let JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } = ev
+                    {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                }
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, .. } => {
+                            mounted.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                            mounted.insert(child);
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            parents.remove(&id);
+                            mounted.remove(&id);
+                            texts.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_pressable = |needle: &str,
+                              parents: &HashMap<NodeId, NodeId>,
+                              texts: &HashMap<NodeId, String>,
+                              pressable: &HashSet<NodeId>,
+                              mounted: &HashSet<NodeId>|
+         -> Option<NodeId> {
+            let mut cur = texts
+                .iter()
+                .find(|&(&id, txt)| mounted.contains(&id) && txt.as_str() == needle)
+                .map(|(&id, _)| id)?;
+            for _ in 0..24 {
+                if pressable.contains(&cur) {
+                    return Some(cur);
+                }
+                cur = *parents.get(&cur)?;
+            }
+            None
+        };
+
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        // Approval card is immediately visible and labeled "Approval needed".
+        assert!(texts.values().any(|t| t == "Approval needed"));
+        // Multiple work items start collapsed into the compact dock summary bar.
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("2 items need your input"))
+        );
+        assert!(
+            !texts.values().any(|t| t == "Plan A"),
+            "multi-item work tray should start collapsed"
+        );
+        // Legacy "Mark read" button is gone.
+        assert!(!texts.values().any(|t| t == "Mark read"));
+
+        // Expand the work-item dock and click quick option "Plan A".
+        let expand_btn = find_pressable("Expand", &parents, &texts, &pressable, &mounted)
+            .expect("expand button");
+        core.component_event(expand_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        assert!(texts.values().any(|t| t == "Needs input"));
+        let plan_a_btn = find_pressable("Plan A", &parents, &texts, &pressable, &mounted)
+            .expect("Plan A option button");
+        core.component_event(plan_a_btn, EventKind::Press, &EventPayload::None);
+
+        let cmd = rx.try_recv().expect("option click emits ReplyNeedsYouItem");
+        assert!(matches!(
+            cmd,
+            BotSpaceCommand::ReplyNeedsYouItem {
+                item_id,
+                reply_text,
+                ..
+            } if item_id == item_32 && reply_text == "Plan A"
+        ));
+
+        // Clicking Done on #30 emits UpdateItemStatus(Done) instead of misleading DismissNeedsYou.
+        let done_btn =
+            find_pressable("Done", &parents, &texts, &pressable, &mounted).expect("Done button");
+        core.component_event(done_btn, EventKind::Press, &EventPayload::None);
+        let cmd2 = rx.try_recv().expect("Done emits UpdateItemStatus");
+        assert!(matches!(
+            cmd2,
+            BotSpaceCommand::UpdateItemStatus {
+                status: BotItemStatus::Done,
+                ..
+            }
+        ));
     }
 }

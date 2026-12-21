@@ -1032,6 +1032,10 @@ pub struct SessionHost {
     pub bot: BotSessionHost,
     /// Native mobile Repo Hub (Forge) host bindings and compact Changes branch PR/CI card.
     pub forge: crate::screens::forge::ForgeHost,
+    /// Native mobile Config Center host bindings.
+    pub management: crate::screens::management::ManagementHost,
+    /// Native mobile Usage Statistics host bindings.
+    pub usage: crate::screens::usage::UsageHost,
 }
 
 /// Active Android virtual-screen banner controls rendered below the session top bar.
@@ -1085,6 +1089,12 @@ impl BotSessionHost {
         let noop_bool: Rc<dyn Fn(bool)> = Rc::new(|_| {});
         let noop_str_bool: crate::screens::bot_chat::BotPauseCallback = Rc::new(|_, _| {});
         let noop_str_str: crate::screens::bot_chat::BotOfferAcceptCallback = Rc::new(|_, _| {});
+        let noop_create_topic: crate::screens::bot_chat::BotCreateTopicCallback =
+            Rc::new(|_, _| {});
+        let noop_rename_topic: crate::screens::bot_chat::BotRenameTopicCallback =
+            Rc::new(|_, _, _| {});
+        let noop_archive_topic: crate::screens::bot_chat::BotArchiveTopicCallback =
+            Rc::new(|_, _, _| {});
         let noop_reorder: crate::screens::bot_chat::BotReorderCallback = Rc::new(|_, _| {});
         let sidebar_collapsed = signal(false);
         Self {
@@ -1101,12 +1111,17 @@ impl BotSessionHost {
             chat: crate::screens::bot_chat::BotChatBannerHost {
                 banner: signal(None),
                 busy: signal(false),
+                topics_error: signal(None),
                 render_avatar: None,
                 on_start_fresh: noop_str.clone(),
                 on_toggle_pause: noop_str_bool.clone(),
                 on_open_activity: noop_str.clone(),
                 on_open_needs_you: noop.clone(),
-                on_accept_offer: noop_str_str,
+                on_accept_offer: noop_str_str.clone(),
+                on_select_topic: noop_str_str,
+                on_create_topic: noop_create_topic,
+                on_rename_topic: noop_rename_topic,
+                on_archive_topic: noop_archive_topic,
             },
             activity: crate::screens::bot_activity::BotActivityHost {
                 open: signal(false),
@@ -1167,6 +1182,7 @@ impl BotSessionHost {
                 on_refresh: noop.clone(),
                 on_open: noop_str.clone(),
                 on_approve: noop_str.clone(),
+                on_reply_option: None,
                 on_snooze: noop_str.clone(),
                 on_snooze_until: None,
                 on_dismiss: noop_str,
@@ -1251,6 +1267,9 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         menu: signal(None),
         rename: signal(false),
         reschedule: signal(None),
+        bot_topics: signal(None),
+        bot_topic_rename: signal(None),
+        bot_topic_rename_draft: signal(String::new()),
     };
     let initial_tab = if host.git_open.get_untracked() {
         Some(WorkbenchTab::Changes)
@@ -1276,6 +1295,15 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let bot_inbox_close = host.bot.needs_you_inbox.on_close.clone();
     pager.on_pre_back(move || {
         if menu::dismiss(overlays.menu) {
+            return true;
+        }
+        if overlays.bot_topic_rename.with_untracked(Option::is_some) {
+            overlays.bot_topic_rename.set(None);
+            dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_topics.with_untracked(Option::is_some) {
+            overlays.bot_topics.set(None);
             return true;
         }
         if bot_inbox_open.get_untracked() {
@@ -1312,7 +1340,20 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                     (host.forge.on_back_detail)();
                 } else {
                     (host.forge.on_close)();
+                    pager.open(ShellPage::Sessions);
                 }
+                true
+            }
+            ShellPage::Home if host.management.open.get_untracked() => {
+                dismiss_keyboard();
+                (host.management.on_close)();
+                pager.open(ShellPage::Sessions);
+                true
+            }
+            ShellPage::Home if host.usage.open.get_untracked() => {
+                dismiss_keyboard();
+                (host.usage.on_close)();
+                pager.open(ShellPage::Sessions);
                 true
             }
             // Backing out of a session being written puts its Agent settings
@@ -1338,23 +1379,31 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
             _ => false,
         }
     });
-    // A session is written (or Repo Hub opened) on the conversation page, whichever page asked
-    // for it.
+    // A session is written (or Repo Hub / Config Center / Usage opened) on the conversation page,
+    // whichever page asked for it.
     let forge_open = host.forge.open;
+    let management_open = host.management.open;
+    let usage_open = host.usage.open;
     effect(move || {
-        if (creating.get() || forge_open.get()) && pager.page_untracked() != ShellPage::Home {
+        if (creating.get() || forge_open.get() || management_open.get() || usage_open.get())
+            && pager.page_untracked() != ShellPage::Home
+        {
             pager.close();
         }
     });
-    // Bot chats are conversational IM surfaces with no right-side Workbench
-    // pane; disabling it in the pager blocks both left-swipe and programmatic
-    // opens while a Bot chat is active.
+    // Bot chats and full-screen auxiliary pages (Repo Hub, Config Center, Usage) have no
+    // right-side Workbench pane; disabling it in the pager blocks both left-swipe and
+    // programmatic opens while active.
     let bot_banner = host.bot.chat.banner;
     let forge_open_for_pager = host.forge.open;
+    let management_open_for_pager = host.management.open;
+    let usage_open_for_pager = host.usage.open;
     effect(move || {
         let bot_active = !creating.get() && bot_banner.with(Option::is_some);
-        let repo_hub_active = forge_open_for_pager.get();
-        pager.set_workbench_enabled(!bot_active && !repo_hub_active);
+        let overlay_active = forge_open_for_pager.get()
+            || management_open_for_pager.get()
+            || usage_open_for_pager.get();
+        pager.set_workbench_enabled(!bot_active && !overlay_active);
     });
     let active = host.active;
     let session = active_session(&host);
@@ -1365,7 +1414,12 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     effect(move || {
         let is_terminal =
             session.with(|session| session.as_ref().is_some_and(|session| session.terminal));
-        let open = pager.page() == ShellPage::Home && !creating.get() && is_terminal;
+        let open = pager.page() == ShellPage::Home
+            && !creating.get()
+            && !forge_open.get()
+            && !management_open.get()
+            && !usage_open.get()
+            && is_terminal;
         session_terminal_visible.set(open);
         if !open {
             session_terminal_find.set(false);
@@ -1430,6 +1484,43 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         .child(crate::screens::needs_you_inbox::needs_you_inbox(
             host.bot.needs_you_inbox.clone(),
         ))
+        .child({
+            let on_select_topic = host.bot.chat.on_select_topic.clone();
+            let select_and_close: crate::screens::bot_chat::BotSelectTopicCallback =
+                Rc::new(move |bot_id, session_id| {
+                    on_select_topic(bot_id, session_id);
+                    pager.close();
+                });
+            let on_create_topic = host.bot.chat.on_create_topic.clone();
+            let create_and_close: crate::screens::bot_chat::BotCreateTopicCallback =
+                Rc::new(move |bot_id, title| {
+                    on_create_topic(bot_id, title);
+                    pager.close();
+                });
+            let on_request_rename: crate::screens::bot_chat::BotTopicRenameRequestCallback =
+                Rc::new(move |bot_id, session_id, current_title| {
+                    overlays.bot_topics.set(None);
+                    overlays
+                        .bot_topic_rename_draft
+                        .set(current_title.to_owned());
+                    overlays
+                        .bot_topic_rename
+                        .set(Some((bot_id.to_owned(), session_id.to_owned())));
+                });
+            crate::screens::bot_chat::bot_topics_sheet(
+                overlays.bot_topics,
+                host.bot.sidebar_bots,
+                host.bot.chat.banner,
+                host.bot.chat.busy,
+                host.bot.chat.topics_error,
+                select_and_close,
+                create_and_close,
+                on_request_rename,
+                host.bot.chat.on_archive_topic.clone(),
+                Rc::new(|| {}),
+            )
+        })
+        .child(rename_bot_topic_sheet(&host, overlays))
         .child(project_browser(host.project_browser.clone()))
         .child(menu::menu_layer(overlays.menu))
 }
@@ -1634,10 +1725,17 @@ fn shell(
         })
     };
     let transcript_bounds = signal(None::<(f32, f32)>);
-    let bot_notices_visible =
-        computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices));
+    let bot_topic_bar_visible =
+        computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_topic_bar));
+    let bot_topics_error_signal = host.bot.chat.topics_error;
+    let bot_notices_visible = computed(move || {
+        bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices)
+            || bot_topics_error_signal.with(Option::is_some)
+    });
+    let strip_above_bot_notices =
+        computed(move || strip_above_bot_banner.get() || bot_topic_bar_visible.get());
     let terminal_strip_above =
-        computed(move || strip_above_bot_banner.get() || bot_notices_visible.get());
+        computed(move || strip_above_bot_notices.get() || bot_notices_visible.get());
     let create_host = NewSessionHost {
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
@@ -1669,8 +1767,35 @@ fn shell(
         on_create_worktree: host.on_create_worktree_session.clone(),
     };
 
-    let forge_host = host.forge.clone();
+    let mut forge_host = host.forge.clone();
     let repo_hub_open = forge_host.open;
+    {
+        let raw_close = forge_host.on_close.clone();
+        forge_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.open(ShellPage::Sessions);
+        });
+    }
+    let mut management_host = host.management.clone();
+    let management_open = management_host.open;
+    {
+        let raw_close = management_host.on_close.clone();
+        management_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.open(ShellPage::Sessions);
+        });
+    }
+    let mut usage_host = host.usage.clone();
+    let usage_open = usage_host.open;
+    {
+        let raw_close = usage_host.on_close.clone();
+        usage_host.on_close = Rc::new(move || {
+            raw_close();
+            pager.open(ShellPage::Sessions);
+        });
+    }
+    let aux_page_open =
+        computed(move || repo_hub_open.get() || management_open.get() || usage_open.get());
 
     view()
         .flex_1()
@@ -1681,12 +1806,12 @@ fn shell(
         .bg(theme::block_page_adaptive())
         .flex_col()
         .test_id("conversation-page")
-        .child(when(move || !repo_hub_open.get(), {
+        .child(when(move || !aux_page_open.get(), {
             let host = host.clone();
             move || header(host.clone(), pager, overlays, session_terminal_find)
         }))
         .child(when(
-            move || !repo_hub_open.get() && bot_chat_active.get(),
+            move || !aux_page_open.get() && bot_chat_active.get(),
             {
                 let bot_chat_host = bot_chat_host.clone();
                 let active = host.active;
@@ -1705,12 +1830,21 @@ fn shell(
             move || crate::screens::forge::repo_hub_page(forge_host.clone()),
         ))
         .child(when(
-            move || !repo_hub_open.get() && creating.get(),
+            move || !repo_hub_open.get() && management_open.get(),
+            move || crate::screens::management::management_page(management_host.clone()),
+        ))
+        .child(when(
+            move || !repo_hub_open.get() && !management_open.get() && usage_open.get(),
+            move || crate::screens::usage::usage_page(usage_host.clone()),
+        ))
+        .child(when(
+            move || !aux_page_open.get() && creating.get(),
             move || new_session_page(create_host.clone()),
         ))
         .child({
             // The conversation stays mounted under a session being written or
-            // Repo Hub being browsed, so backing out finds it where it was left.
+            // Repo Hub / Config Center / Usage being browsed, so backing out
+            // finds it where it was left.
             let column = view()
                 .flex_1()
                 .min_h(px(0.0))
@@ -1732,7 +1866,7 @@ fn shell(
                 // `timeline_view`), so a message scrolled up keeps showing
                 // through the glass instead of stopping at a hard edge.
                 .style_when(
-                    move || creating.get() || repo_hub_open.get(),
+                    move || creating.get() || aux_page_open.get(),
                     |style| style.hidden(),
                 )
                 .child(group_tabs(&host))
@@ -1766,6 +1900,34 @@ fn shell(
                 phone_control_above,
                 sibling_strip_above,
             ));
+            let column = column.child(when(move || bot_topic_bar_visible.get(), {
+                let bot_chat_host = bot_chat_host.clone();
+                move || {
+                    let on_open_topics: Rc<dyn Fn()> = Rc::new(move || {
+                        if let Some(bot_id) = bot_banner_signal
+                            .with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
+                        {
+                            dismiss_keyboard();
+                            overlays.bot_topics.set(Some(bot_id));
+                        }
+                    });
+                    view()
+                        .z_index(2)
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(move || {
+                            if strip_above_bot_banner.get() {
+                                px(0.0)
+                            } else {
+                                px(top_bar_inset_for(bot_chat_active.get()))
+                            }
+                        })
+                        .child(crate::screens::bot_chat::bot_chat_topic_bar(
+                            bot_chat_host.clone(),
+                            on_open_topics,
+                        ))
+                }
+            }));
             let column = column.child(when(
                 move || bot_notices_visible.get(),
                 move || {
@@ -1774,7 +1936,7 @@ fn shell(
                         .w_full()
                         .flex_shrink_0()
                         .pt(move || {
-                            if strip_above_bot_banner.get() {
+                            if strip_above_bot_notices.get() {
                                 px(0.0)
                             } else {
                                 px(top_bar_inset_for(bot_chat_active.get()))
@@ -2028,6 +2190,18 @@ fn header(
             let bot_host = host.bot.chat.clone();
             let global_needs_you = host.bot.needs_you_count;
             let on_open_sessions: Rc<dyn Fn()> = Rc::new(move || pager.open(ShellPage::Sessions));
+            let on_open_topics: Rc<dyn Fn()> = {
+                let bot_banner = host.bot.chat.banner;
+                Rc::new(move || {
+                    if let Some(bot_id) =
+                        bot_banner.with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
+                    {
+                        crate::motion::tick();
+                        dismiss_keyboard();
+                        overlays.bot_topics.set(Some(bot_id));
+                    }
+                })
+            };
             let on_open_menu: Rc<dyn Fn()> = {
                 let host = host.clone();
                 Rc::new(move || {
@@ -2037,6 +2211,62 @@ fn header(
                     crate::motion::tick();
                     dismiss_keyboard();
                     let mut entries = Vec::new();
+                    if banner.topics_supported {
+                        let topics_bot_id = banner.bot_id.clone();
+                        entries.push(MenuEntry::new(
+                            icon!("layers"),
+                            copy::text("Direct topics", "话题列表", "話題列表"),
+                            move || overlays.bot_topics.set(Some(topics_bot_id.clone())),
+                        ));
+                        let new_topic_bot_id = banner.bot_id.clone();
+                        let on_create_topic = host.bot.chat.on_create_topic.clone();
+                        entries.push(MenuEntry::new(
+                            icon!("plus"),
+                            copy::text("New topic", "新建旁聊", "新增旁聊"),
+                            move || on_create_topic(&new_topic_bot_id, None),
+                        ));
+                        if !banner.active_topic_is_home
+                            && let Some(session_id) = banner.active_session_id.clone()
+                        {
+                            let rename_bot_id = banner.bot_id.clone();
+                            let rename_session_id = session_id.clone();
+                            let current_title = banner.active_topic_title.clone();
+                            entries.push(MenuEntry::new(
+                                icon!("pencil"),
+                                copy::text("Rename topic", "重命名旁聊", "重新命名旁聊"),
+                                move || {
+                                    overlays.bot_topic_rename_draft.set(current_title.clone());
+                                    overlays.bot_topic_rename.set(Some((
+                                        rename_bot_id.clone(),
+                                        rename_session_id.clone(),
+                                    )));
+                                },
+                            ));
+                            let archive_bot_id = banner.bot_id.clone();
+                            let archive_session_id = session_id;
+                            let next_archived = !banner.active_topic_is_archived;
+                            let on_archive_topic = host.bot.chat.on_archive_topic.clone();
+                            entries.push(MenuEntry::new(
+                                if next_archived {
+                                    icon!("file-archive")
+                                } else {
+                                    icon!("rotate-ccw")
+                                },
+                                if next_archived {
+                                    copy::text("Archive topic", "归档旁聊", "封存旁聊")
+                                } else {
+                                    copy::text("Unarchive topic", "取消归档旁聊", "取消封存旁聊")
+                                },
+                                move || {
+                                    on_archive_topic(
+                                        &archive_bot_id,
+                                        &archive_session_id,
+                                        next_archived,
+                                    )
+                                },
+                            ));
+                        }
+                    }
                     let detail_id = banner.bot_id.clone();
                     let open_activity = host.bot.chat.on_open_activity.clone();
                     entries.push(MenuEntry::new(
@@ -2096,6 +2326,7 @@ fn header(
                 bot_host,
                 global_needs_you,
                 on_open_sessions,
+                on_open_topics,
                 on_open_menu,
             )
         }
@@ -2804,7 +3035,7 @@ fn timeline_view(
     let bot_chat_active = computed(move || bot_banner.with(Option::is_some));
     let banner_above = computed(move || {
         connection.get() != ConnectionState::Online
-            || bot_banner.with(crate::screens::bot_chat::has_bot_chat_notices)
+            || bot_banner.with(crate::screens::bot_chat::has_bot_chat_strip)
             || phone_control_above.get()
     });
     // The tabs and the connection/phone/bot strips are siblings of the list, so when
@@ -7237,11 +7468,16 @@ fn composer(
     });
     let composer_busy = move || sending.get() && !running.get();
     let composer_busy_untracked = move || sending.get_untracked() && !running.get_untracked();
+    let bot_chat_banner_for_composer = host.bot.chat.banner;
+    let bot_topic_archived = computed(move || {
+        bot_chat_banner_for_composer
+            .with(|b| b.as_ref().is_some_and(|v| v.active_topic_is_archived))
+    });
     let submit: Rc<dyn Fn()> = {
         let send = send.clone();
         let on_edit_queued = on_edit_queued.clone();
         Rc::new(move || {
-            if composer_busy_untracked() {
+            if composer_busy_untracked() || bot_topic_archived.get_untracked() {
                 return;
             }
             let text = draft.get_untracked();
@@ -7294,7 +7530,12 @@ fn composer(
                     .is_some_and(|item| item.attachment_count > 0)
             })
     });
-    let can_send = move || !composer_busy() && active.with(Option::is_some) && has_content.get();
+    let can_send = move || {
+        !composer_busy()
+            && !bot_topic_archived.get()
+            && active.with(Option::is_some)
+            && has_content.get()
+    };
     let voice_for_overlay = voice.clone();
     let voice_for_button = voice.clone();
     // The notices, the cards and the prompt card stand in one column. The
@@ -9852,6 +10093,12 @@ struct Overlays {
     rename: Signal<bool>,
     /// The held send being moved to another hour.
     reschedule: Signal<Option<(String, u64)>>,
+    /// Bot whose direct-topics switcher/management sheet is open.
+    bot_topics: Signal<Option<String>>,
+    /// Bot direct topic `(bot_id, session_id)` currently being renamed.
+    bot_topic_rename: Signal<Option<(String, String)>>,
+    /// Draft title for the Bot direct-topic rename sheet.
+    bot_topic_rename_draft: Signal<String>,
 }
 
 /// The sheets a folder's or a group's menu leads to.
@@ -10493,6 +10740,36 @@ fn rename_session_sheet(host: &SessionHost, open: Signal<bool>) -> impl IntoElem
                 open.set(false);
                 close();
             }
+        },
+    )
+}
+
+/// Renames the Bot direct side topic stored in `overlays.bot_topic_rename`.
+fn rename_bot_topic_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    let busy = host.bot.chat.busy;
+    let on_rename_topic = host.bot.chat.on_rename_topic.clone();
+    name_sheet(
+        move || overlays.bot_topic_rename.with(Option::is_some),
+        copy::text("Rename topic", "重命名旁聊", "重新命名旁聊"),
+        copy::text("Topic title", "旁聊标题", "旁聊標題"),
+        overlays.bot_topic_rename_draft,
+        copy::text("Save", "保存", "儲存"),
+        move || busy.get(),
+        move || {
+            let Some((bot_id, session_id)) = overlays.bot_topic_rename.get_untracked() else {
+                return;
+            };
+            let title = overlays
+                .bot_topic_rename_draft
+                .with_untracked(|draft| draft.trim().to_owned());
+            if title.is_empty() {
+                return;
+            }
+            overlays.bot_topic_rename.set(None);
+            on_rename_topic(&bot_id, &session_id, &title);
+        },
+        move || {
+            overlays.bot_topic_rename.set(None);
         },
     )
 }
@@ -11199,13 +11476,23 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let stop_creating = host.on_close_new_session.clone();
             let forge_open = host.forge.open;
             let close_forge = host.forge.on_close.clone();
+            let management_open = host.management.open;
+            let close_management = host.management.on_close.clone();
+            let usage_open = host.usage.open;
+            let close_usage = host.usage.on_close.clone();
             Rc::new(move |row| {
-                // Opening a session puts away the one that was being written or Repo Hub.
+                // Opening a session puts away any active auxiliary surface.
                 if creating.get_untracked() {
                     stop_creating();
                 }
                 if forge_open.get_untracked() {
                     close_forge();
+                }
+                if management_open.get_untracked() {
+                    close_management();
+                }
+                if usage_open.get_untracked() {
+                    close_usage();
                 }
                 select(&row.id)
             })
@@ -11322,21 +11609,86 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         },
                     )
                     .otherwise({
-                        let root_menu = root_menu.clone();
+                        let creating = host.new_session_open;
+                        let stop_creating = host.on_close_new_session.clone();
                         let repo_hub_enabled = host.forge.feature_enabled;
+                        let forge_open = host.forge.open;
                         let on_open_repo_hub = host.forge.on_open.clone();
+                        let on_close_repo_hub = host.forge.on_close.clone();
                         let corner_status_tone = host.forge.corner_status_tone;
+                        let management_open = host.management.open;
+                        let management_updates = host.management.actionable_update_count;
+                        let on_open_management = host.management.on_open.clone();
+                        let on_close_management = host.management.on_close.clone();
+                        let usage_open = host.usage.open;
+                        let on_open_usage = host.usage.on_open.clone();
+                        let on_close_usage = host.usage.on_close.clone();
                         move || {
-                            let root_menu = root_menu.clone();
+                            let stop_creating_mgmt = stop_creating.clone();
+                            let stop_creating_usage = stop_creating.clone();
+                            let stop_creating_forge = stop_creating.clone();
+                            let on_open_management = on_open_management.clone();
+                            let on_close_repo_hub_for_mgmt = on_close_repo_hub.clone();
+                            let on_close_usage_for_mgmt = on_close_usage.clone();
+                            let on_open_usage = on_open_usage.clone();
+                            let on_close_repo_hub_for_usage = on_close_repo_hub.clone();
+                            let on_close_management_for_usage = on_close_management.clone();
                             let on_open_repo_hub = on_open_repo_hub.clone();
+                            let on_close_management_for_forge = on_close_management.clone();
+                            let on_close_usage_for_forge = on_close_usage.clone();
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(theme::SPACING_SM))
+                                .child(
+                                    view()
+                                        .relative()
+                                        .child(
+                                            surface::round_button(
+                                                icon!("sliders-horizontal"),
+                                                copy::text("Config Center", "配置中心", "配置中心"),
+                                                move || {
+                                                    dismiss_keyboard();
+                                                    if creating.get_untracked() {
+                                                        stop_creating_mgmt();
+                                                    }
+                                                    if forge_open.get_untracked() {
+                                                        on_close_repo_hub_for_mgmt();
+                                                    }
+                                                    if usage_open.get_untracked() {
+                                                        on_close_usage_for_mgmt();
+                                                    }
+                                                    on_open_management();
+                                                    pager.close();
+                                                },
+                                            )
+                                            .test_id("sessions-header-management"),
+                                        )
+                                        .child(when(
+                                            move || management_updates.get() > 0,
+                                            move || {
+                                                view()
+                                                    .absolute()
+                                                    .top(px(2.0))
+                                                    .right(px(2.0))
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(theme::background)
+                                                    .bg(theme::accent_success)
+                                                    .test_id("sessions-header-management-dot")
+                                            },
+                                        )),
+                                )
                                 .child(when(
                                     move || repo_hub_enabled.get(),
                                     move || {
                                         let on_open_repo_hub = on_open_repo_hub.clone();
+                                        let stop_creating_forge = stop_creating_forge.clone();
+                                        let on_close_management_for_forge =
+                                            on_close_management_for_forge.clone();
+                                        let on_close_usage_for_forge =
+                                            on_close_usage_for_forge.clone();
                                         view()
                                             .relative()
                                             .child(
@@ -11345,6 +11697,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                                     copy::text("Repo Hub", "仓库中心", "倉庫中心"),
                                                     move || {
                                                         dismiss_keyboard();
+                                                        if creating.get_untracked() {
+                                                            stop_creating_forge();
+                                                        }
+                                                        if management_open.get_untracked() {
+                                                            on_close_management_for_forge();
+                                                        }
+                                                        if usage_open.get_untracked() {
+                                                            on_close_usage_for_forge();
+                                                        }
                                                         on_open_repo_hub();
                                                         pager.close();
                                                     },
@@ -11373,16 +11734,27 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                             ))
                                     },
                                 ))
-                                .child(surface::ghost_button(
-                                    icon!("ellipsis"),
-                                    copy::text("Sidebar options", "侧栏选项", "側欄選項"),
-                                    move || {
-                                        root_menu(
-                                            safe_area().top.0 + theme::SPACING_XL,
-                                            MenuSide::Trailing,
-                                        )
-                                    },
-                                ))
+                                .child(
+                                    surface::round_button(
+                                        icon!("chart-column"),
+                                        copy::text("Usage Statistics", "用量统计", "用量統計"),
+                                        move || {
+                                            dismiss_keyboard();
+                                            if creating.get_untracked() {
+                                                stop_creating_usage();
+                                            }
+                                            if forge_open.get_untracked() {
+                                                on_close_repo_hub_for_usage();
+                                            }
+                                            if management_open.get_untracked() {
+                                                on_close_management_for_usage();
+                                            }
+                                            on_open_usage();
+                                            pager.close();
+                                        },
+                                    )
+                                    .test_id("sessions-header-usage"),
+                                )
                                 // The page fills the screen, so the way back
                                 // is a control of its own, where the
                                 // conversation lies.
@@ -11434,6 +11806,12 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 )
                 .child({
                     let on_new_session = on_new_session.clone();
+                    let forge_open = host.forge.open;
+                    let close_forge = host.forge.on_close.clone();
+                    let management_open = host.management.open;
+                    let close_management = host.management.on_close.clone();
+                    let usage_open = host.usage.open;
+                    let close_usage = host.usage.on_close.clone();
                     // A speech bubble taking a plus, not a bare plus: the
                     // button makes a conversation, and the drawer's other plus
                     // makes a project — two marks that said the same thing sat
@@ -11447,7 +11825,18 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     surface::bare_icon_button(
                         icon!("chat-alt-add"),
                         copy::text("New session", "新建会话", "新增工作階段"),
-                        move || on_new_session(),
+                        move || {
+                            if forge_open.get_untracked() {
+                                close_forge();
+                            }
+                            if management_open.get_untracked() {
+                                close_management();
+                            }
+                            if usage_open.get_untracked() {
+                                close_usage();
+                            }
+                            on_new_session();
+                        },
                         theme::ROUND_CONTROL,
                         theme::sidebar_duotone_ink,
                     )
@@ -11456,10 +11845,49 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
         // Persistent Vibex Bots above the project tree (hidden when none exist).
         .child({
             let on_select_bot = host.bot.on_select_bot.clone();
-            let select_and_close: Rc<dyn Fn(&str)> = Rc::new(move |bot_id: &str| {
-                on_select_bot(bot_id);
-                pager.close();
+            let forge_open_bot = host.forge.open;
+            let close_forge_bot = host.forge.on_close.clone();
+            let management_open_bot = host.management.open;
+            let close_management_bot = host.management.on_close.clone();
+            let usage_open_bot = host.usage.open;
+            let close_usage_bot = host.usage.on_close.clone();
+            let close_aux_pages = Rc::new(move || {
+                if forge_open_bot.get_untracked() {
+                    close_forge_bot();
+                }
+                if management_open_bot.get_untracked() {
+                    close_management_bot();
+                }
+                if usage_open_bot.get_untracked() {
+                    close_usage_bot();
+                }
             });
+            let select_and_close: Rc<dyn Fn(&str)> = {
+                let close_aux = close_aux_pages.clone();
+                Rc::new(move |bot_id: &str| {
+                    close_aux();
+                    on_select_bot(bot_id);
+                    pager.close();
+                })
+            };
+            let on_select_topic = host.bot.chat.on_select_topic.clone();
+            let select_topic_and_close: crate::screens::bot_chat::BotSelectTopicCallback = {
+                let close_aux = close_aux_pages.clone();
+                Rc::new(move |bot_id: &str, session_id: &str| {
+                    close_aux();
+                    on_select_topic(bot_id, session_id);
+                    pager.close();
+                })
+            };
+            let on_create_topic = host.bot.chat.on_create_topic.clone();
+            let create_topic_and_close: crate::screens::bot_chat::BotCreateTopicCallback = {
+                let close_aux = close_aux_pages.clone();
+                Rc::new(move |bot_id: &str, title: Option<String>| {
+                    close_aux();
+                    on_create_topic(bot_id, title);
+                    pager.close();
+                })
+            };
             let armed_menu_key: Rc<dyn Fn() -> Option<String>> = Rc::new(move || {
                 overlays.menu.with_untracked(|menu| {
                     menu.as_ref()
@@ -11474,6 +11902,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 let bots_sig = host.bot.sidebar_bots;
                 let render_avatar = host.bot.chat.render_avatar.clone();
                 let on_select = select_and_close.clone();
+                let on_create_topic = create_topic_and_close.clone();
                 let on_open_activity = host.bot.chat.on_open_activity.clone();
                 let on_toggle_pause = host.bot.chat.on_toggle_pause.clone();
                 let on_start_fresh = host.bot.chat.on_start_fresh.clone();
@@ -11490,6 +11919,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         });
                         let bot_id = row.bot_id.clone();
                         let open_id = bot_id.clone();
+                        let topics_id = bot_id.clone();
+                        let new_topic_id = bot_id.clone();
                         let detail_id = bot_id.clone();
                         let pause_id = bot_id.clone();
                         let fresh_id = bot_id.clone();
@@ -11501,6 +11932,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let next_paused = !row.is_paused;
 
                         let on_select = on_select.clone();
+                        let on_create_topic = on_create_topic.clone();
                         let on_open_activity = on_open_activity.clone();
                         let on_toggle_pause = on_toggle_pause.clone();
                         let on_start_fresh = on_start_fresh.clone();
@@ -11534,6 +11966,20 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 copy::text("Open chat", "打开对话", "開啟對話"),
                                 move || on_select(&open_id),
                             ))
+                            .entry_if(row.topics_supported, move || {
+                                MenuEntry::new(
+                                    icon!("layers"),
+                                    copy::text("Direct topics", "话题列表", "話題列表"),
+                                    move || overlays.bot_topics.set(Some(topics_id.clone())),
+                                )
+                            })
+                            .entry_if(row.topics_supported, move || {
+                                MenuEntry::new(
+                                    icon!("plus"),
+                                    copy::text("New topic", "新建旁聊", "新增旁聊"),
+                                    move || on_create_topic(&new_topic_id, None),
+                                )
+                            })
                             .entry(MenuEntry::new(
                                 icon!("activity"),
                                 copy::text("Bot details", "Bot 详情", "Bot 詳情"),
@@ -11577,6 +12023,105 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     },
                 )
             };
+            let on_long_press_topic: crate::screens::bot_chat::BotTopicLongPressCallback = {
+                let on_select = select_topic_and_close.clone();
+                let on_create = create_topic_and_close.clone();
+                let on_archive = host.bot.chat.on_archive_topic.clone();
+                Rc::new(
+                    move |topic: &crate::screens::bot_chat::BotDirectTopicView, anchor_y: f32| {
+                        dismiss_keyboard();
+                        let bot_id = topic.bot_id.clone();
+                        let session_id = topic.session_id.clone();
+                        let open_bot_id = bot_id.clone();
+                        let open_session_id = session_id.clone();
+                        let rename_bot_id = bot_id.clone();
+                        let rename_session_id = session_id.clone();
+                        let current_title = topic.title.clone();
+                        let archive_bot_id = bot_id.clone();
+                        let archive_session_id = session_id.clone();
+                        let new_topic_bot_id = bot_id.clone();
+                        let next_archived = !topic.is_archived;
+
+                        let on_select = on_select.clone();
+                        let on_create = on_create.clone();
+                        let on_archive = on_archive.clone();
+
+                        let raised = menu::MenuRow {
+                            key: format!("bot-topic:{session_id}"),
+                            top: (anchor_y - 22.0).max(safe_area().top.0),
+                            height: 44.0,
+                            mark: None,
+                            custom_mark: None,
+                            title: crate::screens::bot_chat::bot_topic_display_title(topic).into(),
+                            title_size: theme::font_detail(),
+                            trailing: if topic.is_home {
+                                copy::text("Main", "主聊", "主聊").into()
+                            } else if topic.is_archived {
+                                copy::text("Archived", "已归档", "已封存").into()
+                            } else {
+                                SharedString::from("")
+                            },
+                        };
+
+                        let menu = Menu::at(anchor_y)
+                            .side(MenuSide::Leading)
+                            .from_row(raised)
+                            .entry(MenuEntry::new(
+                                if topic.is_home {
+                                    icon!("message-square")
+                                } else {
+                                    icon!("hash")
+                                },
+                                copy::text("Open topic", "打开话题", "開啟話題"),
+                                move || on_select(&open_bot_id, &open_session_id),
+                            ))
+                            .entry_if(!topic.is_home, move || {
+                                MenuEntry::new(
+                                    icon!("pencil"),
+                                    copy::text("Rename topic", "重命名旁聊", "重新命名旁聊"),
+                                    move || {
+                                        overlays.bot_topic_rename_draft.set(current_title.clone());
+                                        overlays.bot_topic_rename.set(Some((
+                                            rename_bot_id.clone(),
+                                            rename_session_id.clone(),
+                                        )));
+                                    },
+                                )
+                            })
+                            .entry_if(!topic.is_home, move || {
+                                MenuEntry::new(
+                                    if next_archived {
+                                        icon!("file-archive")
+                                    } else {
+                                        icon!("rotate-ccw")
+                                    },
+                                    if next_archived {
+                                        copy::text("Archive topic", "归档旁聊", "封存旁聊")
+                                    } else {
+                                        copy::text(
+                                            "Unarchive topic",
+                                            "取消归档旁聊",
+                                            "取消封存旁聊",
+                                        )
+                                    },
+                                    move || {
+                                        on_archive(
+                                            &archive_bot_id,
+                                            &archive_session_id,
+                                            next_archived,
+                                        )
+                                    },
+                                )
+                            })
+                            .entry(MenuEntry::new(
+                                icon!("plus"),
+                                copy::text("New topic", "新建旁聊", "新增旁聊"),
+                                move || on_create(&new_topic_bot_id, None),
+                            ));
+                        overlays.menu.set(Some(menu));
+                    },
+                )
+            };
             crate::screens::bot_chat::bot_sidebar_section(
                 host.bot.sidebar_bots,
                 host.bot.needs_you_count,
@@ -11589,10 +12134,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 on_long_press_bot,
                 host.bot.on_reorder_bot.clone(),
                 host.bot.on_open_needs_you.clone(),
+                select_topic_and_close,
+                create_topic_and_close,
+                on_long_press_topic,
             )
         })
         // The tree's name, and the way to add to its top level.
-        .child(
+        .child({
+            let projects_row_y = signal(safe_area().top.0 + 160.0);
+            let root_menu_btn = root_menu.clone();
             view()
                 .flex_shrink_0()
                 .pl(px(theme::SPACING_XL + theme::SPACING_XS))
@@ -11601,6 +12151,12 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 .pb(px(2.0))
                 .flex_row()
                 .items_center()
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let y = bounds.origin.y.0;
+                    if y.is_finite() && y > 0.0 {
+                        projects_row_y.set(y);
+                    }
+                })
                 .child(
                     view()
                         .flex_1()
@@ -11699,6 +12255,36 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                         }),
                                 ),
                         )
+                        .child(
+                            button()
+                                .test_id("sidebar-more-options")
+                                .accessibility_label(copy::text(
+                                    "Sidebar options",
+                                    "侧栏选项",
+                                    "側欄選項",
+                                ))
+                                .h(px(32.0))
+                                .min_w(px(32.0))
+                                .px(px(theme::SPACING_SM))
+                                .flex_shrink_0()
+                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                .items_center()
+                                .justify_center()
+                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                .on_press(move || {
+                                    dismiss_keyboard();
+                                    root_menu_btn(
+                                        projects_row_y.get_untracked(),
+                                        MenuSide::Trailing,
+                                    );
+                                })
+                                .child(
+                                    svg(icon!("ellipsis"))
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .text_color(theme::text_secondary),
+                                ),
+                        )
                         .child({
                             let new_project = host.on_new_project.clone();
                             drawer_text_action(
@@ -11708,8 +12294,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             )
                             .accessibility_label(copy::text("New project", "新建项目", "新增專案"))
                         }),
-                ),
-        )
+                )
+        })
         // The rows run out under the foot rather than being cut by a rule, the
         // way the transcript runs out under the conversation's header.
         .child(

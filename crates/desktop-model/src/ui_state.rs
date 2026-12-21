@@ -50,6 +50,9 @@ pub const PROJECT_DIRECTORY_FAVORITE_LIMIT: usize = 12;
 /// session is selected. Bounded so a long session history cannot grow the
 /// UI-state file without limit.
 pub const SCOPED_LAYOUT_LIMIT: usize = 64;
+/// How many runtime authorities may keep an ad-hoc split in
+/// [`DesktopUiStateV1::session_split`].
+pub const SESSION_SPLIT_AUTHORITY_LIMIT: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum UiStateError {
@@ -209,7 +212,8 @@ pub enum WorkspaceStateScope {
     Session,
     /// Every session of one session group shares the state. The group is a
     /// single Worktree, so preview tabs and file-tree paths stay meaningful
-    /// across its panes; a session that belongs to no group keeps its
+    /// across its panes; a session that belongs to no group — or that an
+    /// ad-hoc split is showing, which may hold several Worktrees — keeps its
     /// workspace's state.
     Group,
 }
@@ -903,6 +907,36 @@ pub struct WorkbenchUiState {
     /// than a full browse history.
     #[serde(default)]
     pub favorite_project_directories: Vec<String>,
+    /// Whether the chat composer displays quick-reference suggestions and pills
+    /// for `@pr`, `@issue`, `@ci`, and `#` while Repo Hub is enabled.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub repo_hub_composer_references: bool,
+    /// Whether the Git side panel fetches and displays the active branch's
+    /// pull-request status card while Repo Hub is enabled.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub repo_hub_git_branch_card: bool,
+    /// Default landing tab when opening Repo Hub from the sidebar.
+    #[serde(default, skip_serializing_if = "RepoHubDefaultTab::is_default")]
+    pub repo_hub_default_tab: RepoHubDefaultTab,
+}
+
+/// Default landing tab when opening Repo Hub without a specific target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoHubDefaultTab {
+    #[default]
+    ChangeRequests,
+    Issues,
+    CiRuns,
+    Releases,
+    Projects,
+    Automation,
+}
+
+impl RepoHubDefaultTab {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::ChangeRequests)
+    }
 }
 
 impl Default for WorkbenchUiState {
@@ -925,8 +959,23 @@ impl Default for WorkbenchUiState {
             workspace_state_scope: WorkspaceStateScope::default(),
             default_new_session_location: NewSessionLocation::CurrentCheckout,
             favorite_project_directories: Vec::new(),
+            repo_hub_composer_references: true,
+            repo_hub_git_branch_card: true,
+            repo_hub_default_tab: RepoHubDefaultTab::default(),
         }
     }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn default_remember_layout() -> bool {
@@ -1035,6 +1084,117 @@ impl SidebarMultiInstanceLayout {
     }
 }
 
+/// Reorderable top-level navigation entries below the sidebar instance
+/// switcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTopNavItem {
+    NewSession,
+    ConfigCenter,
+    UsageStatistics,
+    RepoHub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarTopNavMoveAction {
+    MoveUp,
+    MoveDown,
+    MoveToTop,
+    MoveToBottom,
+    ResetDefault,
+}
+
+impl SidebarTopNavItem {
+    pub const DEFAULT_ORDER: [Self; 4] = [
+        Self::NewSession,
+        Self::ConfigCenter,
+        Self::UsageStatistics,
+        Self::RepoHub,
+    ];
+
+    pub fn normalize_order(order: &[Self]) -> Vec<Self> {
+        let mut normalized = Vec::with_capacity(Self::DEFAULT_ORDER.len());
+        for &item in order {
+            if !normalized.contains(&item) {
+                normalized.push(item);
+            }
+        }
+        for item in Self::DEFAULT_ORDER {
+            if !normalized.contains(&item) {
+                normalized.push(item);
+            }
+        }
+        normalized
+    }
+
+    pub fn is_default_order(order: &[Self]) -> bool {
+        order.is_empty() || Self::normalize_order(order).as_slice() == Self::DEFAULT_ORDER
+    }
+
+    pub fn reorder_item(order: &[Self], dragged: Self, target: Self, after: bool) -> Vec<Self> {
+        let mut next = Self::normalize_order(order);
+        if dragged == target {
+            return next;
+        }
+        let Some(from_idx) = next.iter().position(|&item| item == dragged) else {
+            return next;
+        };
+        let moved = next.remove(from_idx);
+        let Some(target_idx) = next.iter().position(|&item| item == target) else {
+            next.push(moved);
+            return next;
+        };
+        next.insert(target_idx + usize::from(after), moved);
+        next
+    }
+
+    pub fn move_visible_item(
+        order: &[Self],
+        visible: &[Self],
+        item: Self,
+        action: SidebarTopNavMoveAction,
+    ) -> Vec<Self> {
+        let current = Self::normalize_order(order);
+        if action == SidebarTopNavMoveAction::ResetDefault {
+            return Self::DEFAULT_ORDER.to_vec();
+        }
+        let Some(vis_idx) = visible.iter().position(|&candidate| candidate == item) else {
+            return current;
+        };
+        match action {
+            SidebarTopNavMoveAction::MoveUp => {
+                if vis_idx == 0 {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[vis_idx - 1], false)
+                }
+            }
+            SidebarTopNavMoveAction::MoveDown => {
+                if vis_idx + 1 >= visible.len() {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[vis_idx + 1], true)
+                }
+            }
+            SidebarTopNavMoveAction::MoveToTop => {
+                if vis_idx == 0 {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[0], false)
+                }
+            }
+            SidebarTopNavMoveAction::MoveToBottom => {
+                if vis_idx + 1 >= visible.len() {
+                    current
+                } else {
+                    Self::reorder_item(&current, item, visible[visible.len() - 1], true)
+                }
+            }
+            SidebarTopNavMoveAction::ResetDefault => Self::DEFAULT_ORDER.to_vec(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidebarUiState {
@@ -1106,6 +1266,14 @@ pub struct SidebarUiState {
     /// Runtime ids collapsed in aggregated sidebar mode.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub collapsed_runtime_ids: BTreeSet<String>,
+    /// User-customized order of the top navigation rows below the instance
+    /// switcher. Empty means [`SidebarTopNavItem::DEFAULT_ORDER`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_nav_order: Vec<SidebarTopNavItem>,
+    /// Whether the user hid the Repo Hub navigation item from the left sidebar
+    /// (re-enableable in Settings -> Workspace -> Repo Hub).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub repo_hub_sidebar_disabled: bool,
 }
 
 /// The sidebar arrangement owned by one runtime authority.
@@ -1313,6 +1481,14 @@ impl SidebarUiState {
             &mut self.collapsed_runtime_ids,
             Self::AUTHORITY_ARRANGEMENT_LIMIT,
         );
+    }
+
+    pub fn normalize_top_nav_fields(&mut self) {
+        if SidebarTopNavItem::is_default_order(&self.top_nav_order) {
+            self.top_nav_order.clear();
+        } else {
+            self.top_nav_order = SidebarTopNavItem::normalize_order(&self.top_nav_order);
+        }
     }
 
     /// Authority whose arrangement is currently loaded into the live fields.
@@ -2072,6 +2248,10 @@ pub struct SessionUiState {
     /// a turn so the composer can offer it as a Tab-acceptable placeholder.
     #[serde(default = "default_predict_session_input")]
     pub predict_session_input: bool,
+    /// One-to-one mapping from a main session id to its attached side-chat
+    /// session id. Each main session holds at most one side chat at a time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub side_chat_sessions: BTreeMap<String, String>,
 }
 
 impl SessionUiState {
@@ -2135,6 +2315,7 @@ impl Default for SessionUiState {
             auto_archive_after_days: None,
             auto_update_session_title: default_auto_update_session_title(),
             predict_session_input: default_predict_session_input(),
+            side_chat_sessions: BTreeMap::new(),
         }
     }
 }
@@ -2201,6 +2382,8 @@ pub struct DesktopBehaviorUiState {
     pub auto_update: bool,
     #[serde(default)]
     pub update_channel: Option<UpdateChannelPreference>,
+    #[serde(default)]
+    pub agent_updates: vibex_core::AgentUpdateSettings,
 }
 
 impl Default for DesktopBehaviorUiState {
@@ -2216,6 +2399,7 @@ impl Default for DesktopBehaviorUiState {
             show_update_prompts: default_update_prompts_enabled(),
             auto_update: default_auto_update_enabled(),
             update_channel: None,
+            agent_updates: vibex_core::AgentUpdateSettings::default(),
         }
     }
 }
@@ -2283,19 +2467,6 @@ pub struct DeveloperUiState {
     /// entry becomes unconditional again.
     #[serde(default)]
     pub im_channels_beta: bool,
-    /// Whether the Vibex Bot beta surface is exposed in the left sidebar.
-    ///
-    /// Vibex Bot is still evolving, so the `Projects | Bots` sidebar tab
-    /// switcher and Bot workspace entry points stay hidden until this is on.
-    /// Temporary: it goes away once Vibex Bot graduates from beta.
-    #[serde(default)]
-    pub vibex_bot_beta: bool,
-    /// Whether the Repo Hub beta surface is exposed on desktop and mobile.
-    ///
-    /// Repo Hub is still in beta, so its desktop and mobile entry points stay
-    /// hidden until this is turned on.
-    #[serde(default)]
-    pub repo_hub_beta: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2426,12 +2597,16 @@ pub struct BotCustomGroupState {
     pub collapsed: bool,
 }
 
-/// Persisted organization preferences for the Bots sidebar (pinned favorites,
-/// custom Bot groups, per-Bot group assignment, short Bot tags, and right
-/// inspector drawer width).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// Persisted organization preferences for the Bots sidebar (workspace enable
+/// switch, pinned favorites, custom Bot groups, per-Bot group assignment, short
+/// Bot tags, unread badge visibility, and right inspector drawer width).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotSidebarUiState {
+    /// Whether Bot workspace mode and sidebar switcher are enabled (while the
+    /// Developer Bot beta flag is active).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub pinned_keys: Vec<String>,
     #[serde(default)]
@@ -2442,6 +2617,24 @@ pub struct BotSidebarUiState {
     pub bot_tags: BTreeMap<String, String>,
     #[serde(default)]
     pub inspector_width: Option<u32>,
+    /// Whether the `Projects | Bots` sidebar switcher shows unread count badges
+    /// on the Bots tab.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_unread_badge: bool,
+}
+
+impl Default for BotSidebarUiState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pinned_keys: Vec::new(),
+            groups: Vec::new(),
+            bot_group_assignments: BTreeMap::new(),
+            bot_tags: BTreeMap::new(),
+            inspector_width: None,
+            show_unread_badge: true,
+        }
+    }
 }
 
 impl BotSidebarUiState {
@@ -2527,12 +2720,22 @@ pub struct DesktopUiStateV1 {
     pub sidebar: SidebarUiState,
     #[serde(default)]
     pub bot_sidebar: BotSidebarUiState,
+    /// Per-Bot Live Co-Pilot preferences keyed by `BotId` string.
+    #[serde(default)]
+    pub bot_live_configs: BTreeMap<String, vibex_core::BotLiveCoPilotConfig>,
     pub preview: PreviewUiState,
     /// Right-hand column presentation parked for the workspace state scopes
     /// that are not on screen, keyed by the scope owner (a project checkout or
     /// a session, depending on `workbench.workspace_state_scope`).
     #[serde(default)]
     pub workspace_layouts: BTreeMap<String, WorkspaceLayoutState>,
+    /// The ad-hoc split of the session view, one per runtime authority, keyed
+    /// the way `sidebar.arrangement_authority` is. It is local to this desktop:
+    /// it never enters `SidebarOrganizationState`, so it is never synced to a
+    /// remote client and never moves the sidebar revision. Omitted while no
+    /// authority has one, so a document without a split keeps its bytes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_split: BTreeMap<String, crate::PaneLayout>,
     pub terminal: TerminalUiState,
     #[serde(default)]
     pub terminal_preferences: TerminalPreferencesUiState,
@@ -2548,6 +2751,9 @@ pub struct DesktopUiStateV1 {
     /// which route.
     #[serde(default)]
     pub phone: crate::PhoneUiState,
+    /// Global speech-to-text preferences shared by Bot Live Co-Pilot and voice input surfaces.
+    #[serde(default)]
+    pub speech: crate::SpeechUiState,
     /// Utility / Helper AI preferences: where one-shot helper calls go and how
     /// they run. Off until the user picks a source.
     #[serde(default)]
@@ -2598,12 +2804,15 @@ impl Default for DesktopUiStateV1 {
             workbench: WorkbenchUiState::default(),
             sidebar: SidebarUiState::default(),
             bot_sidebar: BotSidebarUiState::default(),
+            bot_live_configs: BTreeMap::new(),
             preview: PreviewUiState::default(),
             workspace_layouts: BTreeMap::new(),
+            session_split: BTreeMap::new(),
             terminal: TerminalUiState::default(),
             terminal_preferences: TerminalPreferencesUiState::default(),
             browser: crate::BrowserUiState::default(),
             phone: crate::PhoneUiState::default(),
+            speech: crate::SpeechUiState::default(),
             computer: crate::ComputerUiState::default(),
             helper_ai: crate::HelperAiUiState::default(),
             right_rail: RightRailUiState::default(),
@@ -2637,9 +2846,19 @@ impl DesktopUiStateV1 {
             .ok_or(UiStateError::Validation("source app version is empty"))?;
         self.onboarding.normalize();
         self.computer.normalize();
+        self.speech.normalize();
         self.helper_ai.normalize();
         self.arena.normalize();
         self.bot_sidebar.normalize();
+        self.bot_live_configs = std::mem::take(&mut self.bot_live_configs)
+            .into_iter()
+            .filter_map(|(bot_id, mut cfg)| {
+                let key = bounded_required(&bot_id, 128)?;
+                cfg.idle_timeout_secs = cfg.clamped_idle_timeout_secs();
+                Some((key, cfg))
+            })
+            .take(256)
+            .collect();
         self.appearance.window_scale_percent = self.appearance.window_scale_percent.clamp(75, 200);
         self.appearance.interface_font.normalize(12);
         self.appearance.code_font.normalize(10);
@@ -2684,13 +2903,23 @@ impl DesktopUiStateV1 {
                 .filter(|authority| !authority.trim().is_empty());
         self.sidebar.normalize_authority_arrangements();
         self.sidebar.normalize_multi_instance_fields();
+        self.sidebar.normalize_top_nav_fields();
         normalize_ids(&mut self.preview.pinned_tab_ids, 500);
         self.preview.focused_pane_id = bounded_optional(self.preview.focused_pane_id.take(), 256);
         self.preview.split_sizes =
             normalize_split_sizes(std::mem::take(&mut self.preview.split_sizes));
         self.preview.layout.normalize();
-        normalize_preview_layouts(&mut self.preview.layout_scopes, None);
+        normalize_preview_layouts(&mut self.preview.layout_scopes, None, None);
+        self.session.side_chat_sessions = std::mem::take(&mut self.session.side_chat_sessions)
+            .into_iter()
+            .filter_map(|(parent_id, side_chat_id)| {
+                let parent_id = bounded_required(&parent_id, 256)?;
+                let side_chat_id = bounded_required(&side_chat_id, 256)?;
+                (parent_id != side_chat_id).then_some((parent_id, side_chat_id))
+            })
+            .collect();
         normalize_workspace_layouts(&mut self.workspace_layouts);
+        normalize_session_splits(&mut self.session_split);
         let mut recovery = crate::EditorBufferRegistry::default();
         recovery.restore_recovery(std::mem::take(&mut self.preview.editor_recovery));
         self.preview.editor_recovery = recovery.recovery_snapshot();
@@ -2883,6 +3112,13 @@ impl DesktopUiStateV1 {
         self.session
             .dismissed_permission_alerts
             .retain(|id, _| references.session_ids.contains(id));
+        self.session
+            .side_chat_sessions
+            .retain(|parent_id, side_chat_id| {
+                parent_id != side_chat_id
+                    && references.session_ids.contains(parent_id)
+                    && references.session_ids.contains(side_chat_id)
+            });
         self.terminal
             .tab_order
             .retain(|id| references.terminal_ids.contains(id));
@@ -2893,6 +3129,7 @@ impl DesktopUiStateV1 {
             .retain(|id, _| references.terminal_ids.contains(id));
         self.preview.layout.tabs.retain(|_, tab| {
             !matches!(&tab.target, crate::PreviewTarget::Terminal { terminal_id } if !references.terminal_ids.contains(terminal_id))
+                && !matches!(&tab.target, crate::PreviewTarget::SideChat { session_id } if !references.session_ids.contains(session_id))
         });
         self.preview.layout.normalize();
         self.preview.layout_scopes.retain(|owner, _| {
@@ -2901,6 +3138,7 @@ impl DesktopUiStateV1 {
         normalize_preview_layouts(
             &mut self.preview.layout_scopes,
             Some(&references.terminal_ids),
+            Some(&references.session_ids),
         );
         self.preview
             .pinned_tab_ids
@@ -2952,6 +3190,36 @@ impl DesktopUiStateV1 {
         {
             self.right_rail.selected_activity_id = None;
         }
+    }
+
+    /// Returns the persisted Live Co-Pilot configuration for `bot_id`, falling
+    /// back to autonomy-aware defaults when none has been saved yet.
+    pub fn bot_live_config_for(
+        &self,
+        bot_id: &vibex_core::BotId,
+        autonomy: vibex_core::BotAutonomyPreset,
+    ) -> vibex_core::BotLiveCoPilotConfig {
+        self.bot_live_configs
+            .get(bot_id.as_str())
+            .cloned()
+            .map(|mut cfg| {
+                cfg.idle_timeout_secs = cfg.clamped_idle_timeout_secs();
+                cfg
+            })
+            .unwrap_or_else(|| vibex_core::BotLiveCoPilotConfig::default_for_autonomy(autonomy))
+    }
+
+    /// Persists normalized Live Co-Pilot preferences for `bot_id`.
+    pub fn set_bot_live_config(
+        &mut self,
+        bot_id: &vibex_core::BotId,
+        mut config: vibex_core::BotLiveCoPilotConfig,
+    ) {
+        let Some(key) = bounded_required(bot_id.as_str(), 128) else {
+            return;
+        };
+        config.idle_timeout_secs = config.clamped_idle_timeout_secs();
+        self.bot_live_configs.insert(key, config);
     }
 }
 
@@ -3411,6 +3679,7 @@ fn normalize_composer_queue(queue: &mut Vec<ComposerQueueEntry>) {
 fn normalize_preview_layouts(
     layouts: &mut BTreeMap<String, crate::PreviewState>,
     terminal_ids: Option<&BTreeSet<String>>,
+    session_ids: Option<&BTreeSet<String>>,
 ) {
     let mut normalized = std::mem::take(layouts)
         .into_iter()
@@ -3419,6 +3688,11 @@ fn normalize_preview_layouts(
             if let Some(terminal_ids) = terminal_ids {
                 layout.tabs.retain(|_, tab| {
                     !matches!(&tab.target, crate::PreviewTarget::Terminal { terminal_id } if !terminal_ids.contains(terminal_id))
+                });
+            }
+            if let Some(session_ids) = session_ids {
+                layout.tabs.retain(|_, tab| {
+                    !matches!(&tab.target, crate::PreviewTarget::SideChat { session_id } if !session_ids.contains(session_id))
                 });
             }
             layout.normalize();
@@ -3468,6 +3742,20 @@ fn normalize_workspace_layouts(layouts: &mut BTreeMap<String, WorkspaceLayoutSta
             (layout.preview_visible || layout.right_rail_visible).then_some((owner, layout))
         })
         .take(SCOPED_LAYOUT_LIMIT)
+        .collect();
+}
+
+/// Bounds the ad-hoc splits parked per runtime authority. A split that has
+/// nothing left to split is the plain session view, so it is not kept.
+fn normalize_session_splits(splits: &mut BTreeMap<String, crate::PaneLayout>) {
+    *splits = std::mem::take(splits)
+        .into_iter()
+        .filter_map(|(authority, mut layout)| {
+            let authority = bounded_required(&authority, 128)?;
+            layout.normalize_persisted();
+            (!layout.has_nothing_to_split()).then_some((authority, layout))
+        })
+        .take(SESSION_SPLIT_AUTHORITY_LIMIT)
         .collect();
 }
 
@@ -4301,45 +4589,38 @@ mod tests {
         let legacy: DesktopUiStateV1 = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.developer.show_fps_monitor);
 
-        // A state file written before the beta switches existed has no
-        // `imChannelsBeta`, `vibexBotBeta`, or `repoHubBeta`, so the entries
-        // they gate stay hidden rather than appearing for everyone on the
-        // upgrade.
+        // A state file written before the IM channels beta switch existed has
+        // no `imChannelsBeta`, so the entry it gates stays hidden rather than
+        // appearing for everyone on the upgrade.
         let mut before_beta = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         let dev_obj = before_beta["developer"].as_object_mut().unwrap();
         dev_obj.remove("imChannelsBeta");
-        dev_obj.remove("vibexBotBeta");
-        dev_obj.remove("repoHubBeta");
         let before_beta: DesktopUiStateV1 = serde_json::from_value(before_beta).unwrap();
         assert!(!before_beta.developer.im_channels_beta);
-        assert!(!before_beta.developer.vibex_bot_beta);
-        assert!(!before_beta.developer.repo_hub_beta);
 
-        // The HUD's placement used to be persisted as `fpsMonitorPlacement`,
-        // and the SSH remote runtime used to be gated by a stored
-        // `sshRemoteRuntime`. The workbench places the HUD itself now, and the
-        // remote runtime is always on, so a state file that still carries
-        // either retired key has to keep loading rather than failing whole.
+        // Retired developer flags (`fpsMonitorPlacement`, `sshRemoteRuntime`,
+        // `vibexBotBeta`, `repoHubBeta`) are no longer stored preferences:
+        // Vibex Bot and Repo Hub graduated from beta and are enabled by
+        // default, so older state files carrying any of these keys must keep
+        // loading cleanly without re-serializing them.
         let mut stored: serde_json::Value =
             serde_json::to_value(DesktopUiStateV1::default()).unwrap();
         stored["developer"]["showFpsMonitor"] = serde_json::json!(true);
         stored["developer"]["fpsMonitorPlacement"] =
             serde_json::json!({ "top": 240.0, "right": 96.0 });
         stored["developer"]["sshRemoteRuntime"] = serde_json::json!(true);
+        stored["developer"]["vibexBotBeta"] = serde_json::json!(false);
+        stored["developer"]["repoHubBeta"] = serde_json::json!(false);
         let loaded: DesktopUiStateV1 = serde_json::from_value(stored).unwrap();
         assert!(loaded.developer.show_fps_monitor);
 
         let mut state = DesktopUiStateV1::default();
         state.developer.show_fps_monitor = true;
         state.developer.im_channels_beta = true;
-        state.developer.vibex_bot_beta = true;
-        state.developer.repo_hub_beta = true;
         state.normalize().unwrap();
         let serialized = serde_json::to_value(&state.developer).unwrap();
         assert_eq!(serialized["showFpsMonitor"], serde_json::json!(true));
         assert_eq!(serialized["imChannelsBeta"], serde_json::json!(true));
-        assert_eq!(serialized["vibexBotBeta"], serde_json::json!(true));
-        assert_eq!(serialized["repoHubBeta"], serde_json::json!(true));
         assert!(
             serialized.get("fpsMonitorPlacement").is_none(),
             "the HUD opens in the middle of the window, so no placement is stored"
@@ -4348,12 +4629,18 @@ mod tests {
             serialized.get("sshRemoteRuntime").is_none(),
             "the SSH remote runtime is no longer a stored preference"
         );
+        assert!(
+            serialized.get("vibexBotBeta").is_none(),
+            "Vibex Bot graduated from beta and is no longer a stored developer flag"
+        );
+        assert!(
+            serialized.get("repoHubBeta").is_none(),
+            "Repo Hub graduated from beta and is no longer a stored developer flag"
+        );
         let round_trip: DesktopUiStateV1 =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         assert!(round_trip.developer.show_fps_monitor);
         assert!(round_trip.developer.im_channels_beta);
-        assert!(round_trip.developer.vibex_bot_beta);
-        assert!(round_trip.developer.repo_hub_beta);
     }
 
     #[test]
@@ -6429,5 +6716,258 @@ mod tests {
         );
         store.save(&loaded).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), saved);
+    }
+
+    /// The ad-hoc split as `desktop-ui-state.json` stores it under one runtime
+    /// authority: two panes, the second focused.
+    const SESSION_SPLIT_FIXTURE: &str = r#"{"local":{"layout":{"kind":"split","id":"split-1","direction":"horizontal","children":[{"kind":"pane","pane":{"id":"session-group-pane-main","sessionIds":["a","b"],"activeSessionId":"a"}},{"kind":"pane","pane":{"id":"pane-2","sessionIds":["c"],"activeSessionId":"c"}}],"sizes":[500,500]},"focusedPaneId":"pane-2"}}"#;
+
+    /// `session_split` is additive: a document that never had a split keeps
+    /// its exact bytes, and one that has a split saves and loads it back
+    /// unchanged under its authority.
+    #[test]
+    fn session_split_is_additive_and_round_trips_per_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut plain = DesktopUiStateV1::default();
+        plain.normalize().unwrap();
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("sessionSplit"), "{plain_json}");
+        store.save(&plain).unwrap();
+        let plain_bytes = std::fs::read(&path).unwrap();
+        let reloaded = store.load_read_only().unwrap().state;
+        assert!(reloaded.session_split.is_empty());
+        store.save(&reloaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), plain_bytes);
+
+        // A document written before the field existed still loads.
+        let mut legacy = serde_json::to_value(&plain).unwrap();
+        legacy.as_object_mut().unwrap().remove("sessionSplit");
+        let legacy: DesktopUiStateV1 = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.session_split.is_empty());
+
+        let mut state = plain.clone();
+        state.session_split =
+            serde_json::from_str::<BTreeMap<String, crate::PaneLayout>>(SESSION_SPLIT_FIXTURE)
+                .unwrap();
+        state.normalize().unwrap();
+        let compact = serde_json::to_string(&state).unwrap();
+        assert!(
+            compact.contains(&format!("\"sessionSplit\":{SESSION_SPLIT_FIXTURE}")),
+            "session split changed: {compact}"
+        );
+        store.save(&state).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let loaded = store.load_or_default(1).unwrap().state;
+        assert_eq!(loaded.session_split, state.session_split);
+        store.save(&loaded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        // The split is desktop-local presentation: it is not sidebar state.
+        assert_eq!(loaded.sidebar, state.sidebar);
+    }
+
+    #[test]
+    fn session_split_normalization_bounds_authorities_and_spent_splits() {
+        let split: crate::PaneLayout =
+            serde_json::from_str::<BTreeMap<String, crate::PaneLayout>>(SESSION_SPLIT_FIXTURE)
+                .unwrap()
+                .remove("local")
+                .unwrap();
+        let mut state = DesktopUiStateV1::default();
+        for index in 0..SESSION_SPLIT_AUTHORITY_LIMIT + 3 {
+            state
+                .session_split
+                .insert(format!("server:{index:02}"), split.clone());
+        }
+        // One pane showing one session is the plain session view.
+        state.session_split.insert(
+            "local".into(),
+            crate::PaneLayout::single_pane("pane-1", &["a".to_string()]),
+        );
+        state.session_split.insert("   ".into(), split.clone());
+        state.normalize().unwrap();
+        assert_eq!(state.session_split.len(), SESSION_SPLIT_AUTHORITY_LIMIT);
+        assert!(!state.session_split.contains_key("local"));
+        assert!(!state.session_split.contains_key("   "));
+        assert!(state.session_split.values().all(|layout| layout == &split));
+    }
+
+    #[test]
+    fn sidebar_top_nav_order_and_workspace_feature_prefs_round_trip() {
+        assert_eq!(
+            SidebarTopNavItem::normalize_order(&[
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::NewSession,
+            ]),
+            vec![
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::RepoHub,
+            ]
+        );
+        assert!(SidebarTopNavItem::is_default_order(&[]));
+        assert!(SidebarTopNavItem::is_default_order(
+            &SidebarTopNavItem::DEFAULT_ORDER
+        ));
+
+        // Moving relative to visible items skips hidden items cleanly.
+        let order = vec![
+            SidebarTopNavItem::NewSession,
+            SidebarTopNavItem::RepoHub,
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavItem::UsageStatistics,
+        ];
+        let visible = vec![
+            SidebarTopNavItem::NewSession,
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavItem::UsageStatistics,
+        ];
+        let moved_up = SidebarTopNavItem::move_visible_item(
+            &order,
+            &visible,
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavMoveAction::MoveUp,
+        );
+        assert_eq!(
+            moved_up,
+            vec![
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::UsageStatistics,
+            ]
+        );
+        let moved_bottom = SidebarTopNavItem::move_visible_item(
+            &moved_up,
+            &[
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::UsageStatistics,
+            ],
+            SidebarTopNavItem::ConfigCenter,
+            SidebarTopNavMoveAction::MoveToBottom,
+        );
+        assert_eq!(
+            moved_bottom,
+            vec![
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::RepoHub,
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::ConfigCenter,
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut state = DesktopUiStateV1::default();
+        state.sidebar.top_nav_order = vec![
+            SidebarTopNavItem::UsageStatistics,
+            SidebarTopNavItem::ConfigCenter,
+        ];
+        state.sidebar.repo_hub_sidebar_disabled = true;
+        state.bot_sidebar.enabled = false;
+        state.bot_sidebar.show_unread_badge = false;
+        state.workbench.repo_hub_composer_references = false;
+        state.workbench.repo_hub_git_branch_card = false;
+        state.workbench.repo_hub_default_tab = RepoHubDefaultTab::Issues;
+
+        store.save(&state).unwrap();
+        let reloaded = store.load_or_default(4_000).unwrap().state;
+        assert_eq!(
+            reloaded.sidebar.top_nav_order,
+            vec![
+                SidebarTopNavItem::UsageStatistics,
+                SidebarTopNavItem::ConfigCenter,
+                SidebarTopNavItem::NewSession,
+                SidebarTopNavItem::RepoHub,
+            ]
+        );
+        assert!(reloaded.sidebar.repo_hub_sidebar_disabled);
+        assert!(!reloaded.bot_sidebar.enabled);
+        assert!(!reloaded.bot_sidebar.show_unread_badge);
+        assert!(!reloaded.workbench.repo_hub_composer_references);
+        assert!(!reloaded.workbench.repo_hub_git_branch_card);
+        assert_eq!(
+            reloaded.workbench.repo_hub_default_tab,
+            RepoHubDefaultTab::Issues
+        );
+    }
+
+    #[test]
+    fn bot_live_configs_round_trip_clamp_and_decode_legacy_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let bot_id = vibex_core::BotId::new();
+        let mut state = DesktopUiStateV1::default();
+        assert_eq!(
+            state
+                .bot_live_config_for(&bot_id, vibex_core::BotAutonomyPreset::Cautious)
+                .default_mode,
+            vibex_core::BotLiveCoPilotMode::Guide
+        );
+
+        let cfg = vibex_core::BotLiveCoPilotConfig {
+            backend: Some(vibex_core::BotLiveBackendSelection::Composed {
+                brain_source: vibex_core::BotLiveBrainSource::Gateway {
+                    model: "claude-sonnet-4-5".to_string(),
+                },
+                stt: vibex_core::BotLiveSttConfig::LocalLoopback {
+                    base_url: "http://127.0.0.1:8178".to_string(),
+                    language: Some("zh".to_string()),
+                },
+                tts: vibex_core::BotLiveTtsConfig::SystemNative { voice: None },
+            }),
+            default_mode: vibex_core::BotLiveCoPilotMode::Demonstrate,
+            default_capture_scope: vibex_core::BotLiveCaptureScope::VirtualDesktop,
+            speak_replies: false,
+            pointer_copilot_enabled: true,
+            idle_timeout_secs: 99_999, // exceeds max; must clamp
+            ..Default::default()
+        };
+
+        state.set_bot_live_config(&bot_id, cfg);
+        state.bot_live_configs.insert(
+            "   ".to_string(),
+            vibex_core::BotLiveCoPilotConfig::default(),
+        );
+
+        store.save(&state).unwrap();
+        let reloaded = store.load_or_default(4_000).unwrap().state;
+        assert_eq!(reloaded.bot_live_configs.len(), 1);
+        let saved = reloaded
+            .bot_live_config_for(&bot_id, vibex_core::BotAutonomyPreset::StandardEngineering);
+        assert_eq!(
+            saved.idle_timeout_secs,
+            vibex_core::BOT_LIVE_MAX_IDLE_TIMEOUT_SECS
+        );
+        assert_eq!(
+            saved.default_mode,
+            vibex_core::BotLiveCoPilotMode::Demonstrate
+        );
+        assert_eq!(
+            saved.default_capture_scope,
+            vibex_core::BotLiveCaptureScope::VirtualDesktop
+        );
+        assert!(!saved.speak_replies);
+        assert!(matches!(
+            saved.backend,
+            Some(vibex_core::BotLiveBackendSelection::Composed { .. })
+        ));
+
+        // Legacy JSON missing `botLiveConfigs` decodes cleanly with empty map.
+        let mut raw_value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw_value.as_object_mut().unwrap().remove("botLiveConfigs");
+        std::fs::write(&path, serde_json::to_string_pretty(&raw_value).unwrap()).unwrap();
+        let legacy = store.load_or_default(4_000).unwrap().state;
+        assert!(legacy.bot_live_configs.is_empty());
     }
 }

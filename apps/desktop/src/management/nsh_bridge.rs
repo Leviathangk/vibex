@@ -19,20 +19,21 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use vibex_core::{
     AgentAuthContextStatus, AgentAuthMethodEffect, AgentAuthMethodKind, AgentBuiltinTool,
-    AgentInstallStatus, AgentManagedInstallStatus, AgentSourceKind, BrowserToolDelivery,
-    ComputerUseDelivery,
+    AgentInstallStatus, AgentManagedInstallStatus, AgentSnapshotEntry, AgentSourceKind,
+    BrowserToolDelivery, ComputerUseDelivery,
 };
 use vibex_desktop_model::{AgentOrderEntry, ManagementSection, ordered_agent_ids};
 use vibex_management_ui::{
     AgentAuthBrowserHandoffView, AgentAuthEnvVarView, AgentAuthMethodView, AgentAuthStatusTone,
     AgentAuthTerminalStatus, AgentAuthTerminalView, AgentAuthView, AgentBuiltinToolAction,
-    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentProviderProfileItem,
-    AgentRouteGroupItem, AgentSidebarItem, AgentTargetInfo, AgentsSlice, GatewayLiveSlice,
-    ManagementBridge, ManagementCommand, ManagementRoot, ManagementSnapshot, McpEditorDraftInit,
-    McpSlice, NativeImportCandidateView, NativeImportSourceGroupView, NavSummarySlice,
-    PromptEditorDraftInit, PromptsSlice, ProviderHealthTone, ProviderModelImportModalView,
-    ProviderNativeImportModalView, ProvidersSlice, SelectedAgentDetailView, SkillEditorDraftInit,
-    SkillsSlice,
+    AgentBuiltinToolState, AgentDefaultSourceView, AgentInstallView, AgentPickerProviderItem,
+    AgentPickerRouteGroupItem, AgentProfileModelItem, AgentProviderModalMode,
+    AgentProviderModalTab, AgentProviderModalView, AgentProviderProfileItem, AgentRouteGroupItem,
+    AgentSidebarItem, AgentTargetInfo, AgentsSlice, GatewayLiveSlice, ManagementBridge,
+    ManagementCommand, ManagementRoot, ManagementSnapshot, McpEditorDraftInit, McpSlice,
+    NativeImportCandidateView, NativeImportSourceGroupView, NavSummarySlice, PromptEditorDraftInit,
+    PromptsSlice, ProviderHealthTone, ProviderModelImportModalView, ProviderNativeImportModalView,
+    ProvidersSlice, SelectedAgentDetailView, SkillEditorDraftInit, SkillsSlice,
 };
 use vibex_nsh_ui::NshLocale;
 
@@ -41,12 +42,13 @@ use crate::nsh_host::{
     mount_nsh_view,
 };
 
+use super::nsh_bridge_providers::join_brand_candidates;
 use super::{
     AgentAuthOperationPhase, AgentAuthTerminalState, ManagementCenter, ManagementMutation,
-    MarketTransportFilter, agent_auth_catalog_is_externally_managed,
+    MarketTransportFilter, ProjectionCredentialSurface, agent_auth_catalog_is_externally_managed,
     agent_auth_catalog_supports_reauthentication, agent_auth_input_key,
     agent_auth_method_is_drivable, agent_auth_method_is_visible, agent_bound_profile_ids,
-    compact_native_import_url, management_agent_browser_tool_tip,
+    agent_uses_shared_provider, compact_native_import_url, management_agent_browser_tool_tip,
     management_agent_computer_tool_tip, management_agent_group,
     management_agent_installation_pending, management_agent_phone_tool_tip,
     management_agent_status_label, management_locale_text, management_model_count,
@@ -56,10 +58,69 @@ use super::{
     native_import_moves_its_secret, native_import_source_label, native_import_sources,
 };
 
+/// Host-side state for the NSH root-layer Agent Add Configuration / Edit Model
+/// Provider modal.
+#[derive(Clone, Debug)]
+pub(super) struct AgentProviderModalHostState {
+    pub open: bool,
+    pub nonce: u64,
+    pub agent_id: String,
+    pub initial_mode: AgentProviderModalMode,
+    pub initial_tab: AgentProviderModalTab,
+    pub editing_profile_id: Option<String>,
+    pub shared_profile_id: Option<String>,
+    pub display_name: String,
+    pub note: String,
+    pub website_url: String,
+    pub base_url: String,
+    pub secret_configured: bool,
+    pub secret_loaded: Option<String>,
+    pub protocol_base_urls: Vec<(vibex_core::ProviderModelWireApi, String)>,
+    pub headers: Vec<(String, String)>,
+    pub provider_options: vibex_core::ProviderOptions,
+    pub configured_models: Vec<AgentProfileModelItem>,
+    pub fetched_nonce: u64,
+    pub fetched_models: Vec<AgentProfileModelItem>,
+    pub detected_wire_api: Option<vibex_core::ProviderModelWireApi>,
+    pub error: Option<String>,
+}
+
+impl Default for AgentProviderModalHostState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            nonce: 0,
+            agent_id: String::new(),
+            initial_mode: AgentProviderModalMode::default(),
+            initial_tab: AgentProviderModalTab::default(),
+            editing_profile_id: None,
+            shared_profile_id: None,
+            display_name: String::new(),
+            note: String::new(),
+            website_url: String::new(),
+            base_url: String::new(),
+            secret_configured: false,
+            secret_loaded: None,
+            protocol_base_urls: Vec::new(),
+            headers: Vec::new(),
+            provider_options: vibex_core::ProviderOptions::empty(),
+            configured_models: Vec::new(),
+            fetched_nonce: 0,
+            fetched_models: Vec::new(),
+            detected_wire_api: None,
+            error: None,
+        }
+    }
+}
+
 /// Per-`ManagementCenter` state backing the embedded NSH Config Center surface.
 #[derive(Default)]
 pub(super) struct ManagementNshState {
     pub host: Option<NshSurfaceHost<ManagementSnapshot, ManagementCommand>>,
+    pub enter_seq: u64,
+    /// `true` while Config Center is off-screen so the retained NSH surface
+    /// parks its reveal slots and avoids a 1-frame flash when re-opened.
+    pub page_hidden: bool,
     pub agent_detail_open: bool,
     pub custom_agent_editor_nonce: u64,
     pub auth_callback_handoff_nonce: u64,
@@ -88,6 +149,7 @@ pub(super) struct ManagementNshState {
     pub model_import_modal: Option<ProviderModelImportModalView>,
     pub model_import_catalog: BTreeMap<String, vibex_core::ModelProviderCatalogEntry>,
     pub native_import_modal_open: bool,
+    pub agent_provider_modal: AgentProviderModalHostState,
     pub market_icon_data_uris: BTreeMap<String, String>,
     /// Inline feedback persisted after `present_feedback` drains one-shot toasts,
     /// so error/notice banners inside NSH views remain visible until cleared.
@@ -198,6 +260,13 @@ impl ManagementNshState {
     }
 }
 
+/// Returns true when the Agent can switch between local CLI and Vibex-managed
+/// runtime preferences in Config Center (non-custom Agents that have a
+/// Vibex-managed distribution).
+fn agent_supports_program_preference_switch(agent: &AgentSnapshotEntry) -> bool {
+    agent.source_kind != AgentSourceKind::Custom && agent.managed_install.managed
+}
+
 /// Encode raw image bytes into a `data:<mime>;base64,...` URI for NSH `ImageSrc`.
 pub(super) fn encode_market_icon_data_uri(bytes: &[u8], mime: Option<&str>) -> Option<String> {
     if bytes.is_empty() {
@@ -215,12 +284,57 @@ pub(super) fn encode_market_icon_data_uri(bytes: &[u8], mime: Option<&str>) -> O
 }
 
 impl ManagementCenter {
+    /// Updates whether Config Center is currently presented on screen. Pushing
+    /// `false` while off-screen parks the retained NSH reveal slots at their
+    /// hidden start keyframes so the next sidebar visit never flashes stale
+    /// settled content.
+    pub fn set_page_visible(&mut self, visible: bool, _cx: &mut Context<Self>) {
+        let hidden = !visible;
+        if self.nsh.page_hidden == hidden {
+            return;
+        }
+        self.nsh.page_hidden = hidden;
+        if !cfg!(test)
+            && let Some(host) = self.nsh.host.as_mut()
+        {
+            let mut next = host.last_snapshot.clone();
+            next.page_visible = visible;
+            next.revision = host.env.next_revision();
+            host.push_if_changed(next, true);
+        }
+    }
+
+    /// Advances the entrance animation sequence so Config Center replays its
+    /// staggered page reveal whenever the user navigates into it from the
+    /// sidebar, pushing immediately to the mounted NSH bridge so the wave
+    /// starts without waiting for a deferred render frame.
+    pub fn trigger_page_enter(&mut self, cx: &mut Context<Self>) {
+        self.nsh.page_hidden = false;
+        self.nsh.enter_seq = self.nsh.enter_seq.saturating_add(1);
+        if !cfg!(test) && self.nsh.host.is_some() {
+            let reduced_motion = crate::motion::reduced_motion(cx);
+            let current_revision = self
+                .nsh
+                .host
+                .as_ref()
+                .map(|host| host.last_snapshot.revision)
+                .unwrap_or(1);
+            let mut next_snapshot =
+                self.build_management_nsh_snapshot(current_revision, reduced_motion, cx);
+            if let Some(host) = self.nsh.host.as_mut() {
+                next_snapshot.revision = host.env.next_revision();
+                host.push_if_changed(next_snapshot, true);
+            }
+        }
+        cx.notify();
+    }
     /// Mount (lazily) and synchronize the embedded NSH Config Center `AppView`.
     pub(super) fn render_nsh_surface(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.nsh.page_hidden = false;
         if management_primary_section(self.navigation.active) == ManagementSection::Providers {
             self.ensure_provider_favorites_loaded();
             self.ensure_dismissed_user_presets_loaded();
@@ -348,7 +462,7 @@ impl ManagementCenter {
             .min_w_0()
             .min_h_0()
             .bg(cx.theme().background)
-            .child(view)
+            .child(view.cached(gpui::StyleRefinement::default().size_full()))
             .children(auth_terminal_overlay)
             .into_any_element()
     }
@@ -489,6 +603,7 @@ impl ManagementCenter {
             market_sort: self.skill_market_sort,
             market_entries: self.skill_market_entries.clone(),
             market_summaries: self.skill_market_summaries.clone(),
+            market_summary_pending: self.skill_market_summary_pending.clone(),
             market_page: self.skill_market_page,
             market_next_cursor: self.skill_market_next_cursor.clone(),
             market_loading: self.skill_market_loading,
@@ -538,9 +653,12 @@ impl ManagementCenter {
             ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_prompts, prompts_slice);
 
         let native_import_modal = self.build_native_import_modal_view();
+        let agent_provider_modal = self.build_agent_provider_modal_view(locale);
 
         ManagementSnapshot {
             revision,
+            enter_seq: self.nsh.enter_seq,
+            page_visible: !self.nsh.page_hidden,
             theme,
             appearance,
             locale,
@@ -557,7 +675,239 @@ impl ManagementCenter {
             skills,
             prompts,
             native_import_modal,
+            agent_provider_modal,
         }
+    }
+
+    fn build_agent_provider_modal_view(
+        &self,
+        locale: NshLocale,
+    ) -> Option<Arc<AgentProviderModalView>> {
+        let host = &self.nsh.agent_provider_modal;
+        if !host.open {
+            return None;
+        }
+        let agent_id_str = host.agent_id.clone();
+        let parsed_agent_id = vibex_core::AgentId::parse(agent_id_str.clone()).ok();
+        let agent_label = self
+            .snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.id.as_str() == agent_id_str)
+            .map(|agent| agent.label.clone())
+            .unwrap_or_else(|| agent_id_str.clone());
+        let agent_owns_catalog = parsed_agent_id
+            .as_ref()
+            .is_some_and(vibex_core::agent_owns_model_catalog);
+
+        let credential_surface = self.projection_editor.credential_surface();
+        let shows_api_key = credential_surface == ProjectionCredentialSurface::ApiKey;
+        let (non_api_key_credential_title, non_api_key_credential_detail) = if shows_api_key {
+            (None, None)
+        } else {
+            let (title, detail) = match credential_surface {
+                ProjectionCredentialSurface::OAuth => (
+                    "OAuth",
+                    locale.tr(
+                        "Agent or host authentication status",
+                        "Agent 或主机认证状态",
+                        "Agent 或主機驗證狀態",
+                    ),
+                ),
+                ProjectionCredentialSurface::Cloud => (
+                    locale.tr("Cloud credential", "云凭证", "雲端憑證"),
+                    locale.tr(
+                        "Cloud profile and credential references",
+                        "云端配置与凭证引用",
+                        "雲端設定與憑證引用",
+                    ),
+                ),
+                ProjectionCredentialSurface::AgentManaged => (
+                    locale.tr("Agent account", "Agent 账户", "Agent 帳戶"),
+                    locale.tr(
+                        "Authentication is managed by the Agent",
+                        "认证由 Agent 管理",
+                        "驗證由 Agent 管理",
+                    ),
+                ),
+                ProjectionCredentialSurface::Local => (
+                    locale.tr("Local runtime", "本地运行时", "本機執行階段"),
+                    locale.tr(
+                        "No remote credential is projected",
+                        "不会投影远程凭证",
+                        "不會投影遠端憑證",
+                    ),
+                ),
+                ProjectionCredentialSurface::ServiceMarketplace => (
+                    locale.tr("Service marketplace", "服务市场", "服務市集"),
+                    locale.tr(
+                        "Authentication is owned by the service",
+                        "认证由服务管理",
+                        "驗證由服務管理",
+                    ),
+                ),
+                ProjectionCredentialSurface::Unsupported | ProjectionCredentialSurface::ApiKey => (
+                    locale.tr("Automatic credential", "自动凭证", "自動憑證"),
+                    locale.tr(
+                        "Unsupported or unverified for this compatible runtime",
+                        "当前兼容运行时不支持或尚未验证",
+                        "目前相容執行階段不支援或尚未驗證",
+                    ),
+                ),
+            };
+            (Some(title.to_string()), Some(detail.to_string()))
+        };
+
+        let shows_model = self
+            .projection_editor
+            .shows(vibex_core::AgentProjectionFormControl::Model);
+        let fixed_endpoint = self.projection_editor.fixed_endpoint().map(str::to_string);
+        let supported_wire_apis = self.projection_editor.wire_api_choices();
+
+        let existing_providers: Vec<AgentPickerProviderItem> = self
+            .provider_picker_existing_profiles("")
+            .into_iter()
+            .map(|profile| {
+                let in_use = parsed_agent_id.as_ref().is_some_and(|aid| {
+                    agent_uses_shared_provider(aid, &profile, &self.provider_bindings)
+                });
+                let enabled_models = profile
+                    .configured_models
+                    .iter()
+                    .filter(|model| model.enabled)
+                    .count();
+                let origin = profile
+                    .vendor_hint
+                    .as_deref()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        profile
+                            .endpoints
+                            .first()
+                            .map(|ep| ep.url.trim().to_string())
+                            .filter(|u| !u.is_empty())
+                    });
+                let subtitle = match origin {
+                    Some(origin) => {
+                        format!("{origin} · {}", management_model_count(enabled_models))
+                    }
+                    None => management_model_count(enabled_models),
+                };
+                let brand_identity = join_brand_candidates(&[
+                    profile.metadata.catalog_id.as_deref(),
+                    profile.metadata.icon.as_deref(),
+                    profile.vendor_hint.as_deref(),
+                    Some(profile.display_name.as_str()),
+                    profile.endpoints.first().map(|ep| ep.url.as_str()),
+                ]);
+                AgentPickerProviderItem {
+                    id: profile.id.as_str().to_string(),
+                    display_name: profile.display_name,
+                    brand_identity,
+                    subtitle,
+                    in_use,
+                }
+            })
+            .collect();
+
+        let route_groups: Vec<AgentPickerRouteGroupItem> = self
+            .provider_picker_route_groups("")
+            .into_iter()
+            .map(|row| {
+                let in_use = row.agents.contains(&agent_id_str);
+                let providers = management_route_group_provider_names(&row.route, &self.providers);
+                let models = management_route_group_models(&row.route, &self.providers);
+                let mut parts = Vec::new();
+                if !providers.is_empty() {
+                    parts.push(providers.join(" / "));
+                }
+                if !models.is_empty() {
+                    parts.push(management_model_count(models.len()));
+                }
+                let subtitle = if parts.is_empty() {
+                    locale
+                        .tr("No route members yet", "暂未配置成员", "暫未設定成員")
+                        .to_string()
+                } else {
+                    parts.join(" · ")
+                };
+                AgentPickerRouteGroupItem {
+                    id: row.route.id.as_str().to_string(),
+                    display_name: row.route.display_name,
+                    subtitle,
+                    in_use,
+                }
+            })
+            .collect();
+
+        let presets = self
+            .provider_library_presets()
+            .iter()
+            .map(|preset| self.project_preset(preset))
+            .collect();
+        let (palette_providers, palette_suggestions) = self.build_route_palette();
+
+        let saving = matches!(
+            self.mutation,
+            Some(ManagementMutation::ProfileCreate)
+                | Some(ManagementMutation::ProfileUpdate(_))
+                | Some(ManagementMutation::Gateway)
+        );
+        let fetching_models = matches!(
+            &self.mutation,
+            Some(ManagementMutation::ProviderProbe(action))
+                if action.starts_with("models:") || action.starts_with("draft-models:")
+        );
+        let testing = host.editing_profile_id.as_deref().is_some_and(|pid| {
+            matches!(&self.mutation, Some(ManagementMutation::ProviderProbe(action)) if action == pid)
+        }) || matches!(
+            &self.mutation,
+            Some(ManagementMutation::ProviderProbe(action)) if action.starts_with("draft-test:")
+        );
+        let detecting_apis = matches!(
+            &self.mutation,
+            Some(ManagementMutation::ProviderProbe(action)) if action.starts_with("detect:")
+        );
+
+        Some(Arc::new(AgentProviderModalView {
+            nonce: host.nonce,
+            agent_id: agent_id_str,
+            agent_label,
+            initial_mode: host.initial_mode,
+            initial_tab: host.initial_tab,
+            editing_profile_id: host.editing_profile_id.clone(),
+            shared_profile_id: host.shared_profile_id.clone(),
+            agent_owns_catalog,
+            shows_api_key,
+            non_api_key_credential_title,
+            non_api_key_credential_detail,
+            shows_model,
+            fixed_endpoint,
+            supported_wire_apis,
+            existing_providers,
+            route_groups,
+            presets,
+            palette_providers,
+            palette_suggestions,
+            display_name: host.display_name.clone(),
+            note: host.note.clone(),
+            website_url: host.website_url.clone(),
+            base_url: host.base_url.clone(),
+            secret_configured: host.secret_configured,
+            secret_loaded: host.secret_loaded.clone(),
+            protocol_base_urls: host.protocol_base_urls.clone(),
+            headers: host.headers.clone(),
+            configured_models: host.configured_models.clone(),
+            fetched_nonce: host.fetched_nonce,
+            fetched_models: host.fetched_models.clone(),
+            fetching_models,
+            saving,
+            testing,
+            detecting_apis,
+            detected_wire_api: host.detected_wire_api,
+            error: host.error.clone(),
+        }))
     }
 
     fn build_native_import_modal_view(&self) -> Option<Arc<ProviderNativeImportModalView>> {
@@ -716,6 +1066,18 @@ impl ManagementCenter {
                 let supports_model_providers = self.model_provider_agent_ids.contains(&id);
                 let provider_profile_count = self.visible_provider_profiles_for_agent(&id).len();
                 let tools = self.build_agent_builtin_tools(&id);
+                let local_authority = self.runtime.is_some();
+                let update_pinned =
+                    local_authority && managed && self.agent_update_settings.is_pinned(&id);
+                let update_suppressed = local_authority
+                    && managed
+                    && agent
+                        .managed_install
+                        .available_version
+                        .as_deref()
+                        .is_some_and(|version| {
+                            self.agent_update_settings.is_version_ignored(&id, version)
+                        });
 
                 AgentSidebarItem {
                     id,
@@ -733,6 +1095,8 @@ impl ManagementCenter {
                     provider_profile_count,
                     show_install_prompt,
                     pending,
+                    update_pinned,
+                    update_suppressed,
                     tools,
                 }
             })
@@ -1002,7 +1366,7 @@ impl ManagementCenter {
 
         AgentInstallView {
             managed: state.managed,
-            is_builtin: agent.source_kind == AgentSourceKind::Builtin,
+            can_switch_program_preference: agent_supports_program_preference_switch(agent),
             installed: agent.installed,
             install_status: agent.install_status,
             managed_status: state.status,
@@ -1012,6 +1376,14 @@ impl ManagementCenter {
             resolved_origin_summary,
             user_cli_upgrade_command: management_user_cli_upgrade_command(agent),
             program_preference: agent.program_preference,
+            can_configure_update_policy: self.runtime.is_some(),
+            global_auto_update_mode: self.agent_update_settings.auto_update_mode,
+            update_policy: self
+                .agent_update_settings
+                .agent_overrides
+                .get(&id)
+                .cloned()
+                .unwrap_or_default(),
             last_error_message: state.last_error_message.clone(),
             installing_or_upgrading: matches!(
                 mutation,
@@ -1699,5 +2071,64 @@ mod tests {
             !Arc::ptr_eq(&second, &third),
             "mutated snapshot slices should allocate a new Arc pointer"
         );
+    }
+
+    #[test]
+    fn program_preference_switch_allows_managed_builtin_and_catalog_agents_only() {
+        let definitions = vibex_core::builtin_agent_definitions();
+        let mut switchable = 0usize;
+        let mut external_catalog = 0usize;
+        for def in &definitions {
+            let snapshot = AgentSnapshotEntry::from_definition(def, None, None);
+            let expected = vibex_core::acp_registry_agent_id(&def.id).is_some();
+            assert_eq!(
+                agent_supports_program_preference_switch(&snapshot),
+                expected,
+                "unexpected preference switch availability for {}",
+                def.id
+            );
+            if expected {
+                switchable += 1;
+            } else {
+                external_catalog += 1;
+            }
+        }
+        assert!(switchable >= 50);
+        assert_eq!(external_catalog, 2);
+
+        let gemini_def = definitions
+            .iter()
+            .find(|def| def.id.as_str() == "gemini")
+            .expect("gemini catalog definition");
+        assert_eq!(gemini_def.source_kind, AgentSourceKind::Catalog);
+        assert!(agent_supports_program_preference_switch(
+            &AgentSnapshotEntry::from_definition(gemini_def, None, None)
+        ));
+
+        let claude_def = definitions
+            .iter()
+            .find(|def| def.id.as_str() == "claude")
+            .expect("claude builtin definition");
+        assert_eq!(claude_def.source_kind, AgentSourceKind::Builtin);
+        assert!(agent_supports_program_preference_switch(
+            &AgentSnapshotEntry::from_definition(claude_def, None, None)
+        ));
+
+        for external_id in ["blackbox", "aider"] {
+            let def = definitions
+                .iter()
+                .find(|def| def.id.as_str() == external_id)
+                .expect("external catalog definition");
+            assert!(
+                !agent_supports_program_preference_switch(&AgentSnapshotEntry::from_definition(
+                    def, None, None
+                )),
+                "{external_id} has no managed runtime and must not expose a preference switch"
+            );
+        }
+
+        let mut custom = AgentSnapshotEntry::from_definition(claude_def, None, None);
+        custom.source_kind = AgentSourceKind::Custom;
+        assert!(!agent_supports_program_preference_switch(&custom));
     }
 }

@@ -244,6 +244,13 @@ pub struct ForgeStewardBotOption {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForgeHubSnapshot {
     pub revision: u64,
+    /// Monotonic sequence incremented each time the user opens Repo Hub from
+    /// the sidebar so the page replays its entrance reveal.
+    pub enter_seq: u64,
+    /// Whether Repo Hub is currently presented on screen. While `false`, the
+    /// retained surface parks its entrance channels at their initial hidden
+    /// keyframes so returning from the sidebar never flashes stale content.
+    pub page_visible: bool,
     pub locale: ForgeHubLocale,
     pub dark_mode: bool,
     pub theme_palette: Option<ForgeHubThemePalette>,
@@ -329,6 +336,8 @@ impl Default for ForgeHubSnapshot {
     fn default() -> Self {
         Self {
             revision: 0,
+            enter_seq: 0,
+            page_visible: true,
             locale: ForgeHubLocale::En,
             dark_mode: false,
             theme_palette: None,

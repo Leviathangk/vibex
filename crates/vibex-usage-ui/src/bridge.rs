@@ -109,6 +109,13 @@ pub enum UsageRankedTab {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageSnapshot {
     pub revision: u64,
+    /// Monotonic sequence incremented each time the user navigates into Usage
+    /// Statistics so the dashboard replays its staggered entrance reveal.
+    pub enter_seq: u64,
+    /// Whether Usage Statistics is currently visible on screen. While `false`,
+    /// the retained surface parks its reveal channels at their initial hidden
+    /// keyframes so returning from the sidebar never flashes stale content.
+    pub page_visible: bool,
     pub locale: UsageLocale,
     pub dark_mode: bool,
     pub theme_palette: Option<UsageThemePalette>,
@@ -132,6 +139,8 @@ impl Default for UsageSnapshot {
     fn default() -> Self {
         Self {
             revision: 0,
+            enter_seq: 0,
+            page_visible: true,
             locale: UsageLocale::En,
             dark_mode: true,
             theme_palette: None,

@@ -24,9 +24,25 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
-use vibex_core::{AcpProviderConfig, AgentId, AgentUsageTokenValues, ProviderSessionConfigValue};
+use vibex_core::{
+    AcpProviderConfig, AgentId, AgentUsageTokenValues, ProviderSessionConfigValue,
+    VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV,
+};
 
 pub(crate) const ANTIGRAVITY_AGENT_ID: &str = "antigravity";
+
+/// Exact Antigravity CLI version (`agentInfo.version`) whose local ACP
+/// onboarding proxy omits the `/connect-websocket` upgrade route while its
+/// `http://127.0.0.1` SPA disables HTTP fallback unless `useWebSocket=false`
+/// is present in the query string.
+pub const ANTIGRAVITY_BROKEN_ONBOARDING_WS_VERSION: &str = "1.5.32";
+
+/// Private dotfile marker written inside `VIBEX_AUTH_BROWSER_CAPTURE_DIR` when
+/// an active authentication process reports Antigravity `1.5.32`, telling the
+/// remote browser handoff bridge to probe and rewrite captured onboarding URLs
+/// only for that exact version.
+pub const ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER: &str =
+    ".antigravity-1.5.32-onboarding-ws-workaround";
 
 /// Synthetic ACP mode identifier exposed for Antigravity's unified CLI ACP
 /// server (`antigravity acp` / `agy acp`, 1.5.x+), backed by the process-level
@@ -282,6 +298,92 @@ pub(crate) enum AntigravityBackgroundContinuationStatus {
     Completed(AntigravityBackgroundContinuationResult),
 }
 
+/// Lightweight read-only activity metrics captured on each Antigravity
+/// continuation probe so the wait state machine can distinguish active
+/// high-thinking or compaction work from a silent stopped backend even before
+/// a new SQLite `steps` row or final reply text is committed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AntigravityTrajectoryActivity {
+    /// Highest `gen_metadata.idx` observed in the trajectory DB (`-1` if absent).
+    pub max_gen_idx: i64,
+    /// Number of non-terminal steps in the current turn (`idx > error_step_idx`
+    /// once an in-turn error step is observed, or `idx > baseline.turn_max_step_idx`
+    /// before one appears).
+    pub turn_active_step_count: i64,
+    pub transcript_bytes: u64,
+    pub transcript_mtime_ns: u128,
+    pub full_transcript_bytes: u64,
+    pub full_transcript_mtime_ns: u128,
+    pub db_bytes: u64,
+    pub db_mtime_ns: u128,
+    pub wal_bytes: u64,
+    pub wal_mtime_ns: u128,
+}
+
+impl Default for AntigravityTrajectoryActivity {
+    fn default() -> Self {
+        Self {
+            max_gen_idx: -1,
+            turn_active_step_count: 0,
+            transcript_bytes: 0,
+            transcript_mtime_ns: 0,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 0,
+            db_mtime_ns: 0,
+            wal_bytes: 0,
+            wal_mtime_ns: 0,
+        }
+    }
+}
+
+impl AntigravityTrajectoryActivity {
+    /// Returns `true` when `gen_metadata` recorded at least one new LLM call
+    /// since `previous`.
+    pub(crate) fn has_gen_activity_since(&self, previous: &Self) -> bool {
+        self.max_gen_idx > previous.max_gen_idx
+    }
+
+    /// Returns `true` when any trajectory DB, WAL, or transcript file grew or
+    /// advanced its modification timestamp since `previous`.
+    ///
+    /// Uses monotonic `>` checks rather than `!=` so a transient missing/empty
+    /// stat result (e.g. during `NoTrajectory` or WAL truncation) is never
+    /// mistaken for forward writer progress.
+    pub(crate) fn has_file_activity_since(&self, previous: &Self) -> bool {
+        self.transcript_bytes > previous.transcript_bytes
+            || self.transcript_mtime_ns > previous.transcript_mtime_ns
+            || self.full_transcript_bytes > previous.full_transcript_bytes
+            || self.full_transcript_mtime_ns > previous.full_transcript_mtime_ns
+            || self.db_bytes > previous.db_bytes
+            || self.db_mtime_ns > previous.db_mtime_ns
+            || self.wal_bytes > previous.wal_bytes
+            || self.wal_mtime_ns > previous.wal_mtime_ns
+    }
+
+    /// Returns `true` when either `gen_metadata` or on-disk trajectory files
+    /// advanced since `previous`.
+    pub(crate) fn has_progress_since(&self, previous: &Self) -> bool {
+        self.has_gen_activity_since(previous) || self.has_file_activity_since(previous)
+    }
+}
+
+/// Complete read-only continuation probe snapshot combining step status,
+/// compaction/planner classification, error flush state, and disk/DB activity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AntigravityBackgroundContinuationSnapshot {
+    pub status: AntigravityBackgroundContinuationStatus,
+    /// Highest non-tool `ERROR_MESSAGE` step index observed in this turn.
+    pub observed_error_step_idx: Option<i64>,
+    /// Whether an in-turn non-tool `ERROR_MESSAGE` has flushed to `transcript.jsonl`.
+    pub error_flushed_to_transcript: bool,
+    /// Whether the latest post-error step is a compaction (`CHECKPOINT` /
+    /// `*COMPACT*`) step, a non-error `PLANNER_RESPONSE` (thinking, tool call,
+    /// or awaiting text), or carries explicit thinking content.
+    pub latest_step_is_compaction_or_planner: bool,
+    pub activity: AntigravityTrajectoryActivity,
+}
+
 /// Resolves Antigravity's `<GEMINI_HOME>` directory using the same precedence
 /// as `agy_acp_server`'s `paths.gemini_home()`:
 /// 1. `GEMINI_HOME` in the child launch environment overlays (if non-empty)
@@ -489,6 +591,119 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
     })
 }
 
+#[derive(Debug, Default)]
+struct TranscriptStepSummary {
+    step_type: Option<String>,
+    status: Option<String>,
+    has_thinking: bool,
+}
+
+impl TranscriptStepSummary {
+    fn is_terminal_error_or_canceled(&self) -> bool {
+        self.status.as_deref().is_some_and(|status| {
+            matches!(
+                status.to_ascii_uppercase().as_str(),
+                "ERROR" | "CANCELED" | "CANCELLED"
+            )
+        })
+    }
+
+    fn is_terminal_planner_error_or_canceled(&self) -> bool {
+        is_planner_transcript_step_type(self.step_type.as_deref())
+            && self.is_terminal_error_or_canceled()
+    }
+
+    fn is_non_terminal(&self) -> bool {
+        self.status.as_deref().is_some_and(|status| {
+            !matches!(
+                status.to_ascii_uppercase().as_str(),
+                "DONE" | "CLEARED" | "CANCELED" | "CANCELLED" | "ERROR"
+            )
+        })
+    }
+
+    fn is_compaction_or_planner(&self) -> bool {
+        if self.is_terminal_error_or_canceled() {
+            return false;
+        }
+        is_compaction_transcript_step_type(self.step_type.as_deref())
+            || is_planner_transcript_step_type(self.step_type.as_deref())
+            || self.has_thinking
+    }
+}
+
+fn sqlite_wal_path(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn file_activity_fingerprint(path: &Path) -> (u64, u128) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |dur| dur.as_nanos());
+    (len, mtime_ns)
+}
+
+fn capture_file_activity(
+    db_path: Option<&Path>,
+    transcript_path: Option<&Path>,
+    full_transcript_path: Option<&Path>,
+) -> AntigravityTrajectoryActivity {
+    let (transcript_bytes, transcript_mtime_ns) = transcript_path
+        .map(file_activity_fingerprint)
+        .unwrap_or((0, 0));
+    let (full_transcript_bytes, full_transcript_mtime_ns) = full_transcript_path
+        .map(file_activity_fingerprint)
+        .unwrap_or((0, 0));
+    let (db_bytes, db_mtime_ns) = db_path.map(file_activity_fingerprint).unwrap_or((0, 0));
+    let (wal_bytes, wal_mtime_ns) = db_path
+        .map(sqlite_wal_path)
+        .as_deref()
+        .map(file_activity_fingerprint)
+        .unwrap_or((0, 0));
+    AntigravityTrajectoryActivity {
+        max_gen_idx: -1,
+        turn_active_step_count: 0,
+        transcript_bytes,
+        transcript_mtime_ns,
+        full_transcript_bytes,
+        full_transcript_mtime_ns,
+        db_bytes,
+        db_mtime_ns,
+        wal_bytes,
+        wal_mtime_ns,
+    }
+}
+
+fn is_compaction_transcript_step_type(step_type: Option<&str>) -> bool {
+    step_type.is_some_and(|kind| {
+        let upper = kind.to_ascii_uppercase();
+        upper == "CHECKPOINT" || upper.contains("COMPACT")
+    })
+}
+
+fn is_planner_transcript_step_type(step_type: Option<&str>) -> bool {
+    step_type.is_some_and(|kind| kind.eq_ignore_ascii_case("PLANNER_RESPONSE"))
+}
+
+fn entry_has_non_empty_thinking(entry: &Value) -> bool {
+    for key in ["thinking", "thought", "thoughts"] {
+        match entry.get(key) {
+            Some(Value::String(text)) if !text.trim().is_empty() => return true,
+            Some(Value::Array(items)) if !items.is_empty() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Inspects Antigravity's native SQLite trajectory database and JSONL
 /// transcripts strictly read-only to determine whether `localharness_external`
 /// auto-continued in the background after `agy_acp_server` returned an early
@@ -498,17 +713,60 @@ pub(crate) fn detect_antigravity_orphaned_task_completion(
 /// are strictly ignored. When the final `PLANNER_RESPONSE` in `transcript.jsonl`
 /// marks `"content"` in `truncated_fields`, this function reads the full
 /// untruncated content for that `step_index` from sibling `transcript_full.jsonl`.
-pub(crate) fn inspect_antigravity_background_continuation(
+pub(crate) fn inspect_antigravity_background_continuation_snapshot(
     gemini_home: &Path,
     native_session_id: &str,
     baseline: AntigravityTurnBaseline,
-) -> AntigravityBackgroundContinuationStatus {
-    let Some(db_path) = trajectory_db_path(gemini_home, native_session_id) else {
-        return AntigravityBackgroundContinuationStatus::NoTrajectory;
+) -> AntigravityBackgroundContinuationSnapshot {
+    let db_path = trajectory_db_path(gemini_home, native_session_id);
+    let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
+    let full_transcript_path = transcript_full_jsonl_path(gemini_home, native_session_id);
+    let mut activity = capture_file_activity(
+        db_path.as_deref(),
+        transcript_path.as_deref(),
+        full_transcript_path.as_deref(),
+    );
+
+    let Some(db_path) = db_path else {
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoTrajectory,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
     let Ok(conn) = open_trajectory_readonly(&db_path) else {
-        return AntigravityBackgroundContinuationStatus::NoTrajectory;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoTrajectory,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
+
+    activity.max_gen_idx = conn
+        .query_row("SELECT MAX(idx) FROM gen_metadata", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(-1);
+    activity.turn_active_step_count = conn
+        .query_row(
+            "SELECT COUNT(*) FROM steps WHERE idx > ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                baseline.turn_max_step_idx,
+                ANTIGRAVITY_STEP_STATUS_DONE,
+                ANTIGRAVITY_STEP_STATUS_CLEARED,
+                ANTIGRAVITY_STEP_STATUS_CANCELED,
+                ANTIGRAVITY_STEP_STATUS_ERROR,
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+        .unwrap_or(0);
 
     let Ok(Some((latest_idx, latest_step_type, latest_status))) = conn
         .query_row(
@@ -524,20 +782,33 @@ pub(crate) fn inspect_antigravity_background_continuation(
         )
         .optional()
     else {
-        return AntigravityBackgroundContinuationStatus::NoContinuation;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
 
     if latest_idx <= baseline.turn_max_step_idx {
-        return AntigravityBackgroundContinuationStatus::NoContinuation;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     }
 
-    let transcript_path = transcript_jsonl_path(gemini_home, native_session_id);
     let tail_lines = transcript_path
         .as_deref()
         .and_then(read_transcript_tail_lines);
     let mut ignored_tool_error_indices = HashSet::new();
+    let mut transcript_error_indices = HashSet::new();
     let mut min_error_idx: Option<i64> = None;
     let mut max_error_idx: Option<i64> = None;
+    let mut latest_transcript_by_step: HashMap<i64, TranscriptStepSummary> = HashMap::new();
     if let Some(lines) = tail_lines.as_deref() {
         for line in lines.iter().rev().take(TRANSCRIPT_TAIL_SCAN_LINES) {
             let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -549,10 +820,26 @@ pub(crate) fn inspect_antigravity_background_continuation(
             if step_idx <= baseline.turn_max_step_idx {
                 continue;
             }
-            if entry.get("type").and_then(Value::as_str) == Some("ERROR_MESSAGE") {
+            let step_type = entry
+                .get("type")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            latest_transcript_by_step
+                .entry(step_idx)
+                .or_insert_with(|| TranscriptStepSummary {
+                    step_type: step_type.clone(),
+                    status,
+                    has_thinking: entry_has_non_empty_thinking(&entry),
+                });
+            if step_type.as_deref() == Some("ERROR_MESSAGE") {
                 if is_tool_execution_error_transcript_entry(&entry) {
                     ignored_tool_error_indices.insert(step_idx);
                 } else {
+                    transcript_error_indices.insert(step_idx);
                     min_error_idx = Some(min_error_idx.map_or(step_idx, |cur| cur.min(step_idx)));
                     max_error_idx = Some(max_error_idx.map_or(step_idx, |cur| cur.max(step_idx)));
                 }
@@ -580,11 +867,31 @@ pub(crate) fn inspect_antigravity_background_continuation(
     }
 
     let Some(error_step_idx) = max_error_idx else {
-        return AntigravityBackgroundContinuationStatus::NoContinuation;
+        return AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     };
     let first_error_step_idx = min_error_idx.unwrap_or(error_step_idx);
+    let error_flushed_to_transcript = transcript_error_indices.contains(&error_step_idx);
 
-    if latest_idx <= error_step_idx {
+    let transcript_latest_post_error_idx = latest_transcript_by_step
+        .iter()
+        .filter(|(step_idx, summary)| {
+            **step_idx > error_step_idx && summary.step_type.as_deref() != Some("ERROR_MESSAGE")
+        })
+        .map(|(step_idx, _)| *step_idx)
+        .max();
+    let effective_latest_idx =
+        latest_idx.max(transcript_latest_post_error_idx.unwrap_or(latest_idx));
+
+    if effective_latest_idx <= error_step_idx {
+        // Once an in-turn error step is observed, pre-error abandoned RUNNING
+        // steps must not keep extending the post-error probe window.
+        activity.turn_active_step_count = 0;
         let has_progress_between_errors = error_step_idx > first_error_step_idx
             && conn
                 .query_row(
@@ -597,7 +904,7 @@ pub(crate) fn inspect_antigravity_background_continuation(
                     |row| row.get::<_, bool>(0),
                 )
                 .unwrap_or(false);
-        return if has_progress_between_errors {
+        let status = if has_progress_between_errors {
             AntigravityBackgroundContinuationStatus::StalledOnError {
                 error_step_idx,
                 latest_step_idx: latest_idx,
@@ -605,9 +912,16 @@ pub(crate) fn inspect_antigravity_background_continuation(
         } else {
             AntigravityBackgroundContinuationStatus::NoContinuation
         };
+        return AntigravityBackgroundContinuationSnapshot {
+            status,
+            observed_error_step_idx: Some(error_step_idx),
+            error_flushed_to_transcript,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
     }
 
-    let active_step_count: i64 = conn
+    let sqlite_active_step_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM steps WHERE idx > ?1 AND status NOT IN (?2, ?3, ?4, ?5)",
             rusqlite::params![
@@ -621,13 +935,62 @@ pub(crate) fn inspect_antigravity_background_continuation(
         )
         .ok()
         .unwrap_or(1);
+    let transcript_only_active_count = latest_transcript_by_step
+        .iter()
+        .filter(|(step_idx, summary)| {
+            **step_idx > latest_idx && **step_idx > error_step_idx && summary.is_non_terminal()
+        })
+        .count() as i64;
+    let active_step_count = sqlite_active_step_count.saturating_add(transcript_only_active_count);
+    activity.turn_active_step_count = active_step_count;
+
+    let latest_step_is_compaction_or_planner = if effective_latest_idx > latest_idx {
+        latest_transcript_by_step
+            .get(&effective_latest_idx)
+            .is_some_and(TranscriptStepSummary::is_compaction_or_planner)
+    } else {
+        let sqlite_is_planner = latest_step_type == ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
+            && !matches!(
+                latest_status,
+                ANTIGRAVITY_STEP_STATUS_ERROR | ANTIGRAVITY_STEP_STATUS_CANCELED
+            );
+        sqlite_is_planner
+            || latest_transcript_by_step
+                .get(&latest_idx)
+                .is_some_and(TranscriptStepSummary::is_compaction_or_planner)
+    };
+
+    let make_snapshot = |status| AntigravityBackgroundContinuationSnapshot {
+        status,
+        observed_error_step_idx: Some(error_step_idx),
+        error_flushed_to_transcript,
+        latest_step_is_compaction_or_planner,
+        activity,
+    };
 
     if active_step_count > 0 {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
-            latest_step_idx: latest_idx,
+            latest_step_idx: effective_latest_idx,
             active_step_count,
-        };
+        });
+    }
+
+    if effective_latest_idx > latest_idx {
+        if latest_transcript_by_step
+            .get(&effective_latest_idx)
+            .is_some_and(TranscriptStepSummary::is_terminal_planner_error_or_canceled)
+        {
+            return make_snapshot(AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx,
+                latest_step_idx: effective_latest_idx,
+            });
+        }
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
+            error_step_idx,
+            latest_step_idx: effective_latest_idx,
+            active_step_count: 0,
+        });
     }
 
     if latest_step_type == ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
@@ -636,37 +999,37 @@ pub(crate) fn inspect_antigravity_background_continuation(
             ANTIGRAVITY_STEP_STATUS_ERROR | ANTIGRAVITY_STEP_STATUS_CANCELED
         )
     {
-        return AntigravityBackgroundContinuationStatus::StalledOnError {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::StalledOnError {
             error_step_idx,
             latest_step_idx: latest_idx,
-        };
+        });
     }
 
     if latest_step_type != ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE
         || latest_status != ANTIGRAVITY_STEP_STATUS_DONE
     {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     }
 
     let Some(lines) = tail_lines.as_deref() else {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     };
 
     let Some(entry) = extract_final_planner_response_from_transcript_lines(lines, latest_idx)
     else {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     };
 
     let compact_content = entry
@@ -676,8 +1039,7 @@ pub(crate) fn inspect_antigravity_background_continuation(
         .filter(|text| !text.trim().is_empty());
 
     let (final_text, read_from_full_transcript) = if entry_has_truncated_field(&entry, "content") {
-        let full_path = transcript_full_jsonl_path(gemini_home, native_session_id);
-        if let Some(full_content) = full_path
+        if let Some(full_content) = full_transcript_path
             .as_deref()
             .and_then(|path| {
                 read_transcript_step_entry(path, latest_idx, TRANSCRIPT_FULL_TAIL_MAX_BYTES)
@@ -691,13 +1053,13 @@ pub(crate) fn inspect_antigravity_background_continuation(
             .filter(|text| !text.trim().is_empty())
         {
             (Some(full_content), true)
-        } else if full_path.as_deref().is_some_and(Path::exists) {
+        } else if full_transcript_path.as_deref().is_some_and(Path::exists) {
             // `transcript_full.jsonl` exists on disk but has not flushed
             // `latest_idx` yet; keep polling briefly, with the compact text
             // available as a bounded-grace fallback if the full file never
             // receives this step.
             return match compact_content {
-                Some(fallback_text) => {
+                Some(fallback_text) => make_snapshot(
                     AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(
                         AntigravityBackgroundContinuationResult {
                             error_step_idx,
@@ -705,13 +1067,13 @@ pub(crate) fn inspect_antigravity_background_continuation(
                             final_text: fallback_text,
                             read_from_full_transcript: false,
                         },
-                    )
-                }
-                None => AntigravityBackgroundContinuationStatus::InProgress {
+                    ),
+                ),
+                None => make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
                     error_step_idx,
                     latest_step_idx: latest_idx,
                     active_step_count: 0,
-                },
+                }),
             };
         } else {
             (compact_content, false)
@@ -721,19 +1083,31 @@ pub(crate) fn inspect_antigravity_background_continuation(
     };
 
     let Some(final_text) = final_text else {
-        return AntigravityBackgroundContinuationStatus::InProgress {
+        return make_snapshot(AntigravityBackgroundContinuationStatus::InProgress {
             error_step_idx,
             latest_step_idx: latest_idx,
             active_step_count: 0,
-        };
+        });
     };
 
-    AntigravityBackgroundContinuationStatus::Completed(AntigravityBackgroundContinuationResult {
-        error_step_idx,
-        final_step_idx: latest_idx,
-        final_text,
-        read_from_full_transcript,
-    })
+    make_snapshot(AntigravityBackgroundContinuationStatus::Completed(
+        AntigravityBackgroundContinuationResult {
+            error_step_idx,
+            final_step_idx: latest_idx,
+            final_text,
+            read_from_full_transcript,
+        },
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_antigravity_background_continuation(
+    gemini_home: &Path,
+    native_session_id: &str,
+    baseline: AntigravityTurnBaseline,
+) -> AntigravityBackgroundContinuationStatus {
+    inspect_antigravity_background_continuation_snapshot(gemini_home, native_session_id, baseline)
+        .status
 }
 
 /// Recent trajectory rows scanned when a live Antigravity `toolCallId` is a
@@ -1965,6 +2339,398 @@ fn is_safe_session_id(value: &str) -> bool {
         && value.len() <= MAX_SESSION_ID_LEN
         && !value.contains("..")
         && !value.contains(['/', '\\', ':', '\0'])
+}
+
+const ANTIGRAVITY_ONBOARDING_LOG_MARKER: &str = "Opening browser for Google sign-in:";
+const ANTIGRAVITY_ONBOARDING_WS_PROBE_PATH: &str = "/connect-websocket";
+const ANTIGRAVITY_ONBOARDING_POLL_INTERVAL: Duration = Duration::from_millis(150);
+const ANTIGRAVITY_ONBOARDING_WATCH_TIMEOUT: Duration = Duration::from_secs(20);
+const ANTIGRAVITY_ONBOARDING_WS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const ANTIGRAVITY_ONBOARDING_LOG_READ_CHUNK_LIMIT: u64 = 256 * 1024;
+const ANTIGRAVITY_ONBOARDING_MAX_PENDING_LINE_BYTES: usize = 8 * 1024;
+
+/// Returns `true` strictly when the live ACP server is Antigravity `1.5.32`.
+/// Older and future Antigravity versions and all other Agents return `false`.
+pub fn is_antigravity_1_5_32_version(agent_id: &AgentId, version: Option<&str>) -> bool {
+    agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+        && version
+            .map(str::trim)
+            .is_some_and(|version| version == ANTIGRAVITY_BROKEN_ONBOARDING_WS_VERSION)
+}
+
+/// Appends `&useWebSocket=false` to Antigravity `1.5.32`'s loopback HTTP
+/// onboarding URL (`http://127.0.0.1:<port>/onboarding?login=true&acpOnboarding=1`).
+///
+/// Returns `None` for any URL that is not a loopback HTTP `/onboarding` URL
+/// carrying `acpOnboarding=1`, or that already specifies `useWebSocket`.
+pub fn rewrite_antigravity_1_5_32_onboarding_url(raw_url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed.host()?;
+    let is_loopback = match host {
+        url::Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
+        url::Host::Ipv4(ipv4) => ipv4.is_loopback(),
+        url::Host::Ipv6(ipv6) => ipv6.is_loopback(),
+    };
+    if !is_loopback || parsed.port().is_none() || parsed.path() != "/onboarding" {
+        return None;
+    }
+    let mut has_acp_onboarding = false;
+    let mut has_use_web_socket = false;
+    for (key, value) in parsed.query_pairs() {
+        if key == "acpOnboarding" && value == "1" {
+            has_acp_onboarding = true;
+        }
+        if key.eq_ignore_ascii_case("useWebSocket") {
+            has_use_web_socket = true;
+        }
+    }
+    if !has_acp_onboarding || has_use_web_socket {
+        return None;
+    }
+    parsed
+        .query_pairs_mut()
+        .append_pair("useWebSocket", "false");
+    Some(parsed.into())
+}
+
+/// Validates an Antigravity `1.5.32` loopback onboarding URL, probes
+/// `/connect-websocket` on that exact loopback port, and returns the rewritten
+/// `&useWebSocket=false` URL only if WebSocket upgrade is rejected (non-`101`).
+pub async fn probe_and_rewrite_antigravity_1_5_32_onboarding_url(raw_url: &str) -> Option<String> {
+    let rewritten = rewrite_antigravity_1_5_32_onboarding_url(raw_url)?;
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    let port = parsed.port()?;
+    let host = match parsed.host()? {
+        url::Host::Domain(domain) => domain.to_string(),
+        url::Host::Ipv4(ipv4) => ipv4.to_string(),
+        url::Host::Ipv6(ipv6) => ipv6.to_string(),
+    };
+    if probe_loopback_websocket_upgrade_rejected(&host, port).await {
+        Some(rewritten)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_antigravity_onboarding_url_from_log_line(line: &str) -> Option<String> {
+    let (_, tail) = line.split_once(ANTIGRAVITY_ONBOARDING_LOG_MARKER)?;
+    let candidate = tail
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([')', ']', ',', '.', ';', '"', '\'']);
+    rewrite_antigravity_1_5_32_onboarding_url(candidate)?;
+    Some(candidate.to_string())
+}
+
+async fn probe_loopback_websocket_upgrade_once(host: &str, port: u16) -> Option<bool> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::time::timeout(
+        ANTIGRAVITY_ONBOARDING_WS_PROBE_TIMEOUT,
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let host_header = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let request = format!(
+        "GET {ANTIGRAVITY_ONBOARDING_WS_PROBE_PATH} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         \r\n"
+    );
+    tokio::time::timeout(
+        ANTIGRAVITY_ONBOARDING_WS_PROBE_TIMEOUT,
+        stream.write_all(request.as_bytes()),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    let mut buf = [0u8; 1024];
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = tokio::time::timeout(
+            ANTIGRAVITY_ONBOARDING_WS_PROBE_TIMEOUT,
+            stream.read(&mut buf[total..]),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if buf[..total].contains(&b'\n') {
+            break;
+        }
+    }
+    let status_line = std::str::from_utf8(&buf[..total])
+        .ok()?
+        .lines()
+        .next()?
+        .trim();
+    let mut parts = status_line.split_whitespace();
+    let http_version = parts.next()?;
+    if !http_version.starts_with("HTTP/1.") {
+        return None;
+    }
+    let status_code = parts.next()?.parse::<u16>().ok()?;
+    Some(status_code != 101)
+}
+
+pub(crate) async fn probe_loopback_websocket_upgrade_rejected(host: &str, port: u16) -> bool {
+    if let Some(rejected) = probe_loopback_websocket_upgrade_once(host, port).await {
+        return rejected;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    probe_loopback_websocket_upgrade_once(host, port)
+        .await
+        .unwrap_or(false)
+}
+
+pub(crate) struct AntigravityOnboardingWorkaroundGuard {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for AntigravityOnboardingWorkaroundGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn antigravity_cli_log_dirs(launch_env: &[(String, String)]) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !dirs.iter().any(|existing| existing == &path) {
+            dirs.push(path);
+        }
+    };
+    let env_home = launch_env
+        .iter()
+        .rev()
+        .find(|(key, _)| {
+            #[cfg(windows)]
+            {
+                key.eq_ignore_ascii_case("USERPROFILE") || key.eq_ignore_ascii_case("HOME")
+            }
+            #[cfg(not(windows))]
+            {
+                key == "HOME"
+            }
+        })
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(home) = env_home.or_else(user_home_directory) {
+        push_unique(
+            home.join(DEFAULT_GEMINI_HOME_DIR_NAME)
+                .join(ANTIGRAVITY_CLI_SUBDIR)
+                .join("log"),
+        );
+    }
+    if let Some(gemini_home) = antigravity_gemini_home(launch_env) {
+        push_unique(gemini_home.join(ANTIGRAVITY_CLI_SUBDIR).join("log"));
+    }
+    dirs
+}
+
+fn is_antigravity_acp_log_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("acp-") && name.ends_with(".log"))
+}
+
+fn snapshot_antigravity_log_offsets(log_dirs: &[PathBuf]) -> HashMap<PathBuf, u64> {
+    let mut offsets = HashMap::new();
+    for dir in log_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_antigravity_acp_log_file(&path) {
+                continue;
+            }
+            // Open directly and seek to end instead of relying on
+            // `metadata().len()`, because Windows NTFS directory metadata
+            // reports `0` for files held open by an active writer.
+            if let Ok(mut file) = File::open(&path)
+                && let Ok(end) = file.seek(SeekFrom::End(0))
+            {
+                offsets.insert(path, end);
+            }
+        }
+    }
+    offsets
+}
+
+fn read_antigravity_log_append(path: &Path, offset: &mut u64) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        *offset = 0;
+        file.seek(SeekFrom::Start(0)).ok()?;
+    }
+    let mut buf = Vec::new();
+    let read_bytes = file
+        .take(ANTIGRAVITY_ONBOARDING_LOG_READ_CHUNK_LIMIT)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if read_bytes == 0 {
+        return None;
+    }
+    *offset = offset.saturating_add(read_bytes as u64);
+    Some(buf)
+}
+
+fn write_captured_onboarding_url(capture_dir: &Path, url: &str) {
+    if !capture_dir.is_dir() {
+        return;
+    }
+    let pid = std::process::id();
+    let stamp = vibex_core::unix_timestamp_ms();
+    let tmp_path = capture_dir.join(format!(".agy_onboarding_{pid}_{stamp}.tmp"));
+    let dst_path = capture_dir.join(format!("agy_onboarding_{pid}_{stamp}.url"));
+    if std::fs::write(&tmp_path, format!("{url}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp_path, &dst_path);
+    }
+}
+
+fn open_external_url_in_system_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler"])
+            .arg(url)
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        for program in ["xdg-open", "gio", "kde-open", "gnome-open"] {
+            let mut command = std::process::Command::new(program);
+            if program == "gio" {
+                command.arg("open");
+            }
+            match command.arg(url).spawn() {
+                Ok(_) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Starts a strictly version-scoped workaround for Antigravity `1.5.32`'s
+/// broken onboarding WebSocket route during Google OAuth authentication.
+///
+/// Returns `None` immediately for any other Agent or any other Antigravity
+/// version (older or newer), or for non-OAuth methods.
+pub(crate) fn spawn_antigravity_1_5_32_onboarding_workaround(
+    agent_id: &AgentId,
+    agent_version: Option<&str>,
+    method_id: &str,
+    launch_env: &[(String, String)],
+) -> Option<AntigravityOnboardingWorkaroundGuard> {
+    if !is_antigravity_1_5_32_version(agent_id, agent_version)
+        || !matches!(method_id, "oauth-personal" | "oauth-business")
+    {
+        return None;
+    }
+    let capture_dir = launch_env
+        .iter()
+        .rev()
+        .find(|(key, _)| key == VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV)
+        .map(|(_, value)| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = capture_dir.as_ref()
+        && dir.is_dir()
+    {
+        let _ = std::fs::write(
+            dir.join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER),
+            b"1",
+        );
+    }
+    let log_dirs = antigravity_cli_log_dirs(launch_env);
+    if log_dirs.is_empty() {
+        return None;
+    }
+    let mut offsets = snapshot_antigravity_log_offsets(&log_dirs);
+    let task = tokio::spawn(async move {
+        let mut pending_lines: HashMap<PathBuf, String> = HashMap::new();
+        let deadline = tokio::time::Instant::now() + ANTIGRAVITY_ONBOARDING_WATCH_TIMEOUT;
+        let mut ticker = tokio::time::interval(ANTIGRAVITY_ONBOARDING_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        while tokio::time::Instant::now() < deadline {
+            ticker.tick().await;
+            let mut candidate_files = Vec::new();
+            for dir in &log_dirs {
+                let Ok(entries) = std::fs::read_dir(dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if is_antigravity_acp_log_file(&path) {
+                        candidate_files.push(path);
+                    }
+                }
+            }
+            candidate_files.sort();
+            for path in candidate_files {
+                let offset = offsets.entry(path.clone()).or_insert(0);
+                let Some(chunk) = read_antigravity_log_append(&path, offset) else {
+                    continue;
+                };
+                let pending = pending_lines.entry(path).or_default();
+                pending.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(newline_idx) = pending.find('\n') {
+                    let line = pending[..newline_idx].trim_end_matches('\r').to_string();
+                    pending.drain(..=newline_idx);
+                    if let Some(raw_url) = extract_antigravity_onboarding_url_from_log_line(&line) {
+                        if let Some(rewritten_url) =
+                            probe_and_rewrite_antigravity_1_5_32_onboarding_url(&raw_url).await
+                        {
+                            tracing::info!(
+                                target: "vibex_agent_acp",
+                                agent_version = ANTIGRAVITY_BROKEN_ONBOARDING_WS_VERSION,
+                                remote_handoff = capture_dir.is_some(),
+                                "Applied Antigravity 1.5.32 onboarding useWebSocket=false workaround"
+                            );
+                            if let Some(dir) = capture_dir.as_ref() {
+                                write_captured_onboarding_url(dir, &rewritten_url);
+                            } else {
+                                open_external_url_in_system_browser(&rewritten_url);
+                            }
+                        }
+                        return;
+                    }
+                }
+                if pending.len() > ANTIGRAVITY_ONBOARDING_MAX_PENDING_LINE_BYTES {
+                    let mut trim_at = pending.len() - ANTIGRAVITY_ONBOARDING_MAX_PENDING_LINE_BYTES;
+                    while trim_at < pending.len() && !pending.is_char_boundary(trim_at) {
+                        trim_at += 1;
+                    }
+                    pending.drain(..trim_at);
+                }
+            }
+        }
+    });
+    Some(AntigravityOnboardingWorkaroundGuard { task })
 }
 
 #[cfg(test)]
@@ -3412,6 +4178,415 @@ mod tests {
     }
 
     #[test]
+    fn background_continuation_snapshot_classifies_compaction_thinking_and_transcript_ahead_steps()
+    {
+        let dir = TempDir::new().unwrap();
+        let session_id = "compaction-thinking-snapshot";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    10,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    11,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    12,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":12,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let baseline = baseline_at(10);
+        let initial =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            initial.status,
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+        assert_eq!(initial.observed_error_step_idx, Some(12));
+        assert!(initial.error_flushed_to_transcript);
+        assert!(!initial.latest_step_is_compaction_or_planner);
+
+        // 1. Transcript flushes a RUNNING high-thinking PLANNER_RESPONSE before
+        //    SQLite commits step 13 -> must be detected as active InProgress.
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"PLANNER_RESPONSE","status":"RUNNING","thinking":"Deep reasoning over compacted context..."}}"#
+            )
+            .unwrap();
+        }
+        let transcript_ahead =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            transcript_ahead.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 1,
+            }
+        );
+        assert!(transcript_ahead.latest_step_is_compaction_or_planner);
+        assert!(
+            transcript_ahead
+                .activity
+                .has_file_activity_since(&initial.activity)
+        );
+
+        // 2. SQLite commits step 13 as a completed CHECKPOINT (compaction) with
+        //    zero active steps -> must classify as compaction/planner continuation.
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (13, 99, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"CHECKPOINT","status":"DONE","content":"Compacted history."}}"#
+            )
+            .unwrap();
+        }
+        let checkpoint_done =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            checkpoint_done.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 0,
+            }
+        );
+        assert!(checkpoint_done.latest_step_is_compaction_or_planner);
+
+        // 3. Thinking-only PLANNER_RESPONSE (DONE with empty content) remains
+        //    InProgress and classified as compaction/planner.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (14, 15, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":14,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Still planning","content":""}}"#
+            )
+            .unwrap();
+        }
+        let thinking_only =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            thinking_only.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 14,
+                active_step_count: 0,
+            }
+        );
+        assert!(thinking_only.latest_step_is_compaction_or_planner);
+
+        // 4. Plain DONE RUN_COMMAND step does NOT set compaction/planner flag.
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (15, 21, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":15,"type":"RUN_COMMAND","status":"DONE","content":"ok"}}"#
+            )
+            .unwrap();
+        }
+        let plain_tool =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            plain_tool.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 15,
+                active_step_count: 0,
+            }
+        );
+        assert!(!plain_tool.latest_step_is_compaction_or_planner);
+    }
+
+    #[test]
+    fn background_continuation_snapshot_tracks_gen_metadata_and_quiet_stability() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "gen-metadata-activity";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    1,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    2,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    3,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (7, X'00')", [])
+            .unwrap();
+
+        let baseline = baseline_at(1);
+        let first =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        let second =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(first.activity.max_gen_idx, 7);
+        assert!(
+            !second.activity.has_progress_since(&first.activity),
+            "reading a quiet stopped trajectory must not synthesize fake progress"
+        );
+
+        // A new gen_metadata row (e.g. compaction or retry LLM call) advances activity.
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (8, X'01')", [])
+            .unwrap();
+        let third =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(third.activity.max_gen_idx, 8);
+        assert!(third.activity.has_gen_activity_since(&second.activity));
+        assert!(third.activity.has_progress_since(&second.activity));
+    }
+
+    #[test]
+    fn background_continuation_snapshot_classifies_transcript_ahead_terminal_planner_error_as_stalled()
+     {
+        let dir = TempDir::new().unwrap();
+        let session_id = "transcript-ahead-terminal-planner-error";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    10,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    11,
+                    ANTIGRAVITY_STEP_TYPE_USER_INPUT,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    12,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":12,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let baseline = baseline_at(10);
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+
+        // Transcript-ahead failed PLANNER_RESPONSE must map to StalledOnError,
+        // not InProgress.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"PLANNER_RESPONSE","status":"ERROR","content":""}}"#
+            )
+            .unwrap();
+        }
+        let planner_error =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            planner_error.status,
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+            }
+        );
+        assert!(!planner_error.latest_step_is_compaction_or_planner);
+
+        // Transcript-ahead canceled PLANNER_RESPONSE also maps to StalledOnError.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":14,"type":"PLANNER_RESPONSE","status":"CANCELED","content":""}}"#
+            )
+            .unwrap();
+        }
+        let planner_canceled =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            planner_canceled.status,
+            AntigravityBackgroundContinuationStatus::StalledOnError {
+                error_step_idx: 12,
+                latest_step_idx: 14,
+            }
+        );
+
+        // A failed tool step (RUN_COMMAND ERROR) ahead of SQLite remains
+        // InProgress because the planner may recover from tool failures.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":15,"type":"RUN_COMMAND","status":"ERROR","content":"exit 1"}}"#
+            )
+            .unwrap();
+        }
+        let tool_error =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            tool_error.status,
+            AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 15,
+                active_step_count: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn background_continuation_snapshot_scopes_active_steps_and_error_flush_to_latest_error() {
+        let dir = TempDir::new().unwrap();
+        let session_id = "scoped-active-steps-and-second-error";
+        create_test_trajectory(
+            dir.path(),
+            session_id,
+            &[
+                (
+                    10,
+                    ANTIGRAVITY_STEP_TYPE_PLANNER_RESPONSE,
+                    ANTIGRAVITY_STEP_STATUS_DONE,
+                ),
+                (
+                    11,
+                    ANTIGRAVITY_STEP_TYPE_RUN_COMMAND,
+                    ANTIGRAVITY_STEP_STATUS_RUNNING,
+                ),
+                (
+                    12,
+                    ANTIGRAVITY_STEP_TYPE_ERROR_MESSAGE,
+                    ANTIGRAVITY_STEP_STATUS_ERROR,
+                ),
+            ],
+            &[
+                r#"{"step_index":12,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+
+        let baseline = baseline_at(10);
+        let first_error =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            first_error.status,
+            AntigravityBackgroundContinuationStatus::NoContinuation
+        );
+        assert_eq!(first_error.observed_error_step_idx, Some(12));
+        assert!(first_error.error_flushed_to_transcript);
+        assert_eq!(
+            first_error.activity.turn_active_step_count, 0,
+            "pre-error RUNNING step 11 must not count as post-error active work"
+        );
+
+        // A second ERROR_MESSAGE lands in SQLite (step 13) before flushing to
+        // transcript.jsonl -> error_flushed_to_transcript must be false for step 13
+        // even though earlier step 12 is already present in transcript.jsonl.
+        let db_path = trajectory_db_path(dir.path(), session_id).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (13, 17, 7)",
+            [],
+        )
+        .unwrap();
+        let second_error_sqlite_only =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(second_error_sqlite_only.observed_error_step_idx, Some(13));
+        assert!(
+            !second_error_sqlite_only.error_flushed_to_transcript,
+            "earlier error step 12 in transcript must not mark newer error step 13 as flushed"
+        );
+        assert_eq!(second_error_sqlite_only.activity.turn_active_step_count, 0);
+
+        // Once step 13 itself flushes to transcript.jsonl, error_flushed_to_transcript becomes true.
+        let transcript_path = transcript_jsonl_path(dir.path(), session_id).unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            writeln!(
+                file,
+                r#"{{"step_index":13,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}}"#
+            )
+            .unwrap();
+        }
+        let second_error_flushed =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(second_error_flushed.observed_error_step_idx, Some(13));
+        assert!(second_error_flushed.error_flushed_to_transcript);
+    }
+
+    #[test]
     fn antigravity_unified_cli_detection_and_dual_data_dir_resolution() {
         let mut config = AcpProviderConfig {
             command: "/home/dev/.vibex/acp-agents/agents/antigravity/1.5.32-hash/antigravity"
@@ -3466,5 +4641,243 @@ mod tests {
             trajectory_db_path(dir.path(), "legacy-session"),
             Some(acp_db)
         );
+    }
+
+    #[test]
+    fn antigravity_1_5_32_version_gate_and_url_rewriting_are_strictly_scoped() {
+        let agy = AgentId::parse("antigravity").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+
+        assert!(is_antigravity_1_5_32_version(&agy, Some("1.5.32")));
+        assert!(is_antigravity_1_5_32_version(&agy, Some(" 1.5.32 ")));
+        assert!(!is_antigravity_1_5_32_version(&agy, Some("1.5.2")));
+        assert!(!is_antigravity_1_5_32_version(&agy, Some("1.5.31")));
+        assert!(!is_antigravity_1_5_32_version(&agy, Some("1.5.33")));
+        assert!(!is_antigravity_1_5_32_version(&agy, Some("1.6.1")));
+        assert!(!is_antigravity_1_5_32_version(&agy, None));
+        assert!(!is_antigravity_1_5_32_version(&codex, Some("1.5.32")));
+
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "http://127.0.0.1:57659/onboarding?login=true&acpOnboarding=1"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:57659/onboarding?login=true&acpOnboarding=1&useWebSocket=false")
+        );
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "http://localhost:58907/onboarding?login=true&acpOnboarding=1"
+            )
+            .as_deref(),
+            Some("http://localhost:58907/onboarding?login=true&acpOnboarding=1&useWebSocket=false")
+        );
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "http://127.0.0.1:57659/onboarding?login=true&acpOnboarding=1&useWebSocket=false"
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "http://127.0.0.1:57659/onboarding?login=true&acpOnboarding=1&usewebsocket=true"
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "https://127.0.0.1:57659/onboarding?login=true&acpOnboarding=1"
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "http://example.com:57659/onboarding?login=true&acpOnboarding=1"
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "http://127.0.0.1:57659/callback?acpOnboarding=1"
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_antigravity_1_5_32_onboarding_url(
+                "http://127.0.0.1:57659/onboarding?login=true"
+            ),
+            None
+        );
+
+        let log_line = "I1221 15:05:10.300000 1234 manager.go:1220] Opening browser for Google sign-in: http://127.0.0.1:57659/onboarding?login=true&acpOnboarding=1";
+        assert_eq!(
+            extract_antigravity_onboarding_url_from_log_line(log_line).as_deref(),
+            Some("http://127.0.0.1:57659/onboarding?login=true&acpOnboarding=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_1_5_32_onboarding_ws_probe_distinguishes_200_and_101() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn spawn_mock_ws_server(
+            response: &'static str,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 512];
+                    let _ = stream.read(&mut req_buf).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            (port, handle)
+        }
+
+        let (broken_port, broken_handle) = spawn_mock_ws_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .await;
+        assert!(probe_loopback_websocket_upgrade_rejected("127.0.0.1", broken_port).await);
+        let _ = broken_handle.await;
+
+        let (working_port, working_handle) = spawn_mock_ws_server(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .await;
+        assert!(!probe_loopback_websocket_upgrade_rejected("127.0.0.1", working_port).await);
+        let _ = working_handle.await;
+    }
+
+    #[tokio::test]
+    async fn antigravity_1_5_32_onboarding_watcher_rewrites_and_skips_other_versions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let agy = AgentId::parse("antigravity").unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let capture_dir = tempfile::tempdir().unwrap();
+        let gemini_home = home_dir.path().join(".gemini");
+        let log_dir = gemini_home.join(ANTIGRAVITY_CLI_SUBDIR).join("log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+
+        let launch_env = vec![
+            (
+                "HOME".to_string(),
+                home_dir.path().to_string_lossy().into_owned(),
+            ),
+            (
+                "USERPROFILE".to_string(),
+                home_dir.path().to_string_lossy().into_owned(),
+            ),
+            (
+                GEMINI_HOME_ENV_VAR.to_string(),
+                gemini_home.to_string_lossy().into_owned(),
+            ),
+            (
+                VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV.to_string(),
+                capture_dir.path().to_string_lossy().into_owned(),
+            ),
+        ];
+
+        // Future version or non-OAuth method must never activate the workaround.
+        assert!(
+            spawn_antigravity_1_5_32_onboarding_workaround(
+                &agy,
+                Some("1.5.33"),
+                "oauth-personal",
+                &launch_env
+            )
+            .is_none()
+        );
+        assert!(
+            spawn_antigravity_1_5_32_onboarding_workaround(
+                &agy,
+                Some("1.5.32"),
+                "gemini-api-key",
+                &launch_env
+            )
+            .is_none()
+        );
+        assert!(
+            !capture_dir
+                .path()
+                .join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER)
+                .exists()
+        );
+
+        // Pre-existing log line before authenticate must be ignored.
+        let stale_log = log_dir.join("acp-worker-old.log");
+        std::fs::write(
+            &stale_log,
+            "I1221 15:00:00.000000 1 manager.go:1220] Opening browser for Google sign-in: http://127.0.0.1:1/onboarding?login=true&acpOnboarding=1\n",
+        )
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n")
+                    .await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let _guard = spawn_antigravity_1_5_32_onboarding_workaround(
+            &agy,
+            Some("1.5.32"),
+            "oauth-personal",
+            &launch_env,
+        )
+        .expect("1.5.32 OAuth should activate workaround");
+        assert!(
+            capture_dir
+                .path()
+                .join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER)
+                .is_file()
+        );
+
+        let worker_log = log_dir.join("acp-worker-live.log");
+        std::fs::write(
+            &worker_log,
+            format!(
+                "I1221 15:05:10.300000 1234 manager.go:1220] Opening browser for Google sign-in: http://127.0.0.1:{port}/onboarding?login=true&acpOnboarding=1\n"
+            ),
+        )
+        .unwrap();
+
+        let captured = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(entries) = std::fs::read_dir(capture_dir.path()) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().is_some_and(|ext| ext == "url")
+                            && let Ok(content) = std::fs::read_to_string(&path)
+                        {
+                            return content.trim().to_string();
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("watcher should write rewritten onboarding URL to capture dir");
+
+        assert_eq!(
+            captured,
+            format!(
+                "http://127.0.0.1:{port}/onboarding?login=true&acpOnboarding=1&useWebSocket=false"
+            )
+        );
+        let _ = server.await;
     }
 }

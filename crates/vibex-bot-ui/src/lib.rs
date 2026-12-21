@@ -15,6 +15,7 @@ pub mod i18n;
 pub mod icons;
 pub mod inline_token;
 pub mod inspector;
+pub mod live_pill;
 pub mod runtime_picker;
 pub mod sidebar;
 pub mod studio;
@@ -31,11 +32,22 @@ pub use crate::bridge::{
     BotBrandIcon, BotComposerQueueItem, BotCreateRemoteGrantDraft, BotCreatingSnapshot,
     BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot,
     BotIdleCandidate, BotMentionSessionChoice, BotPredictedInput, BotProjectChoice,
-    BotRoomStreamingReply, BotRoutinePreset, BotSidebarGroup, BotSpaceAppearance, BotSpaceBridge,
+    BotRoomStreamingReply, BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot,
+    BotSidebarGroup, BotSidebarMultiInstanceMode, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
     BotWorkspaceChoice, BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
     MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
     clamp_bot_inspector_width,
+};
+pub use crate::live_pill::{
+    BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
+    BotLivePillTranscriptLine, PILL_COLLAPSED_HEIGHT_PX, PILL_COLLAPSED_WIDTH_PX,
+    PILL_DOCK_SIDE_HEIGHT_PX, PILL_DOCK_SIDE_WIDTH_PX, PILL_DOCK_TOP_HEIGHT_PX,
+    PILL_DOCK_TOP_WIDTH_PX, PILL_DRAG_THRESHOLD_PX, PILL_EDGE_SNAP_THRESHOLD_PX,
+    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
+    PILL_MASCOT_DRAG_HEIGHT_PX, PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX,
+    compute_mascot_drag_rect, compute_pill_active_region, is_in_pill_drag_zone,
+    resolve_dock_edge_snap,
 };
 
 use crate::{
@@ -848,6 +860,7 @@ pub fn BotMainRoot() -> impl IntoElement {
                         .child(render_runtime_popover_card(
                             snap.runtime_catalog.as_ref(),
                             effective.as_ref(),
+                            &snap.saved_runtime_selections_by_agent,
                             &snap.runtime_agent_icons,
                             &snap.runtime_model_icons,
                             &snap.runtime_source_icons,

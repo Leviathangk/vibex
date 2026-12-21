@@ -51,9 +51,10 @@ use vibex_db::{
     LocalHistoryImportRepository, LocalHistoryImportWrite, McpServerRepository,
     MessageSubmissionRepository, PermissionRepository, PromptRepository, ProviderProfileRepository,
     RuntimeBindingRepository, RuntimeSwitchRepository, SessionOwnershipRepository,
-    SessionRepository, SessionTerminalRepository, SkillRepository, TimelineAppend,
-    TimelineRepository, UiSurfaceRepository, VibexUseEventRepository, VibexUseExecutionRepository,
-    WorkspaceRepository, apply_migrations, open_database, transition_delegation,
+    SessionRepository, SessionSideChatRepository, SessionTerminalRepository, SkillRepository,
+    TimelineAppend, TimelineRepository, UiSurfaceRepository, VibexUseEventRepository,
+    VibexUseExecutionRepository, WorkspaceRepository, apply_migrations, open_database,
+    transition_delegation,
 };
 
 use crate::adapter::{
@@ -191,6 +192,7 @@ pub struct AgentManager {
     generic_acp_runtime: Option<Arc<dyn AgentProvider>>,
     live_events: broadcast::Sender<TimelineLiveEvent>,
     session_events: broadcast::Sender<AgentSession>,
+    title_events: broadcast::Sender<AgentSession>,
     /// Sessions a committed deletion removed. A deletion is a hard row delete,
     /// so there is no surviving snapshot to broadcast; clients that draw a
     /// session list need the ids to drop the rows a read in flight still
@@ -625,6 +627,15 @@ enum InitialRuntimeMaterialization {
     Deferred,
 }
 
+/// Whether a caller-supplied initial title should lock `title_locked = 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InitialTitleLock {
+    /// Lock the title when a non-empty `request.title` is supplied.
+    LockIfProvided,
+    /// Leave `title_locked = 0` atomically at creation time (placeholder title).
+    Unlocked,
+}
+
 /// Who announces a created session to the other clients.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionCreationAnnouncement {
@@ -760,6 +771,7 @@ impl AgentManager {
         let context_bridge = ContextBridgeService::new(db_path.clone())?;
         let (live_events, _) = broadcast::channel(512);
         let (session_events, _) = broadcast::channel(256);
+        let (title_events, _) = broadcast::channel(256);
         let (session_removals, _) = broadcast::channel(256);
         let (session_interrupts, _) = broadcast::channel(256);
         let (notification_events, _) = broadcast::channel(256);
@@ -770,6 +782,7 @@ impl AgentManager {
             generic_acp_runtime: None,
             live_events,
             session_events,
+            title_events,
             session_removals,
             session_interrupts,
             notification_events,
@@ -871,6 +884,12 @@ impl AgentManager {
 
     pub fn subscribe_session_updates(&self) -> broadcast::Receiver<AgentSession> {
         self.session_events.subscribe()
+    }
+
+    /// Sessions whose durable title changed (first-turn seed, provider auto-title,
+    /// `vibex_set_session_title`, or explicit rename).
+    pub fn subscribe_title_updates(&self) -> broadcast::Receiver<AgentSession> {
+        self.title_events.subscribe()
     }
 
     /// Sessions a committed deletion removed, as the ids a client should drop.
@@ -2077,7 +2096,27 @@ impl AgentManager {
 
     pub async fn create_session(
         &self,
+        request: CreateAgentSessionRequest,
+    ) -> VibexResult<AgentSession> {
+        self.create_session_with_title_lock(request, InitialTitleLock::LockIfProvided)
+            .await
+    }
+
+    /// Creates a session whose initial title stays unlocked (`title_locked = 0`)
+    /// even when `request.title` supplies a placeholder name (such as a Bot direct
+    /// topic's `"{bot.name} Topic"`), avoiding a post-creation lock/unlock race.
+    pub async fn create_session_with_unlocked_title(
+        &self,
+        request: CreateAgentSessionRequest,
+    ) -> VibexResult<AgentSession> {
+        self.create_session_with_title_lock(request, InitialTitleLock::Unlocked)
+            .await
+    }
+
+    async fn create_session_with_title_lock(
+        &self,
         mut request: CreateAgentSessionRequest,
+        title_lock: InitialTitleLock,
     ) -> VibexResult<AgentSession> {
         // A caller-reserved identifier and a deferred materialization are
         // request options rather than separate entry points, so every caller
@@ -2085,15 +2124,22 @@ impl AgentManager {
         let session_id = request.session_id.take();
         let deferred = request.defer_runtime_materialization;
         request.defer_runtime_materialization = false;
-        match (session_id, deferred) {
-            (Some(session_id), true) => {
-                self.create_session_deferred_with_id(request, session_id)
-                    .await
-            }
-            (Some(session_id), false) => self.create_session_with_id(request, session_id).await,
-            (None, true) => self.create_session_deferred(request).await,
-            (None, false) => self.create_session_with_timeline(request, Vec::new()).await,
-        }
+        let materialization = if deferred {
+            InitialRuntimeMaterialization::Deferred
+        } else {
+            InitialRuntimeMaterialization::WaitForReady
+        };
+        self.create_session_with_timeline_and_materialization(
+            request,
+            Vec::new(),
+            |_| {},
+            materialization,
+            session_id,
+            SessionForkOrigin::default(),
+            SessionCreationAnnouncement::Committed,
+            title_lock,
+        )
+        .await
     }
 
     /// Creates a session with an identifier reserved by the caller.
@@ -2115,6 +2161,7 @@ impl AgentManager {
             Some(session_id),
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2135,6 +2182,7 @@ impl AgentManager {
             None,
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2152,6 +2200,7 @@ impl AgentManager {
             Some(session_id),
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2176,20 +2225,27 @@ impl AgentManager {
             Some(session_id),
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Owned,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
 
-    async fn create_session_with_timeline(
+    /// Like [`Self::create_owned_session_with_id`], but keeps `title_locked = 0`
+    /// atomically at creation time (e.g. for pre-warmed standby Bot direct topics).
+    pub async fn create_owned_session_with_id_unlocked_title(
         &self,
         request: CreateAgentSessionRequest,
-        initial_timeline: Vec<TimelineAppend>,
+        session_id: VibexSessionId,
     ) -> VibexResult<AgentSession> {
-        self.create_session_with_timeline_callback(
+        self.create_session_with_timeline_and_materialization(
             request,
-            initial_timeline,
+            Vec::new(),
             |_| {},
+            InitialRuntimeMaterialization::Deferred,
+            Some(session_id),
             SessionForkOrigin::default(),
+            SessionCreationAnnouncement::Owned,
+            InitialTitleLock::Unlocked,
         )
         .await
     }
@@ -2212,6 +2268,7 @@ impl AgentManager {
             None,
             fork,
             SessionCreationAnnouncement::Committed,
+            InitialTitleLock::LockIfProvided,
         )
         .await
     }
@@ -2226,6 +2283,7 @@ impl AgentManager {
         requested_session_id: Option<VibexSessionId>,
         fork: SessionForkOrigin,
         announcement: SessionCreationAnnouncement,
+        title_lock: InitialTitleLock,
     ) -> VibexResult<AgentSession>
     where
         F: FnOnce(AgentSession) + Send,
@@ -2345,6 +2403,7 @@ impl AgentManager {
                 }
             }
         }
+        let side_chat_parent_session_id = request.side_chat_parent_session_id.clone();
         let now = unix_timestamp_ms();
         let session = AgentSession {
             id: requested_session_id.unwrap_or_default(),
@@ -2367,12 +2426,29 @@ impl AgentManager {
             transport: vibex_core::SessionTransport::Acp,
             terminal: None,
         };
+        if let Some(parent_session_id) = side_chat_parent_session_id.as_ref() {
+            if parent_session_id == &session.id {
+                return Err(VibexError::validation(
+                    "side_chat_self_parent",
+                    "a side chat session cannot belong to itself",
+                ));
+            }
+            if SessionRepository::get(&conn, parent_session_id)?.is_none() {
+                return Err(VibexError::validation(
+                    "side_chat_parent_not_found",
+                    "side chat parent session was not found",
+                ));
+            }
+        }
         let copied_items = TimelineRepository::insert_session_and_append_many(
             &mut conn,
             &session,
             &initial_timeline,
         )?;
-        if requested_title.is_some() {
+        if let Some(parent_session_id) = side_chat_parent_session_id.as_ref() {
+            SessionSideChatRepository::link(&conn, &session.id, parent_session_id)?;
+        }
+        if title_lock == InitialTitleLock::LockIfProvided && requested_title.is_some() {
             SessionRepository::lock_title(&conn, &session.id)?;
         }
         for item in copied_items {
@@ -2584,6 +2660,7 @@ impl AgentManager {
                 // A fork is the same conversation continued, so it keeps the
                 // source's capability answer instead of re-reading the card.
                 tools: source.tools.clone(),
+                side_chat_parent_session_id: None,
             },
             fork_timeline_appends(&source_items),
             on_created,
@@ -5567,7 +5644,6 @@ impl AgentManager {
                     return Err(err);
                 }
             };
-            let default_title = format!("{} session", session.agent_id);
             // The title is the message the reader composed, pictures included:
             // a session whose first message is only a pasted screenshot has no
             // text to name it, and the label the client drew in the composer is
@@ -5577,14 +5653,17 @@ impl AgentManager {
                 request.provenance,
                 vibex_core::MessageProvenance::SystemContinuation { .. }
             ) && !vibex_core::is_internal_provenance_envelope_text(&request.text)
-                && let Ok(Some(updated)) = SessionRepository::seed_auto_title(
+            {
+                let default_title = seed_default_title_for_session(&conn, &session);
+                if let Ok(Some(updated)) = SessionRepository::seed_auto_title(
                     &conn,
                     &session.id,
                     &vibex_core::user_message_display_text(&request.text, &request.attachments),
                     &default_title,
-                )
-            {
-                self.publish_root_session_update(&conn, updated);
+                ) {
+                    self.publish_root_session_update(&conn, updated.clone());
+                    self.publish_title_update(updated);
+                }
             }
             Some(appended_user)
         } else {
@@ -7375,6 +7454,7 @@ impl AgentManager {
         let conn = self.open_migrated()?;
         let session = SessionRepository::update_title(&conn, &request.session_id, title)?;
         self.publish_root_session_update(&conn, session.clone());
+        self.publish_title_update(session.clone());
         drop(conn);
 
         // Best-effort provider rename forwarding. ACP defines no
@@ -7460,6 +7540,20 @@ impl AgentManager {
             let mut session_ids =
                 AgentDelegationRepository::descendant_session_ids(&transaction, session_id)?;
             session_ids.push(session_id.clone());
+            let side_chat_ids =
+                SessionSideChatRepository::side_chat_ids_for_parents(&transaction, &session_ids)?;
+            let mut side_chat_descendants = Vec::new();
+            for side_chat_id in &side_chat_ids {
+                side_chat_descendants.extend(AgentDelegationRepository::descendant_session_ids(
+                    &transaction,
+                    side_chat_id,
+                )?);
+            }
+            for candidate in side_chat_ids.into_iter().chain(side_chat_descendants) {
+                if !session_ids.contains(&candidate) {
+                    session_ids.push(candidate);
+                }
+            }
 
             let mut runtimes = Vec::new();
             let mut terminal_ids = Vec::new();
@@ -8620,6 +8714,10 @@ impl AgentManager {
         self.announce_created_session(&session);
     }
 
+    fn publish_title_update(&self, session: AgentSession) {
+        let _ = self.title_events.send(session);
+    }
+
     fn apply_auto_session_title(
         &self,
         session_id: &VibexSessionId,
@@ -8633,14 +8731,15 @@ impl AgentManager {
         // between the two for as long as snapshots carried the provider's copy.
         // That placeholder is never a name worth showing, so it is not applied.
         let known_placeholder = SessionRepository::get(&conn, session_id)?
-            .is_some_and(|session| *title.trim() == format!("{} session", session.agent_id));
+            .is_some_and(|session| is_known_session_title_placeholder(&conn, &session, title));
         if known_placeholder {
             return Ok(false);
         }
         let Some(session) = SessionRepository::refresh_auto_title(&conn, session_id, title)? else {
             return Ok(false);
         };
-        self.publish_root_session_update(&conn, session);
+        self.publish_root_session_update(&conn, session.clone());
+        self.publish_title_update(session);
         Ok(true)
     }
 
@@ -8701,7 +8800,7 @@ impl AgentManager {
         let current = SessionRepository::get(&conn, session_id)?.ok_or_else(|| {
             VibexError::validation("session_not_found", "Agent session was not found")
         })?;
-        if normalized == format!("{} session", current.agent_id) {
+        if is_known_session_title_placeholder(&conn, &current, &normalized) {
             return Err(VibexError::validation(
                 "vibex_use_request_invalid",
                 "title must not be the generic session placeholder",
@@ -8715,6 +8814,7 @@ impl AgentManager {
         {
             self.bump_agent_title_epoch(session_id);
             self.publish_root_session_update(&conn, updated.clone());
+            self.publish_title_update(updated.clone());
             return Ok(AgentSessionTitleOutcome::Updated(updated));
         }
         let latest = SessionRepository::get(&conn, session_id)?.unwrap_or(current);
@@ -9822,6 +9922,39 @@ fn title_echoes_injected_context(title: &str, injected: &str) -> bool {
     title.chars().count() >= MIN_LIFTED_CHARS && injected.contains(&title)
 }
 
+fn bot_direct_topic_placeholder_title(
+    conn: &DbConnection,
+    session_id: &VibexSessionId,
+) -> Option<String> {
+    vibex_db::BotSessionRepository::direct_topic_placeholder_title(conn, session_id)
+        .ok()
+        .flatten()
+}
+
+fn seed_default_title_for_session(conn: &DbConnection, session: &AgentSession) -> String {
+    let generic = format!("{} session", session.agent_id);
+    if session.title == generic {
+        return generic;
+    }
+    bot_direct_topic_placeholder_title(conn, &session.id)
+        .filter(|placeholder| session.title == *placeholder)
+        .unwrap_or(generic)
+}
+
+fn is_known_session_title_placeholder(
+    conn: &DbConnection,
+    session: &AgentSession,
+    candidate: &str,
+) -> bool {
+    let normalized = normalize_agent_session_title(candidate);
+    let trimmed = normalized.as_deref().unwrap_or_else(|| candidate.trim());
+    if trimmed == format!("{} session", session.agent_id) {
+        return true;
+    }
+    bot_direct_topic_placeholder_title(conn, &session.id)
+        .is_some_and(|placeholder| trimmed == placeholder)
+}
+
 /// Builds the credential-free runtime summary shown for one task.
 ///
 /// Nothing here is a secret: the auth source is reported by kind, and a
@@ -10755,6 +10888,197 @@ mod tests {
             }
             other => panic!("expected Locked, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn bot_direct_topic_auto_title_seeds_placeholder_and_rejects_placeholder_echoes() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-bot-direct-topic-title-{}",
+            RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vibex.db");
+        let manager = AgentManager::new(&db_path).unwrap();
+        let conn = manager.open_migrated().unwrap();
+
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &dir, WorkspaceMode::CurrentCheckout).unwrap();
+        let bot_id = vibex_core::BotId::new();
+        let home_sid = VibexSessionId::new();
+        let direct_topic_sid = VibexSessionId::new();
+        let plain_sid = VibexSessionId::new();
+
+        vibex_db::BotRepository::insert(
+            &conn,
+            &vibex_core::BotRecord {
+                id: bot_id.clone(),
+                slug: "nova".to_string(),
+                name: "Nova".to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: vibex_core::BotAvatar::default(),
+                reply_style: vibex_core::BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: false,
+                default_runtime: None,
+                autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: workspace.id.clone(),
+                home_session_id: Some(home_sid.clone()),
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                accepted_offers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                archived_at_ms: None,
+            },
+        )
+        .unwrap();
+
+        let make_session = |id: &VibexSessionId, title: &str| AgentSession {
+            id: id.clone(),
+            title: title.to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse("claude").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            last_message_at_ms: 1,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: vibex_core::SessionToolSettings::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let home_session = make_session(&home_sid, "Nova Home");
+        let direct_topic = make_session(&direct_topic_sid, "Nova Topic");
+        let plain_session = make_session(&plain_sid, "claude session");
+
+        SessionRepository::insert(&conn, &home_session).unwrap();
+        SessionRepository::lock_title(&conn, &home_sid).unwrap();
+        SessionRepository::insert(&conn, &direct_topic).unwrap();
+        SessionRepository::insert(&conn, &plain_session).unwrap();
+
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: home_sid.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot_id.clone(),
+                session_id: direct_topic_sid.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: 1,
+            },
+        )
+        .unwrap();
+
+        // 1. seed_default_title_for_session recognizes "{bot.name} Topic" on unlocked Bot direct topic.
+        let seed_default = seed_default_title_for_session(&conn, &direct_topic);
+        assert_eq!(seed_default, "Nova Topic");
+        let seeded = SessionRepository::seed_auto_title(
+            &conn,
+            &direct_topic_sid,
+            "Investigate flaky CI run",
+            &seed_default,
+        )
+        .unwrap()
+        .expect("unlocked Bot direct topic with placeholder title must seed on first turn");
+        assert_eq!(seeded.title, "Investigate flaky CI run");
+        assert!(
+            !SessionRepository::is_title_locked(&conn, &direct_topic_sid).unwrap(),
+            "seeding first-turn title must leave title unlocked for per-turn updates"
+        );
+
+        // Home topic remains locked and refuses seeding.
+        assert_eq!(
+            seed_default_title_for_session(&conn, &home_session),
+            "claude session"
+        );
+        assert!(
+            SessionRepository::seed_auto_title(&conn, &home_sid, "Ignored", "Nova Home")
+                .unwrap()
+                .is_none()
+        );
+        drop(conn);
+
+        // 2. apply_agent_session_title rejects "{bot.name} Topic" placeholder echoes (including whitespace variants).
+        let echo_err = manager
+            .apply_agent_session_title(&direct_topic_sid, "  Nova   Topic\n")
+            .unwrap_err();
+        assert_eq!(echo_err.code, "vibex_use_request_invalid");
+
+        // 3. Provider-reported placeholder echo is ignored without overwriting the seeded title.
+        assert!(
+            !manager
+                .apply_auto_session_title(&direct_topic_sid, "Nova Topic")
+                .unwrap()
+        );
+        let conn = manager.open_migrated().unwrap();
+        assert_eq!(
+            SessionRepository::get(&conn, &direct_topic_sid)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Investigate flaky CI run"
+        );
+        assert!(!SessionRepository::is_title_locked(&conn, &direct_topic_sid).unwrap());
+        drop(conn);
+
+        // 4. Per-turn Agent title updates succeed and stay unlocked for subsequent turns.
+        match manager
+            .apply_agent_session_title(&direct_topic_sid, "Fix flaky CI timeout")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Fix flaky CI timeout");
+            }
+            other => panic!("expected Updated, got {other:?}"),
+        }
+        match manager
+            .apply_agent_session_title(&direct_topic_sid, "Verify retry backoff")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Verify retry backoff");
+            }
+            other => panic!("expected second Updated, got {other:?}"),
+        }
+
+        // 5. Unrelated non-Bot sessions are not blocked from using "{bot.name} Topic".
+        match manager
+            .apply_agent_session_title(&plain_sid, "Nova Topic")
+            .unwrap()
+        {
+            AgentSessionTitleOutcome::Updated(updated) => {
+                assert_eq!(updated.title, "Nova Topic");
+            }
+            other => panic!("expected Updated on non-bot session, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct TestProvider {
@@ -14933,6 +15257,7 @@ mod tests {
                 title: Some("Creation broadcast".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -14959,6 +15284,7 @@ mod tests {
                     title: Some("Owned session".to_string()),
                     safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                     tools: Default::default(),
+                    side_chat_parent_session_id: None,
                 },
                 owned_id.clone(),
             )
@@ -15013,6 +15339,7 @@ mod tests {
                 title: Some("Tool answer round trip".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: tools.clone(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -15058,6 +15385,7 @@ mod tests {
                 title: Some("Turn boundary snapshots".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -15228,6 +15556,7 @@ mod tests {
                 title: Some("Agent-initiated turn".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -15415,6 +15744,7 @@ mod tests {
                 title: Some("Agent-initiated turn takeover".to_string()),
                 safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -16715,6 +17045,63 @@ mod tests {
             Some(&unrelated.id)
         );
         assert_eq!(SessionRepository::list(&conn, false).unwrap().len(), 1);
+        drop(conn);
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn side_chat_session_is_hidden_from_root_lists_and_deleted_with_parent() {
+        let db_path = temp_db_path("side-chat-lifecycle");
+        let workspace_root = temp_workspace_path("side-chat-lifecycle");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let manager = Arc::new(AgentManager::new(&db_path).unwrap());
+        let conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("claude").unwrap();
+        let parent = insert_session(
+            &conn,
+            "Main chat",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let side_chat = insert_session(
+            &conn,
+            "Side Chat",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id,
+            AgentSessionState::Idle,
+        );
+        SessionSideChatRepository::link(&conn, &side_chat.id, &parent.id).unwrap();
+        drop(conn);
+
+        let roots = manager.list_root_sessions(false).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].id, parent.id);
+        assert_eq!(
+            manager.get_session(&side_chat.id).await.unwrap().id,
+            side_chat.id
+        );
+
+        manager.archive_session(&side_chat.id).await.unwrap();
+        assert!(manager.list_archived_sessions(10).await.unwrap().is_empty());
+
+        manager.delete_session(&parent.id).await.unwrap();
+        let conn = manager.open_migrated().unwrap();
+        assert!(SessionRepository::get(&conn, &parent.id).unwrap().is_none());
+        assert!(
+            SessionRepository::get(&conn, &side_chat.id)
+                .unwrap()
+                .is_none()
+        );
         drop(conn);
 
         cleanup_db(&db_path);

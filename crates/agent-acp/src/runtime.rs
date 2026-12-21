@@ -20,8 +20,12 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use agent_client_protocol_schema::MaybeUndefined;
 use agent_client_protocol_schema::v1::{
-    CreateElicitationRequest as AcpCreateElicitationRequest,
+    CompactionStatus as AcpCompactionStatus, CompactionSummaryChunk as AcpCompactionSummaryChunk,
+    CompactionUpdate as AcpCompactionUpdate,
+    CompleteElicitationNotification as AcpCompleteElicitationNotification,
+    ContentBlock as AcpContentBlock, CreateElicitationRequest as AcpCreateElicitationRequest,
     CreateElicitationResponse as AcpCreateElicitationResponse, ElicitationAcceptAction,
     ElicitationAction as AcpElicitationAction,
     ElicitationContentValue as AcpElicitationContentValue, ElicitationMode as AcpElicitationMode,
@@ -30,6 +34,9 @@ use agent_client_protocol_schema::v1::{
     EnvVariable as AcpEnvVariable, HttpHeader as AcpHttpHeader, McpServer as AcpMcpServer,
     McpServerHttp as AcpMcpServerHttp, McpServerSse as AcpMcpServerSse,
     McpServerStdio as AcpMcpServerStdio, MultiSelectItems as AcpMultiSelectItems,
+    Notice as AcpNotice, NoticeSeverity as AcpNoticeSeverity,
+    QuotaStatusResponse as AcpQuotaStatusResponse,
+    QuotaStatusUpdateNotification as AcpQuotaStatusUpdateNotification,
     StringFormat as AcpStringFormat,
 };
 use async_trait::async_trait;
@@ -75,22 +82,23 @@ use vibex_core::{
     AgentProviderProjectionRegistry, AgentReasoningEffort, AgentRuntimeProbeStatus,
     AgentRuntimeRouteKey, AgentSessionConfigProbe, AgentSessionRestoreCompatibility,
     AgentSessionRestoreCompatibilityKey, AgentSessionRestoreMethod, AgentSessionRestoreOutcome,
-    AgentSessionState, AgentTokenUsage, AgentUsageCounterOrigin, AgentUsageCounterScope,
-    AgentUsageExecution, AgentUsageExecutionContext, AgentUsageExecutionStatus,
-    AgentUsageExecutionStatusUpdate, AgentUsageObservation, AgentUsageObservationSource,
-    AgentUsageTokenValues, BindingState, ElicitationAnswerValue, ElicitationField,
-    ElicitationFieldKind, ElicitationOption, ElicitationRequest, ElicitationRequestStatus,
-    ElicitationResolutionAction, ElicitationStringFormat, MAX_AGENT_USAGE_TOKEN_VALUE,
-    NativeStateHomeId, PermissionActionDetail, PermissionRequest, PermissionRequestStatus,
-    PermissionResponseKind, PermissionResponseOption, PermissionRiskCategory, PlanStepPayload,
-    PlanStepStatus, ProjectionDescriptorMatch, ProviderBinding, ProviderBindingMetadata,
-    ProviderKind, ProviderModelWireApi, ProviderNativeBinding, ProviderProfile, ProviderProfileId,
-    ProviderProfileStatus, ProviderSecretBackend, ProviderSessionConfigOption,
-    ProviderSessionConfigOptionKind, ProviderSessionConfigState, ProviderSessionConfigValue,
-    RequestId, RetryKind, RetryPhase, RuntimeAttachmentSnapshot, RuntimeAttachmentStatus,
-    RuntimeAuthSource, RuntimeBinding, RuntimeBindingId, RuntimeLeaseRole, RuntimeLeaseRoleCounts,
-    RuntimeLiveMessageSnapshot, RuntimeLiveToolCallSnapshot, RuntimeMaterializationStatus,
-    RuntimeModelSelection, RuntimeProcessConfigStatus, RuntimeProcessId, RuntimeProcessSnapshot,
+    AgentSessionState, AgentSubscriptionQuota, AgentTokenUsage, AgentUsageCounterOrigin,
+    AgentUsageCounterScope, AgentUsageExecution, AgentUsageExecutionContext,
+    AgentUsageExecutionStatus, AgentUsageExecutionStatusUpdate, AgentUsageObservation,
+    AgentUsageObservationSource, AgentUsageTokenValues, BindingState, ElicitationAnswerValue,
+    ElicitationField, ElicitationFieldKind, ElicitationOption, ElicitationRequest,
+    ElicitationRequestStatus, ElicitationResolutionAction, ElicitationStringFormat,
+    MAX_AGENT_USAGE_TOKEN_VALUE, NativeStateHomeId, PermissionActionDetail, PermissionRequest,
+    PermissionRequestStatus, PermissionResponseKind, PermissionResponseOption,
+    PermissionRiskCategory, PlanStepPayload, PlanStepStatus, ProjectionDescriptorMatch,
+    ProviderBinding, ProviderBindingMetadata, ProviderKind, ProviderModelWireApi,
+    ProviderNativeBinding, ProviderProfile, ProviderProfileId, ProviderProfileStatus,
+    ProviderSecretBackend, ProviderSessionConfigOption, ProviderSessionConfigOptionKind,
+    ProviderSessionConfigState, ProviderSessionConfigValue, RequestId, RetryKind, RetryPhase,
+    RuntimeAttachmentSnapshot, RuntimeAttachmentStatus, RuntimeAuthSource, RuntimeBinding,
+    RuntimeBindingId, RuntimeLeaseRole, RuntimeLeaseRoleCounts, RuntimeLiveMessageSnapshot,
+    RuntimeLiveToolCallSnapshot, RuntimeMaterializationStatus, RuntimeModelSelection,
+    RuntimeProcessConfigStatus, RuntimeProcessId, RuntimeProcessSnapshot,
     RuntimeSwitchActiveWorkPolicy, RuntimeSwitchId, RuntimeSwitchPolicy, SessionConfigValue,
     SessionRuntimeConfigApplyStatus, SessionRuntimeConfigFieldOutcome,
     SessionRuntimeConfigMutationRequest, SessionRuntimeConfigMutationResult,
@@ -115,13 +123,14 @@ use vibex_db::{
 use crate::antigravity::{
     ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_SKIP_PERMISSIONS_ARG, ANTIGRAVITY_YOLO_MODE_ID,
     ANTIGRAVITY_YOLO_MODE_LABEL, AntigravityBackgroundContinuationResult,
-    AntigravityBackgroundContinuationStatus, AntigravityOrphanedTaskOutcome,
-    AntigravityOrphanedTaskSettlement, AntigravityTurnBaseline, antigravity_gemini_home,
+    AntigravityBackgroundContinuationSnapshot, AntigravityBackgroundContinuationStatus,
+    AntigravityOrphanedTaskOutcome, AntigravityOrphanedTaskSettlement,
+    AntigravityTrajectoryActivity, AntigravityTurnBaseline, antigravity_gemini_home,
     detect_antigravity_orphaned_task_completion, ensure_antigravity_yolo_mode,
-    format_antigravity_orphaned_tasks_prompt_notice, inspect_antigravity_background_continuation,
-    is_antigravity_unified_cli_acp, lookup_antigravity_step_description,
-    prepare_antigravity_turn_guard, read_antigravity_turn_usage_since,
-    session_request_meta as antigravity_session_request_meta,
+    format_antigravity_orphaned_tasks_prompt_notice,
+    inspect_antigravity_background_continuation_snapshot, is_antigravity_unified_cli_acp,
+    lookup_antigravity_step_description, prepare_antigravity_turn_guard,
+    read_antigravity_turn_usage_since, session_request_meta as antigravity_session_request_meta,
 };
 use crate::auth::{append_known_terminal_auth_fallback, parse_initialize_auth_catalog};
 use crate::claude::{claude_config_home, find_claude_transcript};
@@ -167,7 +176,8 @@ use crate::session_config::{
 };
 use crate::session_restore::{
     RestoreCapabilityEvidence, RestoreCapabilityMap, classify_restore_error,
-    is_retryable_restore_transient_error, resolve_restore_compatibility, restore_methods,
+    is_auth_required_error_text, is_retryable_restore_transient_error,
+    is_transient_network_error_text, resolve_restore_compatibility, restore_methods,
     result_for_failure, result_for_success,
 };
 use crate::spawn_config::{ProcessSpawnConfigSnapshot, secret_reference_version};
@@ -207,6 +217,14 @@ const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT
 #[cfg(test)]
 const ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS: [Duration; ACP_RESTORE_TRANSIENT_RPC_MAX_RETRIES] =
     [Duration::from_millis(10), Duration::from_millis(20)];
+/// Bounded fresh-process retries when materializing an existing durable binding
+/// fails due to a transient network/config-replay error (for example,
+/// Antigravity's `session/resume` returning an empty model catalogue after a
+/// cold-start `loadCodeAssist: EOF` and caching that failure inside the worker).
+const ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES: usize = 2;
+/// Bounded fresh-process retries when `session/resume` / `session/load` itself
+/// already exhausted in-place transient retries on the same worker process.
+const ACP_MATERIALIZE_RESTORE_ERR_FRESH_RETRIES: usize = 1;
 /// How long a control request may wait for its answer.
 ///
 /// Steering and channel commands are answered at once by every adapter: they
@@ -278,16 +296,41 @@ const ANTIGRAVITY_ORPHAN_WEDGE_QUIET_WINDOW: Duration = Duration::from_millis(12
 const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const ANTIGRAVITY_ORPHAN_WEDGE_POLL_INTERVAL: Duration = Duration::from_millis(25);
-/// Short read-only probe window after Antigravity's `agy_acp_server` returns an
+/// Read-only silent probe window after Antigravity's `agy_acp_server` returns an
 /// early `end_turn` with a staged error envelope (such as Google RPC 400
-/// `Request contains an invalid argument.`). If `localharness_external` is
-/// auto-continuing in the background, new steps appear after `ERROR_MESSAGE`
-/// within this window; otherwise Vibex fails promptly with
-/// `ANTIGRAVITY_EXECUTION_ERROR_CODE`.
+/// `Request contains an invalid argument.`).
+///
+/// When the trajectory shows zero post-error activity (no post-error step, no
+/// active turn step, no compaction/planner progress, and no DB/WAL/transcript/
+/// `gen_metadata` writes), Vibex fails promptly after this window with
+/// `ANTIGRAVITY_EXECUTION_ERROR_CODE`. When live post-error activity is
+/// observed, the probe window extends up to
+/// [`ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE`] (bounded by
+/// [`ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW`]).
 #[cfg(not(test))]
-const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_secs(4);
+const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_secs(6);
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_PROBE_WINDOW: Duration = Duration::from_millis(250);
+/// Sliding grace window granted during unconfirmed probing when post-error
+/// trajectory activity (active step, DB/WAL/transcript writes, or new
+/// `gen_metadata` rows) is observed before continuation confirms.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE: Duration = Duration::from_millis(400);
+/// Hard upper bound on the unconfirmed probe phase even under repeated file
+/// activity without step confirmation.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW: Duration = Duration::from_secs(45);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW: Duration = Duration::from_millis(800);
+/// Faster poll cadence during the initial unconfirmed probe phase so brief
+/// compaction (`CHECKPOINT`) or active `PLANNER_RESPONSE` transitions are
+/// captured promptly.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(not(test))]
 const ANTIGRAVITY_CONTINUATION_POLL_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(test)]
@@ -297,12 +340,21 @@ const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_se
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT: Duration = Duration::from_millis(160);
 /// Maximum time a detected background continuation may remain at the same
-/// non-terminal step with zero active steps in SQLite before being treated as
-/// stalled instead of waiting until `ANTIGRAVITY_CONTINUATION_MAX_WAIT`.
+/// non-terminal non-compaction/non-planner step with zero active steps and no
+/// trajectory activity before being treated as stalled instead of waiting until
+/// `ANTIGRAVITY_CONTINUATION_MAX_WAIT`.
 #[cfg(not(test))]
 const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT: Duration = Duration::from_millis(200);
+/// Extended idle stall timeout when a confirmed continuation sits on a
+/// compaction (`CHECKPOINT`) or non-final `PLANNER_RESPONSE` (thinking /
+/// tool-call / awaiting text), where the follow-up high/xhigh-thinking model
+/// call may legitimately take tens of seconds before opening the next step row.
+#[cfg(not(test))]
+const ANTIGRAVITY_CONTINUATION_THINKING_IDLE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const ANTIGRAVITY_CONTINUATION_THINKING_IDLE_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 /// Grace window to wait for `transcript_full.jsonl` to flush a truncated
 /// terminal `PLANNER_RESPONSE` step before falling back to the compact
 /// `transcript.jsonl` content.
@@ -450,6 +502,11 @@ pub(crate) const PROBE_ENV: &[(&str, &str)] = &[
 const IGNORED_SESSION_UPDATE_KINDS: &[&str] = &["user_message_chunk", "current_model_update"];
 const ACP_SESSION_REPLAY_EVENT_LIMIT: usize = 512;
 const ACP_SESSION_REPLAY_BYTES_LIMIT: usize = 4 * 1024 * 1024;
+const ACP_QUOTA_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const ACP_COMPACTION_RECORD_LIMIT: usize = 32;
+const ACP_COMPACTION_SUMMARY_LIMIT: usize = 2048;
+const ACP_ELICITATION_URL_LIMIT: usize = 4096;
+const ACP_ACCEPTED_URL_ELICITATION_LIMIT: usize = 16;
 
 /// Session-update kinds that only mutate attachment state, never emit turn
 /// events, and stay safe to apply to a `Prepared` attachment.
@@ -926,13 +983,14 @@ fn build_agent_initialize_params(
 ) -> Value {
     let advertise_client_fs =
         crate::dialect::agent_advertises_client_fs_capabilities(agent_id.as_str());
-    build_initialize_params(
+    protocol::build_initialize_params_with_policy(
         read_text_file && advertise_client_fs,
         write_text_file && advertise_client_fs,
         terminal_tools,
         terminal_auth,
         mcp_servers,
         crate::dialect::agent_supports_parameterized_model_picker(agent_id.as_str()),
+        crate::dialect::agent_v1_capabilities_policy(agent_id.as_str()),
     )
 }
 
@@ -2680,7 +2738,7 @@ fn rpc_failure_message(error: &Value) -> String {
         .map(str::trim)
         .filter(|details| !details.is_empty() && *details != message);
     if let Some(details) = details {
-        return bounded_session_content(&format!("{message}: {details}"));
+        return bounded_rpc_error_message(&format!("{message}: {details}"));
     }
     // A schema-refusing Agent puts the fields it objected to in `data`, not in
     // a `details` string: Antigravity answers a refused `session/new` with
@@ -2689,9 +2747,9 @@ fn rpc_failure_message(error: &Value) -> String {
     // the reader is back to guessing which argument was wrong.
     let fields = data.map(rpc_validation_fields).unwrap_or_default();
     if fields.is_empty() {
-        return bounded_session_content(message);
+        return bounded_rpc_error_message(message);
     }
-    bounded_session_content(&format!("{message}: {}", fields.join(", ")))
+    bounded_rpc_error_message(&format!("{message}: {}", fields.join(", ")))
 }
 
 /// The field-level complaints in a JSON-RPC `error.data` payload.
@@ -2847,6 +2905,7 @@ async fn wait_for_antigravity_orphaned_task_completion(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum AntigravityContinuationWaitOutcome {
     NotContinuing,
     Recovered(AntigravityBackgroundContinuationResult),
@@ -2863,80 +2922,241 @@ enum AntigravityContinuationWaitOutcome {
     },
 }
 
-async fn wait_for_antigravity_background_continuation(
-    payload: Arc<AcpSessionAttachment>,
-    gemini_home: PathBuf,
-    native_session_id: String,
-    baseline: AntigravityTurnBaseline,
-) -> AntigravityContinuationWaitOutcome {
-    let started_at = Instant::now();
-    let mut continuation_detected = false;
-    let mut initial_observed_step_idx: Option<i64> = None;
-    let mut last_error_step_idx = baseline.turn_max_step_idx;
-    let mut last_step_idx = baseline.turn_max_step_idx;
-    let mut error_stall_since: Option<Instant> = None;
-    let mut idle_stall_since: Option<Instant> = None;
-    let mut full_transcript_wait_since: Option<(i64, Instant)> = None;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AntigravityContinuationProbeConfig {
+    silent_probe_window: Duration,
+    active_probe_grace: Duration,
+    max_probe_window: Duration,
+    probe_poll_interval: Duration,
+    poll_interval: Duration,
+    error_stall_timeout: Duration,
+    idle_stall_timeout: Duration,
+    thinking_or_compaction_idle_timeout: Duration,
+    full_transcript_grace: Duration,
+    max_wait: Duration,
+}
 
-    loop {
-        if payload.turn_cancel_requested() {
-            return AntigravityContinuationWaitOutcome::Cancelled {
-                continuation_detected,
-            };
+impl AntigravityContinuationProbeConfig {
+    const fn runtime_default() -> Self {
+        Self {
+            silent_probe_window: ANTIGRAVITY_CONTINUATION_PROBE_WINDOW,
+            active_probe_grace: ANTIGRAVITY_CONTINUATION_ACTIVE_PROBE_GRACE,
+            max_probe_window: ANTIGRAVITY_CONTINUATION_MAX_PROBE_WINDOW,
+            probe_poll_interval: ANTIGRAVITY_CONTINUATION_PROBE_POLL_INTERVAL,
+            poll_interval: ANTIGRAVITY_CONTINUATION_POLL_INTERVAL,
+            error_stall_timeout: ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT,
+            idle_stall_timeout: ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT,
+            thinking_or_compaction_idle_timeout:
+                ANTIGRAVITY_CONTINUATION_THINKING_IDLE_STALL_TIMEOUT,
+            full_transcript_grace: ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE,
+            max_wait: ANTIGRAVITY_CONTINUATION_MAX_WAIT,
+        }
+    }
+
+    #[cfg(test)]
+    const fn production_defaults() -> Self {
+        Self {
+            silent_probe_window: Duration::from_secs(6),
+            active_probe_grace: Duration::from_secs(20),
+            max_probe_window: Duration::from_secs(45),
+            probe_poll_interval: Duration::from_millis(250),
+            poll_interval: Duration::from_millis(500),
+            error_stall_timeout: Duration::from_secs(8),
+            idle_stall_timeout: Duration::from_secs(15),
+            thinking_or_compaction_idle_timeout: Duration::from_secs(60),
+            full_transcript_grace: Duration::from_secs(3),
+            max_wait: Duration::from_secs(15 * 60),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AntigravityContinuationStepDecision {
+    Continue {
+        emit_continuing_notice: bool,
+        poll_interval: Duration,
+    },
+    Finish(AntigravityContinuationWaitOutcome),
+}
+
+/// Pure, clock-injectable state machine governing Antigravity background
+/// continuation probing, active-thinking / compaction grace, and stall
+/// convergence.
+struct AntigravityContinuationWaitMachine {
+    config: AntigravityContinuationProbeConfig,
+    continuation_detected: bool,
+    emitted_continuing_notice: bool,
+    initial_observed_step_idx: Option<i64>,
+    observed_error_step_idx: Option<i64>,
+    error_flushed_to_transcript: bool,
+    last_error_step_idx: i64,
+    last_step_idx: i64,
+    last_activity: Option<AntigravityTrajectoryActivity>,
+    last_probe_activity_elapsed: Option<Duration>,
+    saw_in_turn_active_step_during_probe: bool,
+    error_stall_since: Option<Duration>,
+    idle_stall_since: Option<Duration>,
+    full_transcript_wait_since: Option<(i64, Duration)>,
+}
+
+impl AntigravityContinuationWaitMachine {
+    fn new(baseline: AntigravityTurnBaseline, config: AntigravityContinuationProbeConfig) -> Self {
+        Self {
+            config,
+            continuation_detected: false,
+            emitted_continuing_notice: false,
+            initial_observed_step_idx: None,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            last_error_step_idx: baseline.turn_max_step_idx,
+            last_step_idx: baseline.turn_max_step_idx,
+            last_activity: None,
+            last_probe_activity_elapsed: None,
+            saw_in_turn_active_step_during_probe: false,
+            error_stall_since: None,
+            idle_stall_since: None,
+            full_transcript_wait_since: None,
+        }
+    }
+
+    fn continuation_detected(&self) -> bool {
+        self.continuation_detected
+    }
+
+    fn probe_deadline(&self) -> Duration {
+        let mut deadline = self.config.silent_probe_window;
+        if self.saw_in_turn_active_step_during_probe {
+            deadline = deadline.max(self.config.active_probe_grace);
+        }
+        if let Some(last_activity) = self.last_probe_activity_elapsed {
+            deadline = deadline.max(last_activity.saturating_add(self.config.active_probe_grace));
+        }
+        deadline.min(self.config.max_probe_window)
+    }
+
+    fn step(
+        &mut self,
+        elapsed: Duration,
+        snapshot: AntigravityBackgroundContinuationSnapshot,
+    ) -> AntigravityContinuationStepDecision {
+        let is_no_trajectory = matches!(
+            snapshot.status,
+            AntigravityBackgroundContinuationStatus::NoTrajectory
+        );
+        let error_just_appeared = match (
+            self.observed_error_step_idx,
+            snapshot.observed_error_step_idx,
+        ) {
+            (None, Some(_)) => true,
+            (Some(prev), Some(curr)) if curr > prev => true,
+            _ => false,
+        };
+        if error_just_appeared {
+            self.error_flushed_to_transcript = snapshot.error_flushed_to_transcript;
+        }
+        let error_just_flushed_to_transcript = !error_just_appeared
+            && !self.error_flushed_to_transcript
+            && snapshot.error_flushed_to_transcript;
+
+        if let Some(err_idx) = snapshot.observed_error_step_idx {
+            self.observed_error_step_idx = Some(
+                self.observed_error_step_idx
+                    .map_or(err_idx, |cur| cur.max(err_idx)),
+            );
+        }
+        if !error_just_appeared {
+            self.error_flushed_to_transcript |= snapshot.error_flushed_to_transcript;
         }
 
-        let status = tokio::task::spawn_blocking({
-            let gemini_home = gemini_home.clone();
-            let native_session_id = native_session_id.clone();
-            move || {
-                inspect_antigravity_background_continuation(
-                    &gemini_home,
-                    &native_session_id,
-                    baseline,
-                )
+        let activity_progressed = if is_no_trajectory {
+            false
+        } else {
+            match self.last_activity {
+                None => false,
+                Some(prev) => {
+                    if error_just_appeared {
+                        // Re-baseline when the ERROR_MESSAGE step itself lands in SQLite
+                        // so its own write never masquerades as continuation activity.
+                        false
+                    } else if error_just_flushed_to_transcript {
+                        // Ignore the file growth caused by flushing ERROR_MESSAGE itself,
+                        // while still catching a brand-new `gen_metadata` LLM call.
+                        snapshot.activity.has_gen_activity_since(&prev)
+                    } else {
+                        snapshot.activity.has_progress_since(&prev)
+                    }
+                }
             }
-        })
-        .await
-        .unwrap_or(AntigravityBackgroundContinuationStatus::NoTrajectory);
-
-        if payload.turn_cancel_requested() {
-            return AntigravityContinuationWaitOutcome::Cancelled {
-                continuation_detected,
-            };
+        };
+        if !is_no_trajectory {
+            self.last_activity = Some(snapshot.activity);
         }
 
-        match status {
+        if !self.continuation_detected {
+            if error_just_appeared {
+                // Re-evaluate probe-phase active step grace against post-error
+                // activity so an abandoned pre-error RUNNING step never extends
+                // the probe window after the error step lands.
+                self.saw_in_turn_active_step_during_probe = false;
+            }
+            if activity_progressed {
+                self.last_probe_activity_elapsed = Some(elapsed);
+            }
+            if snapshot.activity.turn_active_step_count > 0 {
+                self.saw_in_turn_active_step_during_probe = true;
+            }
+        }
+
+        let mut emit_continuing_notice = false;
+        match snapshot.status {
             AntigravityBackgroundContinuationStatus::NoTrajectory => {
-                idle_stall_since = None;
-                full_transcript_wait_since = None;
-                if !continuation_detected {
-                    if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
-                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                self.idle_stall_since = None;
+                self.full_transcript_wait_since = None;
+                if !self.continuation_detected {
+                    if elapsed >= self.probe_deadline() {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::NotContinuing,
+                        );
                     }
                 } else {
-                    let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
-                    if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
-                        return AntigravityContinuationWaitOutcome::Stalled {
-                            error_step_idx: last_error_step_idx,
-                            latest_step_idx: last_step_idx,
-                        };
+                    let stall_started = *self.error_stall_since.get_or_insert(elapsed);
+                    if elapsed.saturating_sub(stall_started) >= self.config.error_stall_timeout {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::Stalled {
+                                error_step_idx: self.last_error_step_idx,
+                                latest_step_idx: self.last_step_idx,
+                            },
+                        );
                     }
                 }
             }
             AntigravityBackgroundContinuationStatus::NoContinuation => {
-                idle_stall_since = None;
-                full_transcript_wait_since = None;
-                if !continuation_detected {
-                    if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
-                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                if let Some(err_idx) = snapshot.observed_error_step_idx {
+                    // Seed the initial observed step index once the error step is
+                    // visible so any post-error step appearing on a later poll
+                    // (even a fast `DONE` compaction or tool step) counts as
+                    // forward progress.
+                    self.initial_observed_step_idx.get_or_insert(err_idx);
+                }
+                self.idle_stall_since = None;
+                self.full_transcript_wait_since = None;
+                if !self.continuation_detected {
+                    if elapsed >= self.probe_deadline() {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::NotContinuing,
+                        );
                     }
+                } else if activity_progressed {
+                    self.error_stall_since = None;
                 } else {
-                    let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
-                    if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
-                        return AntigravityContinuationWaitOutcome::Stalled {
-                            error_step_idx: last_error_step_idx,
-                            latest_step_idx: last_step_idx,
-                        };
+                    let stall_started = *self.error_stall_since.get_or_insert(elapsed);
+                    if elapsed.saturating_sub(stall_started) >= self.config.error_stall_timeout {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::Stalled {
+                                error_step_idx: self.last_error_step_idx,
+                                latest_step_idx: self.last_step_idx,
+                            },
+                        );
                     }
                 }
             }
@@ -2945,36 +3165,53 @@ async fn wait_for_antigravity_background_continuation(
                 latest_step_idx,
                 active_step_count,
             } => {
-                let advanced_from_initial =
-                    initial_observed_step_idx.is_some_and(|initial| latest_step_idx > initial);
-                initial_observed_step_idx.get_or_insert(latest_step_idx);
-                let prev_step_idx = last_step_idx;
-                last_error_step_idx = error_step_idx;
-                last_step_idx = latest_step_idx;
-                full_transcript_wait_since = None;
-                if !continuation_detected {
-                    if active_step_count > 0 || advanced_from_initial {
-                        continuation_detected = true;
-                        error_stall_since = None;
-                        idle_stall_since = None;
-                        payload.emit_turn_event(AcpEvent::SystemNotice {
-                            level: SystemNoticeLevel::Info,
-                            message: "Antigravity encountered a transient stream error and is continuing in the background; waiting for the final reply.".to_string(),
-                        });
-                    } else if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_PROBE_WINDOW {
-                        return AntigravityContinuationWaitOutcome::NotContinuing;
+                let advanced_from_initial = self
+                    .initial_observed_step_idx
+                    .is_some_and(|initial| latest_step_idx > initial);
+                self.initial_observed_step_idx
+                    .get_or_insert(latest_step_idx);
+                let prev_step_idx = self.last_step_idx;
+                self.last_error_step_idx = error_step_idx;
+                self.last_step_idx = latest_step_idx;
+                self.full_transcript_wait_since = None;
+                if !self.continuation_detected {
+                    let confirms_continuation = active_step_count > 0
+                        || advanced_from_initial
+                        || snapshot.latest_step_is_compaction_or_planner;
+                    if confirms_continuation {
+                        self.continuation_detected = true;
+                        self.error_stall_since = None;
+                        self.idle_stall_since = None;
+                        if !self.emitted_continuing_notice {
+                            self.emitted_continuing_notice = true;
+                            emit_continuing_notice = true;
+                        }
+                    } else if elapsed >= self.probe_deadline() {
+                        return AntigravityContinuationStepDecision::Finish(
+                            AntigravityContinuationWaitOutcome::NotContinuing,
+                        );
                     }
                 } else {
-                    error_stall_since = None;
-                    if active_step_count > 0 || latest_step_idx > prev_step_idx {
-                        idle_stall_since = None;
+                    self.error_stall_since = None;
+                    if active_step_count > 0
+                        || latest_step_idx > prev_step_idx
+                        || activity_progressed
+                    {
+                        self.idle_stall_since = None;
                     } else {
-                        let idle_started = *idle_stall_since.get_or_insert_with(Instant::now);
-                        if idle_started.elapsed() >= ANTIGRAVITY_CONTINUATION_IDLE_STALL_TIMEOUT {
-                            return AntigravityContinuationWaitOutcome::Stalled {
-                                error_step_idx,
-                                latest_step_idx,
-                            };
+                        let idle_started = *self.idle_stall_since.get_or_insert(elapsed);
+                        let idle_timeout = if snapshot.latest_step_is_compaction_or_planner {
+                            self.config.thinking_or_compaction_idle_timeout
+                        } else {
+                            self.config.idle_stall_timeout
+                        };
+                        if elapsed.saturating_sub(idle_started) >= idle_timeout {
+                            return AntigravityContinuationStepDecision::Finish(
+                                AntigravityContinuationWaitOutcome::Stalled {
+                                    error_step_idx,
+                                    latest_step_idx,
+                                },
+                            );
                         }
                     }
                 }
@@ -2983,60 +3220,138 @@ async fn wait_for_antigravity_background_continuation(
                 error_step_idx,
                 latest_step_idx,
             } => {
-                let progressed = latest_step_idx > last_step_idx;
-                last_error_step_idx = error_step_idx;
-                last_step_idx = latest_step_idx;
-                idle_stall_since = None;
-                full_transcript_wait_since = None;
+                let progressed = latest_step_idx > self.last_step_idx;
+                self.last_error_step_idx = error_step_idx;
+                self.last_step_idx = latest_step_idx;
+                self.idle_stall_since = None;
+                self.full_transcript_wait_since = None;
                 if progressed {
-                    error_stall_since = None;
+                    self.error_stall_since = None;
                 }
-                if !continuation_detected {
-                    continuation_detected = true;
+                if !self.continuation_detected {
+                    self.continuation_detected = true;
                 }
-                let stall_started = *error_stall_since.get_or_insert_with(Instant::now);
-                if stall_started.elapsed() >= ANTIGRAVITY_CONTINUATION_ERROR_STALL_TIMEOUT {
-                    return AntigravityContinuationWaitOutcome::Stalled {
-                        error_step_idx,
-                        latest_step_idx,
-                    };
+                let stall_started = *self.error_stall_since.get_or_insert(elapsed);
+                if elapsed.saturating_sub(stall_started) >= self.config.error_stall_timeout {
+                    return AntigravityContinuationStepDecision::Finish(
+                        AntigravityContinuationWaitOutcome::Stalled {
+                            error_step_idx,
+                            latest_step_idx,
+                        },
+                    );
                 }
             }
             AntigravityBackgroundContinuationStatus::AwaitingFullTranscriptFlush(fallback) => {
-                last_error_step_idx = fallback.error_step_idx;
-                last_step_idx = fallback.final_step_idx;
-                error_stall_since = None;
-                idle_stall_since = None;
-                if !continuation_detected {
-                    continuation_detected = true;
+                self.last_error_step_idx = fallback.error_step_idx;
+                self.last_step_idx = fallback.final_step_idx;
+                self.error_stall_since = None;
+                self.idle_stall_since = None;
+                if !self.continuation_detected {
+                    self.continuation_detected = true;
                 }
-                let wait_started = match full_transcript_wait_since {
+                let wait_started = match self.full_transcript_wait_since {
                     Some((step_idx, started)) if step_idx == fallback.final_step_idx => started,
                     _ => {
-                        let now = Instant::now();
-                        full_transcript_wait_since = Some((fallback.final_step_idx, now));
-                        now
+                        self.full_transcript_wait_since = Some((fallback.final_step_idx, elapsed));
+                        elapsed
                     }
                 };
-                if wait_started.elapsed() >= ANTIGRAVITY_CONTINUATION_FULL_TRANSCRIPT_GRACE {
-                    return AntigravityContinuationWaitOutcome::Recovered(fallback);
+                if elapsed.saturating_sub(wait_started) >= self.config.full_transcript_grace {
+                    return AntigravityContinuationStepDecision::Finish(
+                        AntigravityContinuationWaitOutcome::Recovered(fallback),
+                    );
                 }
             }
             AntigravityBackgroundContinuationStatus::Completed(result) => {
-                return AntigravityContinuationWaitOutcome::Recovered(result);
+                return AntigravityContinuationStepDecision::Finish(
+                    AntigravityContinuationWaitOutcome::Recovered(result),
+                );
             }
         }
 
-        if started_at.elapsed() >= ANTIGRAVITY_CONTINUATION_MAX_WAIT {
-            return if continuation_detected {
+        if elapsed >= self.config.max_wait {
+            return AntigravityContinuationStepDecision::Finish(if self.continuation_detected {
                 AntigravityContinuationWaitOutcome::TimedOut {
-                    error_step_idx: last_error_step_idx,
-                    latest_step_idx: last_step_idx,
+                    error_step_idx: self.last_error_step_idx,
+                    latest_step_idx: self.last_step_idx,
                 }
             } else {
                 AntigravityContinuationWaitOutcome::NotContinuing
+            });
+        }
+
+        let poll_interval = if self.continuation_detected {
+            self.config.poll_interval
+        } else {
+            self.config.probe_poll_interval
+        };
+        AntigravityContinuationStepDecision::Continue {
+            emit_continuing_notice,
+            poll_interval,
+        }
+    }
+}
+
+async fn wait_for_antigravity_background_continuation(
+    payload: Arc<AcpSessionAttachment>,
+    gemini_home: PathBuf,
+    native_session_id: String,
+    baseline: AntigravityTurnBaseline,
+) -> AntigravityContinuationWaitOutcome {
+    let started_at = Instant::now();
+    let mut machine = AntigravityContinuationWaitMachine::new(
+        baseline,
+        AntigravityContinuationProbeConfig::runtime_default(),
+    );
+
+    loop {
+        if payload.turn_cancel_requested() {
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected: machine.continuation_detected(),
             };
         }
+
+        let snapshot = tokio::task::spawn_blocking({
+            let gemini_home = gemini_home.clone();
+            let native_session_id = native_session_id.clone();
+            move || {
+                inspect_antigravity_background_continuation_snapshot(
+                    &gemini_home,
+                    &native_session_id,
+                    baseline,
+                )
+            }
+        })
+        .await
+        .unwrap_or_else(|_| AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoTrajectory,
+            observed_error_step_idx: None,
+            error_flushed_to_transcript: false,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        });
+
+        if payload.turn_cancel_requested() {
+            return AntigravityContinuationWaitOutcome::Cancelled {
+                continuation_detected: machine.continuation_detected(),
+            };
+        }
+
+        let poll_interval = match machine.step(started_at.elapsed(), snapshot) {
+            AntigravityContinuationStepDecision::Finish(outcome) => return outcome,
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice,
+                poll_interval,
+            } => {
+                if emit_continuing_notice {
+                    payload.emit_turn_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Info,
+                        message: "Antigravity encountered a transient stream error and is continuing in the background; waiting for the final reply.".to_string(),
+                    });
+                }
+                poll_interval
+            }
+        };
 
         if let Some(cancel_notify) = payload.turn_cancel_notify() {
             let notified = cancel_notify.notified();
@@ -3044,21 +3359,21 @@ async fn wait_for_antigravity_background_continuation(
             notified.as_mut().enable();
             if payload.turn_cancel_requested() {
                 return AntigravityContinuationWaitOutcome::Cancelled {
-                    continuation_detected,
+                    continuation_detected: machine.continuation_detected(),
                 };
             }
             tokio::select! {
                 _ = &mut notified => {
                     if payload.turn_cancel_requested() {
                         return AntigravityContinuationWaitOutcome::Cancelled {
-                            continuation_detected,
+                            continuation_detected: machine.continuation_detected(),
                         };
                     }
                 }
-                _ = sleep(ANTIGRAVITY_CONTINUATION_POLL_INTERVAL) => {}
+                _ = sleep(poll_interval) => {}
             }
         } else {
-            sleep(ANTIGRAVITY_CONTINUATION_POLL_INTERVAL).await;
+            sleep(poll_interval).await;
         }
     }
 }
@@ -3341,19 +3656,42 @@ fn acp_authentication_required_text(text: &str) -> bool {
     .any(|needle| text.contains(needle))
 }
 
+const ACP_RPC_ERROR_MESSAGE_LIMIT: usize = 1000;
+
+fn bounded_rpc_error_message(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    if value.chars().count() > ACP_RPC_ERROR_MESSAGE_LIMIT {
+        let prefix: String = value.chars().take(ACP_RPC_ERROR_MESSAGE_LIMIT).collect();
+        format!("{prefix}...(truncated)")
+    } else {
+        value.to_string()
+    }
+}
+
 fn provider_authentication_required_error(
     method: &str,
     rpc_message: &str,
     stderr_summary: &str,
 ) -> VibexError {
-    VibexError::provider(
-        "provider_authentication_required",
-        "Agent authentication is required",
-    )
-    .with_recovery_hint("Sign in from the Agent authentication settings, then retry.")
-    .with_diagnostic("method", method)
-    .with_diagnostic("rpcMessage", bounded_text(rpc_message))
-    .with_diagnostic("stderrSummary", bounded_text(stderr_summary))
+    let is_authenticate = method == AcpOperation::Authenticate.method();
+    let detail = if is_authenticate {
+        bounded_rpc_error_message(rpc_message)
+    } else {
+        bounded_text(rpc_message)
+    };
+    let message = if is_authenticate && !detail.is_empty() {
+        format!("Agent authentication is required\n\n{detail}")
+    } else {
+        "Agent authentication is required".to_string()
+    };
+    VibexError::provider("provider_authentication_required", message)
+        .with_recovery_hint("Sign in from the Agent authentication settings, then retry.")
+        .with_diagnostic("method", method)
+        .with_diagnostic("rpcMessage", detail)
+        .with_diagnostic("stderrSummary", bounded_text(stderr_summary))
 }
 
 fn append_bounded_assistant_text(buffer: &mut String, truncated: &mut bool, text: &str) {
@@ -3386,6 +3724,9 @@ struct PendingElicitation {
     /// standard `elicitation/create`. The response encoding differs per
     /// dialect, so it must be remembered until the user resolves the card.
     dialect: Option<AgentHostRequestDialect>,
+    /// Present for ACP v1 URL-mode elicitations (`elicitation.url`), matching
+    /// the provider's `elicitationId` used by `elicitation/complete`.
+    url_elicitation_id: Option<String>,
 }
 
 impl PendingElicitation {
@@ -3417,9 +3758,17 @@ impl PendingElicitation {
             Some(AgentHostRequestDialect::CursorCreatePlan) => {
                 Ok(build_cursor_create_plan_response(resolution))
             }
+            None if self.url_elicitation_id.is_some() => elicitation_url_response_value(resolution),
             None => elicitation_response_value(resolution),
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CompactionRecord {
+    last_status: Option<AcpCompactionStatus>,
+    summary: String,
+    error: Option<String>,
 }
 
 struct PendingTerminalCreate {
@@ -3474,6 +3823,7 @@ struct AcpAttachmentShared {
     generated_image_sequence: u64,
     pending_permissions: HashMap<String, PendingPermission>,
     pending_elicitations: HashMap<String, PendingElicitation>,
+    accepted_url_elicitation_ids: VecDeque<String>,
     pending_terminal_creates: HashMap<String, PendingTerminalCreate>,
     terminal_creates_in_flight: usize,
     active_terminal_ids: BTreeSet<TerminalId>,
@@ -3498,7 +3848,18 @@ struct AcpAttachmentShared {
     session_config_state: Option<ProviderSessionConfigState>,
     session_runtime_config_state: SessionRuntimeConfigState,
     session_config_planner: Option<SessionConfigPlanner>,
+    /// First non-converging outcome recorded during the latest
+    /// `replay_attachment_preferred_state` pass on this attachment, if any.
+    ///
+    /// `acquire_attachment` does not fail-fast on replay outcomes because a
+    /// subsequent switch patch may supersede the old preference; retaining the
+    /// blocked outcome here lets `materialize_current_runtime` surface the real
+    /// RPC refusal or classify a transient network outage for fresh-process
+    /// retry instead of collapsing it into an opaque
+    /// `session_config_not_converged`.
+    last_config_replay_failure: Option<SessionRuntimeConfigFieldOutcome>,
     tool_calls: HashMap<String, ToolCallSnapshot>,
+    compactions: HashMap<String, CompactionRecord>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
     /// Tool calls whose command the Agent sent to the background, oldest
@@ -3762,6 +4123,9 @@ struct ProcessShared {
     inclusive_fork_version: Option<u32>,
     supports_resume_session: bool,
     supports_list_sessions: bool,
+    /// `agentCapabilities.quota`: true when the agent supports `quota/status`
+    /// and may emit `quota/status_update`.
+    supports_quota: bool,
     /// `agentCapabilities.mcpCapabilities.http` / `.sse`. Stdio is mandatory
     /// for every agent and therefore not tracked.
     supports_mcp_http: bool,
@@ -4079,6 +4443,7 @@ pub(crate) struct AcpProcess {
     model_id_projection: AcpModelIdProjection,
     opencode_error_bridge_enabled: bool,
     attachment_router: Weak<AcpAttachmentRouter>,
+    quota_updates: broadcast::Sender<AgentSubscriptionQuota>,
     observability: Arc<RuntimeObservability>,
     log_context: RuntimeLogContext,
     #[cfg(test)]
@@ -4889,11 +5254,14 @@ impl AcpSessionAttachment {
                 let counter_scope = decoded.declared_scope.unwrap_or(contract.counter_scope);
                 // An adapter whose `usage_update` carries per-request totals
                 // turns each notification into the only record of a request
-                // that the turn-level reading leaves out entirely.
+                // that the turn-level reading leaves out entirely. When ACP
+                // `1.26.0` `cumulativeUsage` is explicitly present, preserve
+                // its session-cumulative counters instead of overwriting them.
                 let request_sample = decoded.source
                     == AgentUsageObservationSource::SessionUsageUpdate
                     && contract.usage_update_is_request_total
-                    && decoded.context_window_used_tokens.is_some();
+                    && decoded.context_window_used_tokens.is_some()
+                    && !decoded.cumulative.any_reported();
                 let (source, cumulative) = if request_sample {
                     (
                         AgentUsageObservationSource::RequestSample,
@@ -5958,12 +6326,68 @@ impl AcpSessionAttachment {
         // from the agent identity: a Grok session still receives standard
         // `elicitation/create` requests alongside its private ones.
         let response = pending.encode(resolution)?;
+        let accepted_url_id = (resolution.action == ElicitationResolutionAction::Accept)
+            .then(|| pending.url_elicitation_id.clone())
+            .flatten();
         process.respond_ok_checked(pending.rpc_id.clone(), response)?;
         state.pending_elicitations.remove(request_id);
+        if let Some(url_id) = accepted_url_id {
+            if state.accepted_url_elicitation_ids.len() >= ACP_ACCEPTED_URL_ELICITATION_LIMIT {
+                state.accepted_url_elicitation_ids.pop_front();
+            }
+            state.accepted_url_elicitation_ids.push_back(url_id);
+        }
         if let Some(turn) = state.active_turn.as_mut() {
             turn.last_activity_at = Instant::now();
         }
         Ok(true)
+    }
+
+    fn complete_pending_url_elicitation(
+        &self,
+        provider_elicitation_id: &str,
+        process: &AcpProcess,
+    ) -> bool {
+        let mut matched_rpc_id = None;
+        let mut matched_accepted = false;
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(request_id) =
+                state
+                    .pending_elicitations
+                    .iter()
+                    .find_map(|(request_id, pending)| {
+                        (pending.url_elicitation_id.as_deref() == Some(provider_elicitation_id))
+                            .then(|| request_id.clone())
+                    })
+                && let Some(pending) = state.pending_elicitations.remove(&request_id)
+            {
+                matched_rpc_id = Some(pending.rpc_id);
+            } else if let Some(index) = state
+                .accepted_url_elicitation_ids
+                .iter()
+                .position(|id| id == provider_elicitation_id)
+            {
+                state.accepted_url_elicitation_ids.remove(index);
+                matched_accepted = true;
+            }
+            if (matched_rpc_id.is_some() || matched_accepted)
+                && let Some(turn) = state.active_turn.as_mut()
+            {
+                turn.last_activity_at = Instant::now();
+            }
+        }
+        let matched_pending = matched_rpc_id.is_some();
+        if let Some(rpc_id) = matched_rpc_id {
+            process.respond_ok(rpc_id, elicitation_url_accepted_response());
+        }
+        if matched_pending || matched_accepted {
+            self.emit_session_state_event(AcpEvent::SystemNotice {
+                level: SystemNoticeLevel::Info,
+                message: "External authorization completed".to_string(),
+            });
+            return true;
+        }
+        false
     }
 
     fn insert_pending_terminal_create(
@@ -6158,6 +6582,179 @@ impl AcpSessionAttachment {
             .is_some_and(|usage| self.merge_and_publish_usage(usage, true))
     }
 
+    fn merge_token_usage_update(&self, update: &Value) -> bool {
+        let decoded = decode_token_usage_update(update);
+        emit_usage_decode_diagnostics(&decoded.diagnostics);
+        decoded
+            .usage
+            .is_some_and(|usage| self.merge_and_publish_usage(usage, true))
+    }
+
+    fn touch_active_turn_activity(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(turn) = state.active_turn.as_mut()
+        {
+            turn.last_activity_at = Instant::now();
+        }
+    }
+
+    fn handle_notice_update(&self, update: &Value) {
+        let Ok(notice) = serde_json::from_value::<AcpNotice>(update.clone()) else {
+            return;
+        };
+        let title = bounded_session_content(&notice.title);
+        if title.is_empty() {
+            return;
+        }
+        let description = notice
+            .description
+            .as_deref()
+            .map(bounded_session_content)
+            .filter(|value| !value.is_empty());
+        let message = match description {
+            Some(description) => bounded_session_content(&format!("{title}: {description}")),
+            None => title,
+        };
+        let level = match notice.severity {
+            AcpNoticeSeverity::Info => SystemNoticeLevel::Info,
+            AcpNoticeSeverity::Warning => SystemNoticeLevel::Warning,
+            AcpNoticeSeverity::Error => SystemNoticeLevel::Error,
+            _ => SystemNoticeLevel::Info,
+        };
+        self.touch_active_turn_activity();
+        self.emit_session_state_event(AcpEvent::SystemNotice { level, message });
+    }
+
+    fn handle_compaction_summary_chunk(&self, update: &Value) {
+        let Ok(chunk) = serde_json::from_value::<AcpCompactionSummaryChunk>(update.clone()) else {
+            return;
+        };
+        let compaction_id = bounded_text(chunk.compaction_id.0.as_ref());
+        if compaction_id.is_empty() {
+            return;
+        }
+        let chunk_text = extract_content_block_text(&chunk.content);
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(turn) = state.active_turn.as_mut() {
+                turn.last_activity_at = Instant::now();
+            }
+            if !state.compactions.contains_key(&compaction_id)
+                && state.compactions.len() >= ACP_COMPACTION_RECORD_LIMIT
+                && let Some(evict_key) = state.compactions.keys().next().cloned()
+            {
+                state.compactions.remove(&evict_key);
+            }
+            let record = state.compactions.entry(compaction_id).or_default();
+            if let Some(text) = chunk_text
+                && !text.is_empty()
+            {
+                append_bounded_compaction_summary(&mut record.summary, &text);
+            }
+        }
+    }
+
+    fn handle_compaction_update(&self, update: &Value) {
+        let Ok(compaction) = serde_json::from_value::<AcpCompactionUpdate>(update.clone()) else {
+            return;
+        };
+        let compaction_id = bounded_text(compaction.compaction_id.0.as_ref());
+        if compaction_id.is_empty() {
+            return;
+        }
+        let notice = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            if let Some(turn) = state.active_turn.as_mut() {
+                turn.last_activity_at = Instant::now();
+            }
+            if !state.compactions.contains_key(&compaction_id)
+                && state.compactions.len() >= ACP_COMPACTION_RECORD_LIMIT
+                && let Some(evict_key) = state.compactions.keys().next().cloned()
+            {
+                state.compactions.remove(&evict_key);
+            }
+            let record = state.compactions.entry(compaction_id.clone()).or_default();
+            match compaction.summary {
+                MaybeUndefined::Value(blocks) => {
+                    record.summary.clear();
+                    for block in &blocks {
+                        if let Some(text) = extract_content_block_text(block)
+                            && !text.is_empty()
+                        {
+                            if !record.summary.is_empty() {
+                                append_bounded_compaction_summary(&mut record.summary, "\n");
+                            }
+                            append_bounded_compaction_summary(&mut record.summary, &text);
+                        }
+                    }
+                }
+                MaybeUndefined::Null => {
+                    record.summary.clear();
+                }
+                MaybeUndefined::Undefined => {}
+            }
+            match compaction.error {
+                MaybeUndefined::Value(error) => {
+                    let bounded = bounded_session_content(&error);
+                    record.error = (!bounded.is_empty()).then_some(bounded);
+                }
+                MaybeUndefined::Null => {
+                    record.error = None;
+                }
+                MaybeUndefined::Undefined => {}
+            }
+            let unchanged = record.last_status.as_ref() == Some(&compaction.status);
+            record.last_status = Some(compaction.status.clone());
+            let summary_snapshot = record.summary.clone();
+            let error_snapshot = record.error.clone();
+            if matches!(
+                compaction.status,
+                AcpCompactionStatus::Completed
+                    | AcpCompactionStatus::Failed
+                    | AcpCompactionStatus::Cancelled
+            ) {
+                state.compactions.remove(&compaction_id);
+            }
+            if unchanged {
+                None
+            } else {
+                match compaction.status {
+                    AcpCompactionStatus::InProgress => Some((
+                        SystemNoticeLevel::Info,
+                        "Compacting conversation context...".to_string(),
+                    )),
+                    AcpCompactionStatus::Completed => {
+                        let summary = bounded_session_content(&summary_snapshot);
+                        let message = if summary.is_empty() {
+                            "Context compacted".to_string()
+                        } else {
+                            bounded_session_content(&format!("Context compacted: {summary}"))
+                        };
+                        Some((SystemNoticeLevel::Info, message))
+                    }
+                    AcpCompactionStatus::Failed => {
+                        let message = match error_snapshot {
+                            Some(error) => bounded_session_content(&format!(
+                                "Context compaction failed: {error}"
+                            )),
+                            None => "Context compaction failed".to_string(),
+                        };
+                        Some((SystemNoticeLevel::Warning, message))
+                    }
+                    AcpCompactionStatus::Cancelled => Some((
+                        SystemNoticeLevel::Info,
+                        "Context compaction cancelled".to_string(),
+                    )),
+                    _ => None,
+                }
+            }
+        };
+        if let Some((level, message)) = notice {
+            self.emit_session_state_event(AcpEvent::SystemNotice { level, message });
+        }
+    }
+
     fn merge_prompt_response_usage_with_presence(&self, response: &Value) -> (bool, bool) {
         let decoded = decode_prompt_response_usage(response);
         emit_usage_decode_diagnostics(&decoded.diagnostics);
@@ -6303,6 +6900,29 @@ impl AcpSessionAttachment {
         }
     }
 
+    fn last_config_replay_failure(&self) -> Option<SessionRuntimeConfigFieldOutcome> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.last_config_replay_failure.clone())
+    }
+
+    fn set_last_config_replay_failure(&self, failure: Option<SessionRuntimeConfigFieldOutcome>) {
+        if let Ok(mut state) = self.state.lock() {
+            state.last_config_replay_failure = failure;
+        }
+    }
+
+    fn has_advertised_models(&self) -> bool {
+        self.state.lock().ok().is_some_and(|state| {
+            !state.model_ids.is_empty()
+                || state
+                    .session_config_state
+                    .as_ref()
+                    .is_some_and(|discovery| !discovery.models.is_empty())
+        })
+    }
+
     fn publish_profile_config_evidence(&self) {
         let probe = self.state.lock().ok().and_then(|state| {
             state
@@ -6336,8 +6956,10 @@ impl AcpSessionAttachment {
         let generation = self.activation_generation();
         let mut runtime_snapshot = None;
         if let Ok(mut state) = self.state.lock() {
-            let current_model =
-                extract_current_model_id(update).map(|model| process.product_model_id(&model));
+            let raw_current_model = extract_current_model_id(update);
+            let current_model = raw_current_model
+                .as_deref()
+                .map(|model| process.product_model_id(model));
             let current_mode = process
                 .startup_mode
                 .clone()
@@ -6406,7 +7028,7 @@ impl AcpSessionAttachment {
                 .unwrap_or_default();
 
             if let Some(planner) = state.session_config_planner.take() {
-                let planner = planner.with_options(options.clone());
+                let mut planner = planner.with_options(options.clone());
                 let previous = state.session_runtime_config_state.clone();
                 let mut next = previous.clone();
                 if process.agent_id.as_str() == PI_AGENT_ID {
@@ -6431,6 +7053,8 @@ impl AcpSessionAttachment {
                     .or_else(|| next.effective_model.clone());
                 next.effective_mode = state.current_mode_id.clone();
                 next.effective_reasoning_effort = None;
+                let mut raw_option_model = None;
+                let mut saw_reasoning_effort_option = false;
                 for option in &options {
                     let Ok(key) = planner.option_key_for_option(option) else {
                         continue;
@@ -6443,10 +7067,12 @@ impl AcpSessionAttachment {
                             // binding and the turn execution fence — compares
                             // product ids, so project it here exactly like the
                             // discovered model catalog above.
+                            raw_option_model = effective.as_ref().map(|value| value.value.clone());
                             next.effective_model =
                                 effective.map(|value| process.product_model_id(&value.value));
                         }
                         crate::session_config::CANONICAL_REASONING_EFFORT => {
+                            saw_reasoning_effort_option = true;
                             next.effective_reasoning_effort = effective.map(|value| value.value);
                         }
                         "mode" => {
@@ -6465,6 +7091,26 @@ impl AcpSessionAttachment {
                                 .effective = effective;
                         }
                     }
+                }
+                if !saw_reasoning_effort_option {
+                    reconcile_antigravity_model_and_reasoning_effort(
+                        &process,
+                        raw_option_model.as_deref().or(raw_current_model.as_deref()),
+                        previous.effective_reasoning_effort.as_deref(),
+                        &mut next,
+                        false,
+                    );
+                }
+                if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+                    && !planner.advertises_reasoning_effort()
+                    && next
+                        .effective_model
+                        .as_deref()
+                        .or(next.preferred_model.as_deref())
+                        .or_else(|| process.startup_model())
+                        .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+                {
+                    planner = planner.with_antigravity_reasoning_model_bridge();
                 }
                 // An Agent-pushed option update reports effective values; it is
                 // not a competing writer. `state_revision` fences mutations
@@ -6952,8 +7598,20 @@ impl AcpSessionAttachment {
             "config_option_update" | "config_options_update" => {
                 self.replace_config_options(update);
             }
-            "usage_update" | "token_usage" => {
+            "notice" => {
+                self.handle_notice_update(update);
+            }
+            "compaction_update" => {
+                self.handle_compaction_update(update);
+            }
+            "compaction_summary_chunk" => {
+                self.handle_compaction_summary_chunk(update);
+            }
+            "usage_update" => {
                 self.merge_context_window_usage(update);
+            }
+            "token_usage" => {
+                self.merge_token_usage_update(update);
             }
             kind if IGNORED_SESSION_UPDATE_KINDS.contains(&kind) => {}
             other => {
@@ -7148,11 +7806,21 @@ fn antigravity_snapshot_needs_description(snapshot: &ToolCallSnapshot) -> bool {
     }
     let kind = snapshot.kind.trim().to_ascii_lowercase();
     let title = snapshot.title.trim().to_ascii_lowercase();
+    let tool_name = snapshot
+        .meta
+        .get("tool_name")
+        .map(|value| value.trim().to_ascii_lowercase());
+    if tool_name.as_deref() == Some("call_mcp_tool") {
+        return false;
+    }
     kind == "execute"
         || kind == "run_command"
         || kind == "shell"
+        || matches!(tool_name.as_deref(), Some("run_command" | "shell"))
         || title == "running run_command"
         || title == "running shell"
+        || title == "run run_command"
+        || title == "run shell"
         || snapshot.meta.contains_key("mcp_tool")
 }
 
@@ -7217,6 +7885,20 @@ fn merge_tool_call_snapshot(
     }
     if let Some(tool_kind) = update.get("kind").and_then(Value::as_str) {
         snapshot.kind = tool_kind.to_string();
+    }
+    // Adapters such as Antigravity 1.5.x unified CLI emit the concrete tool
+    // identifier on a top-level `name` field alongside ACP `kind` (`"other"`,
+    // `"execute"`, `"edit"`, ...). Record it under `meta["tool_name"]` so
+    // enrichers can classify tools without overloading ACP `kind`.
+    if let Some(name) = update
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        snapshot
+            .meta
+            .insert("tool_name".to_string(), bounded_session_content(name));
     }
     if let Some(raw_input) = update.get("rawInput") {
         snapshot.raw_input = Some(raw_input.clone());
@@ -8195,11 +8877,14 @@ impl AcpProcess {
                 if failure.code == "acp_process_exited" && latest_stream_error.is_none() {
                     return Err(self.process_exited_error(method).await);
                 }
-                let rpc_message = bounded_session_content(
-                    latest_stream_error
-                        .as_deref()
-                        .unwrap_or(failure.message.as_str()),
-                );
+                let raw_rpc_message = latest_stream_error
+                    .as_deref()
+                    .unwrap_or(failure.message.as_str());
+                let rpc_message = if method == AcpOperation::Authenticate.method() {
+                    bounded_rpc_error_message(raw_rpc_message)
+                } else {
+                    bounded_session_content(raw_rpc_message)
+                };
                 let mut stderr_summary = self
                     .stderr_summary_since(stderr_sequence)
                     .unwrap_or_default();
@@ -8318,15 +9003,19 @@ impl AcpProcess {
                         &rpc_message,
                         failure.data_kind,
                     );
-                    Err(VibexError::provider(
-                        "acp_rpc_error",
-                        "ACP agent returned a JSON-RPC error",
-                    )
-                    .with_diagnostic("method", method)
-                    .with_diagnostic("protocolErrorKind", classified.kind())
-                    .with_diagnostic("rpcCode", failure.code)
-                    .with_diagnostic("rpcMessage", rpc_message)
-                    .with_diagnostic("stderrSummary", stderr_summary))
+                    let message = if method == AcpOperation::Authenticate.method()
+                        && !rpc_message.is_empty()
+                    {
+                        format!("ACP agent returned a JSON-RPC error\n\n{rpc_message}")
+                    } else {
+                        "ACP agent returned a JSON-RPC error".to_string()
+                    };
+                    Err(VibexError::provider("acp_rpc_error", message)
+                        .with_diagnostic("method", method)
+                        .with_diagnostic("protocolErrorKind", classified.kind())
+                        .with_diagnostic("rpcCode", failure.code)
+                        .with_diagnostic("rpcMessage", rpc_message)
+                        .with_diagnostic("stderrSummary", stderr_summary))
                 }
             }
             RequestOutcome::Answered(Err(_)) => Err(self.process_exited_error(method).await),
@@ -8977,6 +9666,7 @@ impl AcpProcess {
                 PendingElicitation {
                     rpc_id: rpc_id.clone(),
                     dialect: Some(dialect),
+                    url_elicitation_id: None,
                 },
             ) {
                 return false;
@@ -9108,14 +9798,22 @@ impl AcpProcess {
             self.respond_ok(rpc_id, elicitation_cancelled_response());
             return;
         };
-        if !matches!(
-            &request.mode,
+        let url_elicitation_id = match &request.mode {
             AcpElicitationMode::Form(form)
-                if matches!(&form.scope, AcpElicitationScope::Session(_))
-        ) {
-            self.respond_ok(rpc_id, elicitation_cancelled_response());
-            return;
-        }
+                if matches!(&form.scope, AcpElicitationScope::Session(_)) =>
+            {
+                None
+            }
+            AcpElicitationMode::Url(url_mode)
+                if matches!(&url_mode.scope, AcpElicitationScope::Session(_)) =>
+            {
+                Some(url_mode.elicitation_id.0.to_string())
+            }
+            _ => {
+                self.respond_ok(rpc_id, elicitation_cancelled_response());
+                return;
+            }
+        };
 
         let admission = self.with_routed_params(
             params,
@@ -9134,6 +9832,7 @@ impl AcpProcess {
                     PendingElicitation {
                         rpc_id: rpc_id.clone(),
                         dialect: None,
+                        url_elicitation_id: url_elicitation_id.clone(),
                     },
                 ) {
                     return false;
@@ -9149,6 +9848,50 @@ impl AcpProcess {
         );
         if admission != Some(true) {
             self.respond_ok(rpc_id, elicitation_cancelled_response());
+        }
+    }
+
+    fn handle_elicitation_complete(&self, provider_elicitation_id: &str) {
+        let Some(router) = self.attachment_router.upgrade() else {
+            return;
+        };
+        let Ok(handles) = router.registry.attachments() else {
+            return;
+        };
+        for handle in handles {
+            if handle.fence().process_instance_id != self.process_instance_id {
+                continue;
+            }
+            if handle
+                .payload()
+                .complete_pending_url_elicitation(provider_elicitation_id, self)
+            {
+                return;
+            }
+        }
+    }
+
+    fn supports_quota(&self) -> bool {
+        self.shared
+            .lock()
+            .map(|shared| shared.supports_quota && !shared.closed && !shared.closing)
+            .unwrap_or(false)
+    }
+
+    fn downgrade_quota(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.supports_quota = false;
+            shared.operation_evidence.insert(
+                AcpOperation::QuotaStatus,
+                SessionConfigOperationEvidence {
+                    support: CapabilitySupport::Unsupported,
+                    source: CapabilitySource::ObservedRuntime,
+                    encoding: AcpWireEncoding::Typed,
+                    stability: AcpOperationStability::CapabilityGated,
+                    compatibility_identity: self.compatibility_identity.clone(),
+                    activation_generation: 0,
+                },
+            );
         }
     }
 
@@ -9431,6 +10174,45 @@ impl AcpProcess {
                     return;
                 };
                 self.handle_session_update(params);
+            }
+            AcpOperation::QuotaStatusUpdate => {
+                let Some(params) = value.get("params") else {
+                    return;
+                };
+                let Ok(notification) =
+                    serde_json::from_value::<AcpQuotaStatusUpdateNotification>(params.clone())
+                else {
+                    tracing::debug!(
+                        target: "vibex_agent_acp",
+                        agent_id = %self.agent_id,
+                        "Ignored malformed ACP quota/status_update notification"
+                    );
+                    return;
+                };
+                let snapshot = crate::quota::convert_acp_quota_pools(
+                    &self.agent_id,
+                    &notification.pools,
+                    "acp_quota_status_update",
+                );
+                let _ = self.quota_updates.send(snapshot);
+            }
+            AcpOperation::ElicitationComplete => {
+                let Some(params) = value.get("params") else {
+                    return;
+                };
+                if let Ok(notification) =
+                    serde_json::from_value::<AcpCompleteElicitationNotification>(params.clone())
+                {
+                    self.handle_elicitation_complete(notification.elicitation_id.0.as_ref());
+                }
+            }
+            AcpOperation::AuthStatusUpdate => {
+                tracing::debug!(
+                    target: "vibex_agent_acp",
+                    agent_id = %self.agent_id,
+                    process_instance = %self.process_instance_id.as_str(),
+                    "Received ACP auth/status_update notification"
+                );
             }
             // Raw preservation gate (§7.3): unknown or unhosted notifications
             // must not disturb the session, but their bounded, redacted
@@ -9997,6 +10779,7 @@ pub struct AcpRuntimeClient {
     prompt_gate_sessions: Mutex<BTreeSet<VibexSessionId>>,
     session_event_senders:
         Mutex<HashMap<VibexSessionId, mpsc::UnboundedSender<ProviderSessionEvent>>>,
+    quota_updates: broadcast::Sender<AgentSubscriptionQuota>,
     process_registry: AcpProcessRegistry<AcpProcess>,
     observability: Arc<RuntimeObservability>,
     pub(crate) compatibility_registry: AcpCompatibilityRegistry,
@@ -11151,50 +11934,87 @@ impl AcpRuntimeSwitchBridge {
         })?;
         let mut prepared_binding = binding.clone();
         prepared_binding.activation_generation = next_generation;
-        let intent = SwitchIntent {
-            switch_id: RuntimeSwitchId::new(),
-            session_id: session_id.clone(),
-            source_revision: runtime_state.revision,
-            source_binding_id: None,
-            desired_selection_revision: runtime_state.selection_revision,
-            target_binding_id: Some(binding_id.clone()),
-            target_adapter_id: binding.adapter_id.clone(),
-            target_auth_source_revision: binding.auth_source_revision,
-            target_selection: selection,
-            requested_policy: RuntimeSwitchPolicy::PreferResume,
-            active_work_policy: RuntimeSwitchActiveWorkPolicy::default(),
-            requested_session_config: None,
-            fork_native_session_id: None,
-            fork_cut_message_id: None,
-            created_at_ms: unix_timestamp_ms(),
-        };
-        let prepared = match self
-            .acquire_durable_binding_with_persistence(&intent, &prepared_binding, false)
-            .await
-        {
-            Ok(handle) => handle,
-            Err(error) => {
-                let lease = self
-                    .prepared_processes
-                    .lock()
-                    .ok()
-                    .and_then(|mut processes| processes.remove(&intent.switch_id));
-                if let Some(lease) = lease {
-                    self.client.release_process_reservation(&lease).await;
+        let mut config_replay_retries = 0usize;
+        let mut restore_err_fresh_retries = 0usize;
+        let (intent, prepared, rebuilt_state) = loop {
+            let intent = SwitchIntent {
+                switch_id: RuntimeSwitchId::new(),
+                session_id: session_id.clone(),
+                source_revision: runtime_state.revision,
+                source_binding_id: None,
+                desired_selection_revision: runtime_state.selection_revision,
+                target_binding_id: Some(binding_id.clone()),
+                target_adapter_id: binding.adapter_id.clone(),
+                target_auth_source_revision: binding.auth_source_revision,
+                target_selection: selection.clone(),
+                requested_policy: RuntimeSwitchPolicy::PreferResume,
+                active_work_policy: RuntimeSwitchActiveWorkPolicy::default(),
+                requested_session_config: None,
+                fork_native_session_id: None,
+                fork_cut_message_id: None,
+                created_at_ms: unix_timestamp_ms(),
+            };
+            let prepared = match self
+                .acquire_durable_binding_with_persistence(&intent, &prepared_binding, false)
+                .await
+            {
+                Ok(handle) => handle,
+                Err(error) => {
+                    let lease = self
+                        .prepared_processes
+                        .lock()
+                        .ok()
+                        .and_then(|mut processes| processes.remove(&intent.switch_id));
+                    if let Some(lease) = lease {
+                        self.client.release_process_reservation(&lease).await;
+                    }
+                    let _ = self.client.runtime_config_states.lock().map(|mut states| {
+                        states.remove(&binding_id);
+                    });
+                    if error.code == "acp_restore_transient_failure"
+                        && restore_err_fresh_retries < ACP_MATERIALIZE_RESTORE_ERR_FRESH_RETRIES
+                    {
+                        let backoff =
+                            ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS[restore_err_fresh_retries];
+                        restore_err_fresh_retries += 1;
+                        tracing::warn!(
+                            target: "vibex_agent_acp",
+                            session_id = %session_id,
+                            binding_id = %binding_id,
+                            retry = restore_err_fresh_retries,
+                            max_retries = ACP_MATERIALIZE_RESTORE_ERR_FRESH_RETRIES,
+                            backoff_ms = backoff.as_millis() as u64,
+                            error_code = %error.code,
+                            "Retrying ACP runtime materialization on a fresh process after transient restore failure"
+                        );
+                        tokio::time::sleep(backoff).await;
+                        continue;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
+            };
+            // Never advance the durable generation or overwrite the current
+            // binding with an unconverged or mismatched config state. Doing so
+            // leaves `applied_activation_generation = None` in SQLite and makes
+            // every subsequent prompt fail with
+            // `message_submission_runtime_binding_mismatch`.
+            let rebuilt_state = prepared.payload().runtime_config_state();
+            let selection_matches = intent
+                .target_selection
+                .matches_effective_config(&rebuilt_state);
+            if rebuilt_state.is_applied_to_generation(next_generation) && selection_matches {
+                break (intent, prepared, rebuilt_state);
             }
-        };
-        // Never advance the durable generation or overwrite the current
-        // binding with an unconverged or mismatched config state. Doing so
-        // leaves `applied_activation_generation = None` in SQLite and makes
-        // every subsequent prompt fail with
-        // `message_submission_runtime_binding_mismatch`.
-        let rebuilt_state = prepared.payload().runtime_config_state();
-        let selection_matches = intent
-            .target_selection
-            .matches_effective_config(&rebuilt_state);
-        if !rebuilt_state.is_applied_to_generation(next_generation) || !selection_matches {
+
+            let replay_failure = prepared.payload().last_config_replay_failure();
+            let has_advertised_models = prepared.payload().has_advertised_models();
+            let process_agent_id = prepared.payload().process().agent_id.clone();
+            let is_transient = is_transient_materialize_config_failure(
+                &process_agent_id,
+                &intent.target_selection,
+                has_advertised_models,
+                replay_failure.as_ref(),
+            );
             tracing::warn!(
                 target: "vibex_agent_acp",
                 session_id = %session_id,
@@ -11203,30 +12023,51 @@ impl AcpRuntimeSwitchBridge {
                 selection_matches,
                 converged = rebuilt_state.is_converged(),
                 applied_generation = ?rebuilt_state.applied_activation_generation,
+                has_advertised_models,
+                is_transient,
+                replay_error_code = ?replay_failure.as_ref().and_then(|outcome| outcome.error_code.as_deref()),
+                replay_error_detail = ?replay_failure.as_ref().and_then(|outcome| outcome.error_detail.as_deref()),
                 "refusing to activate rebuilt ACP attachment whose session config did not converge"
             );
-            self.client.detach_attachment(prepared.fence()).await;
+            if is_transient {
+                // Force shutdown of the unshared worker process so the next
+                // attempt starts with a fresh backend (clearing in-memory
+                // negative caches such as Antigravity's `loadCodeAssist: EOF`).
+                self.client.detach_wedged_attachment(prepared.fence()).await;
+            } else {
+                self.client.detach_attachment(prepared.fence()).await;
+            }
             let _ = self.prepared_processes.lock().map(|mut processes| {
                 processes.remove(&intent.switch_id);
             });
             let _ = self.client.runtime_config_states.lock().map(|mut states| {
                 states.remove(&binding_id);
             });
-            return Err(
-                runtime_configuration_unavailable("session_config_not_converged")
-                    .with_diagnostic("bindingId", binding_id.as_str())
-                    .with_diagnostic("expectedGeneration", next_generation.to_string())
-                    .with_diagnostic("selectionMatches", selection_matches.to_string())
-                    .with_diagnostic("converged", rebuilt_state.is_converged().to_string())
-                    .with_diagnostic(
-                        "appliedGeneration",
-                        rebuilt_state
-                            .applied_activation_generation
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "<none>".to_string()),
-                    ),
-            );
-        }
+            if is_transient && config_replay_retries < ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES {
+                let backoff = ACP_RESTORE_TRANSIENT_RPC_RETRY_BACKOFFS[config_replay_retries];
+                config_replay_retries += 1;
+                tracing::warn!(
+                    target: "vibex_agent_acp",
+                    session_id = %session_id,
+                    binding_id = %binding_id,
+                    retry = config_replay_retries,
+                    max_retries = ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "Retrying ACP runtime materialization on a fresh process after transient config replay failure"
+                );
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+            return Err(materialize_unconverged_config_error(
+                &binding_id,
+                next_generation,
+                selection_matches,
+                &rebuilt_state,
+                is_transient,
+                has_advertised_models,
+                replay_failure.as_ref(),
+            ));
+        };
         let cas = open_database(&self.db_path).and_then(|mut conn| {
             AgentSessionRuntimeRepository::advance_current_activation_generation(
                 &mut conn,
@@ -12706,6 +13547,148 @@ fn runtime_configuration_unavailable(cause_code: &str) -> VibexError {
     )
 }
 
+fn first_non_applied_config_outcome(
+    outcomes: &[SessionRuntimeConfigFieldOutcome],
+) -> Option<SessionRuntimeConfigFieldOutcome> {
+    outcomes
+        .iter()
+        .find(|outcome| {
+            !matches!(
+                outcome.status,
+                SessionRuntimeConfigApplyStatus::Applied | SessionRuntimeConfigApplyStatus::NoOp
+            )
+        })
+        .cloned()
+}
+
+fn is_transient_config_replay_outcome(outcome: &SessionRuntimeConfigFieldOutcome) -> bool {
+    if matches!(
+        outcome.status,
+        SessionRuntimeConfigApplyStatus::Applied | SessionRuntimeConfigApplyStatus::NoOp
+    ) {
+        return false;
+    }
+    if let Some(detail) = outcome.error_detail.as_deref() {
+        if is_auth_required_error_text(detail) {
+            return false;
+        }
+        if is_transient_network_error_text(detail) {
+            return true;
+        }
+    }
+    matches!(
+        outcome.error_code.as_deref(),
+        Some(
+            "acp_request_timeout"
+                | "acp_process_exited"
+                | "acp_transport_closed"
+                | "acp_transport_error"
+                | "acp_rpc_transport_error"
+        )
+    )
+}
+
+fn is_transient_materialize_config_failure(
+    agent_id: &AgentId,
+    selection: &SessionRuntimeSelection,
+    has_advertised_models: bool,
+    replay_failure: Option<&SessionRuntimeConfigFieldOutcome>,
+) -> bool {
+    if let Some(outcome) = replay_failure {
+        if is_transient_config_replay_outcome(outcome) {
+            return true;
+        }
+        if outcome
+            .error_detail
+            .as_deref()
+            .is_some_and(is_auth_required_error_text)
+        {
+            return false;
+        }
+    }
+    // Antigravity's unified CLI (`antigravity acp` / `agy acp`, 1.5.x+)
+    // answers `session/resume` with `Ok` and an empty model catalogue when its
+    // cold-start `loadCodeAssist` / `fetchAvailableModels` HTTP request fails
+    // (such as `Post "...": EOF` through a proxy) and caches the failure inside
+    // the worker process. Replaying a previously committed model or reasoning
+    // effort on that worker then fails immediately (`Unknown model ID` /
+    // `failed to get model config`) or cannot be planned. Treat an
+    // empty-catalogue Antigravity rebuild failure on a model/effort selection
+    // as a transient restore error so `materialize_current_runtime` recycles
+    // the worker and retries cleanly.
+    agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+        && !has_advertised_models
+        && (selection.model_id().is_some() || selection.reasoning_effort.is_some())
+        && replay_failure.is_none_or(|outcome| {
+            matches!(
+                outcome.key.as_str(),
+                crate::session_config::CANONICAL_MODEL
+                    | crate::session_config::CANONICAL_REASONING_EFFORT
+            ) && matches!(
+                outcome.error_code.as_deref(),
+                Some("acp_rpc_error" | "acp_session_config_unavailable") | None
+            )
+        })
+}
+
+fn materialize_unconverged_config_error(
+    binding_id: &RuntimeBindingId,
+    expected_generation: i64,
+    selection_matches: bool,
+    rebuilt_state: &SessionRuntimeConfigState,
+    is_transient: bool,
+    has_advertised_models: bool,
+    replay_failure: Option<&SessionRuntimeConfigFieldOutcome>,
+) -> VibexError {
+    let default_cause_code = if is_transient && !has_advertised_models {
+        "antigravity_empty_model_catalog_on_restore"
+    } else {
+        "session_config_not_converged"
+    };
+    let cause_code = replay_failure
+        .and_then(|outcome| outcome.error_code.as_deref())
+        .unwrap_or(default_cause_code);
+    let mut error = if is_transient {
+        VibexError::provider(
+            "acp_restore_transient_failure",
+            "Session restore failed due to a temporary network or runtime error",
+        )
+        .with_recovery_hint("Check network or proxy connectivity and retry sending the message.")
+        .with_diagnostic(
+            "causeCode",
+            safe_runtime_configuration_cause_code(cause_code),
+        )
+    } else {
+        runtime_configuration_unavailable(cause_code)
+    };
+    if let Some(detail) = replay_failure.and_then(|outcome| outcome.error_detail.as_deref()) {
+        error = error.with_diagnostic("agentRefusal", detail);
+    } else if is_transient && !has_advertised_models {
+        error = error.with_diagnostic(
+            "agentRefusal",
+            "Agent restored the session without an available model catalog (likely a temporary upstream network error)",
+        );
+    }
+    if let Some(key) = replay_failure.map(|outcome| outcome.key.as_str()) {
+        error = error.with_diagnostic("configKey", key);
+    }
+    if !has_advertised_models {
+        error = error.with_diagnostic("emptyModelCatalogOnRestore", "true");
+    }
+    error
+        .with_diagnostic("bindingId", binding_id.as_str())
+        .with_diagnostic("expectedGeneration", expected_generation.to_string())
+        .with_diagnostic("selectionMatches", selection_matches.to_string())
+        .with_diagnostic("converged", rebuilt_state.is_converged().to_string())
+        .with_diagnostic(
+            "appliedGeneration",
+            rebuilt_state
+                .applied_activation_generation
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "<none>".to_string()),
+        )
+}
+
 /// The reader-facing sentence for a launch failure that is not about the
 /// runtime configuration at all.
 ///
@@ -13658,6 +14641,7 @@ impl AcpRuntimeClient {
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
             session_event_senders: Mutex::new(HashMap::new()),
+            quota_updates: broadcast::channel(64).0,
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -13701,6 +14685,7 @@ impl AcpRuntimeClient {
             agent_authentication_operations: Arc::new(Mutex::new(HashMap::new())),
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
             session_event_senders: Mutex::new(HashMap::new()),
+            quota_updates: broadcast::channel(64).0,
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -13716,6 +14701,59 @@ impl AcpRuntimeClient {
 
     pub fn observability(&self) -> Arc<RuntimeObservability> {
         self.observability.clone()
+    }
+
+    /// Subscribes to live ACP `quota/status_update` / `quota/status` snapshots
+    /// published by running ACP processes across all agents.
+    pub fn subscribe_quota_updates(&self) -> broadcast::Receiver<AgentSubscriptionQuota> {
+        self.quota_updates.subscribe()
+    }
+
+    /// Queries an already-running, initialized ACP process for `agent_id` via
+    /// `quota/status` when that process advertised `agentCapabilities.quota`.
+    ///
+    /// Never spawns a new process so background quota polling preserves the
+    /// anti-wake guarantee. Downgrades gracefully on `-32601`.
+    pub async fn query_agent_quota(&self, agent_id: &AgentId) -> Option<AgentSubscriptionQuota> {
+        let processes = self
+            .process_registry
+            .ready_processes_for_agent(agent_id)
+            .ok()?;
+        let process = processes
+            .into_iter()
+            .find(|process| process.supports_quota())?;
+        match process
+            .request(
+                AcpOperation::QuotaStatus.method(),
+                protocol::build_quota_status_params(),
+                ACP_QUOTA_STATUS_TIMEOUT,
+            )
+            .await
+        {
+            Ok(result) => {
+                let response = serde_json::from_value::<AcpQuotaStatusResponse>(result).ok()?;
+                let snapshot = crate::quota::convert_acp_quota_pools(
+                    agent_id,
+                    &response.pools,
+                    "acp_quota_status",
+                );
+                let _ = self.quota_updates.send(snapshot.clone());
+                Some(snapshot)
+            }
+            Err(error) => {
+                if is_capability_negative(&error) {
+                    process.downgrade_quota();
+                } else {
+                    tracing::debug!(
+                        target: "vibex_agent_acp",
+                        agent_id = %agent_id,
+                        error_code = %error.code,
+                        "ACP quota/status query failed"
+                    );
+                }
+                None
+            }
+        }
     }
 
     fn begin_agent_authentication(&self, request: &AgentAuthenticateRequest) -> VibexResult<()> {
@@ -14950,8 +15988,14 @@ impl AcpRuntimeClient {
                     );
                 }
                 self.configure_attachment_runtime_state(&handle, activation_mode.mutation_mode())?;
-                self.replay_attachment_preferred_state(&handle, activation_mode.mutation_mode())
+                let replay_result = self
+                    .replay_attachment_preferred_state(&handle, activation_mode.mutation_mode())
                     .await?;
+                handle
+                    .payload()
+                    .set_last_config_replay_failure(first_non_applied_config_outcome(
+                        &replay_result.outcomes,
+                    ));
                 self.attachment_router.publish_attachment(
                     &handle,
                     if activation_mode == AttachmentActivationMode::Immediate {
@@ -15015,8 +16059,14 @@ impl AcpRuntimeClient {
                     );
                 }
                 self.configure_attachment_runtime_state(&ready, activation_mode.mutation_mode())?;
-                self.replay_attachment_preferred_state(&ready, activation_mode.mutation_mode())
+                let replay_result = self
+                    .replay_attachment_preferred_state(&ready, activation_mode.mutation_mode())
                     .await?;
+                ready
+                    .payload()
+                    .set_last_config_replay_failure(first_non_applied_config_outcome(
+                        &replay_result.outcomes,
+                    ));
                 self.attachment_router.publish_attachment(
                     &ready,
                     if activation_mode == AttachmentActivationMode::Immediate {
@@ -16645,6 +17695,7 @@ impl AcpRuntimeClient {
             model_id_projection,
             opencode_error_bridge_enabled,
             attachment_router: Arc::downgrade(&self.attachment_router),
+            quota_updates: self.quota_updates.clone(),
             observability: self.observability.clone(),
             log_context,
             #[cfg(test)]
@@ -16779,6 +17830,10 @@ impl AcpRuntimeClient {
                     .and_then(|session| session.get("list"))
                     .is_some()
         });
+        let supports_quota = result
+            .get("agentCapabilities")
+            .and_then(|capabilities| capabilities.get("quota"))
+            .is_some_and(|quota| !quota.is_null());
         let mcp_capability = |transport: &str| {
             result
                 .get("agentCapabilities")
@@ -16817,6 +17872,19 @@ impl AcpRuntimeClient {
         if supports_resume_session {
             operation_evidence.insert(
                 AcpOperation::SessionResume,
+                SessionConfigOperationEvidence {
+                    support: CapabilitySupport::Supported,
+                    source: CapabilitySource::NegotiatedRuntime,
+                    encoding: AcpWireEncoding::Typed,
+                    stability: AcpOperationStability::CapabilityGated,
+                    compatibility_identity: process.compatibility_identity.clone(),
+                    activation_generation: 0,
+                },
+            );
+        }
+        if supports_quota {
+            operation_evidence.insert(
+                AcpOperation::QuotaStatus,
                 SessionConfigOperationEvidence {
                     support: CapabilitySupport::Supported,
                     source: CapabilitySource::NegotiatedRuntime,
@@ -16954,6 +18022,7 @@ impl AcpRuntimeClient {
             shared.supports_fork_session = supports_fork_session;
             shared.inclusive_fork_version = inclusive_fork_version;
             shared.supports_list_sessions = supports_list_sessions;
+            shared.supports_quota = supports_quota;
             shared.supports_mcp_http = supports_mcp_http;
             shared.supports_mcp_sse = supports_mcp_sse;
             shared.agent_name = agent_name;
@@ -17868,16 +18937,36 @@ impl AcpRuntimeClient {
         payload: &AcpSessionAttachment,
         planner: SessionConfigPlanner,
     ) -> SessionConfigPlanner {
-        let options = payload.state.lock().ok().and_then(|state| {
-            state
-                .session_config_state
-                .as_ref()
-                .map(|discovery| discovery.options.clone())
+        let state_info = payload.state.lock().ok().map(|state| {
+            (
+                state
+                    .session_config_state
+                    .as_ref()
+                    .map(|discovery| discovery.options.clone()),
+                state.current_model_id.clone(),
+                state.session_runtime_config_state.effective_model.clone(),
+                state.session_runtime_config_state.preferred_model.clone(),
+            )
         });
-        let Some(options) = options else {
+        let Some((options, current_model, effective_model, preferred_model)) = state_info else {
             return planner;
         };
-        let planner = planner.with_options(options);
+        let mut planner = match options {
+            Some(options) => planner.with_options(options),
+            None => planner,
+        };
+        let process = payload.process();
+        if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && !planner.advertises_reasoning_effort()
+            && current_model
+                .as_deref()
+                .or(effective_model.as_deref())
+                .or(preferred_model.as_deref())
+                .or_else(|| process.startup_model())
+                .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+        {
+            planner = planner.with_antigravity_reasoning_model_bridge();
+        }
         payload.set_session_config_planner(planner.clone());
         planner
     }
@@ -18293,6 +19382,9 @@ impl AcpRuntimeClient {
             final_state.mark_generation_if_converged(generation);
             self.store_runtime_config_state(attachment, &final_state, mutation_mode)?;
         }
+        if final_state.is_converged() && first_non_applied_config_outcome(&outcomes).is_none() {
+            payload.set_last_config_replay_failure(None);
+        }
         Ok(SessionRuntimeConfigMutationResult {
             state: final_state,
             outcomes,
@@ -18332,7 +19424,7 @@ impl AcpRuntimeClient {
             projected.value = field.value.as_deref().and_then(|effort| {
                 effective_model
                     .or(process.startup_model.as_deref())
-                    .map(|model| antigravity_runtime_model_id(model, effort))
+                    .map(|model| antigravity_runtime_model_id_for_process(process, model, effort))
             });
             Some(projected)
         } else {
@@ -19382,7 +20474,10 @@ fn add_dialect_session_config_aliases(
     agent_id: &AgentId,
     aliases: &mut BTreeMap<String, Vec<String>>,
 ) {
-    if matches!(agent_id.as_str(), PI_AGENT_ID | "codebuddy-code") {
+    if matches!(
+        agent_id.as_str(),
+        PI_AGENT_ID | "codebuddy-code" | ANTIGRAVITY_AGENT_ID
+    ) {
         let reasoning_aliases = aliases
             .entry(crate::session_config::CANONICAL_REASONING_EFFORT.to_string())
             .or_default();
@@ -19583,7 +20678,8 @@ impl AcpRuntimeClient {
             updated_at_ms: unix_timestamp_ms(),
             metadata: Vec::new(),
         });
-        let planner = self.session_config_planner_for_attachment(&process, generation, &discovery);
+        let mut planner =
+            self.session_config_planner_for_attachment(&process, generation, &discovery);
         let binding_id = attachment.fence().binding_id.clone();
         let mut runtime_state = self
             .runtime_config_states
@@ -19600,6 +20696,15 @@ impl AcpRuntimeClient {
             runtime_state.effective_mode = None;
         }
         collapse_legacy_parameterized_model_ids(&process.agent_id, &discovery, &mut runtime_state);
+        if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+            && !planner.advertises_reasoning_effort()
+            && runtime_state
+                .preferred_model
+                .as_deref()
+                .is_some_and(vibex_config_switch::antigravity_supports_thinking_suffix)
+        {
+            planner = planner.with_antigravity_reasoning_model_bridge();
+        }
 
         // A new generation starts from the values explicitly reported by the
         // Agent. Never carry an old effective value as if it were confirmed.
@@ -19625,6 +20730,8 @@ impl AcpRuntimeClient {
         if runtime_state.preferred_mode.is_none() {
             runtime_state.preferred_mode = runtime_state.effective_mode.clone();
         }
+        let mut raw_option_model = None;
+        let mut saw_reasoning_effort_option = false;
         for option in &discovery.options {
             let Ok(key) = planner.option_key_for_option(option) else {
                 continue;
@@ -19633,7 +20740,13 @@ impl AcpRuntimeClient {
                 || key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT
                 || key.as_str() == "mode"
             {
-                if key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT {
+                if key.as_str() == crate::session_config::CANONICAL_MODEL {
+                    raw_option_model = option
+                        .current_value
+                        .as_ref()
+                        .map(|value| value.value.clone());
+                } else if key.as_str() == crate::session_config::CANONICAL_REASONING_EFFORT {
+                    saw_reasoning_effort_option = true;
                     let effective = option
                         .current_value
                         .as_ref()
@@ -19668,6 +20781,19 @@ impl AcpRuntimeClient {
                 entry.preferred = entry.effective.clone();
             }
         }
+        if !saw_reasoning_effort_option {
+            let reported_model = raw_option_model
+                .as_deref()
+                .or(runtime_state.effective_model.as_deref())
+                .map(str::to_string);
+            reconcile_antigravity_model_and_reasoning_effort(
+                &process,
+                reported_model.as_deref(),
+                None,
+                &mut runtime_state,
+                true,
+            );
+        }
         runtime_state.applied_activation_generation = None;
         runtime_state.mark_generation_if_converged(generation);
         mutation_mode.apply(
@@ -19676,6 +20802,7 @@ impl AcpRuntimeClient {
             |current| {
                 current.set_runtime_config_state(runtime_state.clone());
                 current.set_session_config_planner(planner.clone());
+                current.set_last_config_replay_failure(None);
             },
         )?;
         self.runtime_config_states
@@ -19721,12 +20848,27 @@ struct RuntimeConfigSubstitutions<'a> {
     mode: Option<&'a str>,
 }
 
+fn antigravity_reasoning_effort_matches(left: &str, right: &str) -> bool {
+    left == right
+        || matches!(
+            (left, right),
+            ("xhigh", "extra_high") | ("extra_high", "xhigh")
+        )
+}
+
+fn antigravity_thinking_levels_allow_effort(model_or_family: &str, effort: &str) -> bool {
+    vibex_config_switch::antigravity_thinking_levels(model_or_family)
+        .iter()
+        .any(|level| antigravity_reasoning_effort_matches(level, effort))
+}
+
 fn antigravity_model_reasoning_effort(model: &str) -> Option<&'static str> {
     if !vibex_config_switch::antigravity_supports_thinking_suffix(model) {
         return None;
     }
     [
         ("-extra_high", "extra_high"),
+        ("-xhigh", "xhigh"),
         ("-high", "high"),
         ("-medium", "medium"),
         ("-low", "low"),
@@ -19736,11 +20878,87 @@ fn antigravity_model_reasoning_effort(model: &str) -> Option<&'static str> {
     .find_map(|(suffix, effort)| model.ends_with(suffix).then_some(effort))
 }
 
+/// Reconciles Antigravity's model-suffixed reasoning effort (`-extra_high`,
+/// `-xhigh`, `-high`, etc.) when the server publishes no separate
+/// `reasoning_effort` config option.
+///
+/// Without this, any `config_option_update` or `session/load` wipes
+/// `effective_reasoning_effort` to `None` (and leaves `effective_model`
+/// suffixed while `preferred_model` is the base family), clearing
+/// `applied_activation_generation` and causing subsequent prompt dispatch to
+/// fail with `session_config_not_converged` / `PRE_DISPATCH_ERROR_DETAIL`.
+fn reconcile_antigravity_model_and_reasoning_effort(
+    process: &AcpProcess,
+    reported_raw_model: Option<&str>,
+    previous_effective_reasoning_effort: Option<&str>,
+    state: &mut SessionRuntimeConfigState,
+    mirror_preferred_effort: bool,
+) {
+    if process.agent_id.as_str() != ANTIGRAVITY_AGENT_ID {
+        return;
+    }
+    let Some(raw_model) = reported_raw_model else {
+        if let Some(prev_effort) = previous_effective_reasoning_effort {
+            state.effective_reasoning_effort = Some(prev_effort.to_string());
+        }
+        return;
+    };
+    if let Some(effort) = antigravity_model_reasoning_effort(raw_model) {
+        let reconciled_effort = match state.preferred_reasoning_effort.as_deref() {
+            Some(preferred) if antigravity_reasoning_effort_matches(preferred, effort) => {
+                preferred.to_string()
+            }
+            _ => effort.to_string(),
+        };
+        state.effective_reasoning_effort = Some(reconciled_effort.clone());
+        if mirror_preferred_effort && state.preferred_reasoning_effort.is_none() {
+            state.preferred_reasoning_effort = Some(reconciled_effort);
+        }
+        if let Some(preferred_model) = state.preferred_model.clone()
+            && state.effective_model.as_deref() != Some(preferred_model.as_str())
+            && runtime_config_model_matches(process, &preferred_model, raw_model)
+            && state
+                .preferred_reasoning_effort
+                .as_deref()
+                .is_none_or(|preferred_effort| {
+                    antigravity_reasoning_effort_matches(preferred_effort, effort)
+                })
+        {
+            state.effective_model = Some(preferred_model);
+        }
+    } else if let Some(prev_effort) = previous_effective_reasoning_effort
+        && let Some(reported_family) = vibex_config_switch::antigravity_thinking_family(raw_model)
+        && state
+            .preferred_model
+            .as_deref()
+            .and_then(vibex_config_switch::antigravity_thinking_family)
+            == Some(reported_family)
+        && antigravity_thinking_levels_allow_effort(reported_family, prev_effort)
+    {
+        state.effective_reasoning_effort = Some(prev_effort.to_string());
+    }
+}
+
 fn antigravity_runtime_model_id(model: &str, effort: &str) -> String {
     let Some(family) = vibex_config_switch::antigravity_thinking_family(model) else {
         return model.to_string();
     };
     format!("{family}-{effort}")
+}
+
+fn antigravity_runtime_model_id_for_process(
+    process: &AcpProcess,
+    model: &str,
+    effort: &str,
+) -> String {
+    let normalized = if process.antigravity_unified_cli_acp && effort == "extra_high" {
+        "xhigh"
+    } else if !process.antigravity_unified_cli_acp && effort == "xhigh" {
+        "extra_high"
+    } else {
+        effort
+    };
+    antigravity_runtime_model_id(model, normalized)
 }
 
 fn antigravity_reasoning_efforts(model: Option<&str>) -> Vec<AgentReasoningEffort> {
@@ -19753,7 +20971,7 @@ fn antigravity_reasoning_efforts(model: Option<&str>) -> Vec<AgentReasoningEffor
         .map(|value| AgentReasoningEffort {
             value: (*value).to_string(),
             description: Some(match *value {
-                "extra_high" => "Extra High".to_string(),
+                "extra_high" | "xhigh" => "Extra High".to_string(),
                 other => other[..1].to_uppercase() + &other[1..],
             }),
         })
@@ -20014,26 +21232,20 @@ fn runtime_config_option_params(
     )
 }
 
-/// Rewrites a Boolean option's legacy `on`/`off` spelling to `true`/`false`.
+/// Rewrites legacy Boolean/Select spellings across Adapter migrations.
 ///
-/// A Boolean config option has two vocabularies and the Adapter picks one per
-/// release: without the client Boolean capability it publishes the option as a
-/// two-row `select` whose values are `on` and `off`, and with it as
-/// `type: "boolean"` carrying `true`/`false`. Claude Code's `fast` and
-/// `ultracode` moved from the first to the second, and it refuses the spelling
-/// it is not currently advertising ("Config option ultracode takes a boolean
-/// value, but received: \"off\"").
+/// 1. Select -> Boolean: Claude Code's `fast` and `ultracode` moved from a
+///    two-row `select` (`on`/`off`) to `type: "boolean"` (`true`/`false`) when
+///    the client advertises Boolean config options.
+/// 2. Boolean -> Select: Codex 2.16.0+ (`codex-acp@2.16.1`) promoted
+///    `fast-mode` (`category: "speed"`) from `type: "boolean"` (`true`/`false`)
+///    to `type: "select"` (`off`/`fast`/`ultrafast`).
 ///
-/// The composer persists whatever vocabulary the catalog showed it, so a
-/// selection saved under the old release — or a session carried across an
-/// Adapter update — still names `off`. Treating that as an unavailable value
-/// failed the whole configuration step before any wire request, which surfaced
-/// as `runtime_switch_configuration_unavailable` on a session whose controls
-/// were all reachable. `on`/`off` mean exactly what `true`/`false` mean, so the
-/// value is translated instead of rejected.
-///
-/// Only a Boolean option is rewritten. A `select` that happens to list `on` and
-/// `off` keeps its own spelling: that is the vocabulary its Agent asked for.
+/// The composer persists whatever vocabulary the catalog previously showed, so
+/// a selection carried across an Adapter update can still hold the previous
+/// vocabulary. Rewriting only against the option kind and rows the Agent
+/// actually advertised prevents `runtime_switch_configuration_unavailable`
+/// without guessing on unrecognized options or values.
 fn canonicalize_boolean_runtime_config_field(
     planner: &SessionConfigPlanner,
     field: &mut RuntimeConfigField,
@@ -20044,18 +21256,34 @@ fn canonicalize_boolean_runtime_config_field(
     let Some(value) = field.value.as_deref() else {
         return;
     };
-    let canonical = match value {
-        "on" => "true",
-        "off" => "false",
-        _ => return,
-    };
     let Ok(Some(option)) = planner.option_for_key(&field.key) else {
         return;
     };
-    if option.kind != ProviderSessionConfigOptionKind::Boolean {
-        return;
+    match option.kind {
+        ProviderSessionConfigOptionKind::Boolean => {
+            let canonical = match value {
+                "on" => "true",
+                "off" => "false",
+                _ => return,
+            };
+            field.value = Some(canonical.to_string());
+        }
+        ProviderSessionConfigOptionKind::Select => {
+            let has_value =
+                |candidate: &str| option.values.iter().any(|item| item.value == candidate);
+            if has_value(value) {
+                return;
+            }
+            let canonical = match value {
+                "false" if has_value("off") => "off",
+                "true" if has_value("fast") && has_value("off") => "fast",
+                "true" if has_value("on") && has_value("off") => "on",
+                _ => return,
+            };
+            field.value = Some(canonical.to_string());
+        }
+        ProviderSessionConfigOptionKind::String => {}
     }
-    field.value = Some(canonical.to_string());
 }
 
 fn runtime_config_value_is_advertised(
@@ -20266,15 +21494,17 @@ fn runtime_config_model_matches(process: &AcpProcess, target: &str, reported: &s
         )
         && expected_family == actual_family
     {
-        let valid_levels = vibex_config_switch::antigravity_thinking_levels(expected_family);
         return match (
             antigravity_model_reasoning_effort(target),
             antigravity_model_reasoning_effort(reported),
         ) {
             (Some(expected_effort), Some(actual_effort)) => {
-                expected_effort == actual_effort && valid_levels.contains(&expected_effort)
+                antigravity_reasoning_effort_matches(expected_effort, actual_effort)
+                    && antigravity_thinking_levels_allow_effort(expected_family, expected_effort)
             }
-            (Some(effort), None) | (None, Some(effort)) => valid_levels.contains(&effort),
+            (Some(effort), None) | (None, Some(effort)) => {
+                antigravity_thinking_levels_allow_effort(expected_family, effort)
+            }
             (None, None) => true,
         };
     }
@@ -20363,19 +21593,19 @@ fn runtime_config_response_conflict(
     plan: &SessionConfigPlan,
 ) -> Option<&'static str> {
     let target = field.value.as_deref()?;
+    let is_antigravity_model_bridged_effort = field.kind == SessionConfigFieldKind::ReasoningEffort
+        && process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
+        && matches!(
+            plan,
+            SessionConfigPlan::Live {
+                option_id: Some(id),
+                ..
+            } if id == "model"
+        );
     let explicit = match field.kind {
         SessionConfigFieldKind::Model => extract_current_model_id(response),
         SessionConfigFieldKind::Mode => extract_current_mode_id(response),
-        SessionConfigFieldKind::ReasoningEffort
-            if process.agent_id.as_str() == "antigravity"
-                && matches!(
-                    plan,
-                    SessionConfigPlan::Live {
-                        option_id: Some(id),
-                        ..
-                    } if id == "model"
-                ) =>
-        {
+        SessionConfigFieldKind::ReasoningEffort if is_antigravity_model_bridged_effort => {
             extract_current_model_id(response)
                 .and_then(|model| antigravity_model_reasoning_effort(&model).map(str::to_string))
         }
@@ -20408,6 +21638,8 @@ fn runtime_config_response_conflict(
         .filter(|value| {
             if field.kind == SessionConfigFieldKind::Model {
                 !runtime_config_model_matches(process, target, value)
+            } else if is_antigravity_model_bridged_effort {
+                !antigravity_reasoning_effort_matches(value, target)
             } else {
                 value != target
             }
@@ -21370,6 +22602,151 @@ fn native_agent_config_env_keys(agent_id: &str) -> &'static [&'static str] {
             "GLM_API_KEY",
             "GLM_BASE_URL",
         ],
+        "qwen-code" => &[
+            "QWEN_HOME",
+            "QWEN_CODE_HOME",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "DASHSCOPE_API_KEY",
+        ],
+        "kiro" => &["AWS_REGION", "AWS_PROFILE", "AWS_ACCESS_KEY_ID"],
+        "factory-droid" => &[
+            "FACTORY_HOME_OVERRIDE",
+            "FACTORY_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "goose" => &[
+            "GOOSE_HOME",
+            "GOOSE_PATH_ROOT",
+            "GOOSE_PROVIDER",
+            "GOOSE_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "junie" => &["JUNIE_API_KEY", "JUNIE_MODEL", "JUNIE_MODEL_LOCATIONS"],
+        "amp-acp" => &["AMP_API_KEY", "AMP_CLI_PATH"],
+        "auggie" => &[
+            "AUGMENT_SESSION_AUTH",
+            "AUGMENT_API_TOKEN",
+            "AUGMENT_DISABLE_AUTO_UPDATE",
+        ],
+        "kilo" => &["KILO_CONFIG_CONTENT", "KILOCODE_API_KEY", "OPENAI_API_KEY"],
+        "mistral-vibe" => &["VIBE_HOME", "MISTRAL_API_KEY", "VIBE_ACTIVE_MODEL"],
+        "qoder" => &["QODER_CONFIG_DIR", "QODER_API_KEY"],
+        "qoder-cn" => &["QODERCN_CONFIG_DIR", "QODER_API_KEY"],
+        "codewhale" => &[
+            "CODEWHALE_HOME",
+            "CODEWHALE_BASE_URL",
+            "CODEWHALE_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "glm-acp-agent" => &[
+            "Z_AI_API_KEY",
+            "ZHIPU_API_KEY",
+            "ACP_GLM_BASE_URL",
+            "ACP_GLM_MODEL",
+        ],
+        "poolside" => &[
+            "POOLSIDE_API_KEY",
+            "POOLSIDE_STANDALONE_BASE_URL",
+            "POOLSIDE_STANDALONE_MODEL",
+        ],
+        "stakpak" => &["STAKPAK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "vtcode" => &[
+            "VTCODE_CONFIG_PATH",
+            "VT_ACP_ENABLED",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "crow-cli" => &["CROW_HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "dirac" => &[
+            "DIRAC_DIR",
+            "DIRAC_API_KEY",
+            "DIRAC_BASE_URL",
+            "DIRAC_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "dimcode" => &["DIMCODE_HOME", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "deepagents" => &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+        ],
+        "minion-code" => &["MINION_ROOT", "OPENAI_API_KEY", "OPENROUTER_API_KEY"],
+        "nova" => &["NOVA_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "gitlab-duo" => &["GITLAB_TOKEN", "GITLAB_URL"],
+        "muse-code" => &[
+            "MUSE_EXPERIMENTAL_ACP",
+            "META_API_KEY",
+            "META_API_BASE_URL",
+            "MUSE_MODEL",
+        ],
+        "minimax-code" => &["MINIMAX_API_KEY", "MINIMAX_BASE_URL"],
+        "bob" => &["BOB_API_KEY", "IBM_BOB_API_KEY"],
+        "cortex-code" => &[
+            "SNOWFLAKE_ACCOUNT",
+            "SNOWFLAKE_USER",
+            "SNOWFLAKE_DEFAULT_CONNECTION_NAME",
+        ],
+        "autohand" => &["AUTOHAND_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "fast-agent" => &[
+            "FAST_AGENT_MODEL",
+            "GENERIC_API_KEY",
+            "GENERIC_BASE_URL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "sigit" => &["SIGIT_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        "kimchi" => &[
+            "KIMCHI_CODING_AGENT_DIR",
+            "KIMCHI_START_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "harn" => &["HARN_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "corust-agent" => &["CORUST_API_KEY"],
+        "trae" => &[
+            "TRAE_HOME",
+            "TRAECLI_HOME",
+            "TRAE_API_KEY",
+            "OPENAI_API_KEY",
+        ],
+        "omp" => &[
+            "OMP_CONFIG_DIR",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+        ],
+        "openhands" => &["OPENHANDS_HOME", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"],
+        "cagent" => &["DOCKER_AGENT_MODEL", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+        "blackbox" => &["BLACKBOX_API_KEY"],
+        "openclaw" => &[
+            "OPENCLAW_HOME",
+            "OPENCLAW_API_KEY",
+            "OPENCLAW_MODEL",
+            "OPENAI_API_KEY",
+        ],
+        "command-code" => &[
+            "COMMAND_CODE_API_KEY",
+            "COMMAND_CODE_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        ],
+        "autodev" => &["AUTODEV_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL"],
+        "crush" => &[
+            "CRUSH_MODEL",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ZAI_API_KEY",
+        ],
+        "aider" => &[
+            "AIDER_MODEL",
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "ANTHROPIC_API_KEY",
+        ],
         _ => &[],
     }
 }
@@ -21479,6 +22856,61 @@ where
             home.join(".grok").join("user-settings.json"),
             home.join(".grok").join("config.json"),
         ],
+        "qwen-code" => vec![
+            env_dir("QWEN_CODE_HOME")
+                .or_else(|| env_dir("QWEN_HOME"))
+                .unwrap_or_else(|| home.join(".qwen"))
+                .join("settings.json"),
+        ],
+        "goose" => vec![
+            env_dir("GOOSE_HOME")
+                .unwrap_or_else(|| xdg_config.join("goose"))
+                .join("config.yaml"),
+        ],
+        "mistral-vibe" => vec![
+            env_dir("VIBE_HOME")
+                .unwrap_or_else(|| home.join(".vibe"))
+                .join("config.toml"),
+        ],
+        "qoder" => vec![
+            env_dir("QODER_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".qoder"))
+                .join("settings.json"),
+        ],
+        "qoder-cn" => vec![
+            env_dir("QODERCN_CONFIG_DIR")
+                .unwrap_or_else(|| home.join(".qoder-cn"))
+                .join("settings.json"),
+        ],
+        "trae" => vec![
+            env_dir("TRAE_HOME")
+                .unwrap_or_else(|| home.join(".trae"))
+                .join("config.toml"),
+        ],
+        "omp" => {
+            let omp_dir = env_dir("OMP_CONFIG_DIR").unwrap_or_else(|| xdg_config.join("omp"));
+            vec![omp_dir.join("settings.json"), omp_dir.join("models.json")]
+        }
+        "kimchi" => {
+            let kimchi_dir = env_dir("KIMCHI_CODING_AGENT_DIR")
+                .unwrap_or_else(|| xdg_config.join("kimchi").join("harness"));
+            vec![
+                kimchi_dir.join("settings.json"),
+                kimchi_dir.join("models.json"),
+            ]
+        }
+        "openhands" => vec![
+            env_dir("OPENHANDS_HOME")
+                .unwrap_or_else(|| home.join(".openhands"))
+                .join("config.toml"),
+        ],
+        "openclaw" => vec![
+            env_dir("OPENCLAW_HOME")
+                .unwrap_or_else(|| xdg_config.join("openclaw"))
+                .join("openclaw.json"),
+        ],
+        "crush" => vec![xdg_config.join("crush").join("crush.json")],
+        "aider" => vec![home.join(".aider.conf.yml")],
         "devin" => vec![
             home.join(".devin").join("config.json"),
             xdg_config.join("devin").join("config.json"),
@@ -22286,6 +23718,8 @@ struct AgentAuthProcess {
     process: Arc<AcpProcess>,
     profile_id: ProviderProfileId,
     parsed: crate::auth::ParsedAcpAuthCatalog,
+    agent_version: Option<String>,
+    env_overlays: Vec<(String, String)>,
 }
 
 struct ActiveAgentAuthentication {
@@ -22745,6 +24179,8 @@ async fn launch_agent_auth_process(
                         process,
                         profile_id,
                         parsed,
+                        agent_version: None,
+                        env_overlays,
                     });
                 }
             }
@@ -22752,6 +24188,13 @@ async fn launch_agent_auth_process(
             return Err(error);
         }
     };
+    let agent_version = initialize
+        .get("agentInfo")
+        .and_then(|info| info.get("version"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .map(str::to_string);
     let mut parsed = parse_initialize_auth_catalog(
         agent_id.clone(),
         &initialize,
@@ -22785,6 +24228,8 @@ async fn launch_agent_auth_process(
         process,
         profile_id,
         parsed,
+        agent_version,
+        env_overlays,
     })
 }
 
@@ -23445,6 +24890,13 @@ impl AcpClient for AcpRuntimeClient {
                         ))
                     }
                     Ok(_) => {
+                        let _antigravity_onboarding_guard =
+                            crate::antigravity::spawn_antigravity_1_5_32_onboarding_workaround(
+                                &request.agent_id,
+                                auth.agent_version.as_deref(),
+                                &request.method_id,
+                                &auth.env_overlays,
+                            );
                         auth.process
                             .request(
                                 AcpOperation::Authenticate.method(),
@@ -24947,53 +26399,121 @@ fn normalize_elicitation_request(
     request_id: RequestId,
     session_id: VibexSessionId,
 ) -> Option<ElicitationRequest> {
-    let AcpElicitationMode::Form(form) = &request.mode else {
-        return None;
-    };
-    let AcpElicitationScope::Session(scope) = &form.scope else {
-        return None;
-    };
-    let schema = &form.requested_schema;
-    if schema.properties.len() > ACP_ELICITATION_FIELD_LIMIT {
-        return None;
-    }
-    let required = schema
-        .required
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let mut fields = Vec::with_capacity(schema.properties.len());
-    for (id, property) in &schema.properties {
-        if id.trim().is_empty() || id.chars().count() > ACP_ELICITATION_ID_LIMIT {
-            return None;
-        }
-        fields.push(normalize_elicitation_field(
-            id,
-            required.contains(id.as_str()),
-            property,
-        )?);
-    }
+    match &request.mode {
+        AcpElicitationMode::Form(form) => {
+            let AcpElicitationScope::Session(scope) = &form.scope else {
+                return None;
+            };
+            let schema = &form.requested_schema;
+            if schema.properties.len() > ACP_ELICITATION_FIELD_LIMIT {
+                return None;
+            }
+            let required = schema
+                .required
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            let mut fields = Vec::with_capacity(schema.properties.len());
+            for (id, property) in &schema.properties {
+                if id.trim().is_empty() || id.chars().count() > ACP_ELICITATION_ID_LIMIT {
+                    return None;
+                }
+                fields.push(normalize_elicitation_field(
+                    id,
+                    required.contains(id.as_str()),
+                    property,
+                )?);
+            }
 
-    Some(ElicitationRequest {
-        id: request_id.clone(),
-        session_id,
-        provider_request_id: Some(request_id.as_str().to_string()),
-        tool_call_id: scope.tool_call_id.as_ref().map(ToString::to_string),
-        message: bounded_elicitation_text(&request.message, ACP_ELICITATION_TEXT_LIMIT),
-        title: schema
-            .title
-            .as_deref()
-            .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_LABEL_LIMIT)),
-        description: schema
-            .description
-            .as_deref()
-            .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_TEXT_LIMIT)),
-        fields,
-        status: ElicitationRequestStatus::Pending,
-        requested_at_ms: unix_timestamp_ms(),
-    })
+            Some(ElicitationRequest {
+                id: request_id.clone(),
+                session_id,
+                provider_request_id: Some(request_id.as_str().to_string()),
+                tool_call_id: scope.tool_call_id.as_ref().map(ToString::to_string),
+                message: bounded_elicitation_text(&request.message, ACP_ELICITATION_TEXT_LIMIT),
+                title: schema
+                    .title
+                    .as_deref()
+                    .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_LABEL_LIMIT)),
+                description: schema
+                    .description
+                    .as_deref()
+                    .map(|value| bounded_elicitation_text(value, ACP_ELICITATION_TEXT_LIMIT)),
+                fields,
+                status: ElicitationRequestStatus::Pending,
+                requested_at_ms: unix_timestamp_ms(),
+            })
+        }
+        AcpElicitationMode::Url(url_mode) => {
+            let AcpElicitationScope::Session(scope) = &url_mode.scope else {
+                return None;
+            };
+            let elicitation_id = bounded_text(url_mode.elicitation_id.0.as_ref());
+            if elicitation_id.is_empty() {
+                return None;
+            }
+            let validated_url = validate_elicitation_url(&url_mode.url)?;
+            let host_title = url::Url::parse(&validated_url)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(|host| format!("Open {host}")))
+                .unwrap_or_else(|| "External Action Required".to_string());
+            Some(ElicitationRequest {
+                id: request_id,
+                session_id,
+                provider_request_id: Some(elicitation_id),
+                tool_call_id: scope.tool_call_id.as_ref().map(ToString::to_string),
+                message: bounded_elicitation_text(&request.message, ACP_ELICITATION_TEXT_LIMIT),
+                title: Some(bounded_elicitation_text(
+                    &host_title,
+                    ACP_ELICITATION_LABEL_LIMIT,
+                )),
+                description: Some(validated_url),
+                fields: Vec::new(),
+                status: ElicitationRequestStatus::Pending,
+                requested_at_ms: unix_timestamp_ms(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn validate_elicitation_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > ACP_ELICITATION_URL_LIMIT
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    parsed.host_str()?;
+    Some(parsed.to_string())
+}
+
+fn extract_content_block_text(block: &AcpContentBlock) -> Option<String> {
+    match block {
+        AcpContentBlock::Text(text) => Some(text.text.clone()),
+        AcpContentBlock::ResourceLink(link) => Some(link.name.clone()),
+        _ => None,
+    }
+}
+
+fn append_bounded_compaction_summary(target: &mut String, addition: &str) {
+    let remaining = ACP_COMPACTION_SUMMARY_LIMIT.saturating_sub(target.chars().count());
+    if remaining == 0 {
+        return;
+    }
+    for ch in addition.chars().take(remaining) {
+        target.push(ch);
+    }
 }
 
 fn normalize_elicitation_field(
@@ -25227,6 +26747,32 @@ fn elicitation_response_value(
         )
         .with_diagnostic("error", error.to_string())
     })
+}
+
+fn elicitation_url_response_value(
+    resolution: &vibex_core::ElicitationResolution,
+) -> VibexResult<Value> {
+    let action = match resolution.action {
+        ElicitationResolutionAction::Accept => {
+            AcpElicitationAction::Accept(ElicitationAcceptAction::new())
+        }
+        ElicitationResolutionAction::Decline => AcpElicitationAction::Decline,
+        ElicitationResolutionAction::Cancel => AcpElicitationAction::Cancel,
+    };
+    serde_json::to_value(AcpCreateElicitationResponse::new(action)).map_err(|error| {
+        VibexError::provider(
+            "acp_elicitation_response_encode_failed",
+            "failed to encode ACP URL elicitation response",
+        )
+        .with_diagnostic("error", error.to_string())
+    })
+}
+
+fn elicitation_url_accepted_response() -> Value {
+    serde_json::to_value(AcpCreateElicitationResponse::new(
+        AcpElicitationAction::Accept(ElicitationAcceptAction::new()),
+    ))
+    .unwrap_or_else(|_| json!({ "action": "accept" }))
 }
 
 fn elicitation_cancelled_response() -> Value {
@@ -25877,17 +27423,84 @@ fn tool_call_content_summary(content: Option<&Value>) -> Option<String> {
     }
 }
 
+fn decode_usage_token_fields(
+    usage: &Value,
+    diagnostics: &mut Vec<AcpUsageDecodeDiagnostic>,
+) -> AgentUsageTokenValues {
+    AgentUsageTokenValues {
+        input_tokens: bounded_usage_token(usage, "inputTokens", false, false, diagnostics),
+        output_tokens: bounded_usage_token(usage, "outputTokens", false, false, diagnostics),
+        thought_tokens: bounded_usage_token(usage, "thoughtTokens", false, false, diagnostics),
+        cached_read_tokens: bounded_usage_token(
+            usage,
+            "cachedReadTokens",
+            false,
+            false,
+            diagnostics,
+        ),
+        cached_write_tokens: bounded_usage_token(
+            usage,
+            "cachedWriteTokens",
+            false,
+            false,
+            diagnostics,
+        ),
+        total_tokens: bounded_usage_token(usage, "totalTokens", false, false, diagnostics),
+    }
+}
+
 fn decode_context_window_usage(update: &Value) -> AcpUsageDecode {
-    let mut diagnostics = Vec::with_capacity(2);
+    let mut diagnostics = Vec::with_capacity(8);
     let used = bounded_usage_token(update, "used", false, true, &mut diagnostics);
     let size = bounded_usage_token(update, "size", true, true, &mut diagnostics);
+    let cumulative = match update.get("cumulativeUsage") {
+        Some(value) if value.is_object() => decode_usage_token_fields(value, &mut diagnostics),
+        Some(Value::Null) | None => AgentUsageTokenValues::default(),
+        Some(_) => {
+            diagnostics.push(AcpUsageDecodeDiagnostic {
+                code: "acp_usage_object_malformed",
+                field: "cumulativeUsage",
+            });
+            AgentUsageTokenValues::default()
+        }
+    };
+    let window = used.zip(size);
+    let has_cumulative = cumulative.any_reported();
     AcpUsageDecode {
-        usage: used.zip(size).map(|(used, size)| DecodedAcpUsage {
-            cumulative: AgentUsageTokenValues::default(),
-            context_window_used_tokens: Some(used),
-            context_window_size_tokens: Some(size),
-            declared_scope: None,
+        usage: (window.is_some() || has_cumulative).then_some(DecodedAcpUsage {
+            cumulative,
+            context_window_used_tokens: window.map(|(used, _)| used),
+            context_window_size_tokens: window.map(|(_, size)| size),
+            declared_scope: has_cumulative.then_some(AgentUsageCounterScope::Session),
             source: AgentUsageObservationSource::SessionUsageUpdate,
+        }),
+        diagnostics,
+    }
+}
+
+fn decode_token_usage_update(update: &Value) -> AcpUsageDecode {
+    let Some(usage) = update.get("usage") else {
+        // Legacy adapters sent `{ used, size }` under `sessionUpdate: "token_usage"`.
+        return decode_context_window_usage(update);
+    };
+    if !usage.is_object() {
+        return AcpUsageDecode {
+            usage: None,
+            diagnostics: vec![AcpUsageDecodeDiagnostic {
+                code: "acp_usage_object_malformed",
+                field: "usage",
+            }],
+        };
+    }
+    let mut diagnostics = Vec::with_capacity(6);
+    let cumulative = decode_usage_token_fields(usage, &mut diagnostics);
+    AcpUsageDecode {
+        usage: cumulative.any_reported().then_some(DecodedAcpUsage {
+            cumulative,
+            context_window_used_tokens: None,
+            context_window_size_tokens: None,
+            declared_scope: Some(AgentUsageCounterScope::Request),
+            source: AgentUsageObservationSource::RequestSample,
         }),
         diagnostics,
     }
@@ -25907,26 +27520,7 @@ fn decode_prompt_response_usage(response: &Value) -> AcpUsageDecode {
         };
     }
     let mut diagnostics = Vec::with_capacity(6);
-    let cumulative = AgentUsageTokenValues {
-        input_tokens: bounded_usage_token(usage, "inputTokens", false, false, &mut diagnostics),
-        output_tokens: bounded_usage_token(usage, "outputTokens", false, false, &mut diagnostics),
-        thought_tokens: bounded_usage_token(usage, "thoughtTokens", false, false, &mut diagnostics),
-        cached_read_tokens: bounded_usage_token(
-            usage,
-            "cachedReadTokens",
-            false,
-            false,
-            &mut diagnostics,
-        ),
-        cached_write_tokens: bounded_usage_token(
-            usage,
-            "cachedWriteTokens",
-            false,
-            false,
-            &mut diagnostics,
-        ),
-        total_tokens: bounded_usage_token(usage, "totalTokens", false, false, &mut diagnostics),
-    };
+    let cumulative = decode_usage_token_fields(usage, &mut diagnostics);
     AcpUsageDecode {
         usage: cumulative.any_reported().then_some(DecodedAcpUsage {
             cumulative,
@@ -27074,14 +28668,14 @@ mod tests {
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Claude);
 
         let codex = test_acp_config("/managed/node", vec!["/managed/codex-acp.js".to_string()]);
-        persist_managed_runtime(&conn, "codex", "codex-acp", "2.12.0", &codex);
+        persist_managed_runtime(&conn, "codex", "codex-acp", "2.16.1", &codex);
         let identity = client
             .effective_adapter_identity(&AgentId::parse("codex").unwrap(), &codex)
             .unwrap();
-        assert_eq!(identity.adapter_version, "2.12.0");
+        assert_eq!(identity.adapter_version, "2.16.1");
         assert_eq!(
             identity.compatibility_identity,
-            "adapter=codex-acp@2.12.0;runtime=@openai/codex@0.171.0"
+            "adapter=codex-acp@2.16.1;runtime=@openai/codex@0.178.0"
         );
         assert!(identity.exact_descriptor);
         assert_eq!(identity.event_enricher, AgentEventEnricherKind::Codex);
@@ -27162,10 +28756,10 @@ mod tests {
         );
         let new = test_acp_config(
             "node",
-            vec!["/managed/opencode/2.4.1/opencode.js".to_string()],
+            vec!["/managed/opencode/2.6.5/opencode.js".to_string()],
         );
         let mut fingerprints = Vec::new();
-        for (config, version) in [(&old, "1.19.3"), (&new, "2.4.1")] {
+        for (config, version) in [(&old, "1.19.3"), (&new, "2.6.5")] {
             client
                 .config_service
                 .update_agent_config(vibex_core::AgentUpdateConfigRequest {
@@ -27932,7 +29526,15 @@ mod tests {
             "gemini-4-neon-extra_high"
         );
         assert_eq!(
+            antigravity_runtime_model_id("gemini-4-neon", "xhigh"),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
             antigravity_runtime_model_id("gemini-4-neon-extra_high", "medium"),
+            "gemini-4-neon-medium"
+        );
+        assert_eq!(
+            antigravity_runtime_model_id("gemini-4-neon-xhigh", "medium"),
             "gemini-4-neon-medium"
         );
         assert_eq!(
@@ -27942,6 +29544,14 @@ mod tests {
         assert_eq!(
             antigravity_model_reasoning_effort("gemini-4-neon-extra_high"),
             Some("extra_high")
+        );
+        assert_eq!(
+            antigravity_model_reasoning_effort("gemini-4-neon-xhigh"),
+            Some("xhigh")
+        );
+        assert_eq!(
+            antigravity_model_reasoning_effort("gemini-helium-xhigh"),
+            Some("xhigh")
         );
         // Custom/namespaced models do not belong to Antigravity's built-in
         // thinking families and must stay untouched.
@@ -28188,6 +29798,95 @@ mod tests {
         assert_eq!(
             completed_mcp.input_summary.as_deref(),
             Some(r#"{"emoji":"ok"}"#)
+        );
+
+        // Antigravity 1.5.32 emits `update_steps` with top-level `name` and
+        // `title = "Run update_steps"`, and emits lazy MCP calls via
+        // `name = "call_mcp_tool"` with `kind = "execute"` and no `_meta.mcp`.
+        let mut plan_snapshot = ToolCallSnapshot::default();
+        let (plan_status, plan_raw_output) = merge_tool_call_snapshot(
+            &mut plan_snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "steps-1",
+                "name": "update_steps",
+                "title": "Run update_steps",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "steps": [
+                        { "title": "Inspect ACP protocol", "status": "done" },
+                        { "title": "Render plan card", "status": "in_progress" }
+                    ]
+                }
+            }),
+        );
+        let plan_events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Antigravity,
+            "antigravity-test",
+            "steps-1".to_string(),
+            plan_status,
+            plan_snapshot,
+            plan_raw_output,
+        );
+        let todo = plan_events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::TodoUpdate(todo),
+                    ..
+                }) => Some(todo),
+                _ => None,
+            })
+            .expect("1.5.32 update_steps should normalize into TodoUpdate");
+        assert_eq!(todo.title, "Plan");
+        assert_eq!(todo.items.len(), 2);
+        assert_eq!(todo.items[0].status, vibex_core::PlanStepStatus::Completed);
+        assert_eq!(todo.items[1].status, vibex_core::PlanStepStatus::Running);
+
+        let mut lazy_mcp_snapshot = ToolCallSnapshot::default();
+        let (lazy_status, lazy_raw_output) = merge_tool_call_snapshot(
+            &mut lazy_mcp_snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "mcp-lazy-1",
+                "name": "call_mcp_tool",
+                "title": "MCP Tool vibex_react",
+                "kind": "execute",
+                "status": "completed",
+                "rawInput": {
+                    "ServerName": "Agent-delegation",
+                    "ToolName": "vibex_react",
+                    "Arguments": { "emoji": "🔍" }
+                }
+            }),
+        );
+        assert!(!antigravity_snapshot_needs_description(&lazy_mcp_snapshot));
+        let lazy_mcp_events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Antigravity,
+            "antigravity-test",
+            "mcp-lazy-1".to_string(),
+            lazy_status,
+            lazy_mcp_snapshot,
+            lazy_raw_output,
+        );
+        let lazy_mcp_call = lazy_mcp_events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::ToolCall(call),
+                    ..
+                }) => Some(call),
+                _ => None,
+            })
+            .expect("1.5.32 call_mcp_tool must normalize to MCP ToolCall");
+        assert_eq!(
+            lazy_mcp_call.tool_name,
+            "mcp__Agent-delegation__vibex_react"
+        );
+        assert_eq!(
+            lazy_mcp_call.input_summary.as_deref(),
+            Some(r#"{"emoji":"🔍"}"#)
         );
     }
 
@@ -28781,8 +30480,13 @@ mod tests {
                         "writeTextFile": true
                     },
                     "terminal": false,
-                    "session": { "configOptions": { "boolean": {} } },
-                    "elicitation": { "form": {} },
+                    "session": {
+                        "compaction": {},
+                        "configOptions": { "boolean": {} },
+                        "notices": {},
+                        "tokenUsage": {}
+                    },
+                    "elicitation": { "form": {}, "url": {} },
                     "auth": {
                         "terminal": false
                     },
@@ -29089,6 +30793,7 @@ mod tests {
             model_id_projection,
             opencode_error_bridge_enabled: false,
             attachment_router: Weak::new(),
+            quota_updates: broadcast::channel(16).0,
             observability: Arc::new(RuntimeObservability::new()),
             log_context: RuntimeLogContext::new("test_process"),
             lifecycle_events: Mutex::new(Vec::new()),
@@ -29297,6 +31002,198 @@ mod tests {
                 &live_model_plan,
             ),
             Some("acp_session_config_response_mismatch")
+        );
+    }
+
+    #[test]
+    fn reconcile_antigravity_model_and_reasoning_effort_preserves_convergence() {
+        let account_antigravity = test_process_with_agent_and_projection(
+            AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap(),
+            AcpModelIdProjection::default(),
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(InteractiveAuthTerminalHost::default()),
+            false,
+            false,
+        );
+
+        // 1. Suffixed runtime model reported by Antigravity (`gemini-4-neon-extra_high`)
+        //    reconciles both `effective_reasoning_effort` and `effective_model` back to
+        //    the preferred bare family (`gemini-4-neon` + `extra_high`), staying converged.
+        let mut state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-4-neon".to_string()),
+            effective_model: Some("gemini-4-neon-extra_high".to_string()),
+            preferred_reasoning_effort: Some("extra_high".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-extra_high"),
+            None,
+            &mut state,
+            false,
+        );
+        assert_eq!(state.effective_model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 2. Mode-only update (no model reported) keeps previously confirmed effort.
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            None,
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 3. Bare family update preserves valid previously confirmed effort on the same family.
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon"),
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(
+            state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(state.is_converged());
+
+        // 4. Real drift to a different effort (`low`) is surfaced instead of masked.
+        state.effective_model = Some("gemini-4-neon-low".to_string());
+        state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-low"),
+            Some("extra_high"),
+            &mut state,
+            false,
+        );
+        assert_eq!(state.effective_reasoning_effort.as_deref(), Some("low"));
+        assert!(!state.is_converged());
+
+        // 5. Antigravity 1.5.x `-xhigh` suffix reconciles cleanly with both
+        //    `preferred_reasoning_effort = "xhigh"` and persisted `"extra_high"`,
+        //    and preserves `"xhigh"` across bare-family updates.
+        let mut xhigh_state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-4-neon".to_string()),
+            effective_model: Some("gemini-4-neon-xhigh".to_string()),
+            preferred_reasoning_effort: Some("xhigh".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon-xhigh"),
+            None,
+            &mut xhigh_state,
+            false,
+        );
+        assert_eq!(
+            xhigh_state.effective_model.as_deref(),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            xhigh_state.effective_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert!(xhigh_state.is_converged());
+
+        xhigh_state.effective_reasoning_effort = None;
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-4-neon"),
+            Some("xhigh"),
+            &mut xhigh_state,
+            false,
+        );
+        assert_eq!(
+            xhigh_state.effective_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
+        assert!(xhigh_state.is_converged());
+
+        let mut migrated_state = SessionRuntimeConfigState {
+            preferred_model: Some("gemini-helium".to_string()),
+            effective_model: Some("gemini-helium-xhigh".to_string()),
+            preferred_reasoning_effort: Some("extra_high".to_string()),
+            effective_reasoning_effort: None,
+            ..Default::default()
+        };
+        reconcile_antigravity_model_and_reasoning_effort(
+            &account_antigravity,
+            Some("gemini-helium-xhigh"),
+            None,
+            &mut migrated_state,
+            false,
+        );
+        assert_eq!(
+            migrated_state.effective_model.as_deref(),
+            Some("gemini-helium")
+        );
+        assert_eq!(
+            migrated_state.effective_reasoning_effort.as_deref(),
+            Some("extra_high")
+        );
+        assert!(migrated_state.is_converged());
+
+        // 6. Model matching and process-aware runtime model projection respect
+        //    `-xhigh` <-> `-extra_high` equivalence without masking drift or
+        //    unsupported families.
+        assert!(runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon",
+        ));
+        assert!(runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-extra_high",
+        ));
+        assert!(!runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-low",
+        ));
+        assert!(!runtime_config_model_matches(
+            &account_antigravity,
+            "gemini-3.1-pro-xhigh",
+            "gemini-3.1-pro",
+        ));
+
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(
+                &account_antigravity,
+                "gemini-4-neon",
+                "xhigh"
+            ),
+            "gemini-4-neon-extra_high"
+        );
+        let mut unified = Arc::try_unwrap(account_antigravity)
+            .ok()
+            .expect("unique process handle");
+        unified.antigravity_unified_cli_acp = true;
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(&unified, "gemini-4-neon", "extra_high"),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            antigravity_runtime_model_id_for_process(&unified, "gemini-helium", "extra_high"),
+            "gemini-helium-xhigh"
         );
     }
 
@@ -32270,6 +34167,7 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
             PendingElicitation {
                 rpc_id: json!(77),
                 dialect: None,
+                url_elicitation_id: None,
             },
         ));
         let binding = test_restore_binding(
@@ -32779,6 +34677,7 @@ advertise_steering = os.environ.get("VIBEX_MOCK_ACP_ADVERTISE_STEERING") == "tru
 advertise_goal = os.environ.get("VIBEX_MOCK_ACP_ADVERTISE_GOAL") == "true"
 advertise_auth = os.environ.get("VIBEX_MOCK_ACP_ADVERTISE_LOGIN") == "true"
 authenticate_hangs = os.environ.get("VIBEX_MOCK_ACP_LOGIN_HANG") == "true"
+authenticate_error = os.environ.get("VIBEX_MOCK_ACP_LOGIN_ERROR", "").replace("\\n", "\n")
 # OpenCode advertises one bare `Agent` method and only attaches the
 # `_meta.terminal-auth` login command when the client advertises the reserved
 # `_meta` capability. Without it the method stays an `Agent` method whose
@@ -32974,6 +34873,8 @@ for line in sys.stdin:
         })
     elif method == "authenticate" and authenticate_hangs:
         continue
+    elif method == "authenticate" and authenticate_error:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": authenticate_error}})
     elif method == "authenticate" or method == "logout":
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "model/list":
@@ -33313,7 +35214,8 @@ for line in sys.stdin:
         # A real Agent validates the shape before it looks at the value, and its
         # complaint is the only description of what it wanted. Reproducing that
         # refusal is what lets the host's diagnostics be checked end to end.
-        if control_value("set_config_option_mode", "success") == "shape_refusal":
+        set_config_option_mode = control_value("set_config_option_mode", "success")
+        if set_config_option_mode == "shape_refusal":
             send({
                 "jsonrpc": "2.0",
                 "id": mid,
@@ -33323,6 +35225,36 @@ for line in sys.stdin:
                 },
             })
             continue
+        if set_config_option_mode == "transient_eof_always":
+            send({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "error": {
+                    "code": -32603,
+                    "message": 'failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+                },
+            })
+            continue
+        if set_config_option_mode == "transient_eof_once":
+            marker_path = (
+                request_log_path + ".set_config_eof_once"
+                if request_log_path
+                else None
+            )
+            already_failed = bool(marker_path and os.path.exists(marker_path))
+            if not already_failed:
+                if marker_path:
+                    with open(marker_path, "w", encoding="utf-8") as marker:
+                        marker.write("1")
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {
+                        "code": -32603,
+                        "message": 'failed to get model config: failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+                    },
+                })
+                continue
         option = {
             "id": config_id,
             "label": config_id,
@@ -34888,6 +36820,29 @@ for line in sys.stdin:
                 .unwrap();
         }
 
+        fn set_authentication_error(&self, message: &str) {
+            let service = self.service();
+            let mut config = service
+                .get_acp_profile_config_for_launch(self.profile_id.clone())
+                .unwrap();
+            config
+                .env
+                .retain(|entry| entry.key != "VIBEX_MOCK_ACP_LOGIN_ERROR");
+            config.env.push(vibex_core::AcpProviderEnvReference {
+                key: "VIBEX_MOCK_ACP_LOGIN_ERROR".to_string(),
+                source: AcpProviderEnvSource::Literal,
+                value: Some(message.replace('\n', "\\n")),
+                secret_lookup_key: None,
+                redacted_hint: "mock authentication rpc error".to_string(),
+            });
+            service
+                .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
+                    provider_profile_id: self.profile_id.clone(),
+                    config,
+                })
+                .unwrap();
+        }
+
         fn configure_known_auth_fallback(&self, acp_mode: &str, initialize_mode: &str) {
             let service = self.service();
             let mut config = service
@@ -35131,6 +37086,68 @@ for line in sys.stdin:
         assert_eq!(
             find_logged_request(&log, "authenticate")["params"]["methodId"],
             "browser-login"
+        );
+        fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_authentication_rpc_error_surfaces_rpc_message_in_error_body() {
+        let agent_id = AgentId::parse("codex").unwrap();
+        let Some(fixture) =
+            MockAcpFixture::create_for_agent("agent-auth-rpc-error", Some(agent_id.clone()))
+        else {
+            return;
+        };
+        fixture.enable_auth_methods();
+        let rpc_detail = "This client is no longer supported for Gemini Code Assist for individuals. To continue using Gemini, please migrate to the Antigravity suite of products: https://antigravity.google\n\nIf you are using a Google Cloud or Enterprise account, ensure the GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT_ID environment variable is set to your Google Cloud Project ID. See https://geminicli.com/docs/get-started/authentication/#set-gcp";
+        fixture.set_authentication_error(rpc_detail);
+        let client = AcpRuntimeClient::new(fixture.service());
+
+        let err = client
+            .authenticate_agent(AgentAuthenticateRequest {
+                operation_id: AgentAuthenticationOperationId::new(),
+                agent_id: agent_id.clone(),
+                provider_profile_id: Some(fixture.profile_id.clone()),
+                method_id: "browser-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "acp_rpc_error");
+        assert_eq!(
+            err.message,
+            format!("ACP agent returned a JSON-RPC error\n\n{rpc_detail}")
+        );
+        assert!(
+            err.diagnostics
+                .iter()
+                .any(|entry| entry.key == "rpcMessage" && entry.value == rpc_detail)
+        );
+
+        let auth_detail = "Account unauthorized: enterprise license required";
+        fixture.set_authentication_error(auth_detail);
+        let auth_err = client
+            .authenticate_agent(AgentAuthenticateRequest {
+                operation_id: AgentAuthenticationOperationId::new(),
+                agent_id,
+                provider_profile_id: Some(fixture.profile_id.clone()),
+                method_id: "browser-login".to_string(),
+                extra_env: Vec::new(),
+                extra_env_unsets: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(auth_err.code, "provider_authentication_required");
+        assert_eq!(
+            auth_err.message,
+            format!("Agent authentication is required\n\n{auth_detail}")
+        );
+        assert!(
+            auth_err
+                .diagnostics
+                .iter()
+                .any(|entry| entry.key == "rpcMessage" && entry.value == auth_detail)
         );
         fixture.cleanup();
     }
@@ -35851,6 +37868,7 @@ for line in sys.stdin:
                 title: Some("group session".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .expect("a group session must be creatable");
@@ -36330,6 +38348,7 @@ for line in sys.stdin:
                 title: Some("runtime switch fixture".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -38031,6 +40050,323 @@ for line in sys.stdin:
                 .unwrap()
                 .is_none()
         );
+        drop(conn);
+
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[test]
+    fn antigravity_empty_model_catalog_on_restore_classifies_as_transient() {
+        let antigravity = AgentId::parse(ANTIGRAVITY_AGENT_ID).unwrap();
+        let other_agent = AgentId::parse("mock-acp").unwrap();
+        let selection = SessionRuntimeSelection {
+            agent_id: antigravity.clone(),
+            auth_source: RuntimeAuthSource::AgentAccount {
+                auth_context_id: vibex_core::AgentAuthContextId::new(),
+            },
+            model: RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("xhigh".to_string()),
+            mode_id: Some("yolo".to_string()),
+            config_values: BTreeMap::new(),
+        };
+        let unknown_model_outcome = SessionRuntimeConfigFieldOutcome {
+            key: crate::session_config::CANONICAL_REASONING_EFFORT.to_string(),
+            status: SessionRuntimeConfigApplyStatus::Failed,
+            operation: Some("session/set_config_option".to_string()),
+            encoding: Some("typed".to_string()),
+            error_code: Some("acp_rpc_error".to_string()),
+            error_detail: Some(
+                "session/set_config_option: Unknown model ID: gemini-4-neon-xhigh".to_string(),
+            ),
+        };
+        // Antigravity empty catalog on restore -> transient (cold-start loadCodeAssist failure).
+        assert!(is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            false,
+            Some(&unknown_model_outcome),
+        ));
+        assert!(is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            false,
+            None,
+        ));
+        // Healthy advertised catalog -> genuine config error, never transient.
+        assert!(!is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            true,
+            Some(&unknown_model_outcome),
+        ));
+        // Other agents without a transient network error -> not transient.
+        assert!(!is_transient_materialize_config_failure(
+            &other_agent,
+            &selection,
+            false,
+            Some(&unknown_model_outcome),
+        ));
+        // Explicit authentication error -> never transient.
+        let auth_outcome = SessionRuntimeConfigFieldOutcome {
+            error_detail: Some(
+                "session/set_config_option: You are not logged in to Antigravity".to_string(),
+            ),
+            ..unknown_model_outcome
+        };
+        assert!(!is_transient_materialize_config_failure(
+            &antigravity,
+            &selection,
+            false,
+            Some(&auth_outcome),
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_surfaces_config_replay_rpc_refusal_without_retry() {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-replay-rpc-refusal").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            let mut explicit_selection = runtime_state
+                .effective_runtime_selection
+                .clone()
+                .expect("fixture has an effective selection");
+            explicit_selection.reasoning_effort = Some("high".to_string());
+            let selection_json = serde_json::to_string(&explicit_selection).unwrap();
+            conn.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2
+                 WHERE session_id = ?1",
+                rusqlite::params![fixture.session.id.as_str(), selection_json],
+            )
+            .unwrap();
+            let mut binding_config = fixture.source_binding.session_runtime_config_state.clone();
+            binding_config.preferred_reasoning_effort = Some("high".to_string());
+            binding_config.effective_reasoning_effort = Some("high".to_string());
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &binding_config,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture.client.detach_attachment(previous.fence()).await;
+        let set_cfg_before =
+            logged_request_count(&fixture.fixture.request_log(), "session/set_config_option");
+        fixture
+            .fixture
+            .set_control_value("set_config_option_mode", "shape_refusal");
+
+        let error = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "runtime_switch_configuration_unavailable");
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "causeCode" && diagnostic.value == "acp_rpc_error"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "configKey" && diagnostic.value == "reasoning_effort"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "agentRefusal"
+                && diagnostic
+                    .value
+                    .contains("Invalid params: expected string, received boolean")
+        }));
+        let set_cfg_after =
+            logged_request_count(&fixture.fixture.request_log(), "session/set_config_option");
+        assert_eq!(set_cfg_after - set_cfg_before, 1);
+
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_retries_on_fresh_process_after_transient_eof_config_replay()
+    {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-transient-eof-once").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            let mut explicit_selection = runtime_state
+                .effective_runtime_selection
+                .clone()
+                .expect("fixture has an effective selection");
+            explicit_selection.reasoning_effort = Some("high".to_string());
+            let selection_json = serde_json::to_string(&explicit_selection).unwrap();
+            conn.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2
+                 WHERE session_id = ?1",
+                rusqlite::params![fixture.session.id.as_str(), selection_json],
+            )
+            .unwrap();
+            let mut binding_config = fixture.source_binding.session_runtime_config_state.clone();
+            binding_config.preferred_reasoning_effort = Some("high".to_string());
+            binding_config.effective_reasoning_effort = Some("high".to_string());
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &binding_config,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture
+            .client
+            .detach_wedged_attachment(previous.fence())
+            .await;
+        let init_before = logged_request_count(&fixture.fixture.request_log(), "initialize");
+        fixture
+            .fixture
+            .set_control_value("set_config_option_mode", "transient_eof_once");
+
+        let rebuilt = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            rebuilt.fence().activation_generation as i64,
+            source_generation + 1
+        );
+        let log = fixture.fixture.request_log();
+        assert_eq!(
+            logged_request_count(&log, "initialize") - init_before,
+            2,
+            "transient config replay failure must recycle the worker and retry on a fresh process"
+        );
+
+        fixture.client.detach_attachment(rebuilt.fence()).await;
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_exhausted_transient_eof_surfaces_transient_restore_error() {
+        let Some(fixture) =
+            runtime_switch_fixture("lifecycle-materialize-transient-eof-always").await
+        else {
+            return;
+        };
+        let source_generation = fixture.source_binding.activation_generation;
+        {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            let runtime_state =
+                AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                    .unwrap()
+                    .unwrap();
+            let mut explicit_selection = runtime_state
+                .effective_runtime_selection
+                .clone()
+                .expect("fixture has an effective selection");
+            explicit_selection.reasoning_effort = Some("high".to_string());
+            let selection_json = serde_json::to_string(&explicit_selection).unwrap();
+            conn.execute(
+                "UPDATE agent_sessions
+                 SET desired_runtime_selection_json = ?2,
+                     effective_runtime_selection_json = ?2
+                 WHERE session_id = ?1",
+                rusqlite::params![fixture.session.id.as_str(), selection_json],
+            )
+            .unwrap();
+            let mut binding_config = fixture.source_binding.session_runtime_config_state.clone();
+            binding_config.preferred_reasoning_effort = Some("high".to_string());
+            binding_config.effective_reasoning_effort = Some("high".to_string());
+            RuntimeBindingRepository::compare_and_set_session_runtime_config_state(
+                &conn,
+                &fixture.source_binding.binding_id,
+                &fixture.source_binding.session_runtime_config_state,
+                source_generation,
+                &binding_config,
+            )
+            .unwrap();
+        }
+        let previous = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        fixture
+            .client
+            .detach_wedged_attachment(previous.fence())
+            .await;
+        let init_before = logged_request_count(&fixture.fixture.request_log(), "initialize");
+        fixture
+            .fixture
+            .set_control_value("set_config_option_mode", "transient_eof_always");
+
+        let error = fixture
+            .bridge
+            .materialize_current_runtime(&fixture.session.id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "acp_restore_transient_failure");
+        assert!(error.recovery_hint.is_some());
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "causeCode" && diagnostic.value == "acp_rpc_error"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "configKey" && diagnostic.value == "reasoning_effort"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "agentRefusal"
+                && diagnostic.value.contains("v1internal:loadCodeAssist")
+                && diagnostic.value.contains("EOF")
+        }));
+        let log = fixture.fixture.request_log();
+        assert_eq!(
+            logged_request_count(&log, "initialize") - init_before,
+            1 + ACP_MATERIALIZE_TRANSIENT_MAX_RETRIES
+        );
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.activation_generation, source_generation);
         drop(conn);
 
         drop(fixture.message_submission);
@@ -41602,11 +43938,23 @@ for line in sys.stdin:
                         {"value": "on", "label": "On"},
                         {"value": "off", "label": "Off"}
                     ]
+                },
+                {
+                    "id": "fast-mode",
+                    "label": "Speed",
+                    "category": "speed",
+                    "type": "select",
+                    "currentValue": "off",
+                    "options": [
+                        {"value": "off", "label": "Standard"},
+                        {"value": "fast", "label": "Fast"},
+                        {"value": "ultrafast", "label": "Ultrafast"}
+                    ]
                 }
             ]
         });
         let planner = crate::session_config::SessionConfigPlanner::new(
-            "adapter=claude-agent-acp@0.117.0",
+            "adapter=claude-agent-acp@0.118.1",
             1,
             BTreeMap::new(),
             BTreeMap::new(),
@@ -41623,6 +43971,19 @@ for line in sys.stdin:
             canonicalize_boolean_runtime_config_field(&planner, &mut field);
             assert_eq!(field.value.as_deref(), Some(expected));
         }
+        // Codex 2.16.0+ promoted `fast-mode` from Boolean (`true`/`false`) to a
+        // three-tier speed Select (`off`/`fast`/`ultrafast`). Persisted Boolean
+        // values map cleanly while native Select rows stay untouched.
+        for (requested, expected) in [
+            ("false", "off"),
+            ("true", "fast"),
+            ("ultrafast", "ultrafast"),
+            ("off", "off"),
+        ] {
+            let mut field = field("fast-mode", requested);
+            canonicalize_boolean_runtime_config_field(&planner, &mut field);
+            assert_eq!(field.value.as_deref(), Some(expected));
+        }
         // A value outside the legacy pair is left for the advertisement check
         // to refuse, and a non-Boolean option keeps its own vocabulary.
         let mut unknown = field("ultracode", "maybe");
@@ -41631,6 +43992,9 @@ for line in sys.stdin:
         let mut select = field("provider", "off");
         canonicalize_boolean_runtime_config_field(&planner, &mut select);
         assert_eq!(select.value.as_deref(), Some("off"));
+        let mut select_true = field("provider", "true");
+        canonicalize_boolean_runtime_config_field(&planner, &mut select_true);
+        assert_eq!(select_true.value.as_deref(), Some("on"));
         // An option the Agent does not advertise at all is not guessed at.
         let mut absent = field("fast", "off");
         canonicalize_boolean_runtime_config_field(&planner, &mut absent);
@@ -45074,6 +47438,824 @@ for line in sys.stdin:
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_recovers_high_thinking_beyond_original_4s_probe_window() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 4,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+
+        let base_activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 5,
+            turn_active_step_count: 0,
+            transcript_bytes: 256,
+            transcript_mtime_ns: 1_000,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            wal_bytes: 4096,
+            wal_mtime_ns: 1_000,
+        };
+        let no_cont = |activity| AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity,
+        };
+
+        // Initial poll at t=0s uses faster probe cadence.
+        assert_eq!(
+            machine.step(Duration::ZERO, no_cont(base_activity)),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+
+        // At t=3s and t=7s (past the legacy 4s cutoff), WAL & gen_metadata grow
+        // while high-thinking / retry preparation has not yet inserted step 13.
+        let mut wal_growing = base_activity;
+        wal_growing.wal_bytes = 8192;
+        wal_growing.wal_mtime_ns = 3_000;
+        assert_eq!(
+            machine.step(Duration::from_secs(3), no_cont(wal_growing)),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut gen_advanced = wal_growing;
+        gen_advanced.max_gen_idx = 6;
+        assert_eq!(
+            machine.step(Duration::from_secs(7), no_cont(gen_advanced)),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+
+        // At t=12s, PLANNER_RESPONSE starts actively thinking (active_step_count = 1).
+        let active_thinking = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 1,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: gen_advanced,
+        };
+        assert_eq!(
+            machine.step(Duration::from_secs(12), active_thinking.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+        assert!(machine.continuation_detected());
+
+        // Still actively thinking at t=45s with no final text yet -> must stay alive
+        // and must not re-emit the Info notice.
+        assert_eq!(
+            machine.step(Duration::from_secs(45), active_thinking),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+
+        // Completes at t=50s -> recovers the first-pass reply intact.
+        let expected = AntigravityBackgroundContinuationResult {
+            error_step_idx: 12,
+            final_step_idx: 13,
+            final_text: "First-pass high-thinking answer.".to_string(),
+            read_from_full_transcript: false,
+        };
+        let completed = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::Completed(expected.clone()),
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: gen_advanced,
+        };
+        assert_eq!(
+            machine.step(Duration::from_secs(50), completed),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Recovered(expected)
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_recovers_compaction_checkpoint_and_long_thinking_gap() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 100,
+            turn_max_step_idx: 100,
+            turn_max_gen_idx: 10,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. CHECKPOINT compaction step (status = DONE, active_step_count = 0)
+        //    is already present on Poll 1, followed by a 35s high-thinking gap
+        //    (longer than both the old 4s probe window and generic 15s idle stall).
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let checkpoint_snapshot = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 102,
+                latest_step_idx: 103,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(102),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert_eq!(
+            machine.step(Duration::ZERO, checkpoint_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+        assert!(machine.continuation_detected());
+        // Still thinking silently at t=5s and t=35s -> must NOT abort or stall.
+        assert_eq!(
+            machine.step(Duration::from_secs(5), checkpoint_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(35), checkpoint_snapshot),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+        let expected = AntigravityBackgroundContinuationResult {
+            error_step_idx: 102,
+            final_step_idx: 104,
+            final_text: "Post-compaction final reply.".to_string(),
+            read_from_full_transcript: true,
+        };
+        assert_eq!(
+            machine.step(
+                Duration::from_secs(42),
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::Completed(expected.clone()),
+                    observed_error_step_idx: Some(102),
+                    error_flushed_to_transcript: true,
+                    latest_step_is_compaction_or_planner: true,
+                    activity: AntigravityTrajectoryActivity::default(),
+                }
+            ),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Recovered(expected)
+            )
+        );
+
+        // 2. Poll 1 observes NoContinuation at error step 102, then Poll 2 observes
+        //    a fast DONE post-error step 103 (active_step_count = 0) -> seeding
+        //    initial_observed_step_idx on NoContinuation recognizes 103 > 102.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(102),
+                    error_flushed_to_transcript: true,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: AntigravityTrajectoryActivity::default(),
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let fast_done_step = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 102,
+                latest_step_idx: 103,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(102),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(500), fast_done_step.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+        // Past the 6s silent probe window (t=8s), still waiting cleanly for step 104.
+        assert_eq!(
+            machine.step(Duration::from_secs(8), fast_done_step),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.poll_interval,
+            }
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_fails_fast_when_backend_truly_stops_silent() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 2,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. Error already flushed on Poll 1, completely silent afterwards ->
+        //    converges promptly at silent_probe_window (6s) with NotContinuing.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let static_activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            transcript_bytes: 512,
+            transcript_mtime_ns: 10_000,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 8192,
+            db_mtime_ns: 10_000,
+            wal_bytes: 4096,
+            wal_mtime_ns: 10_000,
+        };
+        let quiet_snapshot = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: static_activity,
+        };
+        assert_eq!(
+            machine.step(Duration::ZERO, quiet_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_millis(5_750), quiet_snapshot.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), quiet_snapshot),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+        assert!(!machine.continuation_detected());
+
+        // 2. ERROR_MESSAGE lands in SQLite at t=250ms and flushes to transcript
+        //    at t=500ms (bumping DB/transcript sizes), then backend stays dead ->
+        //    must re-baseline on the error flush and still fail fast at 6s.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let pre_error = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            transcript_bytes: 200,
+            transcript_mtime_ns: 1_000,
+            full_transcript_bytes: 0,
+            full_transcript_mtime_ns: 0,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            wal_bytes: 0,
+            wal_mtime_ns: 0,
+        };
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: None,
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: pre_error,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut sqlite_error_written = pre_error;
+        sqlite_error_written.db_bytes = 8192;
+        sqlite_error_written.wal_bytes = 4096;
+        assert_eq!(
+            machine.step(
+                Duration::from_millis(250),
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(12),
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: sqlite_error_written,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut transcript_error_written = sqlite_error_written;
+        transcript_error_written.transcript_bytes = 420;
+        transcript_error_written.transcript_mtime_ns = 2_000;
+        let settled_dead = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: transcript_error_written,
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(500), settled_dead.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), settled_dead),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_rebaselines_pre_error_active_step_and_second_error_flush() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 2,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. A pre-error abandoned RUNNING step is visible before ERROR_MESSAGE
+        //    lands on Poll 1, then ERROR_MESSAGE lands on Poll 2 with zero
+        //    post-error active steps -> probe must re-baseline and fail fast at 6s
+        //    instead of stretching to 20s.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let pre_error_with_orphan = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 1,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: None,
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: pre_error_with_orphan,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let post_error_quiet = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            db_bytes: 8192,
+            db_mtime_ns: 2_000,
+            transcript_bytes: 400,
+            transcript_mtime_ns: 2_000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        let dead_after_error = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: post_error_quiet,
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(250), dead_after_error.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), dead_after_error),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+
+        // 2. A second ERROR_MESSAGE (step 13) appears in SQLite after step 12
+        //    was already flushed, then step 13 flushes to transcript.jsonl ->
+        //    the second error's own flush must not extend the probe to 20s.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let first_error_activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            turn_active_step_count: 0,
+            db_bytes: 4096,
+            db_mtime_ns: 1_000,
+            transcript_bytes: 256,
+            transcript_mtime_ns: 1_000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        assert_eq!(
+            machine.step(
+                Duration::ZERO,
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(12),
+                    error_flushed_to_transcript: true,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: first_error_activity,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut second_error_sqlite = first_error_activity;
+        second_error_sqlite.db_bytes = 8192;
+        second_error_sqlite.db_mtime_ns = 2_000;
+        assert_eq!(
+            machine.step(
+                Duration::from_millis(500),
+                AntigravityBackgroundContinuationSnapshot {
+                    status: AntigravityBackgroundContinuationStatus::NoContinuation,
+                    observed_error_step_idx: Some(13),
+                    error_flushed_to_transcript: false,
+                    latest_step_is_compaction_or_planner: false,
+                    activity: second_error_sqlite,
+                }
+            ),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        let mut second_error_transcript = second_error_sqlite;
+        second_error_transcript.transcript_bytes = 512;
+        second_error_transcript.transcript_mtime_ns = 3_000;
+        let second_error_dead = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(13),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: second_error_transcript,
+        };
+        assert_eq!(
+            machine.step(Duration::from_millis(750), second_error_dead.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                poll_interval: config.probe_poll_interval,
+            }
+        );
+        assert_eq!(
+            machine.step(Duration::from_secs(6), second_error_dead),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_bounds_dead_probe_activity_and_stalled_continuations() {
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 10,
+            turn_max_step_idx: 10,
+            turn_max_gen_idx: 2,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+
+        // 1. One post-error WAL write at t=1s then total silence -> bounded by
+        //    active_probe_grace (1s + 20s = 21s), never hangs.
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let mut activity = AntigravityTrajectoryActivity {
+            max_gen_idx: 3,
+            wal_bytes: 4096,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        let snap = |act| AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::NoContinuation,
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: act,
+        };
+        assert!(matches!(
+            machine.step(Duration::ZERO, snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        activity.wal_bytes = 8192;
+        assert!(matches!(
+            machine.step(Duration::from_secs(1), snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            machine.step(Duration::from_secs(20), snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert_eq!(
+            machine.step(Duration::from_secs(21), snap(activity)),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+
+        // 2. Repeated file writes without any post-error step confirmation hit
+        //    the hard cap max_probe_window (45s).
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let mut activity = AntigravityTrajectoryActivity {
+            wal_bytes: 1000,
+            ..AntigravityTrajectoryActivity::default()
+        };
+        assert!(matches!(
+            machine.step(Duration::ZERO, snap(activity)),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        for sec in [10u64, 20, 30, 40] {
+            activity.wal_bytes += 1024;
+            assert!(matches!(
+                machine.step(Duration::from_secs(sec), snap(activity)),
+                AntigravityContinuationStepDecision::Continue { .. }
+            ));
+        }
+        activity.wal_bytes += 1024;
+        assert_eq!(
+            machine.step(Duration::from_secs(45), snap(activity)),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::NotContinuing
+            )
+        );
+
+        // 3. Confirmed continuation that stalls on a non-compaction/non-planner
+        //    step (RUN_COMMAND DONE) stalls promptly at idle_stall_timeout (15s),
+        //    while a compaction/planner step stalls at thinking_or_compaction_idle_timeout (60s).
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let running_tool = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 1,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert!(matches!(
+            machine.step(Duration::ZERO, running_tool),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                ..
+            }
+        ));
+        let done_tool = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: false,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert!(matches!(
+            machine.step(Duration::from_secs(2), done_tool.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            machine.step(Duration::from_secs(16), done_tool.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert_eq!(
+            machine.step(Duration::from_secs(17), done_tool),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Stalled {
+                    error_step_idx: 12,
+                    latest_step_idx: 13,
+                }
+            )
+        );
+
+        let mut compaction_machine = AntigravityContinuationWaitMachine::new(baseline, config);
+        let done_checkpoint = AntigravityBackgroundContinuationSnapshot {
+            status: AntigravityBackgroundContinuationStatus::InProgress {
+                error_step_idx: 12,
+                latest_step_idx: 13,
+                active_step_count: 0,
+            },
+            observed_error_step_idx: Some(12),
+            error_flushed_to_transcript: true,
+            latest_step_is_compaction_or_planner: true,
+            activity: AntigravityTrajectoryActivity::default(),
+        };
+        assert!(matches!(
+            compaction_machine.step(Duration::ZERO, done_checkpoint.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            compaction_machine.step(Duration::from_secs(5), done_checkpoint.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert!(matches!(
+            compaction_machine.step(Duration::from_secs(64), done_checkpoint.clone()),
+            AntigravityContinuationStepDecision::Continue { .. }
+        ));
+        assert_eq!(
+            compaction_machine.step(Duration::from_secs(65), done_checkpoint),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Stalled {
+                    error_step_idx: 12,
+                    latest_step_idx: 13,
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn antigravity_continuation_machine_with_real_trajectory_files_recovers_thinking_and_compaction()
+     {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "deterministic-fs-thinking-compaction";
+        let (db_path, transcript_path, transcript_full_path) = init_antigravity_test_trajectory(
+            dir.path(),
+            session_id,
+            &[(0, 14, 3), (1, 15, 3), (2, 14, 3), (3, 17, 7)],
+            &[
+                r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"earlier answer"}"#,
+                r#"{"step_index":2,"type":"USER_INPUT","status":"DONE","content":"solve complex task"}"#,
+                r#"{"step_index":3,"type":"ERROR_MESSAGE","status":"ERROR","error_code":400,"content":"Request contains an invalid argument."}"#,
+            ],
+        );
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (1, X'00')", [])
+            .unwrap();
+
+        let baseline = AntigravityTurnBaseline {
+            process_max_step_idx: 1,
+            turn_max_step_idx: 1,
+            turn_max_gen_idx: 0,
+        };
+        let config = AntigravityContinuationProbeConfig::production_defaults();
+        let mut machine = AntigravityContinuationWaitMachine::new(baseline, config);
+
+        // t=0s: Only ERROR_MESSAGE exists.
+        let snap0 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert!(matches!(
+            machine.step(Duration::ZERO, snap0),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+
+        // t=3.5s: Background compaction LLM call records gen_metadata row 2 before
+        // any new step row is inserted -> extends probe window past 4s/6s.
+        conn.execute("INSERT INTO gen_metadata (idx, data) VALUES (2, X'01')", [])
+            .unwrap();
+        let snap1 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert!(matches!(
+            machine.step(Duration::from_millis(3_500), snap1),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+
+        // t=7.5s: Transcript receives active high-thinking PLANNER_RESPONSE ahead
+        // of SQLite steps commit -> confirms continuation immediately.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":4,"type":"PLANNER_RESPONSE","status":"RUNNING","thinking":"Evaluating compaction summary..."}}"#
+            )
+            .unwrap();
+        }
+        let snap2 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            machine.step(Duration::from_millis(7_500), snap2),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: true,
+                poll_interval: config.poll_interval,
+            }
+        );
+
+        // t=20s: SQLite commits step 4 as completed CHECKPOINT (compaction) with
+        // active_step_count = 0, followed by a 28s high-thinking gap (t=48s).
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (4, 99, 3)",
+            [],
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":4,"type":"CHECKPOINT","status":"DONE","content":"Compacted conversation."}}"#
+            )
+            .unwrap();
+        }
+        let snap3 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert!(snap3.latest_step_is_compaction_or_planner);
+        assert!(matches!(
+            machine.step(Duration::from_secs(20), snap3.clone()),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            machine.step(Duration::from_secs(48), snap3),
+            AntigravityContinuationStepDecision::Continue {
+                emit_continuing_notice: false,
+                ..
+            }
+        ));
+
+        // t=52s: Final PLANNER_RESPONSE flushes to full & compact transcripts and SQLite.
+        std::fs::write(
+            &transcript_full_path,
+            "{\"step_index\":5,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Complete high-thinking answer after compaction.\"}\n",
+        )
+        .unwrap();
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript_path)
+                .unwrap();
+            use std::io::Write as _;
+            writeln!(
+                file,
+                r#"{{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Complete high-thinking...","truncated_fields":["content"]}}"#
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status) VALUES (5, 15, 3)",
+            [],
+        )
+        .unwrap();
+        let snap4 =
+            inspect_antigravity_background_continuation_snapshot(dir.path(), session_id, baseline);
+        assert_eq!(
+            machine.step(Duration::from_secs(52), snap4),
+            AntigravityContinuationStepDecision::Finish(
+                AntigravityContinuationWaitOutcome::Recovered(
+                    AntigravityBackgroundContinuationResult {
+                        error_step_idx: 3,
+                        final_step_idx: 5,
+                        final_text: "Complete high-thinking answer after compaction.".to_string(),
+                        read_from_full_transcript: true,
+                    }
+                )
+            )
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -49824,7 +53006,7 @@ for line in sys.stdin:
             .unwrap();
         config.models = vec!["mock/model-1".to_string(), "mock/model-2".to_string()];
         let conn = open_database(&fixture.db_path).unwrap();
-        persist_managed_runtime(&conn, PI_AGENT_ID, PI_AGENT_ID, "0.0.35", &config);
+        persist_managed_runtime(&conn, PI_AGENT_ID, PI_AGENT_ID, "0.0.36", &config);
         vibex_db::ProviderSecretReferenceRepository::replace_for_profile(
             &conn,
             &fixture.profile_id,
@@ -50192,6 +53374,7 @@ for line in sys.stdin:
                 title: Some("mock acp".to_string()),
                 safety: None,
                 tools: Default::default(),
+                side_chat_parent_session_id: None,
             })
             .await
             .unwrap();
@@ -51326,5 +54509,380 @@ for line in sys.stdin:
         .expect("cached updated digest");
         assert_eq!(updated_cached, updated);
         assert_eq!(hash_calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn v1_notice_and_compaction_updates_emit_bounded_system_notices() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+        let snapshot = lifecycle_spawn_snapshot(ProviderProfileId::new());
+        let process_key = lifecycle_process_key(workspace.path(), &snapshot);
+        let session_id = VibexSessionId::new();
+        let handle = register_lifecycle_attachment(
+            &client,
+            &session_id,
+            acquire_lifecycle_process(&client, &process_key, &snapshot).await,
+            0,
+        )
+        .await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        handle.payload().set_session_event_sender(tx);
+
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "notice",
+                "severity": "warning",
+                "title": "Rate limit approaching",
+                "description": "90% of 5-hour window used"
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "cmp-1",
+                "status": "in_progress"
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_summary_chunk",
+                "compactionId": "cmp-1",
+                "content": { "type": "text", "text": "Summarized 18 earlier messages" }
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "cmp-1",
+                "status": "completed"
+            }
+        }));
+        handle.payload().handle_session_update(&json!({
+            "sessionId": handle.fence().native_session_id,
+            "update": {
+                "sessionUpdate": "compaction_update",
+                "compactionId": "cmp-2",
+                "status": "failed",
+                "error": "upstream timeout"
+            }
+        }));
+
+        let mut notices = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let ProviderSessionEvent::Event(provider_event) = event
+                && let vibex_core::TimelinePayload::SystemNotice(payload) = provider_event.payload
+            {
+                notices.push((payload.level, payload.message));
+            }
+        }
+        assert_eq!(
+            notices,
+            vec![
+                (
+                    SystemNoticeLevel::Warning,
+                    "Rate limit approaching: 90% of 5-hour window used".to_string(),
+                ),
+                (
+                    SystemNoticeLevel::Info,
+                    "Compacting conversation context...".to_string(),
+                ),
+                (
+                    SystemNoticeLevel::Info,
+                    "Context compacted: Summarized 18 earlier messages".to_string(),
+                ),
+                (
+                    SystemNoticeLevel::Warning,
+                    "Context compaction failed: upstream timeout".to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn v1_usage_update_cumulative_and_token_usage_decode_with_legacy_fallback() {
+        let cumulative_update = decode_context_window_usage(&json!({
+            "sessionUpdate": "usage_update",
+            "used": 12_000,
+            "size": 200_000,
+            "cumulativeUsage": {
+                "totalTokens": 45_000,
+                "inputTokens": 30_000,
+                "outputTokens": 15_000,
+                "cachedReadTokens": 8_000
+            }
+        }));
+        let usage = cumulative_update
+            .usage
+            .expect("cumulative usage_update should decode");
+        assert_eq!(usage.context_window_used_tokens, Some(12_000));
+        assert_eq!(usage.context_window_size_tokens, Some(200_000));
+        assert_eq!(usage.cumulative.total_tokens, Some(45_000));
+        assert_eq!(usage.cumulative.input_tokens, Some(30_000));
+        assert_eq!(usage.cumulative.output_tokens, Some(15_000));
+        assert_eq!(usage.cumulative.cached_read_tokens, Some(8_000));
+        assert_eq!(usage.declared_scope, Some(AgentUsageCounterScope::Session));
+        assert_eq!(
+            usage.source,
+            AgentUsageObservationSource::SessionUsageUpdate
+        );
+
+        let token_usage = decode_token_usage_update(&json!({
+            "sessionUpdate": "token_usage",
+            "model": "claude-sonnet-4-6",
+            "usage": {
+                "totalTokens": 3_500,
+                "inputTokens": 2_500,
+                "outputTokens": 1_000,
+                "thoughtTokens": 400
+            }
+        }))
+        .usage
+        .expect("ACP 1.26 token_usage should decode as a request sample");
+        assert_eq!(token_usage.cumulative.total_tokens, Some(3_500));
+        assert_eq!(token_usage.cumulative.thought_tokens, Some(400));
+        assert_eq!(
+            token_usage.declared_scope,
+            Some(AgentUsageCounterScope::Request)
+        );
+        assert_eq!(
+            token_usage.source,
+            AgentUsageObservationSource::RequestSample
+        );
+
+        let legacy = decode_token_usage_update(&json!({
+            "sessionUpdate": "token_usage",
+            "used": 9_000,
+            "size": 128_000
+        }))
+        .usage
+        .expect("legacy token_usage with used/size should still decode");
+        assert_eq!(legacy.context_window_used_tokens, Some(9_000));
+        assert_eq!(legacy.context_window_size_tokens, Some(128_000));
+        assert_eq!(
+            legacy.source,
+            AgentUsageObservationSource::SessionUsageUpdate
+        );
+    }
+
+    #[test]
+    fn v1_url_elicitation_validates_urls_and_encodes_contentless_accept() {
+        let valid_request: AcpCreateElicitationRequest = serde_json::from_value(json!({
+            "sessionId": "native-1",
+            "mode": "url",
+            "elicitationId": "elicit-oauth-1",
+            "url": "https://example.com/oauth/authorize?state=abc",
+            "message": "Complete GitHub authorization in your browser"
+        }))
+        .expect("valid URL elicitation request");
+        let normalized =
+            normalize_elicitation_request(&valid_request, RequestId::new(), VibexSessionId::new())
+                .expect("valid HTTPS URL elicitation should normalize");
+        assert_eq!(
+            normalized.provider_request_id.as_deref(),
+            Some("elicit-oauth-1")
+        );
+        assert_eq!(
+            normalized.description.as_deref(),
+            Some("https://example.com/oauth/authorize?state=abc")
+        );
+        assert!(normalized.fields.is_empty());
+
+        for unsafe_url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/auth",
+        ] {
+            let bad_request: AcpCreateElicitationRequest = serde_json::from_value(json!({
+                "sessionId": "native-1",
+                "mode": "url",
+                "elicitationId": "elicit-bad",
+                "url": unsafe_url,
+                "message": "Unsafe link"
+            }))
+            .expect("schema parses unsafe URL string");
+            assert!(
+                normalize_elicitation_request(
+                    &bad_request,
+                    RequestId::new(),
+                    VibexSessionId::new(),
+                )
+                .is_none(),
+                "unsafe URL {unsafe_url} must be rejected"
+            );
+        }
+
+        let pending = PendingElicitation {
+            rpc_id: json!(9),
+            dialect: None,
+            url_elicitation_id: Some("elicit-oauth-1".to_string()),
+        };
+        let encoded = pending
+            .encode(&vibex_core::ElicitationResolution {
+                request_id: normalized.id,
+                session_id: normalized.session_id,
+                action: ElicitationResolutionAction::Accept,
+                answers: BTreeMap::new(),
+                responder_device_id: None,
+                resolved_at_ms: unix_timestamp_ms(),
+            })
+            .expect("URL accept encodes cleanly");
+        assert_eq!(encoded, json!({ "action": "accept" }));
+    }
+
+    #[tokio::test]
+    async fn v1_quota_status_update_notification_broadcasts_snapshot_and_url_complete_resolves() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let workspace = tempfile::tempdir().expect("workspace");
+        let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+        let mut quota_rx = client.subscribe_quota_updates();
+
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let process = test_process_with_agent_and_projection(
+            AgentId::parse("claude").unwrap(),
+            AcpModelIdProjection::default(),
+            AcpProcessInstanceId::new(),
+            None,
+            Some(outbound_tx),
+            None,
+            Arc::new(DisabledAcpTerminalHost),
+            false,
+            false,
+        );
+        // Wire the test process to the client's attachment router and quota bus.
+        let process_with_bus = Arc::new(AcpProcess {
+            process_instance_id: AcpProcessInstanceId::new(),
+            exit_reporter: None,
+            agent_id: process.agent_id.clone(),
+            auth_source: process.auth_source.clone(),
+            auth_source_revision: 0,
+            adapter_version: "0.118.1".to_string(),
+            compatibility_identity: "claude-agent-acp@0.118.1".to_string(),
+            event_enricher: AgentEventEnricherKind::Claude,
+            workspace_root: workspace.path().to_path_buf(),
+            fs_write_roots: Mutex::new(vec![workspace.path().to_path_buf()]),
+            transcript_strategy: None,
+            transcript_home: None,
+            antigravity_home: None,
+            auth_browser_capture: None,
+            session_request_meta: None,
+            fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(4)),
+            command_display: "mock".to_string(),
+            args_display: String::new(),
+            startup_model: None,
+            startup_mode: None,
+            antigravity_unified_cli_acp: false,
+            provider_auth_method: None,
+            outbound: Mutex::new(Some(process.outbound.lock().unwrap().take().unwrap())),
+            next_request_id: AtomicU64::new(1),
+            pending_requests: Mutex::new(HashMap::new()),
+            pending_prompt_requests: Mutex::new(HashMap::new()),
+            opencode_stream_errors: Mutex::new(HashMap::new()),
+            unbarriered_session_registrations: AtomicU64::new(0),
+            probe_config_update_waiters: Mutex::new(HashMap::new()),
+            probe_initial_config_update: Mutex::new(None),
+            pending_available_commands: Mutex::new(PendingAvailableCommandCatalogs::default()),
+            pending_session_replays: Mutex::new(HashMap::new()),
+            active_terminal_owners: Mutex::new(HashMap::new()),
+            request_admission: Mutex::new(()),
+            shared: Mutex::new(ProcessShared::default()),
+            debug_log: Arc::new(Mutex::new(AcpDebugLog::default())),
+            child: tokio::sync::Mutex::new(None),
+            shutdown_lock: tokio::sync::Mutex::new(()),
+            terminal_host: Arc::new(DisabledAcpTerminalHost),
+            runtime_config_states: Arc::clone(&client.runtime_config_states),
+            profile_config_evidence: Arc::clone(&client.profile_config_evidence),
+            terminal_tools_enabled: false,
+            terminal_auth_enabled: false,
+            mcp_servers: Vec::new(),
+            process_strategy_requested: AcpProcessStrategy::PerSession,
+            process_strategy_effective: AcpProcessStrategy::PerSession,
+            pool_fallback_reason: None,
+            model_id_projection: AcpModelIdProjection::default(),
+            opencode_error_bridge_enabled: false,
+            attachment_router: Arc::downgrade(&client.attachment_router),
+            quota_updates: client.quota_updates.clone(),
+            observability: client.observability.clone(),
+            log_context: RuntimeLogContext::new("test_v1_bus"),
+            lifecycle_events: Mutex::new(Vec::new()),
+        });
+
+        process_with_bus.handle_notification(
+            AcpOperation::QuotaStatusUpdate.method(),
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "quota/status_update",
+                "params": {
+                    "pools": [{
+                        "poolId": "plan",
+                        "label": "Claude Plan",
+                        "state": "available",
+                        "meters": [{
+                            "meterId": "five_hour",
+                            "label": "5-hour window",
+                            "usedPercent": 80.0,
+                            "window": "PT5H"
+                        }]
+                    }]
+                }
+            }),
+        );
+
+        let quota = quota_rx
+            .try_recv()
+            .expect("quota/status_update must broadcast converted snapshot");
+        assert_eq!(quota.agent_id.as_str(), "claude");
+        assert_eq!(quota.status, vibex_core::AgentQuotaStatus::Available);
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].used_percent, Some(80.0));
+        assert!(outbound_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn three_tier_agent_initialize_params_preserve_dialects_and_v1_capabilities() {
+        for (agent, expect_fs, expect_picker) in [
+            ("claude", true, false),
+            ("codex", true, false),
+            ("zcode", true, false),
+            ("antigravity", false, false),
+            ("cursor", true, true),
+            ("deepseek-harness", true, false),
+            ("custom-acp-agent", true, false),
+        ] {
+            let agent_id = AgentId::parse(agent).unwrap();
+            let params = build_agent_initialize_params(&agent_id, true, true, false, true, true);
+            let caps = &params["clientCapabilities"];
+            assert_eq!(
+                caps["fs"]["readTextFile"],
+                json!(expect_fs),
+                "agent={agent}"
+            );
+            assert_eq!(
+                caps["_meta"].get("parameterizedModelPicker"),
+                expect_picker.then_some(&json!(true)),
+                "agent={agent}"
+            );
+            assert_eq!(
+                caps["session"],
+                json!({
+                    "compaction": {},
+                    "configOptions": { "boolean": {} },
+                    "notices": {},
+                    "tokenUsage": {}
+                }),
+                "agent={agent}"
+            );
+            assert_eq!(
+                caps["elicitation"],
+                json!({ "form": {}, "url": {} }),
+                "agent={agent}"
+            );
+        }
     }
 }
