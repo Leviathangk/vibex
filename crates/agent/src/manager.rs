@@ -971,6 +971,10 @@ impl AgentManager {
             })
     }
 
+    pub fn runtime_lifecycle(&self) -> Option<Arc<RuntimeLifecycleService>> {
+        self.runtime_lifecycle.get().and_then(Weak::upgrade)
+    }
+
     pub fn install_usage_telemetry_sender(
         &self,
         sender: mpsc::UnboundedSender<AgentUsageTelemetryEvent>,
@@ -3422,13 +3426,85 @@ impl AgentManager {
     /// running while the sweep advances is never folded underneath the live
     /// stream.
     pub fn compact_historical_timelines(&self) -> VibexResult<TimelineCompactionPass> {
+        let has_current = {
+            let mut sweep = self
+                .timeline_compaction_sweep
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sweep.current.is_none() {
+                while let Some(session_id) = sweep.pending.pop_front() {
+                    if sweep.settled.contains(&session_id) {
+                        continue;
+                    }
+                    sweep.current = Some(TimelineCompactionCursor {
+                        session_id,
+                        from: 0,
+                        removed: 0,
+                    });
+                    return Ok(TimelineCompactionPass {
+                        sessions: 0,
+                        removed: 0,
+                        more: true,
+                    });
+                }
+            }
+            sweep.current.is_some()
+        };
+
+        if !has_current {
+            // Run the read-only selector scan on a dedicated connection so live
+            // turn streaming never blocks behind `stream_writer` while SQLite
+            // scans `agent_timeline_items`.
+            let selector_conn = self.open_migrated()?;
+            let batch = TimelineRepository::sessions_with_uncompacted_timelines(
+                &selector_conn,
+                TIMELINE_COMPACTION_SESSION_BATCH,
+            )?;
+            let mut sweep = self
+                .timeline_compaction_sweep
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if sweep.current.is_some() {
+                return Ok(TimelineCompactionPass {
+                    sessions: 0,
+                    removed: 0,
+                    more: true,
+                });
+            }
+            sweep.pending = batch.into();
+            while let Some(session_id) = sweep.pending.pop_front() {
+                if sweep.settled.contains(&session_id) {
+                    continue;
+                }
+                sweep.current = Some(TimelineCompactionCursor {
+                    session_id,
+                    from: 0,
+                    removed: 0,
+                });
+                return Ok(TimelineCompactionPass {
+                    sessions: 0,
+                    removed: 0,
+                    more: true,
+                });
+            }
+            // The selector keeps reporting a settled session, because its
+            // question is coarser than the fold's. When a whole batch is
+            // settled there is nothing left this sweep is willing to take, and
+            // asking again would only return the same answer.
+            return Ok(TimelineCompactionPass::settled());
+        }
+
         self.with_stream_writer(|conn| {
             let mut sweep = self
                 .timeline_compaction_sweep
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(cursor) = sweep.current.as_mut() else {
-                return Self::open_sweep_session(conn, &mut sweep);
+                return Ok(TimelineCompactionPass {
+                    sessions: 0,
+                    removed: 0,
+                    more: true,
+                });
             };
             let session_id = cursor.session_id.clone();
             let end = TimelineRepository::timeline_end_sequence(conn, &session_id)?;
@@ -3473,48 +3549,6 @@ impl AgentManager {
                 more: true,
             })
         })
-    }
-
-    /// Picks the next session for the sweep, or reports that it is over.
-    fn open_sweep_session(
-        conn: &mut DbConnection,
-        sweep: &mut TimelineCompactionSweep,
-    ) -> VibexResult<TimelineCompactionPass> {
-        loop {
-            while let Some(session_id) = sweep.pending.pop_front() {
-                if sweep.settled.contains(&session_id) {
-                    continue;
-                }
-                sweep.current = Some(TimelineCompactionCursor {
-                    session_id,
-                    from: 0,
-                    removed: 0,
-                });
-                return Ok(TimelineCompactionPass {
-                    sessions: 0,
-                    removed: 0,
-                    more: true,
-                });
-            }
-            // A selector pass is a full scan of the timeline table, so it is
-            // asked for a batch and the answers are kept.
-            sweep.pending = TimelineRepository::sessions_with_uncompacted_timelines(
-                conn,
-                TIMELINE_COMPACTION_SESSION_BATCH,
-            )?
-            .into();
-            // The selector keeps reporting a settled session, because its
-            // question is coarser than the fold's. When a whole batch is
-            // settled there is nothing left this sweep is willing to take, and
-            // asking again would only return the same answer.
-            if sweep
-                .pending
-                .iter()
-                .all(|session_id| sweep.settled.contains(session_id))
-            {
-                return Ok(TimelineCompactionPass::settled());
-            }
-        }
     }
 
     /// Runs `f` against the shared streamed-append write connection.
@@ -7289,7 +7323,6 @@ impl AgentManager {
                 items: Vec::new(),
             });
         }
-        let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let (selection, binding, _, route_key) = self.durable_session_execution(&conn, &session)?;
         drop(conn);
         let provider = self.runtime(&route_key)?;
@@ -7299,9 +7332,16 @@ impl AgentManager {
                 "this provider profile does not support native steering",
             ));
         }
+        let _ = self.dismiss_waiting_ui_surfaces_for_session(&session.id, "user_sent_message");
         let capabilities = provider
             .capabilities_for_auth_source(Some(&selection.agent_id), &selection.auth_source);
-        let provider_steer_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let base_provider_text = provider_text.unwrap_or_else(|| request.text.clone());
+        let provider_steer_text = match request.prompt_context.as_deref() {
+            Some(context) if !context.trim().is_empty() => {
+                format!("{}\n\n{base_provider_text}", context.trim())
+            }
+            _ => base_provider_text,
+        };
         let outcome = provider
             .steer_turn(
                 ProviderSessionHandle {
@@ -7331,7 +7371,7 @@ impl AgentManager {
                 text: request.text.clone(),
                 attachments: request.attachments.clone(),
                 delivery: UserMessageDelivery::Steer,
-                provenance: vibex_core::MessageProvenance::HumanInput,
+                provenance: request.provenance.clone(),
                 mentions: Vec::new(),
             }),
             request.correlation_id.as_ref(),
@@ -7519,6 +7559,23 @@ impl AgentManager {
     }
 
     pub async fn delete_session(&self, session_id: &VibexSessionId) -> VibexResult<()> {
+        self.delete_session_with_announcement(session_id, true)
+            .await
+    }
+
+    /// Deletes a hidden internal session (such as an unclaimed Bot standby
+    /// topic) without broadcasting `session_removals` to desktop/remote
+    /// clients that never saw the session in the first place.
+    pub async fn delete_session_silent(&self, session_id: &VibexSessionId) -> VibexResult<()> {
+        self.delete_session_with_announcement(session_id, false)
+            .await
+    }
+
+    async fn delete_session_with_announcement(
+        &self,
+        session_id: &VibexSessionId,
+        announce_removal: bool,
+    ) -> VibexResult<()> {
         let runtimes = {
             let mut conn = self.open_migrated()?;
             // Deletions arrive in bursts: "delete all" on the archived page asks
@@ -7593,7 +7650,9 @@ impl AgentManager {
         // account of the deletion a client drawing a session list can get.
         // Published after the commit, because until then the deletion can still
         // fail and a client told otherwise would drop a row that survives.
-        let _ = self.session_removals.send(removed_ids.clone());
+        if announce_removal {
+            let _ = self.session_removals.send(removed_ids.clone());
+        }
         for runtime in runtimes {
             self.close_provider_session(Some(runtime)).await;
         }
@@ -16464,11 +16523,203 @@ mod tests {
                 text: "focus on the failing test".to_string(),
                 attachments: Vec::new(),
                 correlation_id: None,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
             })
             .await
             .unwrap();
         assert_eq!(result.outcome, SteerMessageOutcome::PromptRequired);
         assert!(result.items.is_empty());
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[tokio::test]
+    async fn steer_message_propagates_provenance_and_prompt_context() {
+        use std::sync::Mutex as StdMutex;
+
+        struct SteerCapturingProvider {
+            captured_texts: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl AgentProvider for SteerCapturingProvider {
+            fn kind(&self) -> ProviderKind {
+                ProviderKind::Acp
+            }
+
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities::conservative(ProviderKind::Acp, "steer-capture")
+            }
+
+            async fn create_session(
+                &self,
+                _request: ProviderCreateRequest,
+            ) -> VibexResult<ProviderSessionHandle> {
+                unreachable!("binding is pre-seeded")
+            }
+
+            async fn resume_session(
+                &self,
+                binding: ProviderBinding,
+            ) -> VibexResult<ProviderSessionHandle> {
+                Ok(ProviderSessionHandle {
+                    binding,
+                    capabilities: self.capabilities(),
+                })
+            }
+
+            async fn send_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                _request: ProviderTurnRequest,
+            ) -> VibexResult<ProviderTurnResult> {
+                unreachable!("not invoked in steer test")
+            }
+
+            async fn native_steering_supported(&self, _binding: &ProviderBinding) -> bool {
+                true
+            }
+
+            async fn steer_turn(
+                &self,
+                _handle: ProviderSessionHandle,
+                request: ProviderSteerRequest,
+            ) -> VibexResult<ProviderSteerOutcome> {
+                self.captured_texts.lock().unwrap().push(request.text);
+                Ok(ProviderSteerOutcome::Injected)
+            }
+        }
+
+        let db_path = temp_db_path("steer-provenance-context");
+        let workspace_root = temp_workspace_path("steer-provenance-context");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let agent_id = AgentId::parse("steer-capture-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("steer-capture-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+
+        let (session, parent_session) = {
+            let mut conn = manager.open_migrated().unwrap();
+            ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+            let (project, workspace) =
+                WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                    .unwrap();
+            let parent = insert_session(
+                &conn,
+                "parent",
+                &project.id,
+                &workspace.id,
+                &workspace.root_path,
+                agent_id.clone(),
+                AgentSessionState::Idle,
+            );
+            let child = insert_session(
+                &conn,
+                "steer target",
+                &project.id,
+                &workspace.id,
+                &workspace.root_path,
+                agent_id.clone(),
+                AgentSessionState::Running,
+            );
+            let selection = SessionRuntimeSelection::provider(
+                agent_id.clone(),
+                provider_profile_id,
+                "steer-capture-model",
+            );
+            let mut runtime_config = SessionRuntimeConfigState {
+                preferred_model: selection.model_id().map(str::to_string),
+                effective_model: selection.model_id().map(str::to_string),
+                ..SessionRuntimeConfigState::default()
+            };
+            runtime_config.mark_generation_if_converged(0);
+            let now = unix_timestamp_ms();
+            let binding = RuntimeBinding {
+                binding_id: RuntimeBindingId::new(),
+                session_id: child.id.clone(),
+                agent_id: agent_id.clone(),
+                transport_kind: TransportKind::Acp,
+                auth_source: selection.auth_source.clone(),
+                auth_source_revision: 1,
+                adapter_id: adapter_id.clone(),
+                adapter_version: "1.0.0".to_string(),
+                adapter_compatibility_identity: "steer-capture-acp@1".to_string(),
+                native_session_id: Some("native-steer-capture".to_string()),
+                native_state_home_id: NativeStateHomeId::new(),
+                provider_resume_identity: None,
+                process_spawn_fingerprint: "steer-capture-test".to_string(),
+                session_runtime_config_state: runtime_config,
+                capability_snapshot: None,
+                restore_compatibility_key: None,
+                last_context_sequence: 0,
+                last_summary_sequence: 0,
+                context_bridge_version: 0,
+                activation_generation: 0,
+                binding_state: BindingState::Current,
+                created_by_switch_id: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            AgentSessionRuntimeRepository::initialize_runtime_selection(
+                &mut conn, &binding, &selection,
+            )
+            .unwrap();
+            (child, parent)
+        };
+
+        let captured_texts = Arc::new(StdMutex::new(Vec::new()));
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                Arc::new(SteerCapturingProvider {
+                    captured_texts: captured_texts.clone(),
+                }),
+            )
+            .unwrap();
+
+        let delegated_provenance = vibex_core::MessageProvenance::DelegatedInput {
+            actor_session_ref: vibex_core::VibexUseRef::session(&parent_session.id),
+            task_ref: None,
+            operation_ref: vibex_core::VibexUseRef::operation(&vibex_core::VibexOperationId::new()),
+            actor_bot_id: None,
+            actor_bot_name: Some("CoordinatorBot".to_string()),
+        };
+
+        let result = manager
+            .steer_message(SteerAgentMessageRequest {
+                session_id: session.id.clone(),
+                text: "pivot to regression test".to_string(),
+                attachments: Vec::new(),
+                correlation_id: None,
+                prompt_context: Some("AUTHORITY CONTEXT: keep patch minimal".to_string()),
+                provenance: delegated_provenance.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, SteerMessageOutcome::Injected);
+        assert_eq!(result.items.len(), 1);
+        match &result.items[0].payload {
+            TimelinePayload::UserMessage(payload) => {
+                assert_eq!(payload.text, "pivot to regression test");
+                assert_eq!(payload.delivery, UserMessageDelivery::Steer);
+                assert_eq!(payload.provenance, delegated_provenance);
+            }
+            other => panic!("expected UserMessage payload, got {other:?}"),
+        }
+        let sent = captured_texts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            "AUTHORITY CONTEXT: keep patch minimal\n\npivot to regression test"
+        );
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);

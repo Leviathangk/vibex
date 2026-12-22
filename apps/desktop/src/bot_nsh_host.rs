@@ -6,7 +6,7 @@
 //! updates stream to both roots and typed [`BotSpaceCommand`] actions dispatch
 //! back into [`VibexWorkbench`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,17 +17,17 @@ use gpui::{
     KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
 };
 use gpui_component::button::ButtonVariants as _;
-use gpui_component::{ActiveTheme as _, WindowExt as _};
+use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex};
 use vibex_backend::BackendFacade;
 use vibex_bot::redact_secrets;
 use vibex_bot_ui::{
-    BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot, BotDocTarget,
-    BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
+    BOT_HTML_CANVAS_COMPONENT, BotBrandIcon, BotComposerQueueItem, BotDocEditorSnapshot,
+    BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate, BotMainRoot,
     BotMentionSessionChoice, BotPredictedInput, BotProjectChoice, BotRoomStreamingReply,
     BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot, BotSidebarGroup,
     BotSidebarMultiInstanceMode, BotSidebarRoot, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
+    BotUiSurfaceSnapshotState, BotWorkspaceChoice, BotWorkspaceFileItem, ThemeRgba,
 };
 use vibex_core::{
     AgentId, AgentSession, AgentSessionRuntimeSelectionState, AgentSessionState, BotAvatar,
@@ -36,7 +36,8 @@ use vibex_core::{
     MessageAttachment, ProjectId, RuntimeAuthSourceKind, RuntimeOptionAvailability,
     SaveBotMemoryRequest, ScheduledTaskBotRoutineMode, ScheduledTaskPrecheckKind,
     SendBotMessageRequest, SessionRuntimeSelection, SteerAgentMessageRequest, SteerMessageOutcome,
-    TimelinePayload, UpdateBotRequest, UpdateBotRoomRequest, VibexSessionId,
+    TimelinePayload, UiSurfaceMode, UiSurfaceStatus, UpdateBotRequest, UpdateBotRoomRequest,
+    VibexSessionId,
 };
 
 use super::bot_wiring::{BotSpaceTarget, format_bot_backend_error};
@@ -245,6 +246,7 @@ pub(super) struct BotNshHostState {
     pub text_system_font_count: usize,
     pub last_snapshot: Option<BotSpaceSnapshot>,
     pub revision: u64,
+    pub last_synced_frame_id: u64,
     pub paused: bool,
 }
 
@@ -273,6 +275,16 @@ impl VibexWorkbench {
     /// and `main_view`) against the latest workbench state, typography, scale,
     /// locale, and theme mode.
     fn ensure_bot_nsh_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let frame_id = self.bot_shell.nsh_render_frame_id;
+        if frame_id != 0
+            && self
+                .bot_shell
+                .nsh_host
+                .as_ref()
+                .is_some_and(|host| !host.paused && host.last_synced_frame_id == frame_id)
+        {
+            return;
+        }
         self.maybe_drain_bot_composer_queue(cx);
         if self.bot_shell.live_platform_capabilities.is_none()
             && !self.bot_shell.live_capabilities_probing
@@ -338,6 +350,8 @@ impl VibexWorkbench {
             self.stop_bot_nsh_host(cx);
         }
 
+        self.sync_bot_ui_surfaces(cx);
+
         let is_dark = cx.theme().is_dark();
         let reduced_motion = crate::motion::reduced_motion(cx);
         let animations_paused =
@@ -395,6 +409,7 @@ impl VibexWorkbench {
                 ..Default::default()
             };
             let main_overrides = theme_overrides_json.clone();
+            let canvas_factory = self.bot_shell.canvas_manager.component_factory();
             let main_view = cx.new(|cx| {
                 let view = nsh_platform_gpui::AppView::new(main_options, window, cx);
                 view.set_appearance(appearance, cx);
@@ -402,6 +417,7 @@ impl VibexWorkbench {
                 view.set_ui_scale(ui_scale, cx);
                 view.set_font_scale(Some(font_scale), cx);
                 view.set_locale(nsh_locale, cx);
+                view.register_component(BOT_HTML_CANVAS_COMPONENT, canvas_factory);
                 let mut root =
                     nsh_platform_gpui::Root::of::<BotMainRoot>().app_id("ai.vibex.bot-main");
                 if let Ok(tokens) = nsh_base::tokens_of(None) {
@@ -435,10 +451,12 @@ impl VibexWorkbench {
                 text_system_font_count,
                 last_snapshot: Some(snapshot),
                 revision: 1,
+                last_synced_frame_id: frame_id,
                 paused: false,
             });
         } else if let Some(host) = self.bot_shell.nsh_host.as_mut() {
             host.paused = false;
+            host.last_synced_frame_id = frame_id;
             host.bridge.set_animations_paused(animations_paused);
             host.bridge.set_reduced_motion(reduced_motion);
             if host.last_dark != is_dark {
@@ -575,6 +593,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_bot_nsh_host(window, cx);
+        self.ensure_bot_device_event_bridges(window, cx);
         let main_view = self
             .bot_shell
             .nsh_host
@@ -582,6 +601,49 @@ impl VibexWorkbench {
             .expect("nsh_host initialized")
             .main_view
             .clone();
+        let side_fullscreen = self.bot_stage_is_fullscreen();
+        let side_canvas = self.render_bot_live_stage(window, cx);
+
+        let stage_geom_slot = self.bot_shell.nsh_main_stage_geometry.clone();
+        let main_stage_with_probe = div()
+            .relative()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                gpui::canvas(
+                    move |bounds, window, _cx| {
+                        stage_geom_slot.set(Some((bounds, window.window_bounds().get_bounds())));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(main_view.cached(gpui::StyleRefinement::default().size_full()));
+
+        let stage_content: AnyElement = if side_fullscreen && let Some(panel) = side_canvas {
+            panel
+        } else if let Some(panel) = side_canvas {
+            h_flex()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(main_stage_with_probe),
+                )
+                .child(panel)
+                .into_any_element()
+        } else {
+            main_stage_with_probe.into_any_element()
+        };
 
         div()
             .id("bot-nsh-main")
@@ -625,7 +687,7 @@ impl VibexWorkbench {
                     }
                 }
             }))
-            .child(main_view.cached(gpui::StyleRefinement::default().size_full()))
+            .child(stage_content)
             .into_any_element()
     }
 
@@ -830,6 +892,46 @@ impl VibexWorkbench {
             Vec::new()
         };
 
+        let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
+        for item in &direct_timeline {
+            if let TimelinePayload::UiSurface(surface) = &item.payload
+                && matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp)
+            {
+                let key = format!("{}:{}", surface.surface_id, surface.revision);
+                if let Some(entry) = self.ui_surface_snapshots.get(&key) {
+                    let projected = match entry {
+                        super::ui_surface_card::UiSurfaceSnapshotEntry::Loading => {
+                            BotUiSurfaceSnapshotState::Loading
+                        }
+                        super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
+                            cache_path: Some(path),
+                            width,
+                            height,
+                            ..
+                        } => BotUiSurfaceSnapshotState::Ready {
+                            path: path.clone(),
+                            width: *width,
+                            height: *height,
+                        },
+                        super::ui_surface_card::UiSurfaceSnapshotEntry::Ready {
+                            cache_path: None,
+                            ..
+                        }
+                        | super::ui_surface_card::UiSurfaceSnapshotEntry::Failed => {
+                            BotUiSurfaceSnapshotState::Failed
+                        }
+                    };
+                    ui_surface_snapshots.insert(key, projected);
+                }
+            }
+        }
+        let ui_surface_inline_states = active_session_id
+            .as_ref()
+            .map(|sid| self.bot_shell.canvas_manager.inline_states_for_session(sid))
+            .unwrap_or_default();
+        let inline_canvas_capable = self.can_host_bot_inline_canvas(cx);
+        let active_canvas_surface_id = self.bot_shell.canvas_manager.active_side_surface_id();
+
         let direct_offers = active_bot
             .map(|bot| self.build_inline_offer_cards(bot))
             .unwrap_or_default();
@@ -868,6 +970,14 @@ impl VibexWorkbench {
             .as_ref()
             .filter(|d| d.bot_id.as_ref() == active_bot_id.as_ref())
             .cloned();
+
+        let direct_closed_items_loaded =
+            active_bot_id.is_some() && self.bot_shell.selected_closed_items_bot_id == active_bot_id;
+        let direct_closed_items = if direct_closed_items_loaded {
+            self.bot_shell.selected_closed_items.clone()
+        } else {
+            Vec::new()
+        };
 
         let direct_btw = active_session_id
             .as_ref()
@@ -1165,6 +1275,9 @@ impl VibexWorkbench {
 
         let (multi_instance_mode, selected_runtime_id, runtime_sections) =
             self.build_bot_sidebar_multi_instance_state();
+        let active_direct_session_id = self.active_bot_direct_session_id();
+        let (active_device_controls, active_stage_modality, device_stage_capabilities) =
+            self.build_bot_stage_snapshot_state(active_direct_session_id.as_ref());
 
         BotSpaceSnapshot {
             revision: 0,
@@ -1212,6 +1325,8 @@ impl VibexWorkbench {
             direct_dream_report,
             direct_suggestions,
             direct_today_digest,
+            direct_closed_items,
+            direct_closed_items_loaded,
             direct_btw,
             workspace_dir: self.bot_shell.nsh_workspace_dir.clone(),
             workspace_files: self.bot_shell.nsh_workspace_files.clone(),
@@ -1253,6 +1368,9 @@ impl VibexWorkbench {
             remote_peer_workspaces: self.bot_shell.remote_peer_workspaces.clone(),
             room_unreachable_members: self.bot_shell.room_unreachable_members.clone(),
             active_live_copilot: self.bot_shell.active_live_copilot.clone(),
+            takeoff_pending_live_bot_id: self.bot_shell.takeoff_pending_live_bot_id.clone(),
+            returning_live_bot_id: self.bot_shell.returning_live_bot_id.clone(),
+            live_avatar_landed: self.bot_shell.live_avatar_landed.clone(),
             bot_live_configs,
             live_platform_capabilities: self.bot_shell.live_platform_capabilities.clone(),
             live_provider_profiles,
@@ -1262,6 +1380,14 @@ impl VibexWorkbench {
             speech_dictation_elapsed_ms,
             speech_download_percent,
             speech_dictation_insert: self.bot_shell.pending_dictation_insert.clone(),
+            ui_surface_snapshots,
+            ui_surface_inline_states,
+            inline_canvas_capable,
+            active_canvas_surface_id,
+            active_device_controls,
+            active_stage_modality,
+            device_stage_capabilities,
+            pending_reply_quote: self.bot_shell.pending_reply_quote.clone(),
             multi_instance_mode,
             selected_runtime_id,
             runtime_sections,
@@ -1677,6 +1803,9 @@ impl VibexWorkbench {
             BotSpaceCommand::DeleteBotGroup { group_id } => {
                 self.delete_bot_sidebar_group(group_id, cx);
             }
+            BotSpaceCommand::MoveBotGroup { group_id, delta } => {
+                self.move_bot_sidebar_group(group_id, delta, cx);
+            }
             BotSpaceCommand::ToggleBotGroupCollapsed { group_id } => {
                 self.toggle_bot_sidebar_group_collapsed(group_id, cx);
             }
@@ -1898,12 +2027,54 @@ impl VibexWorkbench {
             BotSpaceCommand::OpenComputerPanel => {
                 self.open_computer_panel(cx);
             }
+            BotSpaceCommand::OpenBotStage {
+                bot_id,
+                modality,
+                target_id,
+            } => {
+                self.open_bot_stage_from_ui(bot_id, modality, target_id, cx);
+            }
+            BotSpaceCommand::CloseBotStage { .. } => {
+                self.close_bot_stage_from_ui(cx);
+            }
+            BotSpaceCommand::HandBackBotDeviceControl {
+                modality,
+                target_id,
+                ..
+            } => {
+                self.hand_back_bot_device_control_from_ui(modality, target_id, cx);
+            }
+            BotSpaceCommand::PauseBotComputer { paused, .. } => {
+                self.pause_bot_computer_from_ui(paused, cx);
+            }
+            BotSpaceCommand::EmergencyStopBotComputer { .. } => {
+                self.emergency_stop_bot_computer_from_ui(cx);
+            }
+            BotSpaceCommand::ReleaseBotPhone { device_id, .. } => {
+                self.release_bot_phone_from_ui(device_id, cx);
+            }
+            BotSpaceCommand::CloseBotBrowserTab { tab_id, .. } => {
+                self.close_bot_browser_tab_from_ui(tab_id, cx);
+            }
+            BotSpaceCommand::SetBotAutoOpenLiveStage(enabled) => {
+                self.bot_shell.stage_manager.auto_open_on_control = enabled;
+                cx.notify();
+            }
             BotSpaceCommand::OpenSpeechSettings => {
-                if let Some(window_handle) = self.window_handle {
-                    let entity = cx.entity().downgrade();
-                    let _ = window_handle.update(cx, |_, window, cx| {
-                        let _ = entity.update(cx, |wb, cx| {
-                            wb.open_settings_section(super::SettingsSection::Speech, window, cx);
+                if let Some(handle) = self.window_handle {
+                    // Defer so the workbench lease held by `handle_bot_nsh_command`
+                    // is released before re-entering the workbench inside the window.
+                    let entity = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = cx.update_window(handle, move |_, window, cx| {
+                            let _ = entity.update(cx, |wb, cx| {
+                                wb.open_settings_section(
+                                    super::SettingsSection::Speech,
+                                    window,
+                                    cx,
+                                );
+                                wb.refresh_speech_status(cx);
+                            });
                         });
                     });
                 }
@@ -2073,6 +2244,9 @@ impl VibexWorkbench {
             } => {
                 self.snooze_bot_item_from_ui(bot_id, item_id, until_ms, cx);
             }
+            BotSpaceCommand::LoadClosedItems(bot_id) => {
+                self.load_bot_closed_items_from_ui(bot_id, cx);
+            }
             BotSpaceCommand::CancelWait { bot_id, wait_id } => {
                 self.cancel_bot_wait_from_ui(bot_id, wait_id, cx);
             }
@@ -2084,6 +2258,56 @@ impl VibexWorkbench {
             }
             BotSpaceCommand::DismissUiSurface { bot_id, request } => {
                 self.dismiss_bot_ui_surface_from_nsh(bot_id, request, cx);
+            }
+            BotSpaceCommand::ActivateInlineUiSurface {
+                bot_id,
+                session_id,
+                surface,
+            } => {
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id, session_id, surface, false, false, cx,
+                );
+            }
+            BotSpaceCommand::OpenUiSurfaceCanvas {
+                bot_id,
+                session_id,
+                surface,
+            } => {
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id, session_id, surface, true, false, cx,
+                );
+            }
+            BotSpaceCommand::CloseUiSurfaceCanvas => {
+                self.close_bot_canvas_side_panel(cx);
+            }
+            BotSpaceCommand::CopyUiSurfaceHtml {
+                bot_id: _,
+                session_id,
+                surface,
+            } => {
+                self.copy_ui_surface_html_source_for(session_id, surface, true, cx);
+            }
+            BotSpaceCommand::ExportUiSurfacePng {
+                bot_id: _,
+                session_id,
+                surface,
+            } => {
+                self.export_ui_surface_png_for(session_id, surface, true, cx);
+            }
+            BotSpaceCommand::OpenUiSurfaceExternal {
+                bot_id: _,
+                session_id,
+                surface,
+            } => {
+                self.open_ui_surface_external_for(session_id, surface, true, cx);
+            }
+            BotSpaceCommand::ToggleUiSurfacePin {
+                bot_id,
+                session_id,
+                surface,
+                pinned,
+            } => {
+                self.toggle_ui_surface_pin_for(session_id, surface, pinned, Some(bot_id), cx);
             }
             BotSpaceCommand::CreateRoutine {
                 bot_id,
@@ -2723,7 +2947,7 @@ impl VibexWorkbench {
         }
     }
 
-    fn active_bot_composer_scope_key(&self) -> Option<String> {
+    pub(super) fn active_bot_composer_scope_key(&self) -> Option<String> {
         if matches!(self.bot_shell.nsh_subview, Some(BotNshSubView::CreateBot)) {
             return None;
         }
@@ -3123,6 +3347,8 @@ impl VibexWorkbench {
                     text: item.text.clone(),
                     attachments: item.attachments.clone(),
                     correlation_id: None,
+                    prompt_context: None,
+                    provenance: vibex_core::MessageProvenance::HumanInput,
                 };
                 let steer_sid = sid.clone();
                 let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -3806,6 +4032,45 @@ impl VibexWorkbench {
             return;
         }
 
+        if let Some(surface_id_raw) = target_trimmed.strip_prefix("vibex://ui/").or_else(|| {
+            (kind == "ui" || kind == "ui_surface")
+                .then_some(target_trimmed)
+                .filter(|s| !s.is_empty())
+        }) {
+            let surface_id_str = surface_id_raw.split(['?', '#']).next().unwrap_or("");
+            if !surface_id_str.is_empty()
+                && let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone()
+                && let Some(session_id) = self.bot_shell.active_session_id_for_bot(&bot_id)
+            {
+                let timeline_items = if self.view_session_id.as_ref() == Some(&session_id) {
+                    Some(self.timeline.items.as_slice())
+                } else {
+                    self.session_views
+                        .get(session_id.as_str())
+                        .map(|view| view.timeline.items.as_slice())
+                };
+                if let Some(items) = timeline_items
+                    && let Ok(parsed_id) = vibex_core::UiSurfaceId::parse(surface_id_str)
+                    && let Some(resolved) =
+                        vibex_ui::resolve_session_ui_surfaces(items).remove(&parsed_id)
+                    && matches!(
+                        resolved.payload.mode,
+                        UiSurfaceMode::Html | UiSurfaceMode::McpApp
+                    )
+                {
+                    self.activate_bot_inline_canvas_deferred(
+                        bot_id,
+                        session_id,
+                        resolved.payload,
+                        true,
+                        false,
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
+
         if target_trimmed.starts_with("http://") || target_trimmed.starts_with("https://") {
             cx.open_url(target_trimmed);
             return;
@@ -4415,6 +4680,135 @@ impl VibexWorkbench {
         }));
     }
 
+    fn sync_bot_ui_surfaces(&mut self, cx: &mut Context<Self>) {
+        if !self.bot_shell.bot_mode {
+            return;
+        }
+        let Some(BotSpaceTarget::Bot(bot_id)) = self.bot_shell.space_target.clone() else {
+            self.reclaim_bot_canvases_outside_session(None, cx);
+            return;
+        };
+        let Some(active_session_id) = self.bot_shell.active_session_id_for_bot(&bot_id) else {
+            self.reclaim_bot_canvases_outside_session(None, cx);
+            return;
+        };
+        self.reclaim_bot_canvases_outside_session(Some(&active_session_id), cx);
+
+        let timeline_items = if self.view_session_id.as_ref() == Some(&active_session_id) {
+            self.timeline.items.as_slice()
+        } else if let Some(view) = self.session_views.get(active_session_id.as_str()) {
+            view.timeline.items.as_slice()
+        } else {
+            return;
+        };
+        if !timeline_items
+            .iter()
+            .any(|item| matches!(item.payload, TimelinePayload::UiSurface(_)))
+        {
+            return;
+        }
+
+        let tail_start_seq = timeline_items
+            .len()
+            .checked_sub(6)
+            .and_then(|idx| timeline_items.get(idx))
+            .map(|item| item.sequence)
+            .unwrap_or(0);
+
+        let resolved_map = vibex_ui::resolve_session_ui_surfaces(timeline_items);
+        let mut html_surfaces: Vec<(vibex_ui::ResolvedUiSurface, Option<i64>)> = resolved_map
+            .into_values()
+            .filter(|resolved| {
+                matches!(
+                    resolved.payload.mode,
+                    UiSurfaceMode::Html | UiSurfaceMode::McpApp
+                )
+            })
+            .map(|resolved| {
+                let latest_ts = timeline_items
+                    .iter()
+                    .rev()
+                    .find(|item| item.sequence == resolved.latest_sequence)
+                    .map(|item| item.timestamp_ms);
+                (resolved, latest_ts)
+            })
+            .collect();
+        if html_surfaces.is_empty() {
+            return;
+        }
+        html_surfaces.sort_by_key(|(resolved, _)| std::cmp::Reverse(resolved.latest_sequence));
+
+        for (resolved, _) in &html_surfaces {
+            self.ensure_ui_surface_snapshot_loaded_for(&active_session_id, &resolved.payload, cx);
+        }
+
+        if !self.can_host_bot_inline_canvas(cx) {
+            return;
+        }
+
+        let is_dark = cx.theme().is_dark();
+
+        // 1. Live-refresh any already-loaded Bot canvas (inline or side panel)
+        //    whenever its revision or desktop theme polarity changes.
+        let active_side_id = self.bot_shell.canvas_manager.active_side_surface_id();
+        for (resolved, _) in &html_surfaces {
+            let sid = resolved.payload.surface_id.as_str();
+            if self
+                .bot_shell
+                .canvas_manager
+                .needs_refresh(sid, resolved.payload.revision, is_dark)
+            {
+                let in_side = active_side_id.as_deref() == Some(sid);
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id.clone(),
+                    active_session_id.clone(),
+                    resolved.payload.clone(),
+                    in_side,
+                    false,
+                    cx,
+                );
+            }
+        }
+
+        // 2. Auto-activate inline live canvas inside the chat card (never
+        //    auto-opening the side panel) for freshly streamed canvases OR the
+        //    single latest canvas in the conversation tail.
+        let mut activated_tail_once = false;
+        for (idx, (resolved, latest_ts)) in html_surfaces.into_iter().enumerate() {
+            if matches!(
+                resolved.effective_status,
+                UiSurfaceStatus::Dismissed | UiSurfaceStatus::Error
+            ) {
+                continue;
+            }
+            let sid = resolved.payload.surface_id.as_str();
+            if self.bot_shell.canvas_manager.has_live_or_loading(sid) {
+                continue;
+            }
+            let auto_key = format!("bot:{sid}:{}", resolved.payload.revision);
+            if self.ui_surface_auto_activated.contains(&auto_key) {
+                continue;
+            }
+            let is_fresh = latest_ts.is_some_and(|ts| ts >= self.app_started_at_ms);
+            let is_latest_in_tail =
+                idx == 0 && !activated_tail_once && resolved.latest_sequence >= tail_start_seq;
+            if is_fresh || is_latest_in_tail {
+                self.ui_surface_auto_activated.insert(auto_key);
+                if is_latest_in_tail {
+                    activated_tail_once = true;
+                }
+                self.activate_bot_inline_canvas_deferred(
+                    bot_id.clone(),
+                    active_session_id.clone(),
+                    resolved.payload,
+                    false,
+                    false,
+                    cx,
+                );
+            }
+        }
+    }
+
     fn submit_bot_ui_surface_from_nsh(
         &mut self,
         bot_id: BotId,
@@ -4519,6 +4913,8 @@ impl VibexWorkbench {
             schedule: preset.to_schedule(unix_timestamp_ms()),
             mode: ScheduledTaskBotRoutineMode::HomeSession,
             precheck: ScheduledTaskPrecheckKind::None,
+            target_session_id: None,
+            delivery_session_id: None,
         };
         self.bot_shell.action_error = None;
         cx.notify();
@@ -5806,7 +6202,7 @@ impl VibexWorkbench {
                     let _ = handle.update(cx, |_, window, _| window.activate_window());
                     return;
                 }
-                self.open_bot_live_pill_window(backend, bot, Some(active), None, cx);
+                self.open_bot_live_pill_window(backend, bot, Some(active), None, None, cx);
                 return;
             }
             if !force_handover {
@@ -5823,6 +6219,26 @@ impl VibexWorkbench {
             .bot_live_config_for(&bot.id, bot.autonomy_preset);
         let idle_timeout_secs = saved_cfg.clamped_idle_timeout_secs();
         let pointer_copilot_enabled = saved_cfg.pointer_copilot_enabled;
+
+        // Auto-enable built-in offline STT (SenseVoice Small) and start the
+        // background download when Live Co-Pilot will rely on global STT and
+        // no STT engine/model is ready yet.
+        let uses_global_stt = match &saved_cfg.backend {
+            None | Some(vibex_core::BotLiveBackendSelection::BotDefault { .. }) => {
+                std::env::var("VIBEX_BOT_LIVE_REALTIME_URL")
+                    .ok()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+            }
+            Some(vibex_core::BotLiveBackendSelection::Composed { stt, .. }) => {
+                matches!(stt, vibex_core::BotLiveSttConfig::Off)
+            }
+            Some(vibex_core::BotLiveBackendSelection::NativeRealtime { .. }) => false,
+        };
+        if uses_global_stt {
+            self.ensure_speech_ready_for_bot_live(cx);
+        }
+
         let global_stt = self.ui_state.speech.to_bot_live_stt_config();
         let backend_selection = match saved_cfg.backend {
             None | Some(vibex_core::BotLiveBackendSelection::BotDefault { .. }) => {
@@ -5866,7 +6282,11 @@ impl VibexWorkbench {
         let join =
             tokio.spawn(async move { start_backend.bot().start_bot_live_copilot(request).await });
 
-        // Close any previous Bot's floating pill & overlay before opening the new ones.
+        // Close any previous Bot's floating pill & overlay immediately before
+        // starting the new session (cancelling any in-flight flight animation).
+        self.bot_shell.takeoff_pending_live_bot_id = None;
+        self.bot_shell.takeoff_pending_fallback_task = None;
+        self.bot_shell.returning_live_bot_id = None;
         if let Some(prev) = self.bot_live_pill_window.take() {
             let _ = prev.update(cx, |_, window, _| window.remove_window());
         }
@@ -5880,14 +6300,38 @@ impl VibexWorkbench {
             let outcome = match join.await {
                 Ok(Ok(live)) => Ok(live),
                 Ok(Err(err)) => Err(format_bot_backend_error(&err)),
-                Err(_) => Err("Live co-pilot start task was interrupted".to_string()),
+                Err(_) => Err("Bot SayGo start task was interrupted".to_string()),
             };
             let _ = this.update(cx, |this, cx| {
                 this.bot_live_pill_open_task = None;
                 match outcome {
                     Ok(live) => {
+                        this.bot_shell.returning_live_bot_id = None;
                         this.bot_shell.active_live_copilot = Some(live.clone());
                         this.bot_shell.live_platform_capabilities = Some(live.capabilities.clone());
+                        let takeoff_anchor = this.bot_live_chat_avatar_anchor(&bot_for_open.id, cx);
+                        if takeoff_anchor.is_some() {
+                            let pending_id = bot_for_open.id.clone();
+                            this.bot_shell.takeoff_pending_live_bot_id = Some(pending_id.clone());
+                            this.bot_shell.takeoff_pending_fallback_task =
+                                Some(cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(300))
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        if this.bot_shell.takeoff_pending_live_bot_id.as_ref()
+                                            == Some(&pending_id)
+                                        {
+                                            this.bot_shell.takeoff_pending_live_bot_id = None;
+                                            this.bot_shell.takeoff_pending_fallback_task = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }));
+                        } else {
+                            this.bot_shell.takeoff_pending_live_bot_id = None;
+                            this.bot_shell.takeoff_pending_fallback_task = None;
+                        }
                         // Open the click-through overlay first and the interactive
                         // Companion Pill second so the Pill stays above the overlay
                         // in topmost Z-order.
@@ -5902,6 +6346,7 @@ impl VibexWorkbench {
                             bot_for_open,
                             Some(live),
                             None,
+                            takeoff_anchor,
                             cx,
                         );
                     }
@@ -5913,6 +6358,7 @@ impl VibexWorkbench {
                             bot_for_open,
                             None,
                             Some(message),
+                            None,
                             cx,
                         );
                     }
@@ -5942,15 +6388,104 @@ impl VibexWorkbench {
         }));
     }
 
-    pub(super) fn stop_bot_live_copilot_from_ui(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.bot_live_pill_window.take() {
-            let _ = handle.update(cx, |_, window, _| window.remove_window());
+    /// Returns the screen/window anchor for `bot_id`'s direct chat top-center
+    /// avatar slot **only** when that Bot's direct chat is actively visible on
+    /// screen and motion is enabled.
+    fn bot_live_chat_avatar_anchor(
+        &self,
+        bot_id: &BotId,
+        cx: &gpui::App,
+    ) -> Option<crate::bot_live_pill::BotLiveFlightAnchor> {
+        if !self.bot_shell.bot_mode
+            || self.bot_shell.nsh_subview.is_some()
+            || self.bot_stage_is_fullscreen()
+            || crate::motion::reduced_motion(cx)
+        {
+            return None;
         }
+        if self.bot_shell.space_target.as_ref() != Some(&BotSpaceTarget::Bot(bot_id.clone())) {
+            return None;
+        }
+        let (stage_bounds, win_bounds) = self.bot_shell.nsh_main_stage_geometry.get()?;
+        let stage_w = f32::from(stage_bounds.size.width);
+        let stage_h = f32::from(stage_bounds.size.height);
+        if stage_w <= 1.0 || stage_h <= 1.0 {
+            return None;
+        }
+        let win_ox = f32::from(win_bounds.origin.x);
+        let win_oy = f32::from(win_bounds.origin.y);
+        let is_wayland = crate::bot_live_overlay::is_wayland_session();
+        let hyprland_placement = if is_wayland {
+            crate::bot_live_overlay::hyprland_process_window_placement()
+        } else {
+            None
+        };
+        let main_window_origin = if !is_wayland || win_ox.abs() > 0.5 || win_oy.abs() > 0.5 {
+            Some((win_ox, win_oy))
+        } else {
+            None
+        };
+        Some(crate::bot_live_pill::BotLiveFlightAnchor {
+            stage_center_x: f32::from(stage_bounds.origin.x) + stage_w * 0.5,
+            stage_avatar_top_y: f32::from(stage_bounds.origin.y) + 8.0,
+            main_window_origin,
+            hyprland_placement,
+            main_window_size: (
+                f32::from(win_bounds.size.width),
+                f32::from(win_bounds.size.height),
+            ),
+        })
+    }
+
+    /// Closes the SayGo Companion Pill (and always removes the click-through
+    /// annotation overlay immediately). When `allow_return_animation` is true
+    /// and `bot_id`'s direct chat is currently open on screen, flies the
+    /// Companion Pill back into the chat avatar slot before removing the window.
+    fn close_bot_live_pill_with_optional_return(
+        &mut self,
+        bot_id: Option<BotId>,
+        allow_return_animation: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.bot_shell.takeoff_pending_live_bot_id = None;
+        self.bot_shell.takeoff_pending_fallback_task = None;
+        self.bot_live_overlay_open_task = None;
         if let Some(handle) = self.bot_live_overlay_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
-        self.bot_shell.active_live_copilot = None;
+
+        if allow_return_animation
+            && let Some(bot_id) = bot_id
+            && let Some(handle) = self.bot_live_pill_window
+            && let Some(anchor) = self.bot_live_chat_avatar_anchor(&bot_id, cx)
+        {
+            self.bot_shell.returning_live_bot_id = Some(bot_id);
+            let started = handle
+                .update(cx, |surface, window, cx| {
+                    surface.start_return_flight(anchor, window, cx);
+                })
+                .is_ok();
+            if started {
+                cx.notify();
+                return;
+            }
+        }
+
+        self.bot_shell.returning_live_bot_id = None;
+        if let Some(handle) = self.bot_live_pill_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         cx.notify();
+    }
+
+    pub(super) fn stop_bot_live_copilot_from_ui(&mut self, cx: &mut Context<Self>) {
+        let closing_bot_id = self
+            .bot_shell
+            .active_live_copilot
+            .as_ref()
+            .map(|live| live.bot_id.clone());
+        self.bot_shell.active_live_copilot = None;
+        self.close_bot_live_pill_with_optional_return(closing_bot_id, true, cx);
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -6046,15 +6581,15 @@ impl VibexWorkbench {
         let target_name = target_bot.name.clone();
         let locale = current_bot_locale();
         let title = locale.tr_fmt(
-            "Switch live co-pilot to \"{target}\"?",
-            "切换实时协同给「{target}」？",
-            "切換即時協同給「{target}」？",
+            "Switch Bot SayGo to \"{target}\"?",
+            "切换 Bot SayGo 给「{target}」？",
+            "切換 Bot SayGo 給「{target}」？",
             &[("target", target_name)],
         );
         let body = locale.tr_fmt(
-            "The active session for \"{holder}\" will end and save a summary to its home chat.",
-            "「{holder}」的当前实时协同将结束，并把摘要保存到其主对话。",
-            "「{holder}」的目前即時協同將結束，並把摘要儲存到其主對話。",
+            "The active Bot SayGo session for \"{holder}\" will end and save a summary to its home chat.",
+            "「{holder}」当前的 Bot SayGo 会话将结束，并把摘要保存到其主对话。",
+            "「{holder}」目前的 Bot SayGo 對話將結束，並把摘要儲存到其主對話。",
             &[("holder", holder_name)],
         );
         let cancel_label = locale.tr("Cancel", "取消", "取消").to_string();
@@ -6105,6 +6640,7 @@ impl VibexWorkbench {
         bot: BotRecord,
         initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
         initial_error: Option<String>,
+        takeoff_anchor: Option<crate::bot_live_pill::BotLiveFlightAnchor>,
         cx: &mut Context<Self>,
     ) {
         self.open_bot_live_pill_window_with_mode(
@@ -6112,17 +6648,20 @@ impl VibexWorkbench {
             bot,
             initial_live,
             initial_error,
+            takeoff_anchor,
             true,
             cx,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_bot_live_pill_window_with_mode(
         &mut self,
         backend: BackendFacade,
         bot: BotRecord,
         initial_live: Option<vibex_core::BotLiveCoPilotSnapshot>,
         initial_error: Option<String>,
+        takeoff_anchor: Option<crate::bot_live_pill::BotLiveFlightAnchor>,
         prefer_wayland_layer_shell: bool,
         cx: &mut Context<Self>,
     ) {
@@ -6218,6 +6757,7 @@ impl VibexWorkbench {
         let fallback_bot = bot.clone();
         let fallback_live = initial_live.clone();
         let fallback_error = initial_error.clone();
+        let fallback_anchor = takeoff_anchor;
 
         let open_window = cx.open_window(options, move |window, cx| {
             crate::theme::apply_appearance(&appearance_state, backdrop, Some(window), cx);
@@ -6236,6 +6776,7 @@ impl VibexWorkbench {
                     bot_appearance,
                     fixed_region_mode,
                     canvas_overlay_mode,
+                    takeoff_anchor,
                     window,
                     cx,
                 )
@@ -6265,7 +6806,33 @@ impl VibexWorkbench {
                                 this.select_session(sid, cx);
                             });
                         }
-                        crate::bot_live_pill::BotLivePillSurfaceEvent::Closed => {
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::TakeoffStarted(bot_id) => {
+                            let bot_id = bot_id.clone();
+                            let _ = workbench.update(cx, |this, cx| {
+                                if this.bot_shell.takeoff_pending_live_bot_id.as_ref()
+                                    == Some(&bot_id)
+                                {
+                                    this.bot_shell.takeoff_pending_live_bot_id = None;
+                                    this.bot_shell.takeoff_pending_fallback_task = None;
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::CloseRequested(bot_id) => {
+                            let bot_id = bot_id.clone();
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.bot_shell.active_live_copilot = None;
+                                this.close_bot_live_pill_with_optional_return(
+                                    Some(bot_id),
+                                    true,
+                                    cx,
+                                );
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::ReturnFlightFinished(
+                            bot_id,
+                        ) => {
+                            let bot_id = bot_id.clone();
                             let _ = workbench.update(cx, |this, cx| {
                                 if let Some(handle) = this.bot_live_pill_window.take() {
                                     let _ =
@@ -6275,7 +6842,22 @@ impl VibexWorkbench {
                                     let _ =
                                         handle.update(cx, |_, window, _| window.remove_window());
                                 }
+                                if this.bot_shell.returning_live_bot_id.as_ref() == Some(&bot_id) {
+                                    this.bot_shell.returning_live_bot_id = None;
+                                    this.bot_shell.live_avatar_landed_seq = this
+                                        .bot_shell
+                                        .live_avatar_landed_seq
+                                        .wrapping_add(1)
+                                        .max(1);
+                                    this.bot_shell.live_avatar_landed =
+                                        Some((this.bot_shell.live_avatar_landed_seq, bot_id));
+                                }
                                 cx.notify();
+                            });
+                        }
+                        crate::bot_live_pill::BotLivePillSurfaceEvent::Closed => {
+                            let _ = workbench.update(cx, |this, cx| {
+                                this.close_bot_live_pill_with_optional_return(None, false, cx);
                             });
                         }
                     }
@@ -6294,7 +6876,7 @@ impl VibexWorkbench {
                 this.bot_live_pill_open_task = None;
                 match opened {
                     Ok(handle) => {
-                        this.bot_live_pill_window = Some(handle.into());
+                        this.bot_live_pill_window = Some(handle);
                         cx.notify();
                     }
                     Err(err) if use_wayland_layer_shell => {
@@ -6308,6 +6890,7 @@ impl VibexWorkbench {
                             fallback_bot,
                             fallback_live,
                             fallback_error,
+                            fallback_anchor,
                             false,
                             cx,
                         );

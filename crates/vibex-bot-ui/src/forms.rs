@@ -5,12 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use nsh_base::{MarkdownOptions, button, input, text_view};
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_core::{
     BotId, ElicitationAnswerValue, ElicitationField, ElicitationFieldKind, ElicitationRequest,
     ElicitationRequestStatus, ElicitationResolution, ElicitationResolutionAction, UiButtonKind,
-    UiGap, UiNode, UiNodeKind, UiSemanticTone, UiStackDirection, UiSurfaceStatus, VibexSessionId,
-    unix_timestamp_ms,
+    UiGap, UiNode, UiNodeKind, UiSemanticTone, UiStackDirection, UiSurfaceMode, UiSurfacePayload,
+    UiSurfaceStatus, VibexSessionId, unix_timestamp_ms,
 };
 use vibex_ui::agent::ElicitationFormDraft;
 use vibex_ui::ui_surface::{
@@ -19,10 +19,13 @@ use vibex_ui::ui_surface::{
 };
 
 use crate::{
-    bridge::{BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale},
-    controls::{badge_pill, gradient_button, pill_button},
+    bridge::{
+        BOT_HTML_CANVAS_COMPONENT, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand,
+        BotSpaceLocale, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState,
+    },
+    controls::{badge_pill, gradient_button, icon_btn, pill_button},
     icons,
-    theme::{BotPalette, SpaceTheme, with_alpha},
+    theme::{BotPalette, SpaceTheme, contrast_fg, with_alpha},
 };
 
 /// Translates raw tool/MCP identifiers into warm, human-readable status text
@@ -99,10 +102,21 @@ pub(crate) fn humanize_tool_activity(
                 "已跟進後台 Agent 進度",
             )
         }
-    } else if lower.contains("vibex_render_ui")
-        || lower.contains("vibex_update_ui")
-        || lower.contains("vibex_render_html")
-    {
+    } else if lower.contains("vibex_render_html") {
+        if running {
+            locale.tr(
+                "Building an interactive canvas for you…",
+                "正在为你生成交互画布…",
+                "正在為你產生互動畫布…",
+            )
+        } else {
+            locale.tr(
+                "Prepared an interactive canvas",
+                "已为你准备好交互画布",
+                "已為你準備好互動畫布",
+            )
+        }
+    } else if lower.contains("vibex_render_ui") || lower.contains("vibex_update_ui") {
         if running {
             locale.tr(
                 "Preparing an interactive card for you…",
@@ -222,6 +236,34 @@ pub(crate) fn humanize_tool_activity(
                 "Coordinated with a teammate Bot",
                 "已与其他协作 Bot 沟通",
                 "已與其他協作 Bot 溝通",
+            )
+        }
+    } else if lower.contains("bot_item_list") {
+        if running {
+            locale.tr(
+                "Checking your work items…",
+                "正在查看工作事项列表…",
+                "正在檢視工作事項清單…",
+            )
+        } else {
+            locale.tr(
+                "Checked work items",
+                "已查看工作事项列表",
+                "已檢視工作事項清單",
+            )
+        }
+    } else if lower.contains("bot_item_get") {
+        if running {
+            locale.tr(
+                "Checking work item details…",
+                "正在查看工作事项详情…",
+                "正在檢視工作事項詳情…",
+            )
+        } else {
+            locale.tr(
+                "Checked work item details",
+                "已查看工作事项详情",
+                "已檢視工作事項詳情",
             )
         }
     } else if lower.contains("bot_item_upsert") {
@@ -503,6 +545,48 @@ pub(crate) fn humanize_permission_card(
                     "{bot} wants to save a preference or note to its durable memory.",
                     "{bot} 想把刚才的约定或偏好写进长期记忆，下次继续记住。",
                     "{bot} 想把剛才的約定或偏好寫進長期記憶，下次繼續記住。",
+                    &[("bot", bot_name.to_string())],
+                )
+            } else {
+                detail_trimmed.to_string()
+            },
+            Some(title_trimmed.to_string()),
+        )
+    } else if lower.contains("bot_item_list") {
+        (
+            locale
+                .tr(
+                    "List work items?",
+                    "想查看工作事项列表",
+                    "想檢視工作事項清單",
+                )
+                .to_string(),
+            if is_generic_approval_detail {
+                locale.tr_fmt(
+                    "{bot} wants to inspect the current work items.",
+                    "{bot} 想查看当前的工作事项列表。",
+                    "{bot} 想檢視目前的工作事項清單。",
+                    &[("bot", bot_name.to_string())],
+                )
+            } else {
+                detail_trimmed.to_string()
+            },
+            Some(title_trimmed.to_string()),
+        )
+    } else if lower.contains("bot_item_get") {
+        (
+            locale
+                .tr(
+                    "Inspect a work item?",
+                    "想查看工作事项详情",
+                    "想檢視工作事項詳情",
+                )
+                .to_string(),
+            if is_generic_approval_detail {
+                locale.tr_fmt(
+                    "{bot} wants to inspect the latest details of a work item.",
+                    "{bot} 想查看一条工作事项的最新详情。",
+                    "{bot} 想檢視一條工作事項的最新詳情。",
                     &[("bot", bot_name.to_string())],
                 )
             } else {
@@ -1408,8 +1492,8 @@ fn format_elicitation_receipt(
     }
 }
 
-/// Renders a native NSH Intelligent UI (`vibex_render_ui` / `UiSurface`) card
-/// inside the Bot direct chat stream with humanized Bot styling.
+/// Renders a native NSH Intelligent UI (`vibex_render_ui` / `vibex_render_html` /
+/// `UiSurface`) card inside the Bot direct chat stream with humanized Bot styling.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_bot_ui_surface_card(
     resolved: &ResolvedUiSurface,
@@ -1423,8 +1507,30 @@ pub(crate) fn render_bot_ui_surface_card(
     bridge: Arc<BotSpaceBridge>,
     forms: Signal<HashMap<String, UiSurfaceFormState>>,
     reply_quote: Signal<Option<(String, String)>>,
+    snapshot_state: Option<&BotUiSurfaceSnapshotState>,
+    inline_state: Option<&BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
+    is_canvas_active: bool,
 ) -> AnyElement {
     let surface = &resolved.payload;
+    if matches!(surface.mode, UiSurfaceMode::Html | UiSurfaceMode::McpApp) {
+        return render_bot_html_ui_surface_card(
+            resolved,
+            surface,
+            session_id,
+            bot_id,
+            pal,
+            theme,
+            locale,
+            max_w,
+            bridge,
+            reply_quote,
+            snapshot_state,
+            inline_state,
+            inline_canvas_capable,
+            is_canvas_active,
+        );
+    }
     let sid_key = surface.surface_id.as_str().to_string();
     let form_state = forms
         .with(|m| m.get(&sid_key).cloned())
@@ -1751,6 +1857,883 @@ pub(crate) fn render_bot_ui_surface_card(
         .justify_start()
         .child(card)
         .into_element()
+}
+
+fn canvas_thumbnail_height_px(
+    width: Option<u32>,
+    height: Option<u32>,
+    preferred_height_px: Option<u32>,
+) -> f32 {
+    if let (Some(w), Some(h)) = (width, height)
+        && w > 0
+        && h > 0
+    {
+        let ratio = (h as f32) / (w as f32);
+        return (560.0 * ratio).clamp(180.0, 340.0);
+    }
+    preferred_height_px
+        .map(|h| (h as f32).clamp(180.0, 340.0))
+        .unwrap_or(240.0)
+}
+
+/// Renders a Tier-2 Agent Canvas (`UiSurfaceMode::Html`) or MCP App
+/// (`UiSurfaceMode::McpApp`) card inside the Bot direct chat stream:
+/// - Embeds the live interactive GPUI `BrowserSurface` inline via the
+///   registered native component [`BOT_HTML_CANVAS_COMPONENT`] when active;
+/// - Displays an explicit-height PNG snapshot thumbnail (preventing NSH
+///   zero-height layout collapse) with one-click live activation when parked;
+/// - Opens the dedicated pure Bot Canvas Side Panel (never the Project Code
+///   Editor) when expanded to the side.
+#[allow(clippy::too_many_arguments)]
+fn render_bot_html_ui_surface_card(
+    resolved: &ResolvedUiSurface,
+    surface: &UiSurfacePayload,
+    session_id: Option<VibexSessionId>,
+    bot_id: BotId,
+    pal: BotPalette,
+    theme: SpaceTheme,
+    locale: BotSpaceLocale,
+    max_w: Length,
+    bridge: Arc<BotSpaceBridge>,
+    reply_quote: Signal<Option<(String, String)>>,
+    snapshot_state: Option<&BotUiSurfaceSnapshotState>,
+    inline_state: Option<&BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
+    is_canvas_active: bool,
+) -> AnyElement {
+    let sid_key = surface.surface_id.as_str().to_string();
+    let is_mcp_app = surface.mode == UiSurfaceMode::McpApp;
+
+    let origin_label = if !surface.origin_label.trim().is_empty() {
+        surface.origin_label.trim().to_string()
+    } else if is_mcp_app {
+        locale.tr("MCP App", "MCP 应用", "MCP 應用").to_string()
+    } else {
+        locale
+            .tr("Agent Canvas", "Agent 画布", "Agent 畫布")
+            .to_string()
+    };
+    let (origin_bg, origin_fg) = if is_mcp_app {
+        (with_alpha(theme.primary, 0.14), theme.primary)
+    } else {
+        (pal.soft_tint, pal.accent)
+    };
+
+    let summary_excerpt: String = surface
+        .fallback_markdown
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(4)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let quote_excerpt = if !summary_excerpt.is_empty() {
+        summary_excerpt
+            .lines()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else if let Some(sub) = surface
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sub.to_string()
+    } else {
+        surface.title.clone()
+    };
+
+    let has_ready_snapshot = matches!(
+        snapshot_state,
+        Some(BotUiSurfaceSnapshotState::Ready { .. })
+    );
+    let can_export_png = has_ready_snapshot
+        || surface
+            .html_meta
+            .as_ref()
+            .and_then(|meta| meta.snapshot_artifact_id.as_ref())
+            .is_some();
+
+    let mut meta_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .child(badge_pill(origin_label, origin_bg, origin_fg));
+
+    if surface.revision > 1 {
+        meta_row = meta_row.child(
+            text(format!("v{}", surface.revision))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_muted),
+        );
+    }
+
+    let is_inline_live =
+        !is_canvas_active && matches!(inline_state, Some(BotUiSurfaceInlineState::Live { .. }));
+    let is_inline_loading =
+        !is_canvas_active && matches!(inline_state, Some(BotUiSurfaceInlineState::Loading { .. }));
+    let expect_inline_canvas = is_inline_live || is_inline_loading;
+    let show_activate_button = !is_canvas_active && !expect_inline_canvas && inline_canvas_capable;
+
+    match resolved.effective_status {
+        UiSurfaceStatus::Streaming => {
+            meta_row = meta_row.child(badge_pill(
+                locale.tr("Updating", "更新中", "更新中"),
+                pal.soft_tint,
+                pal.accent,
+            ));
+        }
+        UiSurfaceStatus::Error => {
+            meta_row = meta_row.child(badge_pill(
+                locale.tr("Error", "出错", "出錯"),
+                with_alpha(theme.danger, 0.14),
+                theme.danger,
+            ));
+        }
+        _ if is_canvas_active => {
+            meta_row = meta_row.child(badge_pill(
+                locale.tr("Side canvas", "右侧展开中", "右側展開中"),
+                with_alpha(theme.success, 0.14),
+                theme.success,
+            ));
+        }
+        _ if is_inline_loading => {
+            meta_row = meta_row.child(badge_pill(
+                locale.tr("Loading", "加载交互中", "載入互動中"),
+                pal.soft_tint,
+                pal.accent,
+            ));
+        }
+        _ => {}
+    }
+
+    let mut header_left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(3.0))
+        .child(meta_row)
+        .child(
+            text(surface.title.clone())
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+        );
+
+    if let Some(sub) = surface
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        header_left = header_left.child(
+            text(sub.to_string())
+                .w_full()
+                .min_w(px(0.0))
+                .whitespace_normal()
+                .text_size(px(12.0))
+                .text_color(theme.fg_muted),
+        );
+    }
+
+    let mut header_actions = view()
+        .flex_shrink_0()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0));
+
+    if let Some(sid) = session_id.clone() {
+        let b_pin = bridge.clone();
+        let bid_pin = bot_id.clone();
+        let surf_pin = surface.clone();
+        let next_pinned = !surface.pinned;
+        let star_fg = if surface.pinned {
+            theme.warning
+        } else {
+            theme.fg_muted
+        };
+        header_actions = header_actions.child(icon_btn(
+            icons::star(surface.pinned),
+            26.0,
+            13.0,
+            star_fg,
+            theme.surface_hover,
+            None,
+            move || {
+                b_pin.send(BotSpaceCommand::ToggleUiSurfacePin {
+                    bot_id: bid_pin.clone(),
+                    session_id: sid.clone(),
+                    surface: surf_pin.clone(),
+                    pinned: next_pinned,
+                });
+            },
+        ));
+    }
+
+    {
+        let quote_title = surface.title.clone();
+        let quote_body = quote_excerpt;
+        let rq = reply_quote;
+        header_actions = header_actions.child(compact_canvas_action_btn(
+            locale.tr("Quote", "引用", "引用"),
+            icons::reply(),
+            theme,
+            move || {
+                rq.set(Some((quote_title.clone(), quote_body.clone())));
+            },
+        ));
+    }
+
+    if let Some(sid) = session_id.clone() {
+        if show_activate_button {
+            let b_act = bridge.clone();
+            let bid_act = bot_id.clone();
+            let sid_act = sid.clone();
+            let surf_act = surface.clone();
+            let fg_act = contrast_fg(pal.accent);
+            header_actions = header_actions.child(
+                button()
+                    .on_press(move || {
+                        b_act.send(BotSpaceCommand::ActivateInlineUiSurface {
+                            bot_id: bid_act.clone(),
+                            session_id: sid_act.clone(),
+                            surface: surf_act.clone(),
+                        });
+                    })
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(pal.accent)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(with_alpha(pal.accent, 0.88)))
+                    .active(|s| s.scale(0.97))
+                    .child(svg(icons::play()).size(px(11.0)).text_color(fg_act))
+                    .child(
+                        text(locale.tr("Interactive", "加载交互", "載入互動"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(fg_act),
+                    ),
+            );
+        }
+
+        let b_open = bridge.clone();
+        let bid_open = bot_id.clone();
+        let surf_open = surface.clone();
+        let side_secondary = expect_inline_canvas || show_activate_button;
+        let open_label = if is_canvas_active {
+            locale.tr("Return to chat", "收回会话", "收回對話")
+        } else if side_secondary {
+            locale.tr("Side canvas", "右侧展开", "右側展開")
+        } else {
+            locale.tr("Open canvas", "打开画布", "開啟畫布")
+        };
+        let (btn_bg, btn_hover, btn_fg, btn_border) = if is_canvas_active {
+            (
+                pal.soft_tint,
+                with_alpha(pal.accent, 0.22),
+                pal.accent,
+                Some(with_alpha(pal.accent, 0.36)),
+            )
+        } else if side_secondary {
+            (
+                theme.surface_subtle,
+                theme.surface_hover,
+                theme.fg_secondary,
+                Some(theme.border_subtle),
+            )
+        } else {
+            (
+                pal.accent,
+                with_alpha(pal.accent, 0.88),
+                contrast_fg(pal.accent),
+                None,
+            )
+        };
+        let mut open_btn = button()
+            .on_press(move || {
+                if is_canvas_active {
+                    b_open.send(BotSpaceCommand::CloseUiSurfaceCanvas);
+                } else {
+                    b_open.send(BotSpaceCommand::OpenUiSurfaceCanvas {
+                        bot_id: bid_open.clone(),
+                        session_id: sid.clone(),
+                        surface: surf_open.clone(),
+                    });
+                }
+            })
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(26.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(btn_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(btn_hover))
+            .active(|s| s.scale(0.97))
+            .child(svg(icons::panel_right()).size(px(12.0)).text_color(btn_fg))
+            .child(
+                text(open_label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(btn_fg),
+            );
+        if let Some(bc) = btn_border {
+            open_btn = open_btn.border(px(1.0)).border_color(bc);
+        }
+        header_actions = header_actions.child(open_btn);
+    }
+
+    let border_col = if is_canvas_active {
+        with_alpha(pal.accent, 0.42)
+    } else {
+        theme.border
+    };
+
+    let mut card = view()
+        .key(format!("bot-uisurf-card-{sid_key}"))
+        .flex_shrink(1.0)
+        .w_full()
+        .min_w(px(0.0))
+        .max_w(max_w)
+        .p(px(14.0))
+        .rounded(px(18.0))
+        .bg(theme.surface_card)
+        .border(px(1.0))
+        .border_color(border_col)
+        .gap(px(10.0))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap(px(8.0))
+                .child(header_left)
+                .child(header_actions),
+        );
+
+    let preferred_h = surface
+        .html_meta
+        .as_ref()
+        .and_then(|m| m.preferred_height_px);
+    let snap_meta_w = surface.html_meta.as_ref().and_then(|m| m.snapshot_width);
+    let snap_meta_h = surface.html_meta.as_ref().and_then(|m| m.snapshot_height);
+
+    let preview_body: AnyElement = if let Some(BotUiSurfaceInlineState::Live { height_px }) =
+        (!is_canvas_active).then_some(inline_state).flatten()
+    {
+        let canvas_h = height_px.clamp(240.0, 960.0);
+        view()
+            .w_full()
+            .min_w(px(0.0))
+            .h(px(canvas_h))
+            .overflow_hidden()
+            .rounded(px(12.0))
+            .border(px(1.0))
+            .border_color(theme.border_subtle)
+            .bg(theme.canvas_bg)
+            .child(
+                nsh_core::element::native(BOT_HTML_CANVAS_COMPONENT)
+                    .key(format!("bot-html-canvas-native-{sid_key}"))
+                    .prop("surface_id", serde_json::Value::String(sid_key.clone()))
+                    .w_full()
+                    .h(px(canvas_h)),
+            )
+            .into_element()
+    } else if let Some(BotUiSurfaceInlineState::Loading { height_px }) =
+        (!is_canvas_active).then_some(inline_state).flatten()
+    {
+        if let Some(BotUiSurfaceSnapshotState::Ready {
+            path,
+            width,
+            height,
+        }) = snapshot_state
+        {
+            let thumb_h = canvas_thumbnail_height_px(
+                (*width).or(snap_meta_w),
+                (*height).or(snap_meta_h),
+                preferred_h,
+            );
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .h(px(thumb_h))
+                .overflow_hidden()
+                .rounded(px(12.0))
+                .border(px(1.0))
+                .border_color(theme.border_subtle)
+                .bg(theme.canvas_bg)
+                .child(
+                    image(ImageSrc::from(path.clone()))
+                        .w_full()
+                        .h(px(thumb_h))
+                        .object_fit(ResizeMode::Contain),
+                )
+                .into_element()
+        } else {
+            let load_h = height_px.clamp(180.0, 320.0);
+            view()
+                .w_full()
+                .h(px(load_h))
+                .rounded(px(12.0))
+                .border(px(1.0))
+                .border_color(theme.border_subtle)
+                .bg(theme.surface_subtle)
+                .items_center()
+                .justify_center()
+                .child(
+                    text(locale.tr(
+                        "Loading live canvas",
+                        "正在加载交互画布",
+                        "正在載入互動畫布",
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg_muted),
+                )
+                .into_element()
+        }
+    } else {
+        match snapshot_state {
+            Some(BotUiSurfaceSnapshotState::Ready {
+                path,
+                width,
+                height,
+            }) => {
+                let thumb_h = canvas_thumbnail_height_px(
+                    (*width).or(snap_meta_w),
+                    (*height).or(snap_meta_h),
+                    preferred_h,
+                );
+                let img_el = image(ImageSrc::from(path.clone()))
+                    .w_full()
+                    .h(px(thumb_h))
+                    .object_fit(ResizeMode::Contain);
+                if let Some(sid) = session_id.clone() {
+                    let b_thumb = bridge.clone();
+                    let bid_thumb = bot_id.clone();
+                    let surf_thumb = surface.clone();
+                    let hover_border = with_alpha(pal.accent, 0.55);
+                    button()
+                        .on_press(move || {
+                            if is_canvas_active {
+                                b_thumb.send(BotSpaceCommand::CloseUiSurfaceCanvas);
+                            } else if inline_canvas_capable {
+                                b_thumb.send(BotSpaceCommand::ActivateInlineUiSurface {
+                                    bot_id: bid_thumb.clone(),
+                                    session_id: sid.clone(),
+                                    surface: surf_thumb.clone(),
+                                });
+                            } else {
+                                b_thumb.send(BotSpaceCommand::OpenUiSurfaceCanvas {
+                                    bot_id: bid_thumb.clone(),
+                                    session_id: sid.clone(),
+                                    surface: surf_thumb.clone(),
+                                });
+                            }
+                        })
+                        .w_full()
+                        .min_w(px(0.0))
+                        .h(px(thumb_h))
+                        .overflow_hidden()
+                        .rounded(px(12.0))
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(theme.canvas_bg)
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(hover_border))
+                        .child(img_el)
+                        .into_element()
+                } else {
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .h(px(thumb_h))
+                        .overflow_hidden()
+                        .rounded(px(12.0))
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(theme.canvas_bg)
+                        .child(img_el)
+                        .into_element()
+                }
+            }
+            Some(BotUiSurfaceSnapshotState::Loading) => {
+                let loading_label = locale.tr(
+                    "Loading canvas preview",
+                    "正在加载画布预览",
+                    "正在載入畫布預覽",
+                );
+                if let Some(sid) = session_id.clone() {
+                    let b_load = bridge.clone();
+                    let bid_load = bot_id.clone();
+                    let surf_load = surface.clone();
+                    button()
+                        .on_press(move || {
+                            if inline_canvas_capable {
+                                b_load.send(BotSpaceCommand::ActivateInlineUiSurface {
+                                    bot_id: bid_load.clone(),
+                                    session_id: sid.clone(),
+                                    surface: surf_load.clone(),
+                                });
+                            } else {
+                                b_load.send(BotSpaceCommand::OpenUiSurfaceCanvas {
+                                    bot_id: bid_load.clone(),
+                                    session_id: sid.clone(),
+                                    surface: surf_load.clone(),
+                                });
+                            }
+                        })
+                        .w_full()
+                        .h(px(140.0))
+                        .rounded(px(12.0))
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(theme.surface_subtle)
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(
+                            text(loading_label)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .into_element()
+                } else {
+                    view()
+                        .w_full()
+                        .h(px(140.0))
+                        .rounded(px(12.0))
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(theme.surface_subtle)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(loading_label)
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .into_element()
+                }
+            }
+            None | Some(BotUiSurfaceSnapshotState::Failed) => {
+                let prompt_label = if is_canvas_active {
+                    locale.tr(
+                        "Live interactive canvas is open in the side canvas panel",
+                        "实时交互画布已在右侧画布面板中打开",
+                        "即時互動畫布已在右側畫布面板中開啟",
+                    )
+                } else if inline_canvas_capable {
+                    locale.tr(
+                        "Click to load the live interactive canvas",
+                        "点击在会话中加载实时交互画布",
+                        "點擊在對話中載入即時互動畫布",
+                    )
+                } else {
+                    locale.tr(
+                        "Click to open the live interactive canvas",
+                        "点击在右侧画布面板打开实时交互画布",
+                        "點擊在右側畫布面板開啟即時互動畫布",
+                    )
+                };
+                let row_content = view()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                svg(icons::play())
+                                    .size(px(12.0))
+                                    .flex_shrink_0()
+                                    .text_color(origin_fg),
+                            )
+                            .child(
+                                text(prompt_label)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .whitespace_normal()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg_secondary),
+                            ),
+                    )
+                    .child(
+                        svg(icons::chevron_right())
+                            .size(px(12.0))
+                            .flex_shrink_0()
+                            .text_color(theme.fg_muted),
+                    );
+
+                if let Some(sid) = session_id.clone() {
+                    let b_launch = bridge.clone();
+                    let bid_launch = bot_id.clone();
+                    let surf_launch = surface.clone();
+                    button()
+                        .on_press(move || {
+                            if is_canvas_active {
+                                b_launch.send(BotSpaceCommand::CloseUiSurfaceCanvas);
+                            } else if inline_canvas_capable {
+                                b_launch.send(BotSpaceCommand::ActivateInlineUiSurface {
+                                    bot_id: bid_launch.clone(),
+                                    session_id: sid.clone(),
+                                    surface: surf_launch.clone(),
+                                });
+                            } else {
+                                b_launch.send(BotSpaceCommand::OpenUiSurfaceCanvas {
+                                    bot_id: bid_launch.clone(),
+                                    session_id: sid.clone(),
+                                    surface: surf_launch.clone(),
+                                });
+                            }
+                        })
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(theme.surface_subtle)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(theme.surface_hover))
+                        .child(row_content)
+                        .into_element()
+                } else {
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(12.0))
+                        .border(px(1.0))
+                        .border_color(theme.border_subtle)
+                        .bg(theme.surface_subtle)
+                        .child(row_content)
+                        .into_element()
+                }
+            }
+        }
+    };
+    card = card.child(preview_body);
+
+    if let Some(BotUiSurfaceInlineState::Failed { message }) =
+        (!is_canvas_active).then_some(inline_state).flatten()
+        && !message.trim().is_empty()
+    {
+        card = card.child(
+            view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(with_alpha(theme.danger, 0.08))
+                .border(px(1.0))
+                .border_color(with_alpha(theme.danger, 0.24))
+                .child(
+                    text(message.clone())
+                        .w_full()
+                        .whitespace_normal()
+                        .text_size(px(11.5))
+                        .text_color(theme.danger),
+                ),
+        );
+    }
+
+    if !is_inline_live && !summary_excerpt.is_empty() {
+        let b_sel = bridge.clone();
+        let sel_key = format!("form-canvas-summary:{sid_key}");
+        let normalized_summary =
+            vibex_ui::markdown::normalize_emphasized_autolinks(&summary_excerpt, false);
+        card = card.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .selectable(true)
+                .on_text_selection_change(move |ev: &TextSelectionEvent| {
+                    b_sel.set_active_bubble_selection(&sel_key, &ev.text);
+                })
+                .child(
+                    text_view()
+                        .markdown(Some(SharedString::from(normalized_summary)))
+                        .options(MarkdownOptions::default())
+                        .selectable(false)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_secondary),
+                ),
+        );
+    }
+
+    let sandbox_caption = if is_mcp_app {
+        locale.tr(
+            "MCP App · Sandboxed Bridge",
+            "MCP App · 沙箱桥接",
+            "MCP App · 沙箱橋接",
+        )
+    } else {
+        locale.tr(
+            "Sandboxed HTML · Offline CSP",
+            "沙箱 HTML · 离线安全策略",
+            "沙箱 HTML · 離線安全策略",
+        )
+    };
+
+    let mut footer_actions = view()
+        .flex_shrink_0()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+
+    if let Some(sid) = session_id {
+        {
+            let b_copy = bridge.clone();
+            let bid_copy = bot_id.clone();
+            let sid_copy = sid.clone();
+            let surf_copy = surface.clone();
+            footer_actions = footer_actions.child(compact_canvas_action_btn(
+                locale.tr("Copy HTML", "复制源码", "複製原始碼"),
+                icons::copy(),
+                theme,
+                move || {
+                    b_copy.send(BotSpaceCommand::CopyUiSurfaceHtml {
+                        bot_id: bid_copy.clone(),
+                        session_id: sid_copy.clone(),
+                        surface: surf_copy.clone(),
+                    });
+                },
+            ));
+        }
+
+        if can_export_png {
+            let b_png = bridge.clone();
+            let bid_png = bot_id.clone();
+            let sid_png = sid.clone();
+            let surf_png = surface.clone();
+            footer_actions = footer_actions.child(compact_canvas_action_btn(
+                locale.tr("Export PNG", "导出 PNG", "匯出 PNG"),
+                icons::download_import(),
+                theme,
+                move || {
+                    b_png.send(BotSpaceCommand::ExportUiSurfacePng {
+                        bot_id: bid_png.clone(),
+                        session_id: sid_png.clone(),
+                        surface: surf_png.clone(),
+                    });
+                },
+            ));
+        }
+
+        {
+            let b_ext = bridge.clone();
+            let bid_ext = bot_id;
+            let sid_ext = sid;
+            let surf_ext = surface.clone();
+            footer_actions = footer_actions.child(compact_canvas_action_btn(
+                locale.tr("Open External", "外部打开", "外部開啟"),
+                icons::globe(),
+                theme,
+                move || {
+                    b_ext.send(BotSpaceCommand::OpenUiSurfaceExternal {
+                        bot_id: bid_ext.clone(),
+                        session_id: sid_ext.clone(),
+                        surface: surf_ext.clone(),
+                    });
+                },
+            ));
+        }
+    }
+
+    let footer = view()
+        .w_full()
+        .min_w(px(0.0))
+        .pt(px(8.0))
+        .border_t(px(1.0))
+        .border_color(theme.border_subtle)
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            text(sandbox_caption)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        )
+        .child(footer_actions);
+
+    card = card.child(footer);
+
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .pt(px(12.0))
+        .flex_row()
+        .justify_start()
+        .child(card)
+        .into_element()
+}
+
+fn compact_canvas_action_btn(
+    label: &'static str,
+    icon: ImageSrc,
+    theme: SpaceTheme,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .on_press(on_press)
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded_full()
+        .bg(theme.surface_subtle)
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .cursor_pointer()
+        .hover(move |s| s.bg(theme.surface_hover))
+        .active(|s| s.scale(0.97))
+        .child(svg(icon).size(px(11.0)).text_color(theme.fg_secondary))
+        .child(
+            text(label)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.fg_secondary),
+        )
 }
 
 struct UiNodeRenderCtx<'a> {
@@ -3382,6 +4365,19 @@ mod tests {
             humanize_tool_activity("vibex_bot_routine_create", "", true, BotSpaceLocale::En)
                 .expect("routine create label");
         assert!(routine_create.contains("Scheduling a routine reminder"));
+
+        let item_list = humanize_tool_activity("vibex_bot_item_list", "", true, BotSpaceLocale::En)
+            .expect("item list label");
+        assert!(item_list.contains("Checking your work items"));
+
+        let item_get = humanize_tool_activity(
+            "Agent-delegation_vibex_bot_item_get",
+            "",
+            false,
+            BotSpaceLocale::ZhCn,
+        )
+        .expect("item get label");
+        assert!(item_get.contains("已查看工作事项详情"));
     }
 
     #[test]
@@ -3419,6 +4415,22 @@ mod tests {
             BotSpaceLocale::ZhCn,
         );
         assert!(delete_title.contains("删除"));
+
+        let (item_list_title, _, _) = humanize_permission_card(
+            "圆宝",
+            "vibex_bot_item_list",
+            "Approval required (CustomTool)",
+            BotSpaceLocale::En,
+        );
+        assert!(item_list_title.contains("List work items"));
+
+        let (item_get_title, _, _) = humanize_permission_card(
+            "圆宝",
+            "vibex_bot_item_get",
+            "Approval required (CustomTool)",
+            BotSpaceLocale::ZhCn,
+        );
+        assert!(item_get_title.contains("工作事项详情"));
     }
 
     #[test]
@@ -3541,6 +4553,10 @@ mod tests {
                     bridge.clone(),
                     forms,
                     reply_quote,
+                    None,
+                    None,
+                    false,
+                    false,
                 )
             })
         }
@@ -3636,6 +4652,531 @@ mod tests {
             quoted.1.contains("CI-1") && quoted.1.contains(long_cell),
             "quoted row reference should include complete row fields, got: {:?}",
             quoted
+        );
+    }
+
+    #[test]
+    fn html_canvas_ui_surface_card_renders_snapshot_and_dispatches_all_actions() {
+        use crate::bridge::BotSpaceSnapshot;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Size, TextEngine,
+            TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+        };
+        use std::cell::RefCell;
+        use std::sync::Mutex;
+        use vibex_core::{UiHtmlSurfaceMeta, UiSurfaceId, UiSurfacePayload};
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && w > max => Size {
+                        width: Points(max),
+                        height: Points((w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let surface_id = UiSurfaceId::new();
+        let session_id = VibexSessionId::new();
+        let bot_id = BotId::new();
+        let surface = ResolvedUiSurface {
+            payload: UiSurfacePayload {
+                surface_id: surface_id.clone(),
+                revision: 2,
+                mode: UiSurfaceMode::Html,
+                title: "Bicycle Diagram".to_string(),
+                subtitle: Some("Click parts to inspect specs".to_string()),
+                interaction: vibex_core::UiInteractionMode::Passive,
+                status: UiSurfaceStatus::Active,
+                spec: None,
+                html_meta: Some(UiHtmlSurfaceMeta {
+                    artifact_id: Some("art_html_1".to_string()),
+                    snapshot_artifact_id: Some("art_png_1".to_string()),
+                    preferred_height_px: Some(480),
+                    ..Default::default()
+                }),
+                fallback_markdown:
+                    "Interactive 9-part bicycle schematic.\nSupports system filters.".to_string(),
+                origin_label: String::new(),
+                pinned: false,
+            },
+            effective_status: UiSurfaceStatus::Active,
+            action: None,
+            latest_sequence: 12,
+        };
+
+        type CanvasCardSetup = (
+            ResolvedUiSurface,
+            VibexSessionId,
+            BotId,
+            Arc<BotSpaceBridge>,
+            Arc<Mutex<Option<(String, String)>>>,
+        );
+        thread_local! {
+            static CANVAS_CARD_SETUP: RefCell<Option<CanvasCardSetup>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn CanvasCardHarness() -> impl IntoElement {
+            let (surface, session_id, bot_id, bridge, quote_mirror) = CANVAS_CARD_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("canvas card setup populated");
+            let forms = signal(HashMap::<String, UiSurfaceFormState>::new());
+            let reply_quote = signal(Option::<(String, String)>::None);
+            effect(move || {
+                *quote_mirror.lock().unwrap() = reply_quote.get();
+            });
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let appearance = snap.appearance.clone();
+            let pal = crate::theme::bot_palette(vibex_core::BotAvatarColor::Teal, theme.dark);
+            let snap_state = BotUiSurfaceSnapshotState::Ready {
+                path: "/cache/snapshots/bike-r2.png".to_string(),
+                width: Some(800),
+                height: Some(480),
+            };
+            dynamic(move || {
+                render_bot_ui_surface_card(
+                    &surface,
+                    Some(session_id.clone()),
+                    bot_id.clone(),
+                    pal,
+                    theme,
+                    &appearance,
+                    BotSpaceLocale::En,
+                    px(600.0).into(),
+                    bridge.clone(),
+                    forms,
+                    reply_quote,
+                    Some(&snap_state),
+                    None,
+                    true,
+                    false,
+                )
+            })
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(640.0),
+                height: Points(720.0),
+            },
+        );
+        let (bridge, mut rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        let quote_mirror: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        CANVAS_CARD_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((
+                surface,
+                session_id.clone(),
+                bot_id.clone(),
+                bridge,
+                quote_mirror.clone(),
+            ));
+        });
+
+        let root = Root::new::<CanvasCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut all_text = Vec::new();
+        let mut image_ids: Vec<NodeId> = Vec::new();
+        let mut frame_heights: HashMap<NodeId, f32> = HashMap::new();
+        let mut pressable_views: Vec<NodeId> = Vec::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::Text { text, .. } => all_text.push(text.text.clone()),
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    } => pressable_views.push(id),
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Image,
+                    } => image_ids.push(id),
+                    MountItem::Frame { id, frame } => {
+                        frame_heights.insert(id, frame.size.height.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert!(all_text.iter().any(|t| t == "Agent Canvas"));
+        assert!(all_text.iter().any(|t| t == "v2"));
+        assert!(all_text.iter().any(|t| t == "Bicycle Diagram"));
+        assert!(all_text.iter().any(|t| t == "Interactive"));
+        assert!(all_text.iter().any(|t| t == "Side canvas"));
+        assert!(all_text.iter().any(|t| t == "Quote"));
+        assert!(all_text.iter().any(|t| t == "Copy HTML"));
+        assert!(all_text.iter().any(|t| t == "Export PNG"));
+        assert!(all_text.iter().any(|t| t == "Open External"));
+        assert!(all_text.iter().any(|t| t == "Sandboxed HTML · Offline CSP"));
+        assert!(
+            image_ids
+                .iter()
+                .any(|id| frame_heights.get(id).copied().unwrap_or(0.0) >= 180.0),
+            "HTML canvas card with Ready snapshot must render PNG thumbnail with non-zero explicit height (got {:?})",
+            image_ids
+                .iter()
+                .map(|id| (id, frame_heights.get(id)))
+                .collect::<Vec<_>>()
+        );
+
+        for id in pressable_views {
+            core.component_event(id, EventKind::Press, &EventPayload::None);
+            let _ = core.commit();
+        }
+
+        let mut saw_activate = false;
+        let mut saw_open = false;
+        let mut saw_copy = false;
+        let mut saw_export = false;
+        let mut saw_external = false;
+        let mut saw_pin = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                BotSpaceCommand::ActivateInlineUiSurface {
+                    bot_id: bid,
+                    session_id: sid,
+                    surface,
+                } => {
+                    assert_eq!(bid, bot_id);
+                    assert_eq!(sid, session_id);
+                    assert_eq!(surface.surface_id, surface_id);
+                    saw_activate = true;
+                }
+                BotSpaceCommand::OpenUiSurfaceCanvas {
+                    bot_id: bid,
+                    session_id: sid,
+                    surface,
+                } => {
+                    assert_eq!(bid, bot_id);
+                    assert_eq!(sid, session_id);
+                    assert_eq!(surface.surface_id, surface_id);
+                    saw_open = true;
+                }
+                BotSpaceCommand::CopyUiSurfaceHtml { surface, .. } => {
+                    assert_eq!(surface.surface_id, surface_id);
+                    saw_copy = true;
+                }
+                BotSpaceCommand::ExportUiSurfacePng { surface, .. } => {
+                    assert_eq!(surface.surface_id, surface_id);
+                    saw_export = true;
+                }
+                BotSpaceCommand::OpenUiSurfaceExternal { surface, .. } => {
+                    assert_eq!(surface.surface_id, surface_id);
+                    saw_external = true;
+                }
+                BotSpaceCommand::ToggleUiSurfacePin {
+                    surface, pinned, ..
+                } => {
+                    assert_eq!(surface.surface_id, surface_id);
+                    assert!(pinned);
+                    saw_pin = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_activate, "must dispatch ActivateInlineUiSurface");
+        assert!(saw_open, "must dispatch OpenUiSurfaceCanvas");
+        assert!(saw_copy, "must dispatch CopyUiSurfaceHtml");
+        assert!(saw_export, "must dispatch ExportUiSurfacePng");
+        assert!(saw_external, "must dispatch OpenUiSurfaceExternal");
+        assert!(saw_pin, "must dispatch ToggleUiSurfacePin");
+
+        let quoted = quote_mirror
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("clicking Quote on canvas card must populate reply_quote");
+        assert_eq!(quoted.0, "Bicycle Diagram");
+        assert!(quoted.1.contains("Interactive 9-part bicycle schematic."));
+    }
+
+    #[test]
+    fn live_inline_html_canvas_mounts_native_component_with_explicit_height() {
+        use crate::bridge::{BOT_HTML_CANVAS_COMPONENT, BotSpaceSnapshot};
+        use nsh_core::{
+            AttributedText, Core, MountItem, NodeId, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+        use std::cell::RefCell;
+        use vibex_core::{UiSurfaceId, UiSurfacePayload};
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && w > max => Size {
+                        width: Points(max),
+                        height: Points((w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let surface_id = UiSurfaceId::new();
+        let surface = ResolvedUiSurface {
+            payload: UiSurfacePayload {
+                surface_id: surface_id.clone(),
+                revision: 1,
+                mode: UiSurfaceMode::Html,
+                title: "Live Bike".to_string(),
+                subtitle: None,
+                interaction: vibex_core::UiInteractionMode::Passive,
+                status: UiSurfaceStatus::Active,
+                spec: None,
+                html_meta: None,
+                fallback_markdown: "Fallback text hidden while live.".to_string(),
+                origin_label: String::new(),
+                pinned: false,
+            },
+            effective_status: UiSurfaceStatus::Active,
+            action: None,
+            latest_sequence: 9,
+        };
+
+        thread_local! {
+            static LIVE_SETUP: RefCell<Option<(ResolvedUiSurface, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn LiveCardHarness() -> impl IntoElement {
+            let (surface, bridge) = LIVE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("live setup populated");
+            let forms = signal(HashMap::<String, UiSurfaceFormState>::new());
+            let reply_quote = signal(Option::<(String, String)>::None);
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let appearance = snap.appearance.clone();
+            let pal = crate::theme::bot_palette(vibex_core::BotAvatarColor::Teal, theme.dark);
+            let inline_state = BotUiSurfaceInlineState::Live { height_px: 460.0 };
+            let session_id = VibexSessionId::new();
+            let bot_id = BotId::new();
+            dynamic(move || {
+                render_bot_ui_surface_card(
+                    &surface,
+                    Some(session_id.clone()),
+                    bot_id.clone(),
+                    pal,
+                    theme,
+                    &appearance,
+                    BotSpaceLocale::En,
+                    px(600.0).into(),
+                    bridge.clone(),
+                    forms,
+                    reply_quote,
+                    None,
+                    Some(&inline_state),
+                    true,
+                    false,
+                )
+            })
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(640.0),
+                height: Points(720.0),
+            },
+        );
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        LIVE_SETUP.with(|slot| *slot.borrow_mut() = Some((surface, bridge)));
+        let root = Root::new::<LiveCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut native_id: Option<NodeId> = None;
+        let mut saw_surface_prop = false;
+        let mut frame_heights: HashMap<NodeId, f32> = HashMap::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::Component { id, name } if &*name == BOT_HTML_CANVAS_COMPONENT => {
+                        native_id = Some(id);
+                    }
+                    MountItem::ComponentProps { props, .. } => {
+                        if props.iter().any(|(k, v)| {
+                            &**k == "surface_id"
+                                && v.as_ref().and_then(|val| val.as_str())
+                                    == Some(surface_id.as_str())
+                        }) {
+                            saw_surface_prop = true;
+                        }
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frame_heights.insert(id, frame.size.height.0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let id = native_id.expect("live inline canvas must mount registered native component");
+        assert!(
+            saw_surface_prop,
+            "native component must receive surface_id prop"
+        );
+        assert!(
+            (frame_heights.get(&id).copied().unwrap_or(0.0) - 460.0).abs() < 1.0,
+            "native component must keep explicit height 460px"
+        );
+    }
+
+    #[test]
+    fn mcp_app_ui_surface_card_reflects_active_preview_state() {
+        use crate::bridge::BotSpaceSnapshot;
+        use nsh_core::{
+            AttributedText, Core, MountItem, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+        use std::cell::RefCell;
+        use vibex_core::{UiSurfaceId, UiSurfacePayload};
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && w > max => Size {
+                        width: Points(max),
+                        height: Points((w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let surface = ResolvedUiSurface {
+            payload: UiSurfacePayload {
+                surface_id: UiSurfaceId::new(),
+                revision: 1,
+                mode: UiSurfaceMode::McpApp,
+                title: "Grafana Live View".to_string(),
+                subtitle: None,
+                interaction: vibex_core::UiInteractionMode::Passive,
+                status: UiSurfaceStatus::Active,
+                spec: None,
+                html_meta: None,
+                fallback_markdown: "Live cluster latency metrics.".to_string(),
+                origin_label: String::new(),
+                pinned: true,
+            },
+            effective_status: UiSurfaceStatus::Active,
+            action: None,
+            latest_sequence: 4,
+        };
+
+        thread_local! {
+            static MCP_SETUP: RefCell<Option<(ResolvedUiSurface, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn McpCardHarness() -> impl IntoElement {
+            let (surface, bridge) = MCP_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("mcp setup populated");
+            let forms = signal(HashMap::<String, UiSurfaceFormState>::new());
+            let reply_quote = signal(Option::<(String, String)>::None);
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let appearance = snap.appearance.clone();
+            let pal = crate::theme::bot_palette(vibex_core::BotAvatarColor::Indigo, theme.dark);
+            let session_id = VibexSessionId::new();
+            let bot_id = BotId::new();
+            dynamic(move || {
+                render_bot_ui_surface_card(
+                    &surface,
+                    Some(session_id.clone()),
+                    bot_id.clone(),
+                    pal,
+                    theme,
+                    &appearance,
+                    BotSpaceLocale::En,
+                    px(600.0).into(),
+                    bridge.clone(),
+                    forms,
+                    reply_quote,
+                    None,
+                    None,
+                    true,
+                    true,
+                )
+            })
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(640.0),
+                height: Points(520.0),
+            },
+        );
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        MCP_SETUP.with(|slot| *slot.borrow_mut() = Some((surface, bridge)));
+        let root = Root::new::<McpCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut all_text = Vec::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                if let MountItem::Text { text, .. } = item {
+                    all_text.push(text.text.clone());
+                }
+            }
+        }
+
+        assert!(all_text.iter().any(|t| t == "MCP App"));
+        assert!(all_text.iter().any(|t| t == "Side canvas"));
+        assert!(all_text.iter().any(|t| t == "Return to chat"));
+        assert!(all_text.iter().any(|t| t == "MCP App · Sandboxed Bridge"));
+        assert!(
+            !all_text.iter().any(|t| t == "Export PNG"),
+            "Export PNG should be hidden when no snapshot artifact exists"
         );
     }
 }

@@ -231,12 +231,20 @@ impl<'a> ScheduledTaskRunner<'a> {
         run: ScheduledTaskRun,
         now_ms: i64,
     ) -> VibexResult<ScheduledTaskRunOutcome> {
+        struct RoutineDeliveryPlan {
+            bot_id: vibex_core::BotId,
+            task_id: ScheduledTaskId,
+            routine_title: String,
+            delivery_session_id: VibexSessionId,
+        }
+
         struct PreparedScheduledTurn {
             session: vibex_core::AgentSession,
             runtime: vibex_core::SessionRuntimeSelection,
             prompt: String,
             prompt_context: Option<String>,
             precheck_fingerprint: Option<String>,
+            routine_delivery: Option<RoutineDeliveryPlan>,
         }
 
         let prepared = match &task.target {
@@ -244,6 +252,8 @@ impl<'a> ScheduledTaskRunner<'a> {
                 bot_id,
                 mode,
                 precheck,
+                target_session_id,
+                delivery_session_id,
             } => {
                 let conn = self.manager.open_migrated()?;
                 let bot = vibex_db::BotRepository::get(&conn, bot_id)?;
@@ -364,18 +374,167 @@ impl<'a> ScheduledTaskRunner<'a> {
                     vibex_db::WorkspaceRepository::get(&conn, &bot.home_workspace_id)?
                         .map(|(_project, ws)| ws.root_path)
                         .unwrap_or_else(|| task.workspace_root.clone());
-                drop(conn);
+                let active_workers = vibex_db::collect_bot_active_workers(&conn, &bot, &open_items)
+                    .unwrap_or_default();
+                let authorized_forge_repos =
+                    vibex_db::list_bot_accessible_forge_repos(&conn, &bot).unwrap_or_default();
 
-                let reused_home =
-                    if matches!(mode, vibex_core::ScheduledTaskBotRoutineMode::HomeSession) {
-                        if let Some(home_sid) = bot.home_session_id.as_ref() {
-                            self.manager.get_session(home_sid).await.ok()
-                        } else {
-                            None
+                // Pre-validate delivery_session_id before spawning a fresh routine
+                // session so archived/deleted delivery targets skip with zero tokens
+                // and pause immediately (even if the turn would have been quiet/noop).
+                let prevalidated_delivery_sid = if matches!(
+                    mode,
+                    vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession
+                ) {
+                    if let Some(explicit_delivery) = delivery_session_id.as_ref() {
+                        if !is_active_bot_direct_topic(&conn, &bot, explicit_delivery) {
+                            let _ = ScheduledTaskRepository::pause(&conn, &task.id);
+                            drop(conn);
+                            self.notify_home_session_routine_paused(
+                                &bot,
+                                explicit_delivery,
+                                &task.title,
+                                "delivery",
+                            );
+                            let err = VibexError::validation(
+                                "scheduler/routine_delivery_session_unavailable",
+                                format!(
+                                    "bound delivery session '{}' is archived, deleted, or no longer belongs to this bot; routine paused",
+                                    explicit_delivery.as_str()
+                                ),
+                            );
+                            let completed = self.complete_run_with_error(
+                                &task,
+                                run,
+                                ScheduledTaskRunStatus::Skipped,
+                                now_ms,
+                                &err,
+                            )?;
+                            return Ok(outcome_from_run(completed));
                         }
+                        Some(explicit_delivery.clone())
                     } else {
                         None
-                    };
+                    }
+                } else {
+                    None
+                };
+
+                let resolved_home_target = if matches!(
+                    mode,
+                    vibex_core::ScheduledTaskBotRoutineMode::HomeSession
+                ) {
+                    if let Some(explicit_target) = target_session_id.as_ref() {
+                        if !is_active_bot_direct_topic(&conn, &bot, explicit_target) {
+                            let _ = ScheduledTaskRepository::pause(&conn, &task.id);
+                            drop(conn);
+                            self.notify_home_session_routine_paused(
+                                &bot,
+                                explicit_target,
+                                &task.title,
+                                "target",
+                            );
+                            let err = VibexError::validation(
+                                "scheduler/routine_target_session_unavailable",
+                                format!(
+                                    "bound target session '{}' is archived, deleted, or no longer belongs to this bot; routine paused",
+                                    explicit_target.as_str()
+                                ),
+                            );
+                            let completed = self.complete_run_with_error(
+                                &task,
+                                run,
+                                ScheduledTaskRunStatus::Skipped,
+                                now_ms,
+                                &err,
+                            )?;
+                            return Ok(outcome_from_run(completed));
+                        }
+                        Some((explicit_target.clone(), true))
+                    } else {
+                        bot.home_session_id
+                            .as_ref()
+                            .filter(|sid| is_active_bot_direct_topic(&conn, &bot, sid))
+                            .map(|sid| (sid.clone(), false))
+                    }
+                } else {
+                    None
+                };
+                drop(conn);
+
+                if let Some(delivery_sid) = prevalidated_delivery_sid.as_ref() {
+                    let active = matches!(
+                        self.manager.get_session(delivery_sid).await,
+                        Ok(existing)
+                            if existing.deleted_at_ms.is_none()
+                                && existing.archived_at_ms.is_none()
+                    );
+                    if !active {
+                        if let Ok(conn) = self.manager.open_migrated() {
+                            let _ = ScheduledTaskRepository::pause(&conn, &task.id);
+                        }
+                        self.notify_home_session_routine_paused(
+                            &bot,
+                            delivery_sid,
+                            &task.title,
+                            "delivery",
+                        );
+                        let err = VibexError::validation(
+                            "scheduler/routine_delivery_session_unavailable",
+                            format!(
+                                "bound delivery session '{}' is archived, deleted, or unavailable; routine paused",
+                                delivery_sid.as_str()
+                            ),
+                        );
+                        let completed = self.complete_run_with_error(
+                            &task,
+                            run,
+                            ScheduledTaskRunStatus::Skipped,
+                            now_ms,
+                            &err,
+                        )?;
+                        return Ok(outcome_from_run(completed));
+                    }
+                }
+
+                let reused_home = match resolved_home_target {
+                    Some((target_sid, true)) => match self.manager.get_session(&target_sid).await {
+                        Ok(existing)
+                            if existing.deleted_at_ms.is_none()
+                                && existing.archived_at_ms.is_none() =>
+                        {
+                            Some(existing)
+                        }
+                        _ => {
+                            if let Ok(conn) = self.manager.open_migrated() {
+                                let _ = ScheduledTaskRepository::pause(&conn, &task.id);
+                            }
+                            self.notify_home_session_routine_paused(
+                                &bot,
+                                &target_sid,
+                                &task.title,
+                                "target",
+                            );
+                            let err = VibexError::validation(
+                                "scheduler/routine_target_session_unavailable",
+                                format!(
+                                    "bound target session '{}' is archived, deleted, or unavailable; routine paused",
+                                    target_sid.as_str()
+                                ),
+                            );
+                            let completed = self.complete_run_with_error(
+                                &task,
+                                run,
+                                ScheduledTaskRunStatus::Skipped,
+                                now_ms,
+                                &err,
+                            )?;
+                            return Ok(outcome_from_run(completed));
+                        }
+                    },
+                    Some((home_sid, false)) => self.manager.get_session(&home_sid).await.ok(),
+                    None => None,
+                };
 
                 let (session, effective_runtime) = match reused_home {
                     Some(existing) => {
@@ -514,32 +673,49 @@ impl<'a> ScheduledTaskRunner<'a> {
                         paths: &paths,
                         session_id: &session.id,
                         open_items: &open_items,
-                        active_workers: &[],
+                        active_workers: &active_workers,
                         memory_deltas: &[],
                         allowed_project_labels: &allowed_project_labels,
-                        authorized_forge_repos: &[],
+                        authorized_forge_repos: &authorized_forge_repos,
                         today_iso: None,
                     });
 
-                let quiet_hint = if matches!(
-                    mode,
-                    vibex_core::ScheduledTaskBotRoutineMode::LookAround
-                ) {
-                    "\nHost-enforced read-only mode is active: mutating shell commands and file writes are automatically blocked. To record a genuinely new Up Next follow-up, call `vibex_bot_offer` with `kind: \"up_next_suggestion\"`. If nothing requires owner attention, call `vibex_bot_noop` and keep the reply silent."
-                } else {
-                    ""
+                let quiet_hint = match mode {
+                    vibex_core::ScheduledTaskBotRoutineMode::LookAround => {
+                        "\nHost-enforced read-only mode is active: mutating shell commands and file writes are automatically blocked. To record a genuinely new Up Next follow-up, call `vibex_bot_offer` with `kind: \"up_next_suggestion\"`. If nothing requires owner attention, call `vibex_bot_noop` and keep the reply silent."
+                    }
+                    vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession
+                        if delivery_session_id.is_some() =>
+                    {
+                        "\nThis routine runs in an isolated inspection session. If nothing requires owner attention, call `vibex_bot_noop` or reply with ONLY `[[QUIET]]` so nothing is posted to the delivery topic. Otherwise, write a concise summary for delivery."
+                    }
+                    _ => "",
                 };
                 let safe_title = task.title.replace(['[', ']'], "");
                 let wrapped = format!(
                     "[From Routine: {safe_title} · routine · authority=owner_routine]\n{}{quiet_hint}",
                     task.prompt
                 );
+                let routine_delivery = if matches!(
+                    mode,
+                    vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession
+                ) {
+                    delivery_session_id.as_ref().map(|sid| RoutineDeliveryPlan {
+                        bot_id: bot.id.clone(),
+                        task_id: task.id.clone(),
+                        routine_title: task.title.clone(),
+                        delivery_session_id: sid.clone(),
+                    })
+                } else {
+                    None
+                };
                 PreparedScheduledTurn {
                     session,
                     runtime: effective_runtime,
                     prompt: wrapped,
                     prompt_context: Some(assembled.full),
                     precheck_fingerprint: next_fingerprint,
+                    routine_delivery,
                 }
             }
             vibex_core::ScheduledTaskTarget::FreshWorkspaceSession => {
@@ -599,6 +775,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                     prompt: task.prompt.clone(),
                     prompt_context: None,
                     precheck_fingerprint: None,
+                    routine_delivery: None,
                 }
             }
         };
@@ -608,6 +785,7 @@ impl<'a> ScheduledTaskRunner<'a> {
             prompt: effective_prompt,
             prompt_context,
             precheck_fingerprint,
+            routine_delivery,
         } = prepared;
 
         let conn = self.manager.open_migrated()?;
@@ -675,7 +853,7 @@ impl<'a> ScheduledTaskRunner<'a> {
                         &err,
                     )?;
                 } else {
-                    let extra_diags = precheck_fingerprint
+                    let mut extra_diags = precheck_fingerprint
                         .map(|fp| {
                             vec![RedactedDiagnostic {
                                 key: "precheckFingerprint".to_string(),
@@ -683,6 +861,19 @@ impl<'a> ScheduledTaskRunner<'a> {
                             }]
                         })
                         .unwrap_or_default();
+                    if let Some(plan) = routine_delivery {
+                        let delivery_diag = self.maybe_deliver_fresh_routine_output(
+                            &session.id,
+                            &plan.bot_id,
+                            &plan.task_id,
+                            &run.id,
+                            &plan.routine_title,
+                            &plan.delivery_session_id,
+                        );
+                        if let Some(diag) = delivery_diag {
+                            extra_diags.push(diag);
+                        }
+                    }
                     run = self.complete_run_success(&task, run, now_ms, extra_diags)?;
                 }
             }
@@ -850,6 +1041,187 @@ impl<'a> ScheduledTaskRunner<'a> {
         let conn = self.manager.open_migrated()?;
         ScheduledTaskRepository::get(&conn, task_id)
     }
+
+    fn notify_home_session_routine_paused(
+        &self,
+        bot: &vibex_core::BotRecord,
+        unavailable_session_id: &VibexSessionId,
+        routine_title: &str,
+        binding_kind: &str,
+    ) {
+        let Some(home_sid) = bot.home_session_id.as_ref() else {
+            return;
+        };
+        if home_sid == unavailable_session_id {
+            return;
+        }
+        let Ok(mut conn) = self.manager.open_migrated() else {
+            return;
+        };
+        if !is_active_bot_direct_topic(&conn, bot, home_sid) {
+            return;
+        }
+        let message = format!(
+            "Paused routine '{}' because its bound {} topic is archived, deleted, or no longer available. Update its target/delivery topic or resume it manually.",
+            routine_title, binding_kind
+        );
+        let correlation = format!(
+            "vibex:bot:routine_topic_paused:{}:{}",
+            unavailable_session_id.as_str(),
+            vibex_core::unix_timestamp_ms()
+        );
+        if let Ok(item) = vibex_db::TimelineRepository::append(
+            &mut conn,
+            home_sid,
+            vibex_core::TimelineSource::System,
+            vibex_core::TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                level: vibex_core::SystemNoticeLevel::Info,
+                message,
+            }),
+            None,
+            Some(&correlation),
+            vibex_core::TimelineRedactionState::None,
+        ) {
+            let _ = self.manager.publish_external_timeline_item(item);
+        }
+    }
+
+    fn maybe_deliver_fresh_routine_output(
+        &self,
+        routine_session_id: &VibexSessionId,
+        bot_id: &vibex_core::BotId,
+        task_id: &ScheduledTaskId,
+        run_id: &ScheduledTaskRunId,
+        routine_title: &str,
+        delivery_session_id: &VibexSessionId,
+    ) -> Option<RedactedDiagnostic> {
+        let Ok(mut conn) = self.manager.open_migrated() else {
+            return None;
+        };
+        let Some(bot) = vibex_db::BotRepository::get(&conn, bot_id).ok().flatten() else {
+            return Some(RedactedDiagnostic {
+                key: "routineDeliverySkipped".to_string(),
+                value: "bot_missing".to_string(),
+            });
+        };
+        // Check delivery topic availability before inspecting quiet/noop so a
+        // mid-turn archive or deletion always auto-pauses the routine.
+        if !is_active_bot_direct_topic(&conn, &bot, delivery_session_id) {
+            let _ = ScheduledTaskRepository::pause(&conn, task_id);
+            drop(conn);
+            self.notify_home_session_routine_paused(
+                &bot,
+                delivery_session_id,
+                routine_title,
+                "delivery",
+            );
+            return Some(RedactedDiagnostic {
+                key: "routineDeliverySkipped".to_string(),
+                value: "delivery_session_unavailable".to_string(),
+            });
+        }
+
+        let has_noop = vibex_db::TimelineRepository::has_provider_correlation_prefix(
+            &conn,
+            routine_session_id,
+            vibex_core::BOT_NOOP_CORRELATION_PREFIX,
+        )
+        .unwrap_or(false);
+        if has_noop {
+            return Some(RedactedDiagnostic {
+                key: "routineDeliverySkipped".to_string(),
+                value: "quiet_or_noop".to_string(),
+            });
+        }
+
+        let Ok(page) =
+            vibex_db::TimelineRepository::fetch_before(&conn, routine_session_id, None, 100)
+        else {
+            return None;
+        };
+        let final_reply = page
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match &item.payload {
+                vibex_core::TimelinePayload::AgentMessage(msg) if msg.is_final => {
+                    Some(msg.text.as_str())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                page.items
+                    .iter()
+                    .rev()
+                    .find_map(|item| match &item.payload {
+                        vibex_core::TimelinePayload::AgentMessage(msg) => Some(msg.text.as_str()),
+                        _ => None,
+                    })
+            })
+            .map(str::trim)
+            .unwrap_or("");
+
+        if final_reply.is_empty() || vibex_core::is_bot_quiet_reply(final_reply) {
+            return Some(RedactedDiagnostic {
+                key: "routineDeliverySkipped".to_string(),
+                value: "quiet_or_noop".to_string(),
+            });
+        }
+
+        let safe_title = routine_title.replace(['[', ']'], "");
+        let delivered_text = format!("**Routine: {safe_title}**\n\n{final_reply}");
+        let correlation = format!(
+            "{}{}:{}",
+            vibex_core::BOT_ROUTINE_DELIVERY_CORRELATION_PREFIX,
+            task_id.as_str(),
+            run_id.as_str()
+        );
+        match vibex_db::TimelineRepository::append(
+            &mut conn,
+            delivery_session_id,
+            vibex_core::TimelineSource::Agent,
+            vibex_core::TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: delivered_text,
+                is_final: true,
+            }),
+            None,
+            Some(&correlation),
+            vibex_core::TimelineRedactionState::None,
+        ) {
+            Ok(item) => {
+                let _ = self.manager.publish_external_timeline_item(item);
+                Some(RedactedDiagnostic {
+                    key: "routineDeliveredTo".to_string(),
+                    value: delivery_session_id.as_str().to_string(),
+                })
+            }
+            Err(_) => Some(RedactedDiagnostic {
+                key: "routineDeliverySkipped".to_string(),
+                value: "append_failed".to_string(),
+            }),
+        }
+    }
+}
+
+fn is_active_bot_direct_topic(
+    conn: &vibex_db::DbConnection,
+    bot: &vibex_core::BotRecord,
+    session_id: &VibexSessionId,
+) -> bool {
+    let owned_as_direct_topic = bot.home_session_id.as_ref() == Some(session_id)
+        || vibex_db::BotSessionRepository::get_by_session(conn, session_id)
+            .ok()
+            .flatten()
+            .is_some_and(|link| {
+                link.bot_id == bot.id && link.kind == vibex_core::BotSessionKind::Home
+            });
+    if !owned_as_direct_topic {
+        return false;
+    }
+    vibex_db::SessionRepository::get(conn, session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|session| session.deleted_at_ms.is_none() && session.archived_at_ms.is_none())
 }
 
 fn apply_task_state_after_run(
@@ -1810,6 +2182,8 @@ mod tests {
             bot_id: bot_id.clone(),
             mode,
             precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+            target_session_id: None,
+            delivery_session_id: None,
         };
         vibex_db::set_scheduled_task_target(conn, &task.id, &target).unwrap();
         task.target = target;
@@ -2230,6 +2604,635 @@ mod tests {
             .unwrap();
         assert_eq!(stored.status, ScheduledTaskStatus::Paused);
         assert_eq!(stored.next_run_at_ms, None);
+
+        cleanup_db(db_path);
+    }
+
+    type CapturedRoutinePrompt = (VibexSessionId, Option<String>);
+
+    #[derive(Clone, Default)]
+    struct ScriptedRoutineProvider {
+        captured_prompts: Arc<std::sync::Mutex<Vec<CapturedRoutinePrompt>>>,
+        reply_text: Arc<std::sync::Mutex<String>>,
+        emit_noop_notice: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ScriptedRoutineProvider {
+        fn with_reply(reply: &str) -> Self {
+            Self {
+                captured_prompts: Arc::new(std::sync::Mutex::new(Vec::new())),
+                reply_text: Arc::new(std::sync::Mutex::new(reply.to_string())),
+                emit_noop_notice: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+
+        fn set_reply(&self, reply: &str) {
+            *self.reply_text.lock().unwrap() = reply.to_string();
+        }
+
+        fn set_emit_noop(&self, enabled: bool) {
+            self.emit_noop_notice
+                .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn captured(&self) -> Vec<(VibexSessionId, Option<String>)> {
+            self.captured_prompts.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentProvider for ScriptedRoutineProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Acp
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            test_capabilities()
+        }
+
+        async fn create_session(
+            &self,
+            request: ProviderCreateRequest,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding: test_binding(request.session_id, request.provider_profile_id),
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn resume_session(
+            &self,
+            binding: ProviderBinding,
+        ) -> VibexResult<ProviderSessionHandle> {
+            Ok(ProviderSessionHandle {
+                binding,
+                capabilities: self.capabilities(),
+            })
+        }
+
+        async fn prepare_turn_execution(
+            &self,
+            _handle: &ProviderSessionHandle,
+            request: &ProviderTurnRequest,
+        ) -> VibexResult<Option<crate::adapter::ProviderTurnExecutionIdentity>> {
+            Ok(request.execution_identity.clone())
+        }
+
+        async fn send_turn(
+            &self,
+            _handle: ProviderSessionHandle,
+            request: ProviderTurnRequest,
+        ) -> VibexResult<ProviderTurnResult> {
+            self.captured_prompts
+                .lock()
+                .unwrap()
+                .push((request.session_id, Some(request.text.clone())));
+            let mut events = Vec::new();
+            if self
+                .emit_noop_notice
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                events.push(ProviderEvent {
+                    source: TimelineSource::System,
+                    payload: TimelinePayload::SystemNotice(vibex_core::SystemNoticePayload {
+                        level: vibex_core::SystemNoticeLevel::Info,
+                        message: "Bot noop (silent): nothing actionable".to_string(),
+                    }),
+                    provider_correlation_id: Some(format!(
+                        "{}test-noop",
+                        vibex_core::BOT_NOOP_CORRELATION_PREFIX
+                    )),
+                    redaction_state: TimelineRedactionState::None,
+                    session_title: None,
+                });
+            }
+            let reply = self.reply_text.lock().unwrap().clone();
+            events.push(ProviderEvent::agent(TimelinePayload::AgentMessage(
+                vibex_core::AgentMessagePayload {
+                    text: reply,
+                    is_final: true,
+                },
+            )));
+            Ok(ProviderTurnResult {
+                stop_reason: None,
+                events,
+                binding_update: None,
+                completed: true,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_routine_home_session_targets_bound_topic_and_pauses_when_archived() {
+        let db_path = temp_db_path("bot-routine-target-topic");
+        let provider = Arc::new(ScriptedRoutineProvider::with_reply("Topic check complete."));
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            None,
+            vec![(
+                vibex_core::AgentId::parse("antigravity").unwrap(),
+                provider.clone(),
+            )],
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        let bot_default = antigravity_selection(&conn, "gemini-4-neon", Some("high"), Some("code"));
+        drop(conn);
+
+        let home_session = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "/tmp/vibex-bot-target-home".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Main Home".to_string()),
+                safety: None,
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+        let side_topic = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "/tmp/vibex-bot-target-side".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Release Topic".to_string()),
+                safety: None,
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let conn = harness.open_migrated().unwrap();
+        let bot = insert_bot_with_home(
+            &conn,
+            "target-topic-bot",
+            Some(bot_default),
+            Some(home_session.id.clone()),
+        );
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: side_topic.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: 100,
+            },
+        )
+        .unwrap();
+        let task = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Release check",
+            "Check release blockers",
+            vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            1_000,
+        );
+        let bound_target = vibex_core::ScheduledTaskTarget::BotRoutine {
+            bot_id: bot.id.clone(),
+            mode: vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+            target_session_id: Some(side_topic.id.clone()),
+            delivery_session_id: None,
+        };
+        vibex_db::set_scheduled_task_target(&conn, &task.id, &bound_target).unwrap();
+        drop(conn);
+
+        // 1. Active bound side topic is executed in-place (not home_session).
+        let first = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(first.succeeded, 1);
+        assert_eq!(first.outcomes[0].session_id, Some(side_topic.id.clone()));
+        assert_eq!(provider.captured().len(), 1);
+        assert_eq!(provider.captured()[0].0, side_topic.id);
+
+        // 2. Archive the bound side topic and schedule another due task targeting it:
+        //    scheduler must skip & auto-pause without falling back to home_session or spawning a ghost session.
+        let conn = harness.open_migrated().unwrap();
+        vibex_db::SessionRepository::archive(&conn, &side_topic.id).unwrap();
+        let archived_task = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Archived topic check",
+            "Should skip",
+            vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            2_000,
+        );
+        vibex_db::set_scheduled_task_target(&conn, &archived_task.id, &bound_target).unwrap();
+        drop(conn);
+
+        let second = ScheduledTaskRunner::new(&harness)
+            .tick(2_000)
+            .await
+            .unwrap();
+        assert_eq!(second.skipped, 1);
+        assert_eq!(second.succeeded, 0);
+        assert_eq!(
+            second.outcomes[0].error_code.as_deref(),
+            Some("scheduler/routine_target_session_unavailable")
+        );
+        assert_eq!(provider.captured().len(), 1);
+
+        let conn = harness.open_migrated().unwrap();
+        let stored = ScheduledTaskRepository::get(&conn, &archived_task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ScheduledTaskStatus::Paused);
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn bot_routine_fresh_session_delivers_substantive_output_and_suppresses_quiet_or_noop() {
+        let db_path = temp_db_path("bot-routine-fresh-delivery");
+        let provider = Arc::new(ScriptedRoutineProvider::with_reply(
+            "Found 2 flaky tests in CI.",
+        ));
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            None,
+            vec![(
+                vibex_core::AgentId::parse("antigravity").unwrap(),
+                provider.clone(),
+            )],
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        let bot_default = antigravity_selection(&conn, "gemini-4-neon", Some("high"), Some("code"));
+        drop(conn);
+
+        let delivery_topic = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "/tmp/vibex-bot-delivery-topic".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("CI Alerts".to_string()),
+                safety: None,
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let conn = harness.open_migrated().unwrap();
+        let bot = insert_bot_with_home(
+            &conn,
+            "fresh-delivery-bot",
+            Some(bot_default),
+            Some(delivery_topic.id.clone()),
+        );
+        let delivery_target = vibex_core::ScheduledTaskTarget::BotRoutine {
+            bot_id: bot.id.clone(),
+            mode: vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+            target_session_id: None,
+            delivery_session_id: Some(delivery_topic.id.clone()),
+        };
+
+        // 1. Substantive output is delivered to delivery_session_id without triggering a second turn.
+        let task_substantive = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "CI Watch",
+            "Inspect CI health",
+            vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            1_000,
+        );
+        vibex_db::set_scheduled_task_target(&conn, &task_substantive.id, &delivery_target).unwrap();
+        drop(conn);
+
+        let r1 = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(r1.succeeded, 1);
+        assert_ne!(r1.outcomes[0].session_id, Some(delivery_topic.id.clone()));
+        assert_eq!(provider.captured().len(), 1);
+
+        let page1 = harness
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: delivery_topic.id.clone(),
+                after_sequence: Some(0),
+                before_sequence: None,
+                limit: 50,
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        let delivered_msgs: Vec<String> = page1
+            .items
+            .iter()
+            .filter_map(|item| match &item.payload {
+                TimelinePayload::AgentMessage(msg) => Some(msg.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered_msgs.len(), 1);
+        assert!(delivered_msgs[0].contains("Routine: CI Watch"));
+        assert!(delivered_msgs[0].contains("Found 2 flaky tests in CI."));
+
+        // 2. [[QUIET]] output is suppressed (no new message delivered).
+        provider.set_reply("[[QUIET]]");
+        let conn = harness.open_migrated().unwrap();
+        let task_quiet = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "CI Watch Quiet",
+            "Inspect CI health",
+            vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            2_000,
+        );
+        vibex_db::set_scheduled_task_target(&conn, &task_quiet.id, &delivery_target).unwrap();
+        drop(conn);
+
+        let r2 = ScheduledTaskRunner::new(&harness)
+            .tick(2_000)
+            .await
+            .unwrap();
+        assert_eq!(r2.succeeded, 1);
+
+        // 3. vibex_bot_noop notice suppresses delivery even when assistant emits a closing note.
+        provider.set_reply("Nothing to report.");
+        provider.set_emit_noop(true);
+        let conn = harness.open_migrated().unwrap();
+        let task_noop = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "CI Watch Noop",
+            "Inspect CI health",
+            vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            3_000,
+        );
+        vibex_db::set_scheduled_task_target(&conn, &task_noop.id, &delivery_target).unwrap();
+        drop(conn);
+
+        let r3 = ScheduledTaskRunner::new(&harness)
+            .tick(3_000)
+            .await
+            .unwrap();
+        assert_eq!(r3.succeeded, 1);
+
+        let page_after = harness
+            .fetch_timeline(FetchTimelineRequest {
+                session_id: delivery_topic.id.clone(),
+                after_sequence: Some(0),
+                before_sequence: None,
+                limit: 50,
+                max_turns: None,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        let total_delivered = page_after
+            .items
+            .iter()
+            .filter(|item| matches!(&item.payload, TimelinePayload::AgentMessage(_)))
+            .count();
+        assert_eq!(
+            total_delivered, 1,
+            "quiet and noop runs must not post to delivery_session_id"
+        );
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn bot_routine_prompt_context_populates_active_workers_and_authorized_forge_repos() {
+        let db_path = temp_db_path("bot-routine-prompt-context");
+        let provider = Arc::new(ScriptedRoutineProvider::with_reply("All good."));
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            None,
+            vec![(
+                vibex_core::AgentId::parse("antigravity").unwrap(),
+                provider.clone(),
+            )],
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        let bot_default = antigravity_selection(&conn, "gemini-4-neon", Some("high"), Some("code"));
+        drop(conn);
+
+        let home_session = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "/tmp/vibex-bot-ctx-home".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Context Home".to_string()),
+                safety: None,
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let mut conn = harness.open_migrated().unwrap();
+        let bot = insert_bot_with_home(
+            &conn,
+            "ctx-bot",
+            Some(bot_default),
+            Some(home_session.id.clone()),
+        );
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: home_session.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: 100,
+            },
+        )
+        .unwrap();
+
+        // Seed an active (non-terminal) worker delegation under the Bot's home session.
+        let now = unix_timestamp_ms();
+        let delegation = vibex_core::AgentDelegation::single_turn_legacy(
+            home_session.id.clone(),
+            "ctx-worker-key",
+            "Refactor auth middleware",
+            "Refactor auth",
+            Some(vibex_core::AgentId::parse("antigravity").unwrap()),
+            vibex_core::AgentDelegationStatus::Running,
+            now,
+        );
+        vibex_db::AgentDelegationRepository::reserve_or_get(&mut conn, &delegation, 16).unwrap();
+
+        // Seed an authorized Forge repo grant for the Bot.
+        vibex_db::ForgeStewardRepository::upsert_bot_repo_grant(
+            &conn,
+            &bot.id,
+            "github.com/vibex-ai/vibex",
+            vibex_core::ForgeRepoAccessLevel::PolicyAutoWrite,
+        )
+        .unwrap();
+
+        insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "Context check",
+            "Review active work",
+            vibex_core::ScheduledTaskBotRoutineMode::HomeSession,
+            1_000,
+        );
+        drop(conn);
+
+        let tick = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(tick.succeeded, 1);
+
+        let captured = provider.captured();
+        assert_eq!(captured.len(), 1);
+        let prompt_ctx = captured[0]
+            .1
+            .as_deref()
+            .expect("routine turn must include assembled BotPromptContext");
+        assert!(
+            prompt_ctx.contains("<vibex_bot_active_workers>")
+                && prompt_ctx.contains("Refactor auth middleware"),
+            "BotPromptContext must include active_workers; got: {prompt_ctx}"
+        );
+        assert!(
+            prompt_ctx.contains("<vibex_bot_forge_repos>")
+                && prompt_ctx.contains("github.com/vibex-ai/vibex"),
+            "BotPromptContext must include authorized_forge_repos; got: {prompt_ctx}"
+        );
+
+        cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn bot_routine_fresh_session_skips_before_llm_and_notifies_home_when_delivery_topic_archived()
+     {
+        let db_path = temp_db_path("bot-routine-delivery-precheck");
+        let provider = Arc::new(ScriptedRoutineProvider::with_reply("Should never run."));
+        let harness = crate::test_support::TestRuntimeHarness::with_routes(
+            &db_path,
+            None,
+            vec![(
+                vibex_core::AgentId::parse("antigravity").unwrap(),
+                provider.clone(),
+            )],
+        );
+
+        let conn = harness.open_migrated().unwrap();
+        let bot_default = antigravity_selection(&conn, "gemini-4-neon", Some("high"), Some("code"));
+        drop(conn);
+
+        let home_session = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "~/tmp/vibex-bot-delivery-precheck-home".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Main Home".to_string()),
+                safety: None,
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+        let archived_delivery = harness
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: bot_default.clone(),
+                workspace_root: "~/tmp/vibex-bot-delivery-precheck-side".to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Archived Delivery".to_string()),
+                safety: None,
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+
+        let conn = harness.open_migrated().unwrap();
+        let bot = insert_bot_with_home(
+            &conn,
+            "delivery-precheck-bot",
+            Some(bot_default),
+            Some(home_session.id.clone()),
+        );
+        vibex_db::BotSessionRepository::link(
+            &conn,
+            &vibex_core::BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: archived_delivery.id.clone(),
+                kind: vibex_core::BotSessionKind::Home,
+                external_ref: None,
+                is_home: false,
+                created_at_ms: 100,
+            },
+        )
+        .unwrap();
+        vibex_db::SessionRepository::archive(&conn, &archived_delivery.id).unwrap();
+
+        let task = insert_bot_routine_task(
+            &conn,
+            &bot.id,
+            "CI Patrol",
+            "Check CI",
+            vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            1_000,
+        );
+        let delivery_target = vibex_core::ScheduledTaskTarget::BotRoutine {
+            bot_id: bot.id.clone(),
+            mode: vibex_core::ScheduledTaskBotRoutineMode::FreshRoutineSession,
+            precheck: vibex_core::ScheduledTaskPrecheckKind::None,
+            target_session_id: None,
+            delivery_session_id: Some(archived_delivery.id.clone()),
+        };
+        vibex_db::set_scheduled_task_target(&conn, &task.id, &delivery_target).unwrap();
+        drop(conn);
+
+        let tick = ScheduledTaskRunner::new(&harness)
+            .tick(1_000)
+            .await
+            .unwrap();
+        assert_eq!(tick.skipped, 1);
+        assert_eq!(tick.succeeded, 0);
+        assert_eq!(
+            tick.outcomes[0].error_code.as_deref(),
+            Some("scheduler/routine_delivery_session_unavailable")
+        );
+        // Zero tokens: provider must never be invoked.
+        assert!(provider.captured().is_empty());
+
+        let conn = harness.open_migrated().unwrap();
+        let stored = ScheduledTaskRepository::get(&conn, &task.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ScheduledTaskStatus::Paused);
+
+        let home_page =
+            vibex_db::TimelineRepository::fetch_before(&conn, &home_session.id, None, 20).unwrap();
+        assert!(
+            home_page.items.iter().any(|item| matches!(
+                &item.payload,
+                TimelinePayload::SystemNotice(notice)
+                    if notice.message.contains("CI Patrol") && notice.message.contains("delivery")
+            )),
+            "home session must be notified when scheduler auto-pauses a routine"
+        );
 
         cleanup_db(db_path);
     }

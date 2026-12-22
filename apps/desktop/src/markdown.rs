@@ -35,17 +35,17 @@ pub(crate) fn update_timeline_text(
     }
 }
 
-pub(crate) fn timeline_text_motion(streaming: bool) -> gpui_base::text::TextViewMotion {
-    // A fade that outlives the gap between two streamed updates keeps its own
-    // 33ms tick alive for the whole answer. The body already arrives in 50ms
-    // chunks, so the fade adds a second, independent frame clock without adding
-    // readable motion. Settled text still fades.
-    let fade = if streaming {
-        std::time::Duration::ZERO
-    } else {
-        crate::motion::FADE_QUICK.total()
-    };
-    gpui_base::text::TextViewMotion::default().with_stream_fade(fade)
+/// Timeline Markdown motion policy for `gpui-base`'s `TextViewState`.
+///
+/// Always uses `Duration::ZERO` (no `StreamFadeTracker` opacity fade) because
+/// `StreamFadeTracker` re-fades from `fade_out = 1.0` (completely invisible)
+/// whenever a closing inline delimiter (`**`, `` ` ``, `[...]`), CJK emphasis
+/// rewrite, inline token annotation, or block restructure shifts `common_prefix_len`
+/// or `block.span().start`, causing already-generated text to vanish and fade
+/// back in repeatedly. Smooth streaming reveal is owned strictly monotonically
+/// by [`crate::timeline_motion::StreamingRevealPacer`] instead.
+pub(crate) fn timeline_text_motion(_streaming: bool) -> gpui_base::text::TextViewMotion {
+    gpui_base::text::TextViewMotion::default()
 }
 pub use vibex_ui::markdown::{
     MarkdownLinkKind, MarkdownResource, MarkdownSourceEdit, PreparedMarkdown, base_path_for_file,
@@ -223,19 +223,16 @@ mod tests {
         assert_eq!(style.table_row_hover(), Some(theme.table_hover));
     }
 
-    /// A live answer already repaints on its own 30fps stream clock. A 150ms
-    /// fade between those updates would keep a second 33ms clock alive for the
-    /// whole turn, so streaming text must not schedule one.
+    /// Timeline Markdown surfaces never enable `gpui-base`'s `StreamFadeTracker`
+    /// opacity fade so Markdown inline/block reparses cannot turn already-shown
+    /// text transparent and re-fade it back in.
     #[test]
-    fn streaming_text_does_not_schedule_a_fade_clock() {
-        assert_eq!(
-            timeline_text_motion(true).stream_fade(),
-            std::time::Duration::ZERO
-        );
-        assert_eq!(
-            timeline_text_motion(false).stream_fade(),
-            crate::motion::FADE_QUICK.total()
-        );
+    fn timeline_text_motion_never_schedules_re_fade_on_reparses() {
+        for streaming in [true, false] {
+            let motion = timeline_text_motion(streaming);
+            assert_eq!(motion.stream_fade(), std::time::Duration::ZERO);
+            assert_eq!(motion.stream_fade_stagger(), std::time::Duration::ZERO);
+        }
     }
 
     struct TooltipHost {

@@ -50,6 +50,10 @@ pub const BOT_CHECK_BACK_MAX_PER_BOT: usize = 50;
 /// for quiet routine turns.
 pub const BOT_NOOP_CORRELATION_PREFIX: &str = "vibex:bot:noop:";
 
+/// Correlation prefix written on agent messages appended by
+/// `FreshRoutineSession` conditional delivery into a Bot's bound direct topic.
+pub const BOT_ROUTINE_DELIVERY_CORRELATION_PREFIX: &str = "vibex:bot:routine_delivery:";
+
 /// System-continuation policy ID for a newly created Bot's proactive opening greeting.
 ///
 /// Carried on `MessageProvenance::SystemContinuation { policy_id, .. }` so Bot chat UIs
@@ -919,6 +923,7 @@ pub enum BotSessionKind {
     RoutineRun,
     LookAroundRun,
     TidyUpRun,
+    StandbyTopic,
 }
 
 /// Association between a Bot and an underlying `AgentSession`.
@@ -988,6 +993,17 @@ pub enum BotItemStatus {
 }
 
 impl BotItemStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Working => "working",
+            Self::Waiting => "waiting",
+            Self::NeedsYou => "needs_you",
+            Self::Done => "done",
+            Self::Canceled => "canceled",
+        }
+    }
+
     pub const fn is_open(self) -> bool {
         matches!(
             self,
@@ -1254,6 +1270,10 @@ pub struct BotNeedsYouEntry {
     pub worker_session_id: Option<VibexSessionId>,
     pub title: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_pr_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     pub approval_request_id: Option<String>,
@@ -1739,6 +1759,18 @@ pub struct BotPrWatchTrigger {
     pub head_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_bot_logins: Vec<String>,
+    /// Head commit SHA of the most recent CI failure already handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_head_sha: Option<String>,
+    /// Forge CI run ID of the most recent CI failure already handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_run_id: Option<u64>,
+    /// Stable fallback fingerprint of the most recent CI failure already handled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_fingerprint: Option<String>,
+    /// Absolute watch deadline (epoch ms) after which a still-pending watch times out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 /// Event signal delivered to a `watch_pr` wait (`P2-T04`).
@@ -2098,6 +2130,10 @@ pub struct CreateBotRoutineRequest {
     pub mode: crate::ScheduledTaskBotRoutineMode,
     #[serde(default)]
     pub precheck: crate::ScheduledTaskPrecheckKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_session_id: Option<VibexSessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_session_id: Option<VibexSessionId>,
 }
 
 /// Correlation prefix used for structured inline Bot timeline events stored as
@@ -2251,6 +2287,9 @@ pub enum RemoteBotAction {
         bot_id: BotId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+    },
+    PrepareStandbyTopic {
+        bot_id: BotId,
     },
     RenameDirectTopic {
         bot_id: BotId,
@@ -2960,6 +2999,24 @@ mod tests {
         assert_eq!(legacy_decoded.pending_attention_count, 0);
         assert_eq!(legacy_decoded.archived_at_ms, None);
         assert_eq!(legacy_decoded.pending_context_reset_at_ms, None);
+
+        let legacy_routine_req_json = serde_json::json!({
+            "botId": b1.as_str(),
+            "title": "Legacy Routine",
+            "prompt": "Check CI",
+            "schedule": {
+                "type": "one_shot",
+                "data": { "runAtMs": 1_800_000_000_000_i64 }
+            }
+        });
+        let legacy_routine_req: CreateBotRoutineRequest =
+            serde_json::from_value(legacy_routine_req_json).unwrap();
+        assert_eq!(
+            legacy_routine_req.mode,
+            crate::ScheduledTaskBotRoutineMode::HomeSession
+        );
+        assert_eq!(legacy_routine_req.target_session_id, None);
+        assert_eq!(legacy_routine_req.delivery_session_id, None);
     }
 
     #[test]
@@ -3189,5 +3246,54 @@ mod tests {
             sanitize_bot_preview_text("First line[[NEXT]]Second\nline"),
             Some("First line Second line".to_string())
         );
+    }
+
+    #[test]
+    fn bot_pr_watch_trigger_and_needs_you_entry_serde_backward_compat() {
+        // Legacy BotPrWatchTrigger JSON without dedup/deadline fields deserializes cleanly.
+        let legacy_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner"
+        });
+        let trigger: BotPrWatchTrigger =
+            serde_json::from_value(legacy_trigger).expect("deserialize legacy trigger");
+        assert_eq!(trigger.last_failed_head_sha, None);
+        assert_eq!(trigger.last_failed_run_id, None);
+        assert_eq!(trigger.last_failed_fingerprint, None);
+        assert_eq!(trigger.expires_at_ms, None);
+
+        // None optional fields are omitted when serialized.
+        let serialized = serde_json::to_value(&trigger).expect("serialize trigger");
+        assert!(serialized.get("lastFailedHeadSha").is_none());
+        assert!(serialized.get("lastFailedRunId").is_none());
+        assert!(serialized.get("lastFailedFingerprint").is_none());
+        assert!(serialized.get("expiresAtMs").is_none());
+
+        // Legacy BotNeedsYouEntry JSON without questionDetail/linkedPrUrl deserializes cleanly.
+        let bot_id = BotId::new();
+        let session_id = VibexSessionId::new();
+        let legacy_entry = serde_json::json!({
+            "id": "item:1",
+            "botId": bot_id.as_str(),
+            "botName": "Bot",
+            "itemId": null,
+            "itemNumber": 34,
+            "sessionId": session_id.as_str(),
+            "workerSessionId": null,
+            "title": "#34 Original title",
+            "detail": "PR CI failed",
+            "approvalRequestId": null,
+            "unread": true,
+            "createdAtMs": 12345
+        });
+        let entry: BotNeedsYouEntry =
+            serde_json::from_value(legacy_entry).expect("deserialize legacy needs_you entry");
+        assert_eq!(entry.question_detail, None);
+        assert_eq!(entry.linked_pr_url, None);
+
+        let entry_json = serde_json::to_value(&entry).expect("serialize needs_you entry");
+        assert!(entry_json.get("questionDetail").is_none());
+        assert!(entry_json.get("linkedPrUrl").is_none());
     }
 }

@@ -5,6 +5,8 @@
 //! cross-device inbox marks (`bot_inbox_marks`), plus additive columns on
 //! `agent_delegations`, `im_bindings`, and `scheduled_tasks`.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use vibex_core::{
@@ -14,14 +16,17 @@ use vibex_core::{
     BotManagedSessionOrigin, BotManagedSessionRecord, BotManagedSessionState, BotMemoryConfig,
     BotPrRef, BotRecord, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind,
     BotSessionKind, BotSessionLink, BotTemplateId, BotWait, BotWaitId, BotWaitStatus,
-    DelegationCollaborationKind, DelegationWakeMode, ImBindingId, ProjectId, ScheduledTask,
-    ScheduledTaskId, ScheduledTaskListRequest, ScheduledTaskTarget, SessionGroupId,
+    BotWorkerSummary, DelegationCollaborationKind, DelegationWakeMode, EffectiveBotRepoAccess,
+    ForgeRepoAccessLevel, ImBindingId, ProjectId, ScheduledTask, ScheduledTaskId,
+    ScheduledTaskListRequest, ScheduledTaskStatus, ScheduledTaskTarget, SessionGroupId,
     SessionRuntimeSelection, SessionToolSettings, VibexError, VibexResult, VibexSessionId,
     WorkspaceId, unix_timestamp_ms,
 };
 
 use crate::{
-    ScheduledTaskRepository, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db,
+    AgentDelegationRepository, ForgeRepository, ForgeStewardRepository, PermissionRepository,
+    ScheduledTaskRepository, SessionControllerRepository, SessionRepository, WorkspaceRepository,
+    collect_rows, enum_from_db_sql, enum_to_db, json_from_db_sql, json_to_db, map_scheduled_task,
     migration_applied, optional_json_from_db_sql, parse_id_sql, parse_optional_id_sql, storage_err,
 };
 
@@ -1416,6 +1421,194 @@ impl BotSessionRepository {
         ))
     }
 
+    /// Lists hidden `standby_topic` sessions owned by `bot_id`, newest first.
+    pub fn list_standby_for_bot(
+        conn: &Connection,
+        bot_id: &BotId,
+    ) -> VibexResult<Vec<BotSessionLink>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM bot_sessions
+                 WHERE bot_id = ?1 AND kind = 'standby_topic'
+                 ORDER BY created_at_ms DESC, session_id DESC",
+            )
+            .map_err(storage_err(
+                "bot_standby_list_failed",
+                "failed to prepare bot standby sessions query",
+            ))?;
+        let rows = stmt
+            .query_map(params![bot_id.as_str()], map_bot_session_row)
+            .map_err(storage_err(
+                "bot_standby_list_failed",
+                "failed to query bot standby sessions",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_standby_list_failed",
+                "failed to map bot standby session row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all hidden `standby_topic` sessions across all Bots, oldest first
+    /// so LRU eviction, idle TTL expiry, and startup sweeps are deterministic.
+    pub fn list_all_standby(conn: &Connection) -> VibexResult<Vec<BotSessionLink>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM bot_sessions
+                 WHERE kind = 'standby_topic'
+                 ORDER BY created_at_ms ASC, session_id ASC",
+            )
+            .map_err(storage_err(
+                "bot_standby_list_all_failed",
+                "failed to prepare global standby sessions query",
+            ))?;
+        let rows = stmt
+            .query_map([], map_bot_session_row)
+            .map_err(storage_err(
+                "bot_standby_list_all_failed",
+                "failed to query global standby sessions",
+            ))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(storage_err(
+                "bot_standby_list_all_failed",
+                "failed to map global standby session row",
+            ))?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically promotes a hidden `standby_topic` into a visible direct topic
+    /// (`kind = 'home'`, `is_home = 0`) in a single `IMMEDIATE` SQLite
+    /// transaction.
+    ///
+    /// Returns `Ok(true)` if and only if this caller won the promotion; returns
+    /// `Ok(false)` when another caller already claimed the standby topic, the
+    /// Bot is archived/missing, or the underlying session was deleted/archived.
+    pub fn claim_standby_topic(
+        conn: &mut Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+        title: &str,
+        lock_title: bool,
+        now_ms: i64,
+    ) -> VibexResult<bool> {
+        let normalized_title =
+            vibex_core::normalize_agent_session_title(title).ok_or_else(|| {
+                VibexError::validation("session_title_empty", "session title must not be empty")
+            })?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err(
+                "bot_standby_claim_tx_failed",
+                "failed to begin standby topic claim transaction",
+            ))?;
+
+        let bot_active: bool = tx
+            .query_row(
+                "SELECT 1 FROM bots WHERE id = ?1 AND archived_at_ms IS NULL",
+                params![bot_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(storage_err(
+                "bot_standby_claim_bot_check_failed",
+                "failed to verify bot state during standby claim",
+            ))?
+            .is_some();
+        if !bot_active {
+            return Ok(false);
+        }
+
+        let session_active: bool = tx
+            .query_row(
+                "SELECT 1 FROM agent_sessions
+                 WHERE session_id = ?1
+                   AND deleted_at_ms IS NULL
+                   AND archived_at_ms IS NULL",
+                params![session_id.as_str()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(storage_err(
+                "bot_standby_claim_session_check_failed",
+                "failed to verify session state during standby claim",
+            ))?
+            .is_some();
+        if !session_active {
+            return Ok(false);
+        }
+
+        let promoted = tx
+            .execute(
+                "UPDATE bot_sessions
+                 SET kind = 'home', is_home = 0, external_ref = NULL, created_at_ms = ?3
+                 WHERE bot_id = ?1 AND session_id = ?2 AND kind = 'standby_topic'",
+                params![bot_id.as_str(), session_id.as_str(), now_ms],
+            )
+            .map_err(storage_err(
+                "bot_standby_claim_promote_failed",
+                "failed to promote standby topic link",
+            ))?;
+        if promoted == 0 {
+            return Ok(false);
+        }
+
+        let title_locked_flag: i64 = i64::from(lock_title);
+        let updated_session = tx
+            .execute(
+                "UPDATE agent_sessions
+                 SET title = ?2,
+                     title_locked = ?3,
+                     created_at_ms = ?4,
+                     updated_at_ms = ?4
+                 WHERE session_id = ?1
+                   AND deleted_at_ms IS NULL
+                   AND archived_at_ms IS NULL",
+                params![
+                    session_id.as_str(),
+                    normalized_title,
+                    title_locked_flag,
+                    now_ms,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_standby_claim_session_update_failed",
+                "failed to update promoted standby session metadata",
+            ))?;
+        if updated_session == 0 {
+            return Ok(false);
+        }
+
+        tx.commit().map_err(storage_err(
+            "bot_standby_claim_commit_failed",
+            "failed to commit standby topic claim transaction",
+        ))?;
+        Ok(true)
+    }
+
+    /// Removes a hidden `standby_topic` link row (no-op if already claimed or absent).
+    pub fn delete_standby_link(
+        conn: &Connection,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        let deleted = conn
+            .execute(
+                "DELETE FROM bot_sessions
+                 WHERE bot_id = ?1 AND session_id = ?2 AND kind = 'standby_topic'",
+                params![bot_id.as_str(), session_id.as_str()],
+            )
+            .map_err(storage_err(
+                "bot_standby_delete_failed",
+                "failed to delete standby topic link",
+            ))?;
+        Ok(deleted > 0)
+    }
+
     /// SQL predicate matching `agent_sessions` rows (aliased as `s`) that do
     /// not belong to any Bot (`bot_sessions`, `bots.home_session_id`, or
     /// `bots.home_workspace_id`). Project sessions managed by a Bot
@@ -1647,19 +1840,21 @@ impl BotItemRepository {
                     title = ?2,
                     summary = ?3,
                     status = ?4,
-                    linked_delegation_ids_json = ?5,
-                    linked_pr_refs_json = ?6,
-                    linked_issue_refs_json = ?7,
-                    question_json = ?8,
-                    snoozed_until_ms = ?9,
-                    dismissed_at_ms = ?10,
-                    updated_at_ms = ?11
+                    origin_session_id = ?5,
+                    linked_delegation_ids_json = ?6,
+                    linked_pr_refs_json = ?7,
+                    linked_issue_refs_json = ?8,
+                    question_json = ?9,
+                    snoozed_until_ms = ?10,
+                    dismissed_at_ms = ?11,
+                    updated_at_ms = ?12
                  WHERE id = ?1",
                 params![
                     item.id.as_str(),
                     item.title,
                     item.summary,
                     enum_to_db(&item.status)?,
+                    item.origin_session_id.as_ref().map(VibexSessionId::as_str),
                     json_to_db(&item.linked_delegation_ids)?,
                     json_to_db(&item.linked_pr_refs)?,
                     json_to_db(&item.linked_issue_refs)?,
@@ -1682,6 +1877,54 @@ impl BotItemRepository {
         Ok(())
     }
 
+    /// Atomically updates an existing bot item only when its `bot_id` matches
+    /// `item.bot_id` and its current persisted `status` matches `expected_status`.
+    /// Returns `Ok(true)` if the row was updated, or `Ok(false)` if no row
+    /// matched the precondition (leaving the persisted row untouched).
+    pub fn update_if_status(
+        conn: &Connection,
+        item: &BotItem,
+        expected_status: BotItemStatus,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_items SET
+                    title = ?3,
+                    summary = ?4,
+                    status = ?5,
+                    origin_session_id = ?6,
+                    linked_delegation_ids_json = ?7,
+                    linked_pr_refs_json = ?8,
+                    linked_issue_refs_json = ?9,
+                    question_json = ?10,
+                    snoozed_until_ms = ?11,
+                    dismissed_at_ms = ?12,
+                    updated_at_ms = ?13
+                 WHERE id = ?1 AND bot_id = ?2 AND status = ?14",
+                params![
+                    item.id.as_str(),
+                    item.bot_id.as_str(),
+                    item.title,
+                    item.summary,
+                    enum_to_db(&item.status)?,
+                    item.origin_session_id.as_ref().map(VibexSessionId::as_str),
+                    json_to_db(&item.linked_delegation_ids)?,
+                    json_to_db(&item.linked_pr_refs)?,
+                    json_to_db(&item.linked_issue_refs)?,
+                    item.question.as_ref().map(json_to_db).transpose()?,
+                    item.snoozed_until_ms,
+                    item.dismissed_at_ms,
+                    item.updated_at_ms,
+                    enum_to_db(&expected_status)?,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_item_update_failed",
+                "failed to conditionally update bot item",
+            ))?;
+        Ok(updated > 0)
+    }
+
     pub fn get(conn: &Connection, item_id: &BotItemId) -> VibexResult<Option<BotItem>> {
         conn.query_row(
             "SELECT * FROM bot_items WHERE id = ?1",
@@ -1692,6 +1935,26 @@ impl BotItemRepository {
         .map_err(storage_err(
             "bot_item_get_failed",
             "failed to load bot item",
+        ))
+    }
+
+    pub fn get_by_number(
+        conn: &Connection,
+        bot_id: &BotId,
+        number: u64,
+    ) -> VibexResult<Option<BotItem>> {
+        let Ok(number_i64) = i64::try_from(number) else {
+            return Ok(None);
+        };
+        conn.query_row(
+            "SELECT * FROM bot_items WHERE bot_id = ?1 AND number = ?2",
+            params![bot_id.as_str(), number_i64],
+            map_bot_item_row,
+        )
+        .optional()
+        .map_err(storage_err(
+            "bot_item_get_failed",
+            "failed to load bot item by number",
         ))
     }
 
@@ -1721,6 +1984,70 @@ impl BotItemRepository {
                 "bot_item_list_failed",
                 "failed to map bot item row",
             ))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_by_bot_filtered(
+        conn: &Connection,
+        bot_id: &BotId,
+        status: Option<BotItemStatus>,
+        limit: usize,
+    ) -> VibexResult<Vec<BotItem>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut out = Vec::new();
+        if let Some(status) = status {
+            let status_db = enum_to_db(&status)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM bot_items
+                     WHERE bot_id = ?1 AND status = ?2
+                     ORDER BY updated_at_ms DESC, number DESC
+                     LIMIT ?3",
+                )
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to prepare filtered item list",
+                ))?;
+            let rows = stmt
+                .query_map(
+                    params![bot_id.as_str(), status_db, limit_i64],
+                    map_bot_item_row,
+                )
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to query filtered item list",
+                ))?;
+            for row in rows {
+                out.push(row.map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to map bot item row",
+                ))?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT * FROM bot_items
+                     WHERE bot_id = ?1
+                     ORDER BY updated_at_ms DESC, number DESC
+                     LIMIT ?2",
+                )
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to prepare filtered item list",
+                ))?;
+            let rows = stmt
+                .query_map(params![bot_id.as_str(), limit_i64], map_bot_item_row)
+                .map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to query filtered item list",
+                ))?;
+            for row in rows {
+                out.push(row.map_err(storage_err(
+                    "bot_item_list_failed",
+                    "failed to map bot item row",
+                ))?);
+            }
         }
         Ok(out)
     }
@@ -1946,6 +2273,106 @@ impl BotWaitRepository {
             .map_err(storage_err(
                 "bot_wait_attempt_failed",
                 "failed to update bot wait attempt",
+            ))?;
+        Ok(updated > 0)
+    }
+
+    pub fn reschedule_pending_at(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        due_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits SET due_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?1 AND status = 'pending'",
+                params![wait_id.as_str(), due_at_ms, updated_at_ms],
+            )
+            .map_err(storage_err(
+                "bot_wait_reschedule_failed",
+                "failed to reschedule pending bot wait",
+            ))?;
+        Ok(updated > 0)
+    }
+
+    pub fn update_trigger_and_reschedule_at(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        trigger: &serde_json::Value,
+        due_at_ms: i64,
+        updated_at_ms: Option<i64>,
+    ) -> VibexResult<bool> {
+        let updated = match updated_at_ms {
+            Some(ts) => conn.execute(
+                "UPDATE bot_waits
+                 SET trigger_json = ?2, due_at_ms = ?3, updated_at_ms = ?4
+                 WHERE id = ?1 AND status = 'pending'",
+                params![wait_id.as_str(), json_to_db(trigger)?, due_at_ms, ts],
+            ),
+            None => conn.execute(
+                "UPDATE bot_waits
+                 SET trigger_json = ?2, due_at_ms = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                params![wait_id.as_str(), json_to_db(trigger)?, due_at_ms],
+            ),
+        }
+        .map_err(storage_err(
+            "bot_wait_trigger_reschedule_failed",
+            "failed to update bot wait trigger and due timestamp",
+        ))?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_attempt_trigger_and_reschedule_at(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        attempt: u32,
+        trigger: &serde_json::Value,
+        due_at_ms: i64,
+        updated_at_ms: i64,
+    ) -> VibexResult<bool> {
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits
+                 SET attempt = ?2, trigger_json = ?3, due_at_ms = ?4, updated_at_ms = ?5
+                 WHERE id = ?1 AND status = 'pending'",
+                params![
+                    wait_id.as_str(),
+                    i64::from(attempt),
+                    json_to_db(trigger)?,
+                    due_at_ms,
+                    updated_at_ms,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_wait_attempt_reschedule_failed",
+                "failed to update bot wait attempt, trigger, and due timestamp",
+            ))?;
+        Ok(updated > 0)
+    }
+
+    pub fn set_status_and_trigger(
+        conn: &Connection,
+        wait_id: &BotWaitId,
+        status: BotWaitStatus,
+        trigger: &serde_json::Value,
+    ) -> VibexResult<bool> {
+        let now = unix_timestamp_ms();
+        let updated = conn
+            .execute(
+                "UPDATE bot_waits
+                 SET status = ?2, trigger_json = ?3, updated_at_ms = ?4
+                 WHERE id = ?1 AND status = 'pending'",
+                params![
+                    wait_id.as_str(),
+                    enum_to_db(&status)?,
+                    json_to_db(trigger)?,
+                    now,
+                ],
+            )
+            .map_err(storage_err(
+                "bot_wait_status_trigger_failed",
+                "failed to update bot wait status and trigger",
             ))?;
         Ok(updated > 0)
     }
@@ -2220,6 +2647,227 @@ pub fn list_scheduled_tasks_for_bot(
             )
         })
         .collect())
+}
+
+/// Load every active (non-deleted) scheduled task targeting any Bot as a Routine
+/// without an arbitrary row-count cap, used by session-deletion lifecycle cleanup.
+pub fn list_all_active_bot_routines(conn: &Connection) -> VibexResult<Vec<ScheduledTask>> {
+    let active = enum_to_db(&ScheduledTaskStatus::Active)?;
+    let mut stmt = conn
+        .prepare(
+            "
+            SELECT scheduled_task_id, title, prompt, project_id, workspace_id,
+                workspace_root, workspace_mode, provider_kind, provider_profile_id,
+                schedule_json, status, safety_json, next_run_at_ms, created_at_ms,
+                updated_at_ms, deleted_at_ms, target_json
+            FROM scheduled_tasks
+            WHERE status = ?1
+              AND deleted_at_ms IS NULL
+              AND target_json IS NOT NULL
+            ORDER BY updated_at_ms DESC, created_at_ms DESC
+            ",
+        )
+        .map_err(storage_err(
+            "scheduled_task_list_failed",
+            "failed to prepare active bot routines query",
+        ))?;
+    let rows = stmt
+        .query_map(params![active], map_scheduled_task)
+        .map_err(storage_err(
+            "scheduled_task_list_failed",
+            "failed to query active bot routines",
+        ))?;
+    let all = collect_rows(
+        rows,
+        "scheduled_task_decode_failed",
+        "failed to decode active bot routine row",
+    )?;
+    Ok(all
+        .into_iter()
+        .filter(|task| matches!(&task.target, ScheduledTaskTarget::BotRoutine { .. }))
+        .collect())
+}
+
+/// Collects summaries of all non-terminal delegated workers parented under a
+/// Bot's non-standby sessions, shared between interactive turns and scheduled
+/// routine prompt assembly.
+pub fn collect_bot_active_workers(
+    conn: &Connection,
+    bot: &BotRecord,
+    open_items: &[BotItem],
+) -> VibexResult<Vec<BotWorkerSummary>> {
+    let links = BotSessionRepository::list_by_bot(conn, &bot.id)?;
+    let mut workers = Vec::new();
+    for link in links {
+        if link.kind == BotSessionKind::StandbyTopic {
+            continue;
+        }
+        let delegations = AgentDelegationRepository::list_for_parent(conn, &link.session_id)?;
+        for delegation in delegations {
+            if delegation.phase().is_terminal() {
+                continue;
+            }
+            let matched_item = open_items
+                .iter()
+                .find(|item| item.linked_delegation_ids.contains(&delegation.id));
+            let child_session = delegation
+                .child_session_id
+                .as_ref()
+                .and_then(|sid| SessionRepository::get(conn, sid).ok().flatten());
+            let pending_perms = delegation
+                .child_session_id
+                .as_ref()
+                .and_then(|sid| PermissionRepository::pending_for_session(conn, sid).ok())
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            let human_controlled = delegation
+                .child_session_id
+                .as_ref()
+                .and_then(|sid| SessionControllerRepository::get(conn, sid).ok().flatten())
+                .is_some_and(|ctrl| ctrl.human_controlled);
+            let needs_attention = pending_perms
+                || child_session.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.state,
+                        AgentSessionState::NeedsInput | AgentSessionState::Error
+                    )
+                });
+            workers.push(BotWorkerSummary {
+                delegation_id: delegation.id.clone(),
+                bot_id: bot.id.clone(),
+                parent_session_id: Some(link.session_id.clone()),
+                item_id: matched_item.map(|i| i.id.clone()),
+                item_number: matched_item.map(|i| i.number),
+                child_session_id: delegation.child_session_id.clone(),
+                project_id: child_session.as_ref().map(|s| s.project_id.clone()),
+                workspace_id: child_session.as_ref().map(|s| s.workspace_id.clone()),
+                title: delegation.title.clone(),
+                status: delegation.phase().as_str().to_string(),
+                needs_attention,
+                human_controlled,
+                updated_at_ms: delegation.updated_at_ms,
+            });
+        }
+    }
+    Ok(workers)
+}
+
+fn collect_allowed_workspace_repo_map(
+    conn: &Connection,
+    bot: &BotRecord,
+) -> VibexResult<HashMap<String, (ProjectId, WorkspaceId)>> {
+    let mut map = HashMap::new();
+    if bot.allowed_project_ids.is_empty() {
+        return Ok(map);
+    }
+    let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
+    for (project, ws) in WorkspaceRepository::list(conn)? {
+        if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
+            continue;
+        }
+        if let Some(wb) = ForgeRepository::get_workspace_binding(conn, &ws.id)? {
+            let normalized = wb.repo.repo_key().trim().to_ascii_lowercase();
+            map.entry(normalized).or_insert((project.id, ws.id));
+        }
+    }
+    Ok(map)
+}
+
+fn resolve_bot_forge_repo_access_with_map(
+    conn: &Connection,
+    bot: &BotRecord,
+    normalized_key: &str,
+    workspace_repos: &HashMap<String, (ProjectId, WorkspaceId)>,
+) -> VibexResult<EffectiveBotRepoAccess> {
+    let (mut matched_project_id, mut matched_workspace_id) = workspace_repos
+        .get(normalized_key)
+        .map(|(pid, wid)| (Some(pid.clone()), Some(wid.clone())))
+        .unwrap_or((None, None));
+
+    let steward = ForgeStewardRepository::get_steward_binding(conn, normalized_key)?;
+    let is_primary_steward = steward.as_ref().is_some_and(|s| s.bot_id == bot.id);
+    let steward_enabled = is_primary_steward && steward.as_ref().is_some_and(|s| s.enabled);
+
+    if is_primary_steward
+        && let Some(ref s) = steward
+        && matched_project_id.is_none()
+        && let Some(ref pid) = s.primary_project_id
+        && bot.allowed_project_ids.contains(pid)
+    {
+        matched_project_id = Some(pid.clone());
+        matched_workspace_id = s.primary_workspace_id.clone();
+    }
+
+    let has_local_project_access = matched_project_id.is_some();
+    let explicit_grant = ForgeStewardRepository::get_bot_repo_grant(conn, &bot.id, normalized_key)?;
+
+    let access_level = if let Some(grant) = explicit_grant {
+        grant.access_level
+    } else if steward_enabled {
+        ForgeRepoAccessLevel::PolicyAutoWrite
+    } else if is_primary_steward {
+        // Pausing a bound Steward halts automated background runs while preserving
+        // approval-gated on-demand write assistance instead of downgrading to ReadOnly.
+        ForgeRepoAccessLevel::AskToWrite
+    } else if has_local_project_access {
+        ForgeRepoAccessLevel::ReadOnly
+    } else {
+        ForgeRepoAccessLevel::None
+    };
+
+    Ok(EffectiveBotRepoAccess {
+        bot_id: bot.id.clone(),
+        repo_key: normalized_key.to_string(),
+        access_level,
+        is_primary_steward,
+        steward_enabled,
+        has_local_project_access,
+        primary_project_id: matched_project_id,
+        primary_workspace_id: matched_workspace_id,
+    })
+}
+
+/// Resolves a Bot's effective Forge repository access across L1
+/// (`allowed_project_ids`), L2 (`forge_bot_repo_grants`), and L3
+/// (`forge_repo_steward_bindings`).
+pub fn resolve_bot_forge_repo_access(
+    conn: &Connection,
+    bot: &BotRecord,
+    repo_key: &str,
+) -> VibexResult<EffectiveBotRepoAccess> {
+    let normalized_key = repo_key.trim().to_ascii_lowercase();
+    let workspace_repos = collect_allowed_workspace_repo_map(conn, bot)?;
+    resolve_bot_forge_repo_access_with_map(conn, bot, &normalized_key, &workspace_repos)
+}
+
+/// Lists all Forge repositories a Bot has at least `ReadOnly` effective access
+/// to across L1/L2/L3, shared between `ForgeService` and scheduled routine
+/// prompt assembly.
+pub fn list_bot_accessible_forge_repos(
+    conn: &Connection,
+    bot: &BotRecord,
+) -> VibexResult<Vec<EffectiveBotRepoAccess>> {
+    let workspace_repos = collect_allowed_workspace_repo_map(conn, bot)?;
+    let mut candidate_keys: HashSet<String> = workspace_repos.keys().cloned().collect();
+    for grant in ForgeStewardRepository::list_bot_repo_grants(conn, Some(&bot.id))? {
+        candidate_keys.insert(grant.repo_key.trim().to_ascii_lowercase());
+    }
+    for steward in ForgeStewardRepository::list_stewards_for_bot(conn, &bot.id)? {
+        candidate_keys.insert(steward.repo_key.trim().to_ascii_lowercase());
+    }
+
+    let mut sorted: Vec<String> = candidate_keys.into_iter().collect();
+    sorted.sort();
+
+    let mut out = Vec::new();
+    for normalized_key in sorted {
+        let effective =
+            resolve_bot_forge_repo_access_with_map(conn, bot, &normalized_key, &workspace_repos)?;
+        if effective.access_level.can_read() {
+            out.push(effective);
+        }
+    }
+    Ok(out)
 }
 
 /// Persistence for multi-Bot collaboration rooms (`P3-T02`).
@@ -3373,6 +4021,209 @@ mod tests {
     }
 
     #[test]
+    fn bot_item_update_persists_origin_session_id() {
+        let mut conn = migrated_conn();
+        let bot = sample_bot("item-origin-bot");
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let initial_session = VibexSessionId::new();
+        let mut item = BotItemRepository::create(
+            &mut conn,
+            &bot.id,
+            "Initial item",
+            None,
+            BotItemStatus::Planned,
+            Some(initial_session.clone()),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(item.origin_session_id, Some(initial_session));
+
+        let next_session = VibexSessionId::new();
+        item.origin_session_id = Some(next_session.clone());
+        item.status = BotItemStatus::Working;
+        item.updated_at_ms += 10;
+        BotItemRepository::update(&conn, &item).unwrap();
+
+        let reloaded = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(reloaded.origin_session_id, Some(next_session));
+        assert_eq!(reloaded.status, BotItemStatus::Working);
+
+        // Clearing origin_session_id back to None also persists.
+        let mut cleared = reloaded;
+        cleared.origin_session_id = None;
+        cleared.updated_at_ms += 10;
+        BotItemRepository::update(&conn, &cleared).unwrap();
+
+        let reloaded_cleared = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(reloaded_cleared.origin_session_id, None);
+    }
+
+    #[test]
+    fn bot_item_update_if_status_enforces_atomic_cas_and_bot_ownership() {
+        let mut conn = migrated_conn();
+        let bot_a = sample_bot("cas-bot-a");
+        let bot_b = sample_bot("cas-bot-b");
+        BotRepository::insert(&conn, &bot_a).unwrap();
+        BotRepository::insert(&conn, &bot_b).unwrap();
+
+        let mut item = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "Claimable task",
+            Some("queued".to_string()),
+            BotItemStatus::Planned,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+
+        // Wrong bot_id must fail CAS without modifying the row.
+        let mut wrong_bot_item = item.clone();
+        wrong_bot_item.bot_id = bot_b.id.clone();
+        wrong_bot_item.status = BotItemStatus::Working;
+        wrong_bot_item.title = "Hijacked".to_string();
+        assert!(
+            !BotItemRepository::update_if_status(&conn, &wrong_bot_item, BotItemStatus::Planned)
+                .unwrap()
+        );
+        let unchanged = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(unchanged.status, BotItemStatus::Planned);
+        assert_eq!(unchanged.title, "Claimable task");
+
+        // Matching expected status succeeds and persists all fields including origin_session_id.
+        let worker_session = VibexSessionId::new();
+        let delegation_id = AgentDelegationId::new();
+        item.status = BotItemStatus::Working;
+        item.summary = Some("claimed by worker 1".to_string());
+        item.origin_session_id = Some(worker_session.clone());
+        item.linked_delegation_ids.push(delegation_id.clone());
+        item.updated_at_ms += 10;
+        assert!(BotItemRepository::update_if_status(&conn, &item, BotItemStatus::Planned).unwrap());
+
+        let claimed = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(claimed.status, BotItemStatus::Working);
+        assert_eq!(claimed.summary.as_deref(), Some("claimed by worker 1"));
+        assert_eq!(claimed.origin_session_id, Some(worker_session));
+        assert_eq!(claimed.linked_delegation_ids, vec![delegation_id.clone()]);
+
+        // Stale second claim expecting Planned must fail and leave the claimed row untouched.
+        let mut stale_claim = claimed.clone();
+        stale_claim.title = "Stale overwrite".to_string();
+        stale_claim.summary = Some("claimed by worker 2".to_string());
+        stale_claim.status = BotItemStatus::Waiting;
+        stale_claim.updated_at_ms += 10;
+        assert!(
+            !BotItemRepository::update_if_status(&conn, &stale_claim, BotItemStatus::Planned)
+                .unwrap()
+        );
+
+        let after_conflict = BotItemRepository::get(&conn, &item.id).unwrap().unwrap();
+        assert_eq!(after_conflict.title, "Claimable task");
+        assert_eq!(
+            after_conflict.summary.as_deref(),
+            Some("claimed by worker 1")
+        );
+        assert_eq!(after_conflict.status, BotItemStatus::Working);
+        assert_eq!(after_conflict.linked_delegation_ids, vec![delegation_id]);
+    }
+
+    #[test]
+    fn bot_item_get_by_number_and_list_filtered_isolate_bots() {
+        let mut conn = migrated_conn();
+        let bot_a = sample_bot("list-bot-a");
+        let bot_b = sample_bot("list-bot-b");
+        BotRepository::insert(&conn, &bot_a).unwrap();
+        BotRepository::insert(&conn, &bot_b).unwrap();
+
+        let a1 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "A1 planned",
+            None,
+            BotItemStatus::Planned,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let a2 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "A2 working",
+            None,
+            BotItemStatus::Working,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let a3 = BotItemRepository::create(
+            &mut conn,
+            &bot_a.id,
+            "A3 done",
+            None,
+            BotItemStatus::Done,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let b1 = BotItemRepository::create(
+            &mut conn,
+            &bot_b.id,
+            "B1 planned",
+            None,
+            BotItemStatus::Planned,
+            None,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            BotItemRepository::get_by_number(&conn, &bot_a.id, 1)
+                .unwrap()
+                .map(|i| i.id),
+            Some(a1.id.clone())
+        );
+        assert_eq!(
+            BotItemRepository::get_by_number(&conn, &bot_b.id, 1)
+                .unwrap()
+                .map(|i| i.id),
+            Some(b1.id.clone())
+        );
+        assert!(
+            BotItemRepository::get_by_number(&conn, &bot_b.id, 2)
+                .unwrap()
+                .is_none()
+        );
+
+        let a_planned = BotItemRepository::list_by_bot_filtered(
+            &conn,
+            &bot_a.id,
+            Some(BotItemStatus::Planned),
+            50,
+        )
+        .unwrap();
+        assert_eq!(a_planned.len(), 1);
+        assert_eq!(a_planned[0].id, a1.id);
+
+        let a_limited = BotItemRepository::list_by_bot_filtered(&conn, &bot_a.id, None, 2).unwrap();
+        assert_eq!(a_limited.len(), 2);
+        assert!(a_limited.iter().all(|i| i.bot_id == bot_a.id));
+        assert!(a_limited.iter().any(|i| i.id == a3.id || i.id == a2.id));
+    }
+
+    #[test]
     fn detach_bot_from_all_rooms_updates_lead_and_deletes_empty_rooms() {
         let conn = migrated_conn();
         let bot1 = sample_bot("room-lead");
@@ -4436,5 +5287,401 @@ mod tests {
         assert!(SessionRepository::is_title_locked(&conn, &custom_topic.id).unwrap());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standby_topic_serde_invisibility_and_atomic_claim() {
+        use std::sync::{Arc, Barrier};
+        use vibex_core::{
+            AgentId, AgentSession, AgentSessionSafety, AgentSessionState, SessionToolSettings,
+            SessionTransport, WorkspaceMode,
+        };
+
+        // 1. Backward-compatible snake_case serde for BotSessionKind::StandbyTopic.
+        let encoded = serde_json::to_string(&BotSessionKind::StandbyTopic).unwrap();
+        assert_eq!(encoded, "\"standby_topic\"");
+        let decoded: BotSessionKind = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, BotSessionKind::StandbyTopic);
+
+        let root = std::env::temp_dir().join(format!("vibex-bot-standby-db-{}", BotId::new()));
+        let _ = std::fs::create_dir_all(&root);
+        let db_path = root.join("standby.sqlite");
+        let mut conn = crate::open_database(&db_path).unwrap();
+        crate::apply_migrations(&mut conn).unwrap();
+
+        let (project, workspace) =
+            crate::WorkspaceRepository::ensure(&conn, &root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let mut bot = sample_bot("standby-bot");
+        bot.home_workspace_id = workspace.id.clone();
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let now = unix_timestamp_ms();
+        let make_session = |title: &str, created_at_ms: i64| AgentSession {
+            id: VibexSessionId::new(),
+            title: title.to_string(),
+            project_id: project.id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path.clone(),
+            workspace_mode: workspace.mode,
+            agent_id: AgentId::parse("claude").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms,
+            updated_at_ms: created_at_ms,
+            last_message_at_ms: created_at_ms,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: SessionToolSettings::default(),
+            transport: SessionTransport::Acp,
+            terminal: None,
+        };
+
+        let home_session = make_session("Main Home", now - 2_000);
+        let standby_a = make_session("Standby A", now - 1_000);
+        let standby_b = make_session("Standby B", now - 500);
+        crate::SessionRepository::insert(&conn, &home_session).unwrap();
+        crate::SessionRepository::insert(&conn, &standby_a).unwrap();
+        crate::SessionRepository::insert(&conn, &standby_b).unwrap();
+
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: home_session.id.clone(),
+                kind: BotSessionKind::Home,
+                external_ref: None,
+                is_home: true,
+                created_at_ms: now - 2_000,
+            },
+        )
+        .unwrap();
+        BotRepository::set_home_session(&conn, &bot.id, Some(&home_session.id)).unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: standby_a.id.clone(),
+                kind: BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-a".to_string()),
+                is_home: false,
+                created_at_ms: now - 1_000,
+            },
+        )
+        .unwrap();
+        BotSessionRepository::link(
+            &conn,
+            &BotSessionLink {
+                bot_id: bot.id.clone(),
+                session_id: standby_b.id.clone(),
+                kind: BotSessionKind::StandbyTopic,
+                external_ref: Some("fp-b".to_string()),
+                is_home: false,
+                created_at_ms: now - 500,
+            },
+        )
+        .unwrap();
+
+        // 2. Standby topics are completely hidden from home/direct topic lists.
+        let summaries =
+            BotSessionRepository::list_home_session_summaries_with_options(&conn, &bot.id, true)
+                .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].session_id, home_session.id);
+
+        // switch_home_session rejects StandbyTopic.
+        assert!(
+            BotSessionRepository::switch_home_session(&mut conn, &bot.id, &standby_a.id).is_err()
+        );
+
+        // list_all_standby orders oldest-first; list_standby_for_bot orders newest-first.
+        let global_standby = BotSessionRepository::list_all_standby(&conn).unwrap();
+        assert_eq!(global_standby.len(), 2);
+        assert_eq!(global_standby[0].session_id, standby_a.id);
+        assert_eq!(global_standby[1].session_id, standby_b.id);
+        let bot_standby = BotSessionRepository::list_standby_for_bot(&conn, &bot.id).unwrap();
+        assert_eq!(bot_standby[0].session_id, standby_b.id);
+        assert_eq!(bot_standby[1].session_id, standby_a.id);
+
+        // 3. Concurrent atomic claim: exactly ONE caller wins standby_a.
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let db_path = db_path.clone();
+            let bot_id = bot.id.clone();
+            let sid = standby_a.id.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let mut c = crate::open_database(&db_path).unwrap();
+                barrier.wait();
+                BotSessionRepository::claim_standby_topic(
+                    &mut c,
+                    &bot_id,
+                    &sid,
+                    &format!("Claimed Topic {idx}"),
+                    true,
+                    now + 100,
+                )
+                .unwrap()
+            }));
+        }
+        let wins = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(
+            wins, 1,
+            "only one concurrent caller may claim a standby topic"
+        );
+
+        // Promoted topic now appears in list_home_session_summaries_with_options with locked title.
+        let link = BotSessionRepository::get_by_session(&conn, &standby_a.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(link.kind, BotSessionKind::Home);
+        assert!(!link.is_home);
+        assert!(link.external_ref.is_none());
+        assert!(crate::SessionRepository::is_title_locked(&conn, &standby_a.id).unwrap());
+
+        let summaries =
+            BotSessionRepository::list_home_session_summaries_with_options(&conn, &bot.id, false)
+                .unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().any(|s| s.session_id == standby_a.id));
+        assert!(!summaries.iter().any(|s| s.session_id == standby_b.id));
+
+        // 4. Delete standby link removes un-claimed standby_b cleanly and ignores already-claimed standby_a.
+        assert!(!BotSessionRepository::delete_standby_link(&conn, &bot.id, &standby_a.id).unwrap());
+        assert!(BotSessionRepository::delete_standby_link(&conn, &bot.id, &standby_b.id).unwrap());
+        assert!(
+            BotSessionRepository::list_all_standby(&conn)
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn watch_pr_trigger_and_reschedule_updates_persist_and_guard_pending_status() {
+        let mut conn = migrated_conn();
+        let (_project, workspace) = crate::WorkspaceRepository::ensure(
+            &conn,
+            "~/tmp/vibex-db-watch-pr-update-test",
+            vibex_core::WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+        let session = vibex_core::AgentSession {
+            id: VibexSessionId::new(),
+            title: "Watch PR DB test session".to_string(),
+            project_id: workspace.project_id.clone(),
+            workspace_id: workspace.id.clone(),
+            workspace_root: workspace.root_path,
+            workspace_mode: workspace.mode,
+            agent_id: vibex_core::AgentId::parse("codex").unwrap(),
+            state: vibex_core::AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_message_at_ms: now,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: Default::default(),
+            transport: vibex_core::SessionTransport::Acp,
+            terminal: None,
+        };
+        crate::TimelineRepository::insert_session_and_append_many(&mut conn, &session, &[])
+            .unwrap();
+
+        let bot = sample_bot("watch-pr-db-bot");
+        BotRepository::insert(&conn, &bot).unwrap();
+
+        let wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot.id.clone(),
+            session_id: session.id.clone(),
+            item_id: None,
+            kind: BotWaitKind::WatchPr,
+            trigger: serde_json::json!({
+                "repo": "vibex-ai/vibex",
+                "prNumber": 34,
+                "ownerLogin": "owner"
+            }),
+            prompt: "Watch PR #34".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: now,
+            status: BotWaitStatus::Pending,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        BotWaitRepository::insert(&conn, &wait).unwrap();
+
+        let updated_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner",
+            "lastFailedHeadSha": "sha1",
+            "lastFailedRunId": 100,
+            "lastFailedFingerprint": "sha:sha1|run:100",
+            "expiresAtMs": now + 3_600_000
+        });
+        assert!(
+            BotWaitRepository::set_attempt_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                1,
+                &updated_trigger,
+                now + 180_000,
+                now + 1_000,
+            )
+            .unwrap()
+        );
+        let loaded = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(loaded.attempt, 1);
+        assert_eq!(loaded.due_at_ms, now + 180_000);
+        assert_eq!(loaded.updated_at_ms, now + 1_000);
+        assert_eq!(loaded.trigger["lastFailedHeadSha"], "sha1");
+        assert_eq!(loaded.trigger["lastFailedRunId"], 100);
+
+        let deferred_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner",
+            "headSha": "sha2",
+            "lastFailedHeadSha": "sha1",
+            "lastFailedRunId": 100
+        });
+        assert!(
+            BotWaitRepository::update_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                &deferred_trigger,
+                now + 240_000,
+                Some(now + 2_000),
+            )
+            .unwrap()
+        );
+        let deferred = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(deferred.attempt, 1);
+        assert_eq!(deferred.due_at_ms, now + 240_000);
+        assert_eq!(deferred.updated_at_ms, now + 2_000);
+        assert_eq!(deferred.trigger["headSha"], "sha2");
+
+        // Passing `None` for `updated_at_ms` updates trigger & due_at_ms while preserving cursor.
+        let cursor_preserved_trigger = serde_json::json!({
+            "repo": "vibex-ai/vibex",
+            "prNumber": 34,
+            "ownerLogin": "owner",
+            "headSha": "sha3",
+            "lastFailedHeadSha": "sha1",
+            "lastFailedRunId": 100
+        });
+        assert!(
+            BotWaitRepository::update_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                &cursor_preserved_trigger,
+                now + 300_000,
+                None,
+            )
+            .unwrap()
+        );
+        let preserved = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(preserved.due_at_ms, now + 300_000);
+        assert_eq!(preserved.updated_at_ms, now + 2_000);
+        assert_eq!(preserved.trigger["headSha"], "sha3");
+
+        // Transitioning status to Fired blocks subsequent pending-only updates.
+        assert!(
+            BotWaitRepository::set_status_and_trigger(
+                &conn,
+                &wait.id,
+                BotWaitStatus::Fired,
+                &deferred_trigger,
+            )
+            .unwrap()
+        );
+        assert!(
+            !BotWaitRepository::reschedule_pending_at(&conn, &wait.id, now + 999_000, now + 3_000)
+                .unwrap()
+        );
+        assert!(
+            !BotWaitRepository::set_attempt_trigger_and_reschedule_at(
+                &conn,
+                &wait.id,
+                2,
+                &deferred_trigger,
+                now + 999_000,
+                now + 3_000,
+            )
+            .unwrap()
+        );
+        // Once non-pending (Fired), set_status_and_trigger must not overwrite status/trigger.
+        assert!(
+            !BotWaitRepository::set_status_and_trigger(
+                &conn,
+                &wait.id,
+                BotWaitStatus::Expired,
+                &cursor_preserved_trigger,
+            )
+            .unwrap()
+        );
+        let after_second_transition = BotWaitRepository::get(&conn, &wait.id)
+            .unwrap()
+            .expect("wait exists");
+        assert_eq!(after_second_transition.status, BotWaitStatus::Fired);
+        assert_eq!(after_second_transition.trigger["headSha"], "sha2");
+
+        // A concurrently canceled wait must never be resurrected to Fired/Expired.
+        let canceled_wait = BotWait {
+            id: BotWaitId::new(),
+            bot_id: bot.id.clone(),
+            session_id: session.id.clone(),
+            item_id: None,
+            kind: BotWaitKind::WatchPr,
+            trigger: serde_json::json!({
+                "repo": "vibex-ai/vibex",
+                "prNumber": 35,
+                "ownerLogin": "owner",
+                "headSha": "sha_orig"
+            }),
+            prompt: "Watch PR #35".to_string(),
+            attempt: 0,
+            max_attempts: 2,
+            due_at_ms: now,
+            status: BotWaitStatus::Pending,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        BotWaitRepository::insert(&conn, &canceled_wait).unwrap();
+        assert!(
+            BotWaitRepository::cancel_pending_by_id(&conn, &bot.id, &canceled_wait.id)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !BotWaitRepository::set_status_and_trigger(
+                &conn,
+                &canceled_wait.id,
+                BotWaitStatus::Fired,
+                &updated_trigger,
+            )
+            .unwrap(),
+            "set_status_and_trigger must guard AND status = 'pending' so canceled waits cannot be resurrected"
+        );
+        let still_canceled = BotWaitRepository::get(&conn, &canceled_wait.id)
+            .unwrap()
+            .expect("canceled wait exists");
+        assert_eq!(still_canceled.status, BotWaitStatus::Canceled);
+        assert_eq!(still_canceled.trigger["headSha"], "sha_orig");
     }
 }

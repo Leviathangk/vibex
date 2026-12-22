@@ -119,7 +119,7 @@ pub use bot_live::BotLiveCoPilotRuntime;
 pub use browser::BrowserRuntime;
 pub use computer::{
     ComputerRuntime, DriverInstallCommand, DriverState, HelperSpawnPolicy, driver_install_command,
-    driver_upgrade_command,
+    driver_install_pinned_command, driver_upgrade_command,
 };
 pub use forge::{ForgeHandle, PreReviewTriageItem, PreReviewTriageReport};
 pub use forge_watcher::{
@@ -173,6 +173,13 @@ pub use lan_pairing::{
     LAN_PAIRING_SERVICE_TYPE, LanPairingAdvertiser, MdnsLanPairingAdvertiser,
     MdnsZeroConfigLanPairingAdvertiser, ZeroConfigLanPairingAdvertiser,
 };
+
+const TIMELINE_COMPACTION_STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+const TIMELINE_COMPACTION_MIN_PACING_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(150);
+const TIMELINE_COMPACTION_ACTIVE_PACING_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(250);
+const TIMELINE_COMPACTION_MAX_PACING_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 pub use management::{
     BackupProgress, ExternalOpenUrl, ManagementMutationGuard, ProviderManagementFacade,
     validate_external_open_url,
@@ -1009,7 +1016,17 @@ impl AgentHandle {
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        let state = self.install_service.install(agent_id.clone()).await?;
+        let progress = self
+            .install_service
+            .begin_install_progress(agent_id.clone());
+        let state = self
+            .install_service
+            .install_with_progress(agent_id.clone(), progress.reporter())
+            .await?;
+        progress.reporter().set_stage(
+            vibex_core::AgentManagedInstallStage::ProbingRuntime,
+            vibex_core::AgentManagedInstallActivity::ProbingRuntime,
+        );
         self.refresh_agent_model_catalog(&agent_id).await;
         self.notify_update_monitor(&agent_id);
         Ok(state)
@@ -1021,7 +1038,17 @@ impl AgentHandle {
         &self,
         agent_id: vibex_core::AgentId,
     ) -> VibexResult<vibex_core::AgentManagedInstallState> {
-        let state = self.install_service.rollback(agent_id.clone()).await?;
+        let progress = self
+            .install_service
+            .begin_install_progress(agent_id.clone());
+        let state = self
+            .install_service
+            .rollback_with_progress(agent_id.clone(), progress.reporter())
+            .await?;
+        progress.reporter().set_stage(
+            vibex_core::AgentManagedInstallStage::ProbingRuntime,
+            vibex_core::AgentManagedInstallActivity::ProbingRuntime,
+        );
         self.refresh_agent_model_catalog(&agent_id).await;
         self.notify_update_monitor(&agent_id);
         Ok(state)
@@ -3314,13 +3341,27 @@ impl vibex_remote::RemoteBotService for DesktopRemoteBotService {
                 let live = self.bot_live.get().ok_or_else(|| {
                     VibexError::capability(
                         vibex_core::bot_live_codes::NOT_ACTIVE,
-                        "Bot Live Co-Pilot runtime is still starting",
+                        "Bot SayGo runtime is still starting",
                     )
                 })?;
                 live.execute_remote_action(action).await
             }
             other => self.bots.execute_remote_action(other, sender_label).await,
         }
+    }
+
+    fn is_bot_session(&self, session_id: &VibexSessionId) -> VibexResult<bool> {
+        Ok(self.bots.get_bot_session_link(session_id)?.is_some())
+    }
+
+    async fn steer_bot_message(
+        &self,
+        request: vibex_core::SteerAgentMessageRequest,
+        sender_label: String,
+    ) -> VibexResult<vibex_core::SteerAgentMessageResult> {
+        self.bots
+            .steer_bot_message(request, &sender_label, "remote_chat")
+            .await
     }
 }
 
@@ -5610,11 +5651,13 @@ impl DesktopRuntime {
         let mut session_removals = self.agent.manager.subscribe_session_removals();
         let removal_tx = self.events.clone();
         let removal_gateway = self.remote.gateway.clone();
+        let removal_bots = self.bots.clone();
         tasks.push(tokio::spawn(async move {
             loop {
                 match session_removals.recv().await {
                     Ok(session_ids) => {
                         let removed = session_ids.clone();
+                        let _ = removal_bots.pause_routines_for_deleted_sessions(&removed);
                         let _ = removal_tx.send(DesktopEvent::SessionsRemoved(session_ids));
                         // A remote client draws its list from the sidebar
                         // projection, so a removal has to invalidate it exactly
@@ -5752,23 +5795,49 @@ impl DesktopRuntime {
     /// produced. Each slice writes one chunk through the streamed-append
     /// connection and yields, so a live turn's appends wait for a chunk rather
     /// than for a session.
-    fn spawn_timeline_compaction(&self) -> VibexResult<()> {
+    fn spawn_timeline_compaction(self: &Arc<Self>) -> VibexResult<()> {
         let mut tasks = self.tasks.lock().map_err(|_| {
             VibexError::process(
                 "desktop_runtime_task_lock_failed",
                 "desktop runtime task ownership is unavailable",
             )
         })?;
-        let manager = self.agent.manager();
+        let weak_runtime = Arc::downgrade(self);
+        let isolated_or_test = cfg!(test) || self.config.is_isolated_test();
         tasks.push(tokio::spawn(async move {
+            // Give cold startup and UI hydration breathing room before scanning
+            // historical timelines on multi-GB databases.
+            if !isolated_or_test {
+                tokio::time::sleep(TIMELINE_COMPACTION_STARTUP_DELAY).await;
+            }
             loop {
-                let pass = match manager.compact_historical_timelines() {
-                    Ok(pass) => pass,
-                    Err(error) => {
+                let Some(runtime) = weak_runtime.upgrade() else {
+                    return;
+                };
+                if runtime.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+                let started = std::time::Instant::now();
+                let pass_manager = runtime.agent.manager();
+                let pass = match tokio::task::spawn_blocking(move || {
+                    pass_manager.compact_historical_timelines()
+                })
+                .await
+                {
+                    Ok(Ok(pass)) => pass,
+                    Ok(Err(error)) => {
                         tracing::warn!(
                             target: "vibex_desktop",
                             error_code = %error.code,
                             "Timeline compaction sweep failed"
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_desktop",
+                            error = %error,
+                            "Timeline compaction blocking task failed"
                         );
                         return;
                     }
@@ -5781,16 +5850,37 @@ impl DesktopRuntime {
                         "Timeline compaction collapsed historical update runs"
                     );
                 }
-                if !pass.more {
+                if !pass.more || runtime.shutting_down.load(Ordering::Acquire) {
                     return;
                 }
-                // Yield between chunks: the sweep is scenery, and a reader
-                // waiting on a window is what it exists to keep fast.
-                tokio::task::yield_now().await;
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                drop(runtime);
+                // Offloaded onto the blocking pool and duty-cycle paced so a
+                // large historical database compacts gently in the background
+                // without starving Tokio async workers or live SQLite writes.
+                let delay = if isolated_or_test {
+                    std::time::Duration::from_millis(25)
+                } else {
+                    Self::timeline_compaction_pacing_delay(started.elapsed(), pass.removed)
+                };
+                tokio::time::sleep(delay).await;
             }
         }));
         Ok(())
+    }
+
+    fn timeline_compaction_pacing_delay(
+        elapsed: std::time::Duration,
+        removed: usize,
+    ) -> std::time::Duration {
+        let floor = if removed > 0 {
+            TIMELINE_COMPACTION_ACTIVE_PACING_DELAY
+        } else {
+            TIMELINE_COMPACTION_MIN_PACING_DELAY
+        };
+        elapsed
+            .saturating_mul(3)
+            .max(floor)
+            .min(TIMELINE_COMPACTION_MAX_PACING_DELAY)
     }
 
     fn spawn_usage_consumer(
@@ -6985,9 +7075,11 @@ impl DesktopRuntime {
             }
             Err(error) => record_shutdown_error(&mut first_error, error),
         }
-        // Stop any active Bot Live Co-Pilot session before closing the model
-        // gateway and computer-use helper so summaries archive cleanly.
+        // Stop any active Bot Live Co-Pilot session and dispose hidden Bot
+        // standby topics before closing the model gateway and agent runtime so
+        // no standby rows or empty native transcripts outlive graceful shutdown.
         self.bot_live.shutdown().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.bots.shutdown()).await;
         self.speech.shutdown().await;
         // The gateway stops before the Agent runtime: a process that is still
         // running should see its endpoint disappear rather than be handed a

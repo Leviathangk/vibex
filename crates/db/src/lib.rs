@@ -117,7 +117,7 @@ pub use runtime::{
     SwitchOperationJournalRepository, SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 108;
+pub const CURRENT_SCHEMA_VERSION: i64 = 109;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -3088,6 +3088,12 @@ impl SessionRepository {
                 archived_at_ms, deleted_at_ms, current_agent_id, tools_json, transport
             FROM agent_sessions
             WHERE deleted_at_ms IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM bot_sessions bs
+                WHERE bs.session_id = agent_sessions.session_id
+                  AND bs.kind = 'standby_topic'
+            )
             {}
             {}
             ORDER BY last_message_at_ms DESC, session_id DESC
@@ -10063,6 +10069,40 @@ impl TimelineRepository {
         })
     }
 
+    /// Returns whether any persisted timeline item in `session_id` carries a
+    /// `provider_correlation_id` starting with `prefix`.
+    ///
+    /// Used by scheduled routine delivery so long tool-heavy runs never lose
+    /// sight of an earlier `vibex_bot_noop` marker beyond a bounded tail fetch.
+    pub fn has_provider_correlation_prefix(
+        conn: &Connection,
+        session_id: &VibexSessionId,
+        prefix: &str,
+    ) -> VibexResult<bool> {
+        let escaped = prefix
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("{escaped}%");
+        let found: Option<i64> = conn
+            .query_row(
+                "
+                SELECT 1 FROM agent_timeline_items
+                WHERE session_id = ?1
+                  AND provider_correlation_id LIKE ?2 ESCAPE '\\'
+                LIMIT 1
+                ",
+                params![session_id.as_str(), pattern],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_err(
+                "timeline_correlation_probe_failed",
+                "failed to check timeline correlation prefix",
+            ))?;
+        Ok(found.is_some())
+    }
+
     /// The newest user message a session recorded, when it has one.
     ///
     /// A delegation target can be bound to the collaborator the reader
@@ -13638,6 +13678,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     apply_bot_cross_instance_orchestration(conn, &mut applied)?;
     apply_session_side_chats(conn, &mut applied)?;
     bot::apply_unlock_bot_direct_topic_placeholder_titles(conn, &mut applied)?;
+    apply_timeline_provider_correlation_index(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -14119,6 +14160,51 @@ fn apply_timeline_session_timestamp_index(
     tx.commit().map_err(storage_err(
         "migration_commit_failed",
         "failed to commit timeline session timestamp index migration",
+    ))?;
+    applied.push(format!("{VERSION}:{NAME}"));
+    Ok(())
+}
+
+/// Adds a partial index on `agent_timeline_items(session_id, provider_correlation_id, sequence DESC)`
+/// so delegation card sync (`latest_by_provider_correlation`) and correlated
+/// upserts resolve with a B-tree seek instead of scanning every row of a
+/// session's timeline.
+fn apply_timeline_provider_correlation_index(
+    conn: &mut Connection,
+    applied: &mut Vec<String>,
+) -> VibexResult<()> {
+    const VERSION: i64 = 109;
+    const NAME: &str = "timeline_provider_correlation_index";
+    if migration_applied(conn, VERSION)? {
+        return Ok(());
+    }
+
+    let tx = conn.transaction().map_err(storage_err(
+        "migration_transaction_failed",
+        "failed to start timeline provider correlation index migration transaction",
+    ))?;
+    tx.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_agent_timeline_items_session_provider_correlation
+            ON agent_timeline_items(session_id, provider_correlation_id, sequence DESC)
+            WHERE provider_correlation_id IS NOT NULL;
+        ",
+    )
+    .map_err(storage_err(
+        "migration_apply_failed",
+        "failed to create agent_timeline_items(session_id, provider_correlation_id, sequence) index",
+    ))?;
+    tx.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+        params![VERSION, NAME, unix_timestamp_ms()],
+    )
+    .map_err(storage_err(
+        "migration_record_failed",
+        "failed to record timeline provider correlation index migration",
+    ))?;
+    tx.commit().map_err(storage_err(
+        "migration_commit_failed",
+        "failed to commit timeline provider correlation index migration",
     ))?;
     applied.push(format!("{VERSION}:{NAME}"));
     Ok(())
@@ -18524,7 +18610,7 @@ fn u32_from_sql(value: i64) -> rusqlite::Result<u32> {
     })
 }
 
-fn map_scheduled_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
+pub(crate) fn map_scheduled_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledTask> {
     Ok(ScheduledTask {
         id: parse_id_sql(row.get(0)?, ScheduledTaskId::parse)?,
         title: row.get(1)?,
@@ -21194,6 +21280,7 @@ mod tests {
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
+                "109:timeline_provider_correlation_index",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21386,6 +21473,7 @@ mod tests {
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
+                "109:timeline_provider_correlation_index",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21563,6 +21651,7 @@ mod tests {
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
+                "109:timeline_provider_correlation_index",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -21774,6 +21863,7 @@ mod tests {
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
+                "109:timeline_provider_correlation_index",
             ]
         );
         assert_eq!(
@@ -23313,6 +23403,7 @@ mod tests {
                 "106:bot_cross_instance_orchestration",
                 "107:session_side_chats",
                 "108:unlock_bot_direct_topic_placeholder_titles",
+                "109:timeline_provider_correlation_index",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)
@@ -23920,6 +24011,7 @@ mod tests {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: Some(now),
+            progress: None,
         };
         conn.execute(
             "INSERT INTO agent_managed_installations (agent_id, registry_agent_id, state_json, command_json, install_root, updated_at_ms)
@@ -25018,6 +25110,7 @@ mod tests {
             last_error_code: None,
             last_error_message: None,
             updated_at_ms: Some(100),
+            progress: None,
         };
         let record = AgentManagedInstallationRecord {
             agent_id: agent_id.clone(),

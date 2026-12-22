@@ -918,6 +918,57 @@ pub struct WorkbenchUiState {
     /// Default landing tab when opening Repo Hub from the sidebar.
     #[serde(default, skip_serializing_if = "RepoHubDefaultTab::is_default")]
     pub repo_hub_default_tab: RepoHubDefaultTab,
+    /// Last workspace explicitly viewed or selected inside Repo Hub so Repo Hub
+    /// remains usable independently of active project sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_hub_workspace_id: Option<String>,
+    /// Display order of the `Projects | Bots` switcher at the top of the left
+    /// sidebar when Bot mode is enabled.
+    #[serde(default, skip_serializing_if = "SidebarModeTabOrder::is_default")]
+    pub sidebar_mode_tab_order: SidebarModeTabOrder,
+}
+
+/// Display order of the `Projects | Bots` tab switcher at the top of the left
+/// sidebar when Bot mode is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarModeTabOrder {
+    /// Show Projects on the left and Bots on the right (default).
+    #[default]
+    ProjectsFirst,
+    /// Show Bots on the left and Projects on the right.
+    BotsFirst,
+}
+
+impl SidebarModeTabOrder {
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::ProjectsFirst)
+    }
+
+    /// Returns the active tab index in the 2-item segmented switcher for the
+    /// current `bot_mode` flag.
+    pub const fn selected_index(self, bot_mode: bool) -> usize {
+        match (self, bot_mode) {
+            (Self::ProjectsFirst, false) | (Self::BotsFirst, true) => 0,
+            (Self::ProjectsFirst, true) | (Self::BotsFirst, false) => 1,
+        }
+    }
+
+    /// Maps a clicked tab index (`0` = left, `1` = right) to whether the click
+    /// targets Bots mode (`Some(true)`) or Projects mode (`Some(false)`).
+    pub const fn bot_mode_for_index(self, index: usize) -> Option<bool> {
+        match (self, index) {
+            (Self::ProjectsFirst, 0) | (Self::BotsFirst, 1) => Some(false),
+            (Self::ProjectsFirst, 1) | (Self::BotsFirst, 0) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Whether the left sidebar opens on the Bots tab by default when Bot is
+    /// enabled — whichever tab is placed first is displayed by default.
+    pub const fn default_bot_mode(self, bot_enabled: bool) -> bool {
+        bot_enabled && matches!(self, Self::BotsFirst)
+    }
 }
 
 /// Default landing tab when opening Repo Hub without a specific target.
@@ -962,6 +1013,8 @@ impl Default for WorkbenchUiState {
             repo_hub_composer_references: true,
             repo_hub_git_branch_card: true,
             repo_hub_default_tab: RepoHubDefaultTab::default(),
+            repo_hub_workspace_id: None,
+            sidebar_mode_tab_order: SidebarModeTabOrder::default(),
         }
     }
 }
@@ -2747,6 +2800,14 @@ pub struct DesktopUiStateV1 {
     /// desktop, how much approval it needs, and how long one call may take.
     #[serde(default)]
     pub computer: crate::ComputerUiState,
+    /// Agent sessions that have opened the computer control preview, so the
+    /// right rail can offer a quick entry button to reopen it embedded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computer_panel_session_ids: Vec<String>,
+    /// Agent sessions that have opened the phone live preview, mapped to their
+    /// last previewed device id so the right rail can reopen it embedded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub phone_panel_session_devices: BTreeMap<String, String>,
     /// Phone-control preferences: whether a live preview may stream, and over
     /// which route.
     #[serde(default)]
@@ -2814,6 +2875,8 @@ impl Default for DesktopUiStateV1 {
             phone: crate::PhoneUiState::default(),
             speech: crate::SpeechUiState::default(),
             computer: crate::ComputerUiState::default(),
+            computer_panel_session_ids: Vec::new(),
+            phone_panel_session_devices: BTreeMap::new(),
             helper_ai: crate::HelperAiUiState::default(),
             right_rail: RightRailUiState::default(),
             session: SessionUiState::default(),
@@ -2877,6 +2940,8 @@ impl DesktopUiStateV1 {
             bounded_required(&self.workbench.active_tab, 80).unwrap_or_else(|| "agent".to_string());
         self.workbench.selected_workspace_id =
             bounded_optional(self.workbench.selected_workspace_id.take(), 256);
+        self.workbench.repo_hub_workspace_id =
+            bounded_optional(self.workbench.repo_hub_workspace_id.take(), 256);
         self.workbench.selected_session_id =
             bounded_optional(self.workbench.selected_session_id.take(), 256);
         self.workbench.selected_file_path =
@@ -2929,6 +2994,16 @@ impl DesktopUiStateV1 {
         self.terminal.selected_terminal_id =
             bounded_optional(self.terminal.selected_terminal_id.take(), 256);
         normalize_ids(&mut self.right_rail.activity_order, 200);
+        normalize_ids(&mut self.computer_panel_session_ids, 200);
+        self.phone_panel_session_devices = std::mem::take(&mut self.phone_panel_session_devices)
+            .into_iter()
+            .filter_map(|(session_id, device_id)| {
+                let session_id = bounded_optional(Some(session_id), 256)?;
+                let device_id = bounded_optional(Some(device_id), 256)?;
+                Some((session_id, device_id))
+            })
+            .take(200)
+            .collect();
         self.right_rail.selected_activity_id =
             bounded_optional(self.right_rail.selected_activity_id.take(), 256);
         normalize_ids(&mut self.composer.terminal_ids, 64);
@@ -3170,6 +3245,14 @@ impl DesktopUiStateV1 {
             self.workbench.selected_git_path = None;
             self.terminal.selected_terminal_id = None;
             self.preview = PreviewUiState::default();
+        }
+        if self
+            .workbench
+            .repo_hub_workspace_id
+            .as_ref()
+            .is_some_and(|id| !references.workspace_ids.contains(id))
+        {
+            self.workbench.repo_hub_workspace_id = None;
         }
         if self
             .workbench
@@ -6896,6 +6979,70 @@ mod tests {
         assert_eq!(
             reloaded.workbench.repo_hub_default_tab,
             RepoHubDefaultTab::Issues
+        );
+    }
+
+    #[test]
+    fn sidebar_mode_tab_order_defaults_maps_indices_and_round_trips() {
+        assert_eq!(
+            WorkbenchUiState::default().sidebar_mode_tab_order,
+            SidebarModeTabOrder::ProjectsFirst
+        );
+        assert!(SidebarModeTabOrder::ProjectsFirst.is_default());
+        assert!(!SidebarModeTabOrder::BotsFirst.is_default());
+
+        assert_eq!(SidebarModeTabOrder::ProjectsFirst.selected_index(false), 0);
+        assert_eq!(SidebarModeTabOrder::ProjectsFirst.selected_index(true), 1);
+        assert_eq!(SidebarModeTabOrder::BotsFirst.selected_index(false), 1);
+        assert_eq!(SidebarModeTabOrder::BotsFirst.selected_index(true), 0);
+
+        assert_eq!(
+            SidebarModeTabOrder::ProjectsFirst.bot_mode_for_index(0),
+            Some(false)
+        );
+        assert_eq!(
+            SidebarModeTabOrder::ProjectsFirst.bot_mode_for_index(1),
+            Some(true)
+        );
+        assert_eq!(
+            SidebarModeTabOrder::ProjectsFirst.bot_mode_for_index(2),
+            None
+        );
+        assert_eq!(
+            SidebarModeTabOrder::BotsFirst.bot_mode_for_index(0),
+            Some(true)
+        );
+        assert_eq!(
+            SidebarModeTabOrder::BotsFirst.bot_mode_for_index(1),
+            Some(false)
+        );
+        assert_eq!(SidebarModeTabOrder::BotsFirst.bot_mode_for_index(2), None);
+
+        assert!(!SidebarModeTabOrder::ProjectsFirst.default_bot_mode(true));
+        assert!(!SidebarModeTabOrder::ProjectsFirst.default_bot_mode(false));
+        assert!(SidebarModeTabOrder::BotsFirst.default_bot_mode(true));
+        assert!(!SidebarModeTabOrder::BotsFirst.default_bot_mode(false));
+
+        let default_json = serde_json::to_value(DesktopUiStateV1::default()).unwrap();
+        assert!(
+            default_json["workbench"]
+                .as_object()
+                .is_some_and(|wb| !wb.contains_key("sidebarModeTabOrder"))
+        );
+
+        let legacy_decoded =
+            decode_and_migrate(&serde_json::to_vec(&default_json).unwrap()).unwrap();
+        assert_eq!(
+            legacy_decoded.workbench.sidebar_mode_tab_order,
+            SidebarModeTabOrder::ProjectsFirst
+        );
+
+        let mut custom = DesktopUiStateV1::default();
+        custom.workbench.sidebar_mode_tab_order = SidebarModeTabOrder::BotsFirst;
+        let round_trip = decode_and_migrate(&serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert_eq!(
+            round_trip.workbench.sidebar_mode_tab_order,
+            SidebarModeTabOrder::BotsFirst
         );
     }
 

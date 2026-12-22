@@ -692,8 +692,12 @@ pub fn render_computer_page(
     let b_en = bridge.clone();
     let vd = cu.virtual_desktop;
     let b_vd = bridge.clone();
+    let driver_pinned = cu.driver_pinned;
+    let b_pin = bridge.clone();
     let b_install = bridge.clone();
+    let b_install_pinned = bridge.clone();
     let b_upgrade = bridge.clone();
+    let b_rollback = bridge.clone();
     let b_recheck = bridge.clone();
 
     let driver_gate = matches!(
@@ -753,21 +757,54 @@ pub fn render_computer_page(
             Some(meta.readiness_note.clone()),
             {
                 let is_remote = meta.readiness == ComputerReadinessKind::RemoteRuntime;
+                let pinned_ver = meta.driver_pinned_version.clone();
+                let on_pinned_ver = meta
+                    .driver_installed_version
+                    .as_deref()
+                    .is_some_and(|installed| installed == pinned_ver);
                 let mut actions = view().flex_row().items_center().gap(px(8.0));
                 if !is_remote {
                     if !meta.driver_installed {
+                        let label = if meta.driver_busy {
+                            locale.tr("Installing", "安装中", "安裝中").to_string()
+                        } else if !pinned_ver.is_empty() {
+                            format!(
+                                "{} v{pinned_ver}",
+                                locale.tr("Install", "安装", "安裝")
+                            )
+                        } else {
+                            locale.tr("Install driver", "安装驱动", "安裝驅動").to_string()
+                        };
                         actions = actions.child(primary_btn(
-                            if meta.driver_busy {
-                                locale.tr("Installing", "安装中", "安裝中")
-                            } else {
-                                locale.tr("Install driver", "安装驱动", "安裝驅動")
-                            },
+                            label,
                             Some(icons::download()),
                             meta.driver_busy,
                             30.0,
                             theme,
                             move || b_install.send(SettingsCommand::InstallComputerDriver),
                         ));
+                    } else if driver_pinned {
+                        if !on_pinned_ver && !pinned_ver.is_empty() {
+                            let label = if meta.driver_busy {
+                                locale.tr("Switching", "切换中", "切換中").to_string()
+                            } else {
+                                format!(
+                                    "{} v{pinned_ver}",
+                                    locale.tr("Pin to", "切换到", "切換至")
+                                )
+                            };
+                            actions = actions.child(primary_btn(
+                                label,
+                                Some(icons::download()),
+                                meta.driver_busy,
+                                30.0,
+                                theme,
+                                move || {
+                                    b_install_pinned
+                                        .send(SettingsCommand::InstallPinnedComputerDriver)
+                                },
+                            ));
+                        }
                     } else if meta.driver_update_available {
                         let label = if meta.driver_busy {
                             locale.tr("Updating", "更新中", "更新中").to_string()
@@ -802,6 +839,23 @@ pub fn render_computer_page(
                             move || b_upgrade.send(SettingsCommand::UpgradeComputerDriver),
                         ));
                     }
+                    if meta.driver_installed
+                        && let Some(rollback_ver) = meta.driver_rollback_version.as_deref()
+                    {
+                        let rollback_label = format!(
+                            "{} v{rollback_ver}",
+                            locale.tr("Rollback", "回滚", "回滾")
+                        );
+                        actions = actions.child(secondary_btn(
+                            rollback_label,
+                            Some(icons::rotate_ccw()),
+                            meta.driver_busy,
+                            true,
+                            30.0,
+                            theme,
+                            move || b_rollback.send(SettingsCommand::RollbackComputerDriver),
+                        ));
+                    }
                 }
                 actions
                     .child(secondary_btn(
@@ -815,6 +869,30 @@ pub fn render_computer_page(
                     ))
                     .into_element()
             },
+            stacked,
+            false,
+            theme,
+        ),
+        setting_row(
+            locale.tr("Pin driver version", "锁定驱动版本", "鎖定驅動版本"),
+            Some({
+                let pinned_ver = if meta.driver_pinned_version.is_empty() {
+                    "0.84.0"
+                } else {
+                    meta.driver_pinned_version.as_str()
+                };
+                format!(
+                    "{} (v{pinned_ver})",
+                    locale.tr(
+                        "Pin cua-driver to Vibex's verified version and pause update prompts; one-click rollback remains available",
+                        "锁定到 Vibex 已验证的 cua-driver 版本并暂停上游升级提示；随时可一键回滚",
+                        "鎖定至 Vibex 已驗證的 cua-driver 版本並暫停上游升級提示；隨時可一鍵回滾",
+                    )
+                )
+            }),
+            toggle_switch(driver_pinned, meta.driver_busy, theme, move || {
+                b_pin.send(SettingsCommand::SetComputerDriverPinned(!driver_pinned));
+            }),
             stacked,
             false,
             theme,
@@ -1707,7 +1785,7 @@ fn render_paired_phone_row(
 // ---------------------------------------------------------------------------
 
 fn format_speech_size_mb(bytes: u64) -> String {
-    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    let mb = (bytes as f64) / 1_000_000.0;
     if mb >= 100.0 {
         format!("{:.0} MB", mb)
     } else {
@@ -1945,9 +2023,9 @@ pub fn render_speech_page(
         Some(
             locale
                 .tr(
-                    "Share one speech-to-text configuration across Project Chat, Bot Chat, and Bot Live Co-Pilot.",
-                    "为项目会话听写、Bot 会话听写与 Bot 实时协同统一提供语音转文字能力。",
-                    "為專案對話聽寫、Bot 對話聽寫與 Bot 即時協同統一提供語音轉文字能力。",
+                    "Share one speech-to-text configuration across Project Chat, Bot Chat, and Vibex Bot SayGo.",
+                    "为项目会话听写、Bot 会话听写与 Vibex Bot SayGo 统一提供语音转文字能力。",
+                    "為專案對話聽寫、Bot 對話聽寫與 Vibex Bot SayGo 統一提供語音轉文字能力。",
                 )
                 .to_string(),
         ),

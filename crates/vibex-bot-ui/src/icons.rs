@@ -277,6 +277,12 @@ pub fn external_link() -> ImageSrc {
     )
 }
 
+pub fn globe() -> ImageSrc {
+    make(
+        r#"<circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/>"#,
+    )
+}
+
 pub fn paperclip() -> ImageSrc {
     make(
         r#"<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>"#,
@@ -335,6 +341,10 @@ pub fn monitor() -> ImageSrc {
     )
 }
 
+pub fn smartphone() -> ImageSrc {
+    make(r#"<rect width="14" height="20" x="5" y="2" rx="2.5" ry="2.5"/><path d="M12 18h.01"/>"#)
+}
+
 pub fn server() -> ImageSrc {
     make(
         r#"<rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/>"#,
@@ -344,5 +354,11 @@ pub fn server() -> ImageSrc {
 pub fn more_horizontal() -> ImageSrc {
     make(
         r#"<circle cx="12" cy="12" r="1.25" fill="currentColor"/><circle cx="19" cy="12" r="1.25" fill="currentColor"/><circle cx="5" cy="12" r="1.25" fill="currentColor"/>"#,
+    )
+}
+
+pub fn home() -> ImageSrc {
+    make(
+        r#"<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#,
     )
 }

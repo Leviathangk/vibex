@@ -23,7 +23,7 @@ use vibex_core::{
     RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule, ScheduledTaskId,
     ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule, ScheduledTaskSchedule,
     SessionRuntimeOptionCatalog, SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem,
-    VibexSessionId, WorkspaceId,
+    UiSurfacePayload, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -400,6 +400,32 @@ pub struct BotFavoriteRuntimeModel {
     pub model_key: String,
 }
 
+/// Registered NSH native component name hosting a live interactive GPUI
+/// `BrowserSurface` directly inside a Bot chat card.
+pub const BOT_HTML_CANVAS_COMPONENT: &str = "vibex.bot_html_canvas";
+
+/// Host-side PNG snapshot thumbnail state for a Tier-2 HTML / MCP App
+/// `UiSurface` card rendered inside Bot direct chats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotUiSurfaceSnapshotState {
+    Loading,
+    Ready {
+        path: String,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
+    Failed,
+}
+
+/// Host-side live inline canvas state for a Tier-2 HTML / MCP App `UiSurface`
+/// embedded directly inside Bot direct chats via [`BOT_HTML_CANVAS_COMPONENT`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum BotUiSurfaceInlineState {
+    Loading { height_px: f32 },
+    Live { height_px: f32 },
+    Failed { message: String },
+}
+
 /// Active Bot creation progress snapshot shown while the backend initializes
 /// a newly adopted Bot's workspace and home session.
 #[derive(Debug, Clone, PartialEq)]
@@ -555,6 +581,58 @@ pub fn clamp_bot_inspector_width(desired: f32, stage_width: f32) -> f32 {
     )
 }
 
+/// Modality hosted inside the desktop `Bot Live Stage` right companion pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotStageModality {
+    Canvas,
+    Browser,
+    Computer,
+    Phone,
+}
+
+/// Urgency/attention level for an active Bot device control session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotDeviceAttentionState {
+    /// Bot is driving the device normally in the background.
+    Active,
+    /// Paused by the user or awaiting manual resume.
+    Paused,
+    /// Requires immediate human intervention (browser help, dialog, file chooser,
+    /// blocked download, phone handoff, or high-risk computer approval).
+    NeedsHuman,
+}
+
+/// Compact summary of one active device control session owned by the currently
+/// viewed Bot, projected into the in-chat Live Control Bar and stage switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotLiveDeviceControl {
+    pub modality: BotStageModality,
+    /// Stable target identifier (`tab_id`, `computer_session_id`, `device_id`,
+    /// or `surface_id`).
+    pub target_id: String,
+    /// Short user-facing title (e.g. `"github.com"`, `"Figma"`, `"Pixel 8 Pro"`).
+    pub title: String,
+    /// Optional concise explanation when `attention == NeedsHuman`.
+    pub attention_reason: Option<String>,
+    pub attention: BotDeviceAttentionState,
+    /// True when the user can hand control back to the Bot directly.
+    pub can_hand_back: bool,
+    /// True when this modality is currently visible in `Bot Live Stage`.
+    pub stage_open: bool,
+}
+
+/// Host readiness summary for proactively launching device stages from Bot Space
+/// (`+` quick menu and Inspector -> `This computer` tab).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BotDeviceStageCapabilities {
+    pub browser_available: bool,
+    pub computer_available: bool,
+    /// Connected paired phone devices `(device_id, display_name)`.
+    pub connected_phones: Vec<(String, String)>,
+    /// Whether `Bot Live Stage` auto-opens when a Bot starts driving a device.
+    pub auto_open_stage_on_control: bool,
+}
+
 /// Immutable state snapshot pushed from GPUI (`VibexWorkbench`) to NSH Bot roots.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BotSpaceSnapshot {
@@ -610,6 +688,8 @@ pub struct BotSpaceSnapshot {
     pub direct_dream_report: Option<BotDreamReport>,
     pub direct_suggestions: Vec<BotUpNextSuggestion>,
     pub direct_today_digest: Option<BotTodayDigest>,
+    pub direct_closed_items: Vec<vibex_core::BotItem>,
+    pub direct_closed_items_loaded: bool,
     pub direct_btw: Option<BotBtwResponse>,
 
     pub workspace_dir: String,
@@ -670,6 +750,17 @@ pub struct BotSpaceSnapshot {
     pub room_unreachable_members: HashMap<String, Vec<QualifiedBotRef>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
+    /// Bot whose SayGo Companion Pill is still waiting for its first configured
+    /// takeoff frame (keeps the chat avatar visible until the Pill lifts off so
+    /// there is zero blank flash between click and takeoff).
+    pub takeoff_pending_live_bot_id: Option<BotId>,
+    /// Bot whose top-center chat avatar stays hidden while its SayGo Companion
+    /// Pill is flying back into the Bot chat header (prevents duplicate avatars
+    /// mid-flight).
+    pub returning_live_bot_id: Option<BotId>,
+    /// Monotonic one-shot landing signal `(seq, bot_id)` emitted when a SayGo
+    /// Companion Pill completes its return flight to the Bot chat header.
+    pub live_avatar_landed: Option<(u64, BotId)>,
     /// Persisted per-Bot Live Co-Pilot preferences keyed by `BotId`.
     pub bot_live_configs: HashMap<BotId, vibex_core::BotLiveCoPilotConfig>,
     /// Latest conservative host capability probe for Live Co-Pilot readiness.
@@ -689,6 +780,29 @@ pub struct BotSpaceSnapshot {
     /// Monotonic dictation completion payload `(seq, scope_key, text, auto_send)`
     /// consumed once by the active Bot composer to append/send transcribed text.
     pub speech_dictation_insert: Option<(u64, String, String, bool)>,
+    /// Cached PNG snapshot preview state for Tier-2 HTML / MCP App `UiSurface`
+    /// cards in the active direct Bot timeline, keyed by `"{surface_id}:{revision}"`.
+    pub ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
+    /// Live inline interactive canvas state for Tier-2 HTML / MCP App `UiSurface`
+    /// cards in the active direct Bot timeline, keyed by `surface_id`.
+    pub ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState>,
+    /// True when the desktop host can render live interactive HTML canvases
+    /// directly inside Bot chat cards via [`BOT_HTML_CANVAS_COMPONENT`].
+    pub inline_canvas_capable: bool,
+    /// Surface ID currently open in the dedicated Bot Canvas Side Panel
+    /// (if any), used to reflect active side-panel state on the chat card.
+    pub active_canvas_surface_id: Option<String>,
+    /// Active Embedded Browser, Computer Use, and Phone Control sessions owned
+    /// by the currently viewed Bot, projected into the in-chat Live Control Bar.
+    pub active_device_controls: Vec<BotLiveDeviceControl>,
+    /// Modality currently visible inside the desktop `Bot Live Stage` pane.
+    pub active_stage_modality: Option<BotStageModality>,
+    /// Host availability & preference summary for proactive Bot Live Stage launch.
+    pub device_stage_capabilities: BotDeviceStageCapabilities,
+    /// Monotonic one-shot quote payload `(seq, scope_key, sender_title, excerpt)`
+    /// pushed when the user clicks Quote inside the desktop Preview Panel while
+    /// in Bot mode.
+    pub pending_reply_quote: Option<(u64, String, String, String)>,
     /// Unified desktop sidebar multi-instance layout mode (`Single`, `Tabs`, or `Grouped`).
     pub multi_instance_mode: BotSidebarMultiInstanceMode,
     /// Selected instance tab ID when `multi_instance_mode == BotSidebarMultiInstanceMode::Tabs`.
@@ -958,6 +1072,8 @@ impl BotSpaceSnapshot {
             direct_dream_report: self.direct_dream_report.clone(),
             direct_suggestions: self.direct_suggestions.clone(),
             direct_today_digest: self.direct_today_digest.clone(),
+            direct_closed_items: self.direct_closed_items.clone(),
+            direct_closed_items_loaded: self.direct_closed_items_loaded,
             workspace_dir: self.workspace_dir.clone(),
             workspace_files: self.workspace_files.clone(),
             file_preview: self.file_preview.clone(),
@@ -979,6 +1095,12 @@ impl BotSpaceSnapshot {
             remote_peer_workspaces: self.remote_peer_workspaces.clone(),
             room_unreachable_members: self.room_unreachable_members.clone(),
             active_live_copilot: self.active_live_copilot.clone(),
+            takeoff_pending_live_bot_id: self.takeoff_pending_live_bot_id.clone(),
+            returning_live_bot_id: self.returning_live_bot_id.clone(),
+            live_avatar_landed: self.live_avatar_landed.clone(),
+            active_device_controls: self.active_device_controls.clone(),
+            active_stage_modality: self.active_stage_modality,
+            device_stage_capabilities: self.device_stage_capabilities.clone(),
             bot_live_configs: self.bot_live_configs.clone(),
             live_platform_capabilities: self.live_platform_capabilities.clone(),
             live_provider_profiles: self.live_provider_profiles.clone(),
@@ -1082,6 +1204,10 @@ pub enum BotSpaceCommand {
     },
     DeleteBotGroup {
         group_id: String,
+    },
+    MoveBotGroup {
+        group_id: String,
+        delta: i32,
     },
     ToggleBotGroupCollapsed {
         group_id: String,
@@ -1212,6 +1338,44 @@ pub enum BotSpaceCommand {
     RefreshBotLiveCapabilities,
     /// Opens the desktop Computer panel / action audit ledger window.
     OpenComputerPanel,
+    /// Opens or focuses a modality inside the desktop `Bot Live Stage` pane.
+    OpenBotStage {
+        bot_id: BotId,
+        modality: BotStageModality,
+        target_id: Option<String>,
+    },
+    /// Collapses the desktop `Bot Live Stage` pane without stopping active device
+    /// control sessions.
+    CloseBotStage {
+        bot_id: BotId,
+    },
+    /// Hands human-taken-over Browser or Phone control back to the Bot.
+    HandBackBotDeviceControl {
+        bot_id: BotId,
+        modality: BotStageModality,
+        target_id: String,
+    },
+    /// Pauses or resumes the active Bot Computer Use session.
+    PauseBotComputer {
+        bot_id: BotId,
+        paused: bool,
+    },
+    /// Immediately triggers Computer Use emergency stop for the active Bot.
+    EmergencyStopBotComputer {
+        bot_id: BotId,
+    },
+    /// Releases the active Phone virtual-screen lease for `device_id`.
+    ReleaseBotPhone {
+        bot_id: BotId,
+        device_id: String,
+    },
+    /// Closes one Embedded Browser tab inside the Bot Live Stage.
+    CloseBotBrowserTab {
+        bot_id: BotId,
+        tab_id: String,
+    },
+    /// Toggles whether `Bot Live Stage` automatically opens on device control.
+    SetBotAutoOpenLiveStage(bool),
     /// Opens the desktop Settings dialog directly to the Speech input page.
     OpenSpeechSettings,
     /// Starts or stops composer voice dictation for the given Bot/Room scope key.
@@ -1306,6 +1470,7 @@ pub enum BotSpaceCommand {
         item_id: BotItemId,
         until_ms: i64,
     },
+    LoadClosedItems(BotId),
     CancelWait {
         bot_id: BotId,
         wait_id: BotWaitId,
@@ -1342,6 +1507,38 @@ pub enum BotSpaceCommand {
     DismissUiSurface {
         bot_id: BotId,
         request: DismissUiSurfaceRequest,
+    },
+    ActivateInlineUiSurface {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    OpenUiSurfaceCanvas {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    CloseUiSurfaceCanvas,
+    CopyUiSurfaceHtml {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    ExportUiSurfacePng {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    OpenUiSurfaceExternal {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+    },
+    ToggleUiSurfacePin {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+        surface: UiSurfacePayload,
+        pinned: bool,
     },
 
     CreateRoutine {
@@ -1467,6 +1664,39 @@ pub enum OverlayDismissScope {
     All,
 }
 
+/// Target item displayed inside the cross-root Sidebar Hover Summary Card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarHoverTarget {
+    Bot(BotId),
+    Room(String),
+}
+
+/// Hover preview payload emitted from `BotSidebarRoot` and rendered unclipped
+/// along the left edge of `BotMainRoot`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SidebarHoverPreview {
+    pub target: SidebarHoverTarget,
+    pub anchor_y_px: f32,
+}
+
+/// Destination inside the Direct Bot Right Inspector requested via cross-panel
+/// deep links (e.g. clicking "View" on a Needs-you item in the Hover Summary Card
+/// or in the Group Room collaboration activity board).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealInspectorTarget {
+    Activity,
+    Item(BotItemId),
+    Settings(crate::inspector::BotSettingsPage),
+}
+
+/// Cross-root request instructing `BotMainRoot` to open the Right Inspector
+/// and focus a specific section/item once `bot_id` is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealInspectorRequest {
+    pub bot_id: BotId,
+    pub target: RevealInspectorTarget,
+}
+
 /// Shared handle placed into `nsh_engine::EngineContext` so [`crate::BotSidebarRoot`]
 /// and [`crate::BotMainRoot`] can both stream live snapshots from the GPUI host
 /// and dispatch typed commands back.
@@ -1474,6 +1704,8 @@ pub struct BotSpaceBridge {
     latest: Mutex<BotSpaceSnapshot>,
     snapshot_subs: Mutex<Vec<UnboundedSender<BotSpaceSnapshot>>>,
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
+    sidebar_hover_subs: Mutex<Vec<UnboundedSender<Option<SidebarHoverPreview>>>>,
+    reveal_inspector_subs: Mutex<Vec<UnboundedSender<RevealInspectorRequest>>>,
     animation_pause_subs: Mutex<Vec<UnboundedSender<bool>>>,
     active_bubble_selection: Mutex<Option<(String, String)>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
@@ -1490,6 +1722,8 @@ impl BotSpaceBridge {
             latest: Mutex::new(initial),
             snapshot_subs: Mutex::new(Vec::new()),
             dismiss_subs: Mutex::new(Vec::new()),
+            sidebar_hover_subs: Mutex::new(Vec::new()),
+            reveal_inspector_subs: Mutex::new(Vec::new()),
             animation_pause_subs: Mutex::new(Vec::new()),
             active_bubble_selection: Mutex::new(None),
             command_tx,
@@ -1627,6 +1861,42 @@ impl BotSpaceBridge {
     pub fn subscribe_dismiss_overlays(&self) -> UnboundedReceiver<OverlayDismissScope> {
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut subs) = self.dismiss_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    /// Publishes or clears the active Sidebar Hover Summary Card preview across
+    /// NSH roots (`BotSidebarRoot` -> `BotMainRoot`) without full snapshot churn.
+    pub fn set_sidebar_hover_preview(&self, preview: Option<SidebarHoverPreview>) {
+        if let Ok(mut subs) = self.sidebar_hover_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(preview.clone()).is_ok());
+        }
+    }
+
+    /// Subscribes `BotMainRoot` to lightweight Sidebar Hover Summary Card updates.
+    pub fn subscribe_sidebar_hover_preview(
+        &self,
+    ) -> UnboundedReceiver<Option<SidebarHoverPreview>> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.sidebar_hover_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    /// Requests `BotMainRoot` to open the Right Inspector and reveal a target
+    /// section/item once `req.bot_id` is selected.
+    pub fn reveal_inspector(&self, req: RevealInspectorRequest) {
+        if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(req.clone()).is_ok());
+        }
+    }
+
+    /// Subscribes `BotMainRoot` to cross-panel inspector reveal requests.
+    pub fn subscribe_reveal_inspector(&self) -> UnboundedReceiver<RevealInspectorRequest> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
             subs.push(tx);
         }
         rx

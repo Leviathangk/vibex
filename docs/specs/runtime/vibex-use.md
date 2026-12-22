@@ -33,7 +33,7 @@ live capability snapshot (`is_bot_only()` for persistent Bot sessions and `is_bo
 | Presentation & reactions (6) | `vibex_list_groups`, `vibex_create_group`, `vibex_update_group`, `vibex_present_group`, `vibex_dissolve_group`, `vibex_react` |
 | Session & intelligent UI (5) | `vibex_set_session_title`, `vibex_predict_input`, `vibex_render_ui`, `vibex_update_ui`, `vibex_render_html` |
 | Compute worker (3) | `vibex_remote_exec`, `vibex_remote_job`, `vibex_remote_job_cancel` — offered only while a human-enabled compute worker is connected (`remoteExecAvailable`), or the session already has jobs (`remoteJobsAvailable`, read/cancel only); see [workspace-snapshot-compute-port.md](./workspace-snapshot-compute-port.md) §B.9 |
-| Bot-only (`is_bot_only()`, 18; `vibex_bot_topic_*` require `is_bot_home_only()`) | `vibex_bot_memory_save`, `vibex_bot_memory_forget`, `vibex_bot_item_upsert`, `vibex_bot_check_back`, `vibex_bot_watch_pr`, `vibex_bot_noop`, `vibex_bot_offer`, `vibex_bot_create`, `vibex_bot_message_peer`, `vibex_bot_routine_list`, `vibex_bot_routine_create`, `vibex_bot_routine_update`, `vibex_bot_routine_delete`, `vibex_bot_update_avatar`, `vibex_bot_topic_list`, `vibex_bot_topic_create`, `vibex_bot_topic_rename`, `vibex_bot_topic_archive` |
+| Bot-only (`is_bot_only()`, 20; `vibex_bot_topic_*` require `is_bot_home_only()`) | `vibex_bot_memory_save`, `vibex_bot_memory_forget`, `vibex_bot_item_list`, `vibex_bot_item_get`, `vibex_bot_item_upsert`, `vibex_bot_check_back`, `vibex_bot_watch_pr`, `vibex_bot_noop`, `vibex_bot_offer`, `vibex_bot_create`, `vibex_bot_message_peer`, `vibex_bot_routine_list`, `vibex_bot_routine_create`, `vibex_bot_routine_update`, `vibex_bot_routine_delete`, `vibex_bot_update_avatar`, `vibex_bot_topic_list`, `vibex_bot_topic_create`, `vibex_bot_topic_rename`, `vibex_bot_topic_archive` |
 
 `vibex_react` is optional for the Agent: it accepts any short emoji and appends a hidden system notice whose provider
 correlation names the target user-message item. Shells draw the emoji on that bubble; a client that does not know the
@@ -98,11 +98,37 @@ evidence; old taskless causal task identity may remain unknown. Existing tasks r
 - `vibex_delegate` requires `idempotencyKey`, `task.prompt`, and target selection; new tasks default to `owner_review`.
   Targets may be new or authorized workers.
 - `vibex_create_session` creates a session; optional `firstMessage` creates a taskless execution. `vibex_send_message`
-  enqueues a new round from `idempotencyKey`, `sessionRef`, `text`, and optional `taskRef`.
+  accepts `idempotencyKey`, `sessionRef`, `text`, optional `taskRef`, and optional `delivery` (`queue` default, `steer`,
+  `steer_or_interrupt`, `interrupt_and_send`):
+  - `queue` preserves existing durable enqueue semantics behind active turns and queued inputs.
+  - `steer` attempts native mid-turn steering only, propagating real `MessageProvenance` and `prompt_context`, and fails
+    cleanly with `capability_unavailable` (when native steering is unsupported) or `session_not_steerable` (when the
+    session is not actively running).
+  - `steer_or_interrupt` mirrors desktop `send_queued_message_now` two-layer delivery: prefer native mid-turn steering
+    when supported and active, otherwise atomically interrupt the active turn and enqueue the message ahead of normal
+    queue order while suppressing any spurious `worker_wake` caused by the deliberate self-initiated interrupt.
+  - `interrupt_and_send` skips native steering and directly performs the atomic interrupt + prioritized send with
+    spurious `worker_wake` suppression. Note that on remote peers, Layer 2 invokes `RemoteAgentRequest::Interrupt`,
+    which cancels pending queued submissions on the remote session (unlike local queue-preserving prioritized dispatch).
+  - Durable operation checkpoints preserve delivery and interrupt decisions so retries with the same `idempotencyKey`
+    never double-steer or double-interrupt across local or remote forwarding paths.
+- `vibex_get_session` exposes `supportsNativeSteering` (boolean) on both local and remote sessions reflecting whether
+  the target session's active runtime supports native mid-turn steering.
 - `vibex_archive_session` and `vibex_unarchive_session` operate only on `Owned` child sessions (never the caller itself
   or `Closed` sessions); archiving also rejects `Initializing`, `Running`, `NeedsInput`, and active-execution sessions.
 - `vibex_set_session_title` updates the caller's own session by default and accepts an optional `sessionRef` targeting
   the caller or an `Owned` child session while preserving manually locked titles.
+- Bot routines (`vibex_bot_routine_list`, `vibex_bot_routine_create`, `vibex_bot_routine_update`,
+  `vibex_bot_routine_delete`) support `mode` (`home_session` default, or `fresh_routine_session`) and optional
+  topic bindings:
+  - `home_session` accepts optional `targetSessionId` (active direct topic owned by the target Bot; defaults to the
+    Bot's main home session when omitted) and rejects `deliverySessionId`.
+  - `fresh_routine_session` runs in an isolated `RoutineRun` session, accepts optional `deliverySessionId` (active
+    direct topic owned by the target Bot to receive concise reports when output is non-empty and not `[[QUIET]]` or
+    `vibex_bot_noop`), and rejects `targetSessionId`.
+  - Built-in system routines (`look_around`) cannot be created, assigned, updated, or deleted through these tools.
+  - Archiving or deleting a bound direct topic automatically pauses active routines referencing it via
+    `targetSessionId` or `deliverySessionId`.
 - Accepted creation, enqueued input, settled execution, and accepted task are separate facts. Return the original
   submission, operation, and execution refs. Dispatch reserves the start sequence; observers settle only that round.
 - Normal `owner_review` results await review. `vibex_finish_task` accepts/rejects only `awaiting_review`; acceptance

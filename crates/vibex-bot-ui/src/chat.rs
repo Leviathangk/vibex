@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -41,8 +41,10 @@ use crate::{
         bot_avatar_live_passive_motion, bot_group_avatar,
     },
     bridge::{
-        BotBrandIcon, BotComposerQueueItem, BotRoomStreamingReply, BotSpaceAppearance,
-        BotSpaceBridge, BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, OverlayDismissScope,
+        BotBrandIcon, BotComposerQueueItem, BotDeviceAttentionState, BotLiveDeviceControl,
+        BotRoomStreamingReply, BotSpaceAppearance, BotSpaceBridge, BotSpaceCommand, BotSpaceLocale,
+        BotSpaceSnapshot, BotStageModality, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState,
+        OverlayDismissScope,
     },
     composer_extras::{
         BotComposerInlineAttachmentState, BotMentionCandidate, BotSlashCommandKind,
@@ -405,7 +407,8 @@ const BOT_COMPOSER_FULL_LINE_HEIGHT_MULTIPLE: f32 = 1.6;
 /// caret and subpixel rounding safety margin.
 const BOT_COMPOSER_INPUT_TEXT_INSET: f32 = 2.0 * BOT_COMPOSER_INPUT_HORIZONTAL_PADDING + 2.0;
 const BOT_COMPOSER_INPUT_FONT_SIZE: f32 = 13.5;
-const BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH: f32 = 60.0;
+const BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH: f32 = 30.0;
+const BOT_COMPOSER_SLIM_DIRECT_MEDIA_ACTIONS_WIDTH: f32 = 64.0;
 const BOT_COMPOSER_SLIM_ROOM_LEADING_WIDTH: f32 = 28.0;
 const BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH: f32 = 260.0;
 const BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH: f32 = 32.0;
@@ -967,6 +970,68 @@ fn bot_composer_handle_content_size_change(
             g.record_slim_wrap_cap(measured_w, font_spec_hash);
         });
     }
+}
+
+/// Truncates `text` to a single line with a trailing `…` so its measured width
+/// stays within `max_width`, avoiding wrapped/clipped placeholders in Slim mode.
+fn truncate_placeholder_to_width(
+    text: &str,
+    max_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    if text.is_empty() || max_width <= 0.0 {
+        return String::new();
+    }
+    if measure(text) <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_w = measure(ellipsis);
+    if ellipsis_w > max_width {
+        return String::new();
+    }
+    let mut best = String::new();
+    let mut prefix = String::new();
+    for ch in text.chars() {
+        prefix.push(ch);
+        let trimmed = prefix.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = format!("{trimmed}{ellipsis}");
+        if measure(&candidate) <= max_width {
+            best = candidate;
+        } else {
+            break;
+        }
+    }
+    if best.is_empty() {
+        ellipsis.to_string()
+    } else {
+        best
+    }
+}
+
+/// Picks the richest placeholder candidate (`full` -> `short` -> `compact`)
+/// that fits on one line inside `wrap_width`, falling back to clean ellipsis
+/// truncation when the Slim input is very narrow.
+fn fit_slim_placeholder(
+    full: &str,
+    short: &str,
+    compact: &str,
+    wrap_width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> String {
+    if measure(full) <= wrap_width {
+        return full.to_string();
+    }
+    if measure(short) <= wrap_width {
+        return short.to_string();
+    }
+    if measure(compact) <= wrap_width {
+        return compact.to_string();
+    }
+    truncate_placeholder_to_width(compact, wrap_width, measure)
 }
 
 /// The width the Slim pill gives its `input()` slot.
@@ -3642,6 +3707,10 @@ struct DirectOffersMemo {
 /// the stream memo.
 const DIRECT_STREAM_BOTTOM_PADDING_PX: f32 = 48.0;
 const ACTIVITY_PILL_COMPOSER_GAP_PX: f32 = 2.0;
+/// Inset below `composer`'s top edge (`composer` has `pt(6.0)`) so the sticky
+/// Needs-You tray sits `4.0px` above the composer card, matching the `4.0px`
+/// gap between the tray and the activity pill above it.
+const NEEDS_YOU_TRAY_COMPOSER_INSET_PX: f32 = 2.0;
 
 #[derive(Clone, PartialEq)]
 struct BotVisualRef {
@@ -3814,6 +3883,54 @@ fn direct_banners_memo(
     })
 }
 
+const NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS: usize = 280;
+const NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_LINES: usize = 4;
+
+fn format_needs_you_question_detail(detail: &str, question_detail: Option<&str>) -> Option<String> {
+    let detail_trimmed = detail.trim();
+    let trimmed = question_detail?.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(detail_trimmed) {
+        return None;
+    }
+    let mut lines_iter = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let kept_lines: Vec<&str> = lines_iter
+        .by_ref()
+        .take(NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_LINES)
+        .collect();
+    let lines_truncated = lines_iter.next().is_some();
+    let compact = kept_lines.join("\n");
+    if compact.is_empty() || compact.eq_ignore_ascii_case(detail_trimmed) {
+        return None;
+    }
+    let mut chars = compact.chars();
+    let bounded: String = chars
+        .by_ref()
+        .take(NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS)
+        .collect();
+    let chars_truncated = chars.next().is_some();
+    if chars_truncated || lines_truncated {
+        Some(format!("{}…", bounded.trim_end()))
+    } else {
+        Some(bounded)
+    }
+}
+
+fn validated_needs_you_pr_url(url: Option<&str>) -> Option<String> {
+    url.map(str::trim)
+        .filter(|u| {
+            !u.is_empty()
+                && !u.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                && matches!(
+                    vibex_ui::markdown::markdown_link_kind(u),
+                    vibex_ui::markdown::MarkdownLinkKind::Web
+                )
+        })
+        .map(ToOwned::to_owned)
+}
+
 #[derive(Clone, PartialEq)]
 struct DirectNeedsYouMemo {
     bot_id: BotId,
@@ -3882,6 +3999,10 @@ struct DirectStreamMemo {
     empty_hero: Option<DirectEmptyHeroMemo>,
     known_entities: Vec<KnownInlineEntity>,
     bot_visuals: Vec<BotTokenVisual>,
+    ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
+    ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
+    active_canvas_surface_id: Option<String>,
     appearance: BotSpaceAppearance,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
@@ -4131,6 +4252,33 @@ fn direct_stream_memo(
             ),
     );
 
+    let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
+    let mut ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState> = BTreeMap::new();
+    for surface in resolved_ui_surfaces.values() {
+        if matches!(
+            surface.payload.mode,
+            vibex_core::UiSurfaceMode::Html | vibex_core::UiSurfaceMode::McpApp
+        ) {
+            let sid = surface.payload.surface_id.as_str();
+            let snap_key = format!("{sid}:{}", surface.payload.revision);
+            if let Some(state) = snap.ui_surface_snapshots.get(&snap_key) {
+                ui_surface_snapshots.insert(snap_key, state.clone());
+            }
+            if let Some(inline_state) = snap.ui_surface_inline_states.get(sid) {
+                ui_surface_inline_states.insert(sid.to_string(), inline_state.clone());
+            }
+        }
+    }
+    let active_canvas_surface_id = snap
+        .active_canvas_surface_id
+        .as_ref()
+        .filter(|active_id| {
+            resolved_ui_surfaces
+                .keys()
+                .any(|sid| sid.as_str() == active_id.as_str())
+        })
+        .cloned();
+
     Some(DirectStreamMemo {
         bot_id: bot.id.clone(),
         bot_name: bot.name.clone(),
@@ -4146,6 +4294,10 @@ fn direct_stream_memo(
         empty_hero,
         known_entities,
         bot_visuals,
+        ui_surface_snapshots,
+        ui_surface_inline_states,
+        inline_canvas_capable: snap.inline_canvas_capable,
+        active_canvas_surface_id,
         appearance: snap.appearance.clone(),
         locale: snap.locale,
         theme,
@@ -5184,6 +5336,55 @@ pub fn render_direct_chat_stage(
         })
     };
 
+    let live_detached_here_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            snapshot.with(|snap| {
+                let active_here = snap
+                    .active_live_copilot
+                    .as_ref()
+                    .is_some_and(|live| live.bot_id == bot_id)
+                    && snap
+                        .takeoff_pending_live_bot_id
+                        .as_ref()
+                        .is_none_or(|id| id != &bot_id);
+                active_here
+                    || snap
+                        .returning_live_bot_id
+                        .as_ref()
+                        .is_some_and(|id| id == &bot_id)
+            })
+        })
+    };
+
+    // Acknowledge SayGo return landings with a subtle happy expression settle
+    // once the floating Companion Pill touches back down in this Bot's chat.
+    {
+        let bot_id = bot_id.clone();
+        let last_landed_seq = stored(snapshot.with_untracked(|snap| {
+            snap.live_avatar_landed
+                .as_ref()
+                .map(|(s, _)| *s)
+                .unwrap_or(0)
+        }));
+        effect(move || {
+            let landed = snapshot.with(|snap| snap.live_avatar_landed.clone());
+            if let Some((seq, landed_bot_id)) = landed {
+                let is_new_for_this_bot = last_landed_seq.with(|seen| {
+                    if seq > *seen {
+                        *seen = seq;
+                        landed_bot_id == bot_id
+                    } else {
+                        false
+                    }
+                });
+                if is_new_for_this_bot && !crate::effective_reduce_motion() {
+                    avatar_clock.trigger_happy();
+                }
+            }
+        });
+    }
+
     let floating_capsule = view()
         .absolute()
         .top(px(8.0))
@@ -5194,7 +5395,8 @@ pub fn render_direct_chat_stage(
         .justify_center()
         .pointer_events(PointerEvents::None)
         .opacity(move || {
-            if inspector_open.get() || is_initial_empty_memo.get() {
+            if inspector_open.get() || is_initial_empty_memo.get() || live_detached_here_memo.get()
+            {
                 0.0_f32
             } else {
                 1.0_f32
@@ -5215,10 +5417,14 @@ pub fn render_direct_chat_stage(
             }
         })
         .transition_all()
-        .duration(180.0)
+        .duration(160.0)
         .ease_out()
         .child(dynamic(move || {
-            if is_initial_empty_memo.get() {
+            // Completely unmount the top Bot avatar & nameplate while SayGo is
+            // active or flying back for this Bot so inner `canvas` elements
+            // disappear immediately (parent `ViewStyle.opacity` alone does not
+            // hide nested GPUI canvases).
+            if is_initial_empty_memo.get() || live_detached_here_memo.get() {
                 return view().into_element();
             }
             let Some(hdr) = header_memo.get() else {
@@ -5231,13 +5437,19 @@ pub fn render_direct_chat_stage(
             let has_soul_drift = hdr.has_soul_drift;
             button()
                 .on_press(move || {
-                    if !inspector_open.get() && !is_initial_empty_memo.get() {
+                    if !inspector_open.get()
+                        && !is_initial_empty_memo.get()
+                        && !live_detached_here_memo.get()
+                    {
                         avatar_clock.trigger_happy();
                         inspector_open.set(true);
                     }
                 })
                 .pointer_events(move || {
-                    if inspector_open.get() || is_initial_empty_memo.get() {
+                    if inspector_open.get()
+                        || is_initial_empty_memo.get()
+                        || live_detached_here_memo.get()
+                    {
                         PointerEvents::None
                     } else {
                         PointerEvents::Auto
@@ -5487,7 +5699,7 @@ pub fn render_direct_chat_stage(
                     .pointer_events(PointerEvents::None);
 
                 if hdr.managed_count > 0 {
-                    let is_active_drawer = inspector_open.get() && inspector_tab.get() == 2;
+                    let is_active_drawer = inspector_open.get() && inspector_tab.get() == 0;
                     let dot_color = if hdr.managed_controlled_count > 0 {
                         pal.accent
                     } else {
@@ -5532,10 +5744,10 @@ pub fn render_direct_chat_stage(
                             .pointer_events(PointerEvents::Auto)
                             .on_press(move || {
                                 history_menu_open.set(false);
-                                if inspector_open.get() && inspector_tab.get() == 2 {
+                                if inspector_open.get() && inspector_tab.get() == 0 {
                                     inspector_open.set(false);
                                 } else {
-                                    inspector_tab.set(2);
+                                    inspector_tab.set(0);
                                     inspector_open.set(true);
                                 }
                             })
@@ -5591,12 +5803,11 @@ pub fn render_direct_chat_stage(
                     theme.fg_secondary
                 };
                 let live_label = if live_here {
-                    hdr.locale.tr("Live", "协同中", "協同中")
+                    hdr.locale.tr("SayGo Live", "SayGo 中", "SayGo 中")
                 } else if live_other {
-                    hdr.locale.tr("Switch co-pilot", "切换协同", "切換協同")
+                    hdr.locale.tr("Switch SayGo", "切换 SayGo", "切換 SayGo")
                 } else {
-                    hdr.locale
-                        .tr("Start co-pilot", "开启实时协同", "開啟即時協同")
+                    hdr.locale.tr("Start SayGo", "开启 SayGo", "開啟 SayGo")
                 };
                 let mut live_btn = button()
                     .pointer_events(PointerEvents::Auto)
@@ -5769,6 +5980,58 @@ pub fn render_direct_chat_stage(
                             .text_color(history_fg),
                     );
                     row = row.child(history_btn);
+                }
+
+                // While the top-center Bot avatar is detached into the SayGo
+                // Companion Pill, keep a compact Inspector toggle accessible in
+                // the top-right bar so Bot details & controls remain 1 click away.
+                if hdr.live_active_here {
+                    let is_open = inspector_open.get();
+                    let insp_bg = if is_open {
+                        pal.soft_tint
+                    } else {
+                        with_alpha(theme.surface_elevated, 0.94)
+                    };
+                    let insp_border = if is_open {
+                        with_alpha(pal.accent, 0.34)
+                    } else {
+                        theme.border_subtle
+                    };
+                    let insp_fg = if is_open {
+                        pal.accent
+                    } else {
+                        theme.fg_secondary
+                    };
+                    row = row.child(
+                        button()
+                            .pointer_events(PointerEvents::Auto)
+                            .on_press(move || {
+                                history_menu_open.set(false);
+                                quick_menu_open.set(false);
+                                runtime_menu_open.set(false);
+                                inspector_open.set(!inspector_open.get());
+                            })
+                            .size(px(28.0))
+                            .rounded_full()
+                            .bg(insp_bg)
+                            .border_1()
+                            .border_color(insp_border)
+                            .shadow_sm()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .transition_all()
+                            .duration(130.0)
+                            .hover(move |s| {
+                                s.bg(if is_open {
+                                    pal.soft_tint
+                                } else {
+                                    theme.surface_hover
+                                })
+                            })
+                            .active(|s| s.scale(0.95))
+                            .child(svg(icons::panel_right()).size(px(13.0)).text_color(insp_fg)),
+                    );
                 }
 
                 row.into_element()
@@ -6411,6 +6674,12 @@ pub fn render_direct_chat_stage(
 
                 match entry {
                     DirectStreamEntry::UiSurface { surface, .. } => {
+                        let sid = surface.payload.surface_id.as_str();
+                        let snap_key = format!("{sid}:{}", surface.payload.revision);
+                        let snapshot_state = memo.ui_surface_snapshots.get(&snap_key);
+                        let inline_state = memo.ui_surface_inline_states.get(sid);
+                        let is_canvas_active =
+                            memo.active_canvas_surface_id.as_deref() == Some(sid);
                         stream = stream.child(
                             view()
                                 .w_full()
@@ -6430,6 +6699,10 @@ pub fn render_direct_chat_stage(
                                     bridge.clone(),
                                     ui_surface_forms,
                                     reply_quote,
+                                    snapshot_state,
+                                    inline_state,
+                                    memo.inline_canvas_capable,
+                                    is_canvas_active,
                                 )),
                         );
                     }
@@ -7355,6 +7628,10 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let hero_bot_id = memo.bot_id.clone();
+                let hero_avatar = hero.avatar.clone();
+                let hero_expr = hero.expression;
+                let hero_dark = theme.dark;
                 stream = stream.child(
                     view()
                         .w_full()
@@ -7363,30 +7640,40 @@ pub fn render_direct_chat_stage(
                         .items_center()
                         .gap(px(12.0))
                         .child(
-                            button()
-                                .on_press(move || {
-                                    let next = !inspector_open.get();
-                                    if next {
-                                        avatar_clock.trigger_happy();
-                                    }
-                                    inspector_open.set(next);
-                                })
-                                .p(px(4.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .transition_all()
-                                .duration(150.0)
-                                .ease_out()
-                                .hover(|s| s.scale(1.06))
-                                .active(|s| s.scale(0.96))
-                                .child(bot_avatar_live_passive(
-                                    memo.bot_id.as_str(),
-                                    &hero.avatar,
-                                    hero.expression,
-                                    96.0,
-                                    theme.dark,
-                                    false,
-                                    avatar_clock,
+                            view()
+                                .w(px(104.0))
+                                .h(px(104.0))
+                                .items_center()
+                                .justify_center()
+                                .child(when(
+                                    move || !live_detached_here_memo.get(),
+                                    move || {
+                                        button()
+                                            .on_press(move || {
+                                                let next = !inspector_open.get();
+                                                if next {
+                                                    avatar_clock.trigger_happy();
+                                                }
+                                                inspector_open.set(next);
+                                            })
+                                            .p(px(4.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .transition_all()
+                                            .duration(160.0)
+                                            .ease_out()
+                                            .hover(|s| s.scale(1.06))
+                                            .active(|s| s.scale(0.96))
+                                            .child(bot_avatar_live_passive(
+                                                hero_bot_id.as_str(),
+                                                &hero_avatar,
+                                                hero_expr,
+                                                96.0,
+                                                hero_dark,
+                                                false,
+                                                avatar_clock,
+                                            ))
+                                    },
                                 )),
                         )
                         .child(
@@ -7605,6 +7892,11 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let tech_mentions_computer = tech_ref.as_deref().is_some_and(|t| {
+                    let lower = t.to_ascii_lowercase();
+                    lower.contains("computer_") || lower.contains("computer-use")
+                });
+
                 if let Some(tech) = tech_ref {
                     let toggle_key = tech_key.clone();
                     let label = if show_tech {
@@ -7660,15 +7952,47 @@ pub fn render_direct_chat_stage(
                     );
                 }
 
+                let is_computer_approval = !is_remote
+                    && (tech_mentions_computer
+                        || entry.title.to_ascii_lowercase().contains("computer")
+                        || entry.title.contains("电脑")
+                        || entry.title.contains("桌面")
+                        || snapshot.with_untracked(|s| {
+                            s.active_device_controls
+                                .iter()
+                                .any(|c| c.modality == BotStageModality::Computer)
+                        }));
+
+                let mut approval_actions = view()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.0));
+                if is_computer_approval {
+                    let b_view_desktop = bridge.clone();
+                    let bid_view_desktop = memo.bot_id.clone();
+                    approval_actions = approval_actions.child(pill_button(
+                        locale.tr("View desktop", "查看桌面", "查看桌面"),
+                        Some(icons::monitor()),
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_view_desktop.send(BotSpaceCommand::OpenBotStage {
+                                bot_id: bid_view_desktop.clone(),
+                                modality: BotStageModality::Computer,
+                                target_id: None,
+                            });
+                        },
+                    ));
+                }
+
                 card = card.child(
-                    view()
-                        .w_full()
-                        .pt(px(2.0))
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(6.0))
+                    approval_actions
                         .child(pill_button(
                             locale.tr("Deny", "拒绝", "拒絕"),
                             Some(icons::x_mark()),
@@ -7902,11 +8226,26 @@ pub fn render_direct_chat_stage(
                                     ),
                             );
                         }
+                        let b_title = bridge.clone();
+                        let bid_title = memo.bot_id.clone();
+                        let iid_title = item_id.clone();
                         title_row_left = title_row_left.child(
                             button()
                                 .on_press(move || {
-                                    inspector_tab.set(0);
-                                    inspector_open.set(true);
+                                    if let Some(iid) = &iid_title {
+                                        b_title.reveal_inspector(
+                                            crate::bridge::RevealInspectorRequest {
+                                                bot_id: bid_title.clone(),
+                                                target: crate::bridge::RevealInspectorTarget::Item(
+                                                    iid.clone(),
+                                                ),
+                                            },
+                                        );
+                                        inspector_open.set(true);
+                                    } else {
+                                        inspector_tab.set(0);
+                                        inspector_open.set(true);
+                                    }
                                 })
                                 .flex_1()
                                 .min_w(px(0.0))
@@ -7999,6 +8338,27 @@ pub fn render_direct_chat_stage(
                                 text(entry.detail.clone())
                                     .text_size(px(12.0))
                                     .text_color(theme.fg_secondary),
+                            );
+                        }
+                        if let Some(q_detail) = format_needs_you_question_detail(
+                            &entry.detail,
+                            entry.question_detail.as_deref(),
+                        ) {
+                            item_box = item_box.child(
+                                view()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.surface_subtle)
+                                    .child(
+                                        text(q_detail)
+                                            .min_w(px(0.0))
+                                            .whitespace_normal()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_muted),
+                                    ),
                             );
                         }
 
@@ -8097,6 +8457,22 @@ pub fn render_direct_chat_stage(
 
                         let mut secondary_group =
                             view().flex_row().flex_wrap().items_center().gap(px(5.0));
+                        if let Some(pr_url) =
+                            validated_needs_you_pr_url(entry.linked_pr_url.as_deref())
+                        {
+                            let b_pr = bridge.clone();
+                            secondary_group = secondary_group.child(pill_button(
+                                locale.tr("Open PR", "打开 PR", "開啟 PR"),
+                                Some(icons::external_link()),
+                                theme.surface_subtle,
+                                theme.surface_hover,
+                                theme.fg_secondary,
+                                None,
+                                move || {
+                                    b_pr.send(BotSpaceCommand::OpenExternalUrl(pr_url.clone()));
+                                },
+                            ));
+                        }
                         if let Some(ref iid) = item_id {
                             let b_snz = bridge.clone();
                             let bid_snz = memo.bot_id.clone();
@@ -8205,6 +8581,9 @@ pub fn render_direct_chat_stage(
                             let b_hide = bridge.clone();
                             let bid_hide = memo.bot_id.clone();
                             let iid_hide = iid.clone();
+                            let b_view = bridge.clone();
+                            let bid_view = memo.bot_id.clone();
+                            let iid_view = iid.clone();
                             item_box = item_box.child(
                                 view()
                                     .w_full()
@@ -8223,7 +8602,15 @@ pub fn render_direct_chat_stage(
                                         None,
                                         move || {
                                             expanded_needs_you_more.set(None);
-                                            inspector_tab.set(0);
+                                            b_view.reveal_inspector(
+                                                crate::bridge::RevealInspectorRequest {
+                                                    bot_id: bid_view.clone(),
+                                                    target:
+                                                        crate::bridge::RevealInspectorTarget::Item(
+                                                            iid_view.clone(),
+                                                        ),
+                                                },
+                                            );
                                             inspector_open.set(true);
                                         },
                                     ))
@@ -8287,14 +8674,14 @@ pub fn render_direct_chat_stage(
         .absolute()
         .left(px(0.0))
         .right(px(0.0))
-        .bottom(move || px(composer_height.get() + 6.0))
+        .bottom(move || px((composer_height.get() - NEEDS_YOU_TRAY_COMPOSER_INSET_PX).max(0.0)))
         .z_index(9)
         .px(px(24.0))
         .items_center()
         .pointer_events(PointerEvents::None)
         .on_layout(move |bounds: &Bounds<Points>| {
             let h = if bounds.size.height.0 > 1.0 {
-                bounds.size.height.0 + 6.0
+                bounds.size.height.0
             } else {
                 0.0
             };
@@ -8521,6 +8908,409 @@ pub fn render_direct_chat_stage(
 
         stack.into_element()
     });
+
+    // 3b. Layer 1 Live Control Bar docked directly above the composer whenever
+    //     this Bot actively controls Embedded Browser, Computer Use, or Phone.
+    //     Zero height / zero chrome when idle.
+    #[derive(Clone, PartialEq)]
+    struct DirectLiveControlBarMemo {
+        bot_id: BotId,
+        controls: Vec<BotLiveDeviceControl>,
+        content_max_w: Length,
+        locale: BotSpaceLocale,
+        theme: SpaceTheme,
+    }
+    let direct_live_control_bar_memo = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| {
+                if snap.active_device_controls.is_empty() {
+                    return None;
+                }
+                Some(DirectLiveControlBarMemo {
+                    bot_id: bot_id.clone(),
+                    controls: snap.active_device_controls.clone(),
+                    content_max_w: content_max_w_length(&snap.appearance),
+                    locale: snap.locale,
+                    theme,
+                })
+            })
+        })
+    };
+    let direct_live_control_bar = {
+        let bridge = bridge.clone();
+        dynamic(move || {
+            let Some(memo) = direct_live_control_bar_memo.get() else {
+                return view().into_element();
+            };
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let bot_id = memo.bot_id;
+            let controls = memo.controls;
+
+            // Pick the primary control to highlight in the single-row strip:
+            // prioritize NeedsHuman -> stage_open -> first active device.
+            let primary_idx = controls
+                .iter()
+                .position(|c| c.attention == BotDeviceAttentionState::NeedsHuman)
+                .or_else(|| controls.iter().position(|c| c.stage_open))
+                .unwrap_or(0);
+            let primary = &controls[primary_idx];
+            let is_urgent = primary.attention == BotDeviceAttentionState::NeedsHuman;
+            let is_paused = primary.attention == BotDeviceAttentionState::Paused;
+            let dot_color = if is_urgent {
+                theme.warning
+            } else if is_paused {
+                theme.fg_muted
+            } else {
+                theme.success
+            };
+            let modality_icon = |modality: BotStageModality| match modality {
+                BotStageModality::Browser => icons::globe(),
+                BotStageModality::Computer => icons::monitor(),
+                BotStageModality::Phone => icons::smartphone(),
+                BotStageModality::Canvas => icons::layers(),
+            };
+            let modality_short = |modality: BotStageModality| match modality {
+                BotStageModality::Browser => locale.tr("Browser", "浏览器", "瀏覽器"),
+                BotStageModality::Computer => locale.tr("Computer", "电脑", "電腦"),
+                BotStageModality::Phone => locale.tr("Phone", "手机", "手機"),
+                BotStageModality::Canvas => locale.tr("Canvas", "画布", "畫布"),
+            };
+
+            let mut container = view()
+                .w_full()
+                .max_w(memo.content_max_w)
+                .mb(px(6.0))
+                .px(px(10.0))
+                .py(px(6.5))
+                .rounded(px(12.0))
+                .bg(if is_urgent {
+                    with_alpha(theme.warning, 0.10)
+                } else {
+                    with_alpha(theme.surface_elevated, 0.96)
+                })
+                .border_1()
+                .border_color(if is_urgent {
+                    with_alpha(theme.warning, 0.36)
+                } else {
+                    theme.border_subtle
+                })
+                .shadow_sm()
+                .gap(px(5.0));
+
+            // Multi-device switcher chips when 2+ devices are active at once.
+            if controls.len() > 1 {
+                let mut chip_row = view()
+                    .w_full()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0));
+                for ctrl in &controls {
+                    let b_chip = bridge.clone();
+                    let bid_chip = bot_id.clone();
+                    let mod_chip = ctrl.modality;
+                    let tid_chip = ctrl.target_id.clone();
+                    let chip_urgent = ctrl.attention == BotDeviceAttentionState::NeedsHuman;
+                    let chip_dot = if chip_urgent {
+                        theme.warning
+                    } else if ctrl.attention == BotDeviceAttentionState::Paused {
+                        theme.fg_muted
+                    } else {
+                        theme.success
+                    };
+                    let chip_bg = if ctrl.stage_open {
+                        with_alpha(theme.primary, 0.14)
+                    } else if chip_urgent {
+                        with_alpha(theme.warning, 0.15)
+                    } else {
+                        theme.surface_subtle
+                    };
+                    let chip_fg = if ctrl.stage_open {
+                        theme.primary
+                    } else if chip_urgent {
+                        theme.warning
+                    } else {
+                        theme.fg_secondary
+                    };
+                    chip_row = chip_row.child(
+                        button()
+                            .on_press(move || {
+                                b_chip.send(BotSpaceCommand::OpenBotStage {
+                                    bot_id: bid_chip.clone(),
+                                    modality: mod_chip,
+                                    target_id: Some(tid_chip.clone()),
+                                });
+                            })
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .rounded_full()
+                            .bg(chip_bg)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.5))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(theme.surface_hover))
+                            .child(view().size(px(5.5)).rounded_full().bg(chip_dot))
+                            .child(
+                                svg(modality_icon(mod_chip))
+                                    .size(px(11.0))
+                                    .text_color(chip_fg),
+                            )
+                            .child(
+                                text(modality_short(mod_chip))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(chip_fg),
+                            ),
+                    );
+                }
+                container = container.child(chip_row);
+            }
+
+            let status_headline = if let Some(reason) = primary
+                .attention_reason
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+            {
+                format!(
+                    "{} · {} · {}",
+                    modality_short(primary.modality),
+                    primary.title,
+                    reason.trim()
+                )
+            } else if !primary.title.trim().is_empty() {
+                format!("{} · {}", modality_short(primary.modality), primary.title)
+            } else {
+                modality_short(primary.modality).to_string()
+            };
+
+            let mut dot = view()
+                .flex_shrink_0()
+                .size(px(6.5))
+                .rounded_full()
+                .bg(dot_color);
+            if !is_paused && !crate::effective_reduce_motion() {
+                dot = dot.animate_pulse();
+            }
+
+            let mut actions = view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0));
+
+            // Primary stage toggle / takeover CTA.
+            let b_stage = bridge.clone();
+            let bid_stage = bot_id.clone();
+            let mod_stage = primary.modality;
+            let tid_stage = primary.target_id.clone();
+            let stage_open = primary.stage_open;
+            let stage_label = if stage_open {
+                locale.tr("Hide view", "收起画面", "收起畫面")
+            } else if is_urgent {
+                match mod_stage {
+                    BotStageModality::Browser => {
+                        locale.tr("Take over browser", "接管浏览器", "接管瀏覽器")
+                    }
+                    BotStageModality::Phone => locale.tr("Handle on phone", "处理手机", "處理手機"),
+                    BotStageModality::Computer => locale.tr("View desktop", "查看桌面", "查看桌面"),
+                    BotStageModality::Canvas => locale.tr("Open canvas", "打开画布", "開啟畫布"),
+                }
+            } else {
+                match mod_stage {
+                    BotStageModality::Browser => locale.tr("View browser", "查看画面", "查看畫面"),
+                    BotStageModality::Computer | BotStageModality::Phone => {
+                        locale.tr("Live view", "实时画面", "即時畫面")
+                    }
+                    BotStageModality::Canvas => locale.tr("Open canvas", "打开画布", "開啟畫布"),
+                }
+            };
+            actions = actions.child(pill_button(
+                stage_label,
+                None,
+                if is_urgent && !stage_open {
+                    with_alpha(theme.warning, 0.22)
+                } else if !stage_open {
+                    with_alpha(theme.primary, 0.14)
+                } else {
+                    theme.surface_subtle
+                },
+                theme.surface_hover,
+                if is_urgent && !stage_open {
+                    theme.warning
+                } else if !stage_open {
+                    theme.primary
+                } else {
+                    theme.fg_secondary
+                },
+                None,
+                move || {
+                    if stage_open {
+                        b_stage.send(BotSpaceCommand::CloseBotStage {
+                            bot_id: bid_stage.clone(),
+                        });
+                    } else {
+                        b_stage.send(BotSpaceCommand::OpenBotStage {
+                            bot_id: bid_stage.clone(),
+                            modality: mod_stage,
+                            target_id: Some(tid_stage.clone()),
+                        });
+                    }
+                },
+            ));
+
+            // Direct hand-back button when human takeover / help is active.
+            if primary.can_hand_back {
+                let b_hb = bridge.clone();
+                let bid_hb = bot_id.clone();
+                let mod_hb = primary.modality;
+                let tid_hb = primary.target_id.clone();
+                actions = actions.child(pill_button(
+                    locale.tr("Hand back to Bot", "交还 Bot", "交還 Bot"),
+                    None,
+                    with_alpha(theme.success, 0.16),
+                    with_alpha(theme.success, 0.24),
+                    theme.success,
+                    None,
+                    move || {
+                        b_hb.send(BotSpaceCommand::HandBackBotDeviceControl {
+                            bot_id: bid_hb.clone(),
+                            modality: mod_hb,
+                            target_id: tid_hb.clone(),
+                        });
+                    },
+                ));
+            }
+
+            // Modality-specific safety / lifecycle buttons.
+            match primary.modality {
+                BotStageModality::Browser => {
+                    if !primary.can_hand_back && !primary.target_id.is_empty() {
+                        let b_close = bridge.clone();
+                        let bid_close = bot_id.clone();
+                        let tid_close = primary.target_id.clone();
+                        actions = actions.child(pill_button(
+                            locale.tr("Close tab", "关闭标签", "關閉分頁"),
+                            None,
+                            theme.surface_subtle,
+                            theme.surface_hover,
+                            theme.fg_secondary,
+                            None,
+                            move || {
+                                b_close.send(BotSpaceCommand::CloseBotBrowserTab {
+                                    bot_id: bid_close.clone(),
+                                    tab_id: tid_close.clone(),
+                                });
+                            },
+                        ));
+                    }
+                }
+                BotStageModality::Computer => {
+                    let b_pause = bridge.clone();
+                    let bid_pause = bot_id.clone();
+                    let next_paused = !is_paused;
+                    actions = actions.child(pill_button(
+                        if is_paused {
+                            locale.tr("Resume", "恢复", "恢復")
+                        } else {
+                            locale.tr("Pause", "暂停", "暫停")
+                        },
+                        None,
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_pause.send(BotSpaceCommand::PauseBotComputer {
+                                bot_id: bid_pause.clone(),
+                                paused: next_paused,
+                            });
+                        },
+                    ));
+                    let b_stop = bridge.clone();
+                    let bid_stop = bot_id.clone();
+                    actions = actions.child(pill_button(
+                        locale.tr("Emergency stop", "紧急停止", "緊急停止"),
+                        Some(icons::stop_square()),
+                        with_alpha(theme.danger, 0.14),
+                        with_alpha(theme.danger, 0.22),
+                        theme.danger,
+                        None,
+                        move || {
+                            b_stop.send(BotSpaceCommand::EmergencyStopBotComputer {
+                                bot_id: bid_stop.clone(),
+                            });
+                        },
+                    ));
+                }
+                BotStageModality::Phone => {
+                    let b_rel = bridge.clone();
+                    let bid_rel = bot_id.clone();
+                    let did_rel = primary.target_id.clone();
+                    actions = actions.child(pill_button(
+                        locale.tr("Release phone", "释放手机", "釋放手機"),
+                        None,
+                        theme.surface_subtle,
+                        theme.surface_hover,
+                        theme.fg_secondary,
+                        None,
+                        move || {
+                            b_rel.send(BotSpaceCommand::ReleaseBotPhone {
+                                bot_id: bid_rel.clone(),
+                                device_id: did_rel.clone(),
+                            });
+                        },
+                    ));
+                }
+                BotStageModality::Canvas => {}
+            }
+
+            let main_row = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.5))
+                        .child(dot)
+                        .child(
+                            svg(modality_icon(primary.modality))
+                                .size(px(13.0))
+                                .text_color(if is_urgent {
+                                    theme.warning
+                                } else {
+                                    theme.fg_secondary
+                                }),
+                        )
+                        .child(
+                            text(status_headline)
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg)
+                                .truncate(),
+                        ),
+                )
+                .child(actions);
+
+            view()
+                .w_full()
+                .items_center()
+                .child(container.child(main_row))
+                .into_element()
+        })
+    };
 
     // Independent fine-grained memo slot for the pre-send queue tray so streaming
     // timeline/tool updates never unmount or rebuild its Send Now / Edit / Delete buttons.
@@ -8898,7 +9688,8 @@ pub fn render_direct_chat_stage(
                 let draft_is_empty = draft.is_empty() && composing.is_empty();
                 let has_draft_for_action =
                     !draft.trim().is_empty() || !composing.trim().is_empty() || has_attachments;
-                let trailing_width = BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH
+                let trailing_width = BOT_COMPOSER_SLIM_DIRECT_MEDIA_ACTIONS_WIDTH
+                    + BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH
                     + 4.0
                     + if is_generating && has_draft_for_action {
                         BOT_COMPOSER_SLIM_DUAL_ACTION_WIDTH
@@ -9175,6 +9966,25 @@ pub fn render_direct_chat_stage(
         bridge.clone(),
     );
 
+    // Consume one-shot quote payloads dispatched from the desktop Preview Panel
+    // (for example clicking "Quote" inside an open Agent Canvas tab).
+    let last_pending_quote_seq = signal(0u64);
+    effect(move || {
+        let payload = snapshot.with(|snap| snap.pending_reply_quote.clone());
+        let Some((seq, scope_key, sender, excerpt)) = payload else {
+            return;
+        };
+        if seq == 0 || seq == last_pending_quote_seq.get_untracked() {
+            return;
+        }
+        if scope_key != direct_scope_key_memo.get_untracked() {
+            return;
+        }
+        last_pending_quote_seq.set(seq);
+        reply_quote.set(Some((sender, excerpt)));
+        reply_quote_item.set(None);
+    });
+
     // Consume completed speech dictation transcripts for the current Bot direct scope.
     let last_speech_insert_seq = signal(0u64);
     {
@@ -9223,15 +10033,70 @@ pub fn render_direct_chat_stage(
 
     // Permanently mounted at tree position [0, 0] so `input()` stays fixed at [0, 1, 0]
     // across Slim <-> Full auto-grow transitions without dropping focus.
-    let top_leading_slot = {
+    let top_leading_slot = dynamic(move || {
+        if !is_slim_memo.get() {
+            return view().into_element();
+        }
+        let theme = theme_memo.get();
+        let menu_open = quick_menu_open.get();
+        let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+
+        view()
+            .flex_shrink_0()
+            .h(px(32.0))
+            .flex_row()
+            .items_center()
+            .child(icon_btn(
+                if menu_open {
+                    icons::x_mark()
+                } else {
+                    icons::plus()
+                },
+                30.0,
+                15.0,
+                if menu_open {
+                    theme.fg
+                } else {
+                    theme.fg_secondary
+                },
+                hover_bg,
+                if menu_open {
+                    Some(theme.surface_active)
+                } else {
+                    None
+                },
+                move || {
+                    let next = !quick_menu_open.get();
+                    if next {
+                        runtime_menu_open.set(false);
+                        tool_drawer_open.set(false);
+                    }
+                    quick_menu_open.set(next);
+                },
+            ))
+            .into_element()
+    });
+
+    let build_runtime_chip_top = build_runtime_chip;
+    let top_trailing_slot = {
         let bridge = bridge.clone();
         dynamic(move || {
             if !is_slim_memo.get() {
                 return view().into_element();
             }
-            let theme = theme_memo.get();
-            let menu_open = quick_menu_open.get();
+            let style = composer_style_memo.get();
+            let theme = style.theme;
             let hover_bg = with_alpha(theme.fg, if theme.dark { 0.08 } else { 0.05 });
+            let (rt_chip, runtime_status) =
+                build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
+            let dispatch = dispatch_btn_top.clone();
+            let stop_fn = stop_btn_top.clone();
+            let is_generating = is_generating_memo.get();
+            let has_draft = has_draft_memo.get();
+            let predicted = predicted_input_memo.get();
+            let empty_draft = composer_text.with(|t| t.is_empty())
+                && composer_composing_text.with(|c| c.is_empty());
+
             let b_attach = bridge.clone();
             let sk_attach = direct_scope_key_memo.get();
             let (speech_rec_scope, speech_transcribing, speech_elapsed_ms, speech_dl_pct, locale) =
@@ -9321,40 +10186,11 @@ pub fn render_direct_chat_stage(
                 .into_element()
             };
 
-            view()
+            let media_actions = view()
                 .flex_shrink_0()
-                .h(px(32.0))
                 .flex_row()
                 .items_center()
                 .gap(px(2.0))
-                .child(icon_btn(
-                    if menu_open {
-                        icons::x_mark()
-                    } else {
-                        icons::plus()
-                    },
-                    30.0,
-                    15.0,
-                    if menu_open {
-                        theme.fg
-                    } else {
-                        theme.fg_secondary
-                    },
-                    hover_bg,
-                    if menu_open {
-                        Some(theme.surface_active)
-                    } else {
-                        None
-                    },
-                    move || {
-                        let next = !quick_menu_open.get();
-                        if next {
-                            runtime_menu_open.set(false);
-                            tool_drawer_open.set(false);
-                        }
-                        quick_menu_open.set(next);
-                    },
-                ))
                 .child(icon_btn(
                     icons::paperclip(),
                     28.0,
@@ -9368,29 +10204,7 @@ pub fn render_direct_chat_stage(
                         });
                     },
                 ))
-                .child(mic_control)
-                .into_element()
-        })
-    };
-
-    let build_runtime_chip_top = build_runtime_chip;
-    let top_trailing_slot = {
-        let bridge = bridge.clone();
-        dynamic(move || {
-            if !is_slim_memo.get() {
-                return view().into_element();
-            }
-            let style = composer_style_memo.get();
-            let theme = style.theme;
-            let (rt_chip, runtime_status) =
-                build_runtime_chip_top(&style, BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH);
-            let dispatch = dispatch_btn_top.clone();
-            let stop_fn = stop_btn_top.clone();
-            let is_generating = is_generating_memo.get();
-            let has_draft = has_draft_memo.get();
-            let predicted = predicted_input_memo.get();
-            let empty_draft = composer_text.with(|t| t.is_empty())
-                && composer_composing_text.with(|c| c.is_empty());
+                .child(mic_control);
 
             let mut row = view()
                 .flex_shrink_0()
@@ -9433,13 +10247,10 @@ pub fn render_direct_chat_stage(
             }
 
             let b_send_top = bridge.clone();
-            let sk_send_top = direct_scope_key_memo.get();
-            let recording_here_top = snapshot.with(|snap| {
-                !snap.speech_dictation_transcribing
-                    && snap.speech_dictation_scope.as_deref() == Some(sk_send_top.as_str())
-            });
+            let recording_here_top = is_rec_here;
 
-            row.child(rt_chip)
+            row.child(media_actions)
+                .child(rt_chip)
                 .child(render_composer_action_buttons(
                     theme,
                     is_generating,
@@ -9885,16 +10696,65 @@ pub fn render_direct_chat_stage(
                                 })
                                 .value(move || composer_text.get())
                                 .placeholder(move || {
+                                    let is_slim = is_slim_memo.get();
+                                    let geometry = composer_geometry.get();
+                                    let slim_wrap_width = if is_slim
+                                        && (geometry.surface_width > 0.0
+                                            || geometry.slim_input_width.is_some())
+                                    {
+                                        let slim_w = bot_composer_slim_input_width(
+                                            geometry.surface_width,
+                                            BOT_COMPOSER_SLIM_DIRECT_LEADING_WIDTH,
+                                            BOT_COMPOSER_SLIM_DIRECT_MEDIA_ACTIONS_WIDTH
+                                                + BOT_COMPOSER_SLIM_RUNTIME_CHIP_MAX_WIDTH
+                                                + 4.0
+                                                + BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH,
+                                            geometry.slim_input_width,
+                                        );
+                                        Some((slim_w - BOT_COMPOSER_INPUT_TEXT_INSET).max(0.0))
+                                    } else {
+                                        None
+                                    };
+                                    let (font_weight, interface_font_family) = snapshot
+                                        .with_untracked(|snap| {
+                                            (
+                                                snap.appearance.clamped_interface_font_weight(),
+                                                snap.appearance.interface_font_family.clone(),
+                                            )
+                                        });
+                                    let font_spec = bot_composer_measure_font_spec(
+                                        font_weight,
+                                        font_scale(),
+                                        interface_font_family.as_deref(),
+                                    );
+                                    let measure = |s: &str| measure_text(&font_spec, s).0;
+
                                     if let Some(pred) = predicted_input_memo.get() {
-                                        return pred.text;
+                                        return match slim_wrap_width {
+                                            Some(max_w) => truncate_placeholder_to_width(
+                                                &pred.text, max_w, measure,
+                                            ),
+                                            None => pred.text,
+                                        };
                                     }
                                     let st = composer_style_memo.get();
-                                    st.locale.tr_fmt(
+                                    let full = st.locale.tr_fmt(
                                         "Message {name}… (/ commands, @ mention)",
                                         "给 {name} 发消息…（/ 命令、@ 引用）",
                                         "傳訊息給 {name}…（/ 指令、@ 引用）",
+                                        &[("name", st.bot_name.clone())],
+                                    );
+                                    let Some(max_w) = slim_wrap_width else {
+                                        return full;
+                                    };
+                                    let short = st.locale.tr_fmt(
+                                        "Message {name}…",
+                                        "给 {name} 发消息…",
+                                        "傳訊息給 {name}…",
                                         &[("name", st.bot_name)],
-                                    )
+                                    );
+                                    let compact = st.locale.tr("Message…", "发消息…", "傳訊息…");
+                                    fit_slim_placeholder(&full, &short, compact, max_w, measure)
                                 })
                                 .placeholder_color(move || theme_memo.get().fg_muted)
                                 .caret_color(move || theme_memo.get().fg)
@@ -10097,6 +10957,7 @@ pub fn render_direct_chat_stage(
             }
         })
         .child(composer_top)
+        .child(direct_live_control_bar)
         .child(composer_queue_tray)
         .child(composer_reply_quote)
         .child(archived_topic_banner)
@@ -10400,147 +11261,226 @@ pub fn render_direct_chat_stage(
                         let sk_attach = direct_scope_key_memo.get();
                         let b_fresh = bridge.clone();
                         let bid_fresh = bot.id.clone();
+                        let stage_caps = snap.device_stage_capabilities.clone();
+                        let has_device_launchers = stage_caps.browser_available
+                            || stage_caps.computer_available
+                            || !stage_caps.connected_phones.is_empty();
+
+                        let mut menu_card = view()
+                            .w(px(300.0))
+                            .p(px(6.0))
+                            .rounded(px(16.0))
+                            .bg(theme.surface_elevated)
+                            .shadow_xl()
+                            .gap(px(2.0))
+                            .on_press(|| {})
+                            .child(render_quick_action_row(
+                                icons::paperclip(),
+                                locale.tr(
+                                    "Attach file or image",
+                                    "添加附件或图片",
+                                    "新增附件或圖片",
+                                ),
+                                locale.tr(
+                                    "Pick local files, or paste / drag into chat",
+                                    "选择本地文件，也支持粘贴图片或直接拖入",
+                                    "選擇本機檔案，也支援貼上圖片或直接拖入",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    quick_menu_open.set(false);
+                                    b_attach.send(BotSpaceCommand::PickComposerAttachments {
+                                        scope_key: sk_attach.clone(),
+                                    });
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::clock(),
+                                locale.tr("New routine prompt", "创建例行任务", "建立例行任務"),
+                                locale.tr(
+                                    "Schedule a recurring check-in in chat",
+                                    "用自然语言设定定时巡检或早报",
+                                    "用自然語言設定定時巡檢或早報",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    composer_text.set(routine_seed.clone());
+                                    quick_menu_open.set(false);
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::sparkles(),
+                                locale.tr("Spawn specialist Bot", "创建协作 Bot", "建立協作 Bot"),
+                                locale.tr(
+                                    "Ask this Bot to spin up a teammate",
+                                    "让当前 Bot 帮你孵化一位专职队友",
+                                    "讓目前 Bot 幫你孵化一位專職隊友",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    composer_text.set(delegate_seed.clone());
+                                    quick_menu_open.set(false);
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::book_open(),
+                                locale.tr("Memory & library", "知识库与记忆", "知識庫與記憶"),
+                                locale.tr(
+                                    "Inspect MEMORY.md, SOUL.md, notes & files",
+                                    "查看长期记忆、人格文档、笔记与工作区文件",
+                                    "查看長期記憶、人格文件、筆記與工作區檔案",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    inspector_tab.set(1);
+                                    inspector_open.set(true);
+                                    quick_menu_open.set(false);
+                                },
+                            ))
+                            .child(render_quick_action_row(
+                                icons::laptop(),
+                                locale.tr("Access & devices", "设备与权限", "裝置與權限"),
+                                locale.tr(
+                                    "Manage project access, SayGo & device stages",
+                                    "管理项目授权、SayGo 与设备舞台",
+                                    "管理專案授權、SayGo 與裝置舞台",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    inspector_tab.set(2);
+                                    inspector_open.set(true);
+                                    quick_menu_open.set(false);
+                                },
+                            ));
+
+                        if has_device_launchers {
+                            menu_card = menu_card.child(
+                                view()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .my(px(3.0))
+                                    .bg(theme.border_subtle),
+                            );
+                            if stage_caps.browser_available {
+                                let b_br = bridge.clone();
+                                let bid_br = bot.id.clone();
+                                menu_card = menu_card.child(render_quick_action_row(
+                                    icons::globe(),
+                                    locale.tr("Open browser", "打开浏览器", "開啟瀏覽器"),
+                                    locale.tr(
+                                        "Sign in or browse beside chat, then hand off to Bot",
+                                        "在对话旁打开内置浏览器，可先登录再交由 Bot 操作",
+                                        "在對話旁開啟內建瀏覽器，可先登入再交由 Bot 操作",
+                                    ),
+                                    theme.fg_secondary,
+                                    theme,
+                                    move || {
+                                        quick_menu_open.set(false);
+                                        b_br.send(BotSpaceCommand::OpenBotStage {
+                                            bot_id: bid_br.clone(),
+                                            modality: BotStageModality::Browser,
+                                            target_id: None,
+                                        });
+                                    },
+                                ));
+                            }
+                            if stage_caps.computer_available {
+                                let b_pc = bridge.clone();
+                                let bid_pc = bot.id.clone();
+                                menu_card = menu_card.child(render_quick_action_row(
+                                    icons::monitor(),
+                                    locale.tr("Open computer view", "打开电脑画面", "開啟電腦畫面"),
+                                    locale.tr(
+                                        "Watch or take over desktop control beside chat",
+                                        "在对话旁查看实时桌面，随时接管或急停",
+                                        "在對話旁查看即時桌面，隨時接管或急停",
+                                    ),
+                                    theme.fg_secondary,
+                                    theme,
+                                    move || {
+                                        quick_menu_open.set(false);
+                                        b_pc.send(BotSpaceCommand::OpenBotStage {
+                                            bot_id: bid_pc.clone(),
+                                            modality: BotStageModality::Computer,
+                                            target_id: None,
+                                        });
+                                    },
+                                ));
+                            }
+                            if let Some((device_id, display_name)) =
+                                stage_caps.connected_phones.first().cloned()
+                            {
+                                let b_ph = bridge.clone();
+                                let bid_ph = bot.id.clone();
+                                let phone_title = locale.tr_fmt(
+                                    "Preview phone · {name}",
+                                    "预览手机 · {name}",
+                                    "預覽手機 · {name}",
+                                    &[("name", display_name)],
+                                );
+                                menu_card = menu_card.child(render_quick_action_row(
+                                    icons::smartphone(),
+                                    &phone_title,
+                                    locale.tr(
+                                        "Open live virtual phone screen beside chat",
+                                        "在对话旁查看实时手机画面，支持点按接管",
+                                        "在對話旁查看即時手機畫面，支援點按接管",
+                                    ),
+                                    theme.fg_secondary,
+                                    theme,
+                                    move || {
+                                        quick_menu_open.set(false);
+                                        b_ph.send(BotSpaceCommand::OpenBotStage {
+                                            bot_id: bid_ph.clone(),
+                                            modality: BotStageModality::Phone,
+                                            target_id: Some(device_id.clone()),
+                                        });
+                                    },
+                                ));
+                            }
+                        }
+
+                        menu_card = menu_card
+                            .child(
+                                view()
+                                    .w_full()
+                                    .h(px(1.0))
+                                    .my(px(3.0))
+                                    .bg(theme.border_subtle),
+                            )
+                            .child(render_quick_action_row(
+                                icons::message_plus(),
+                                locale.tr("New topic", "新建话题", "新建話題"),
+                                locale.tr(
+                                    "Open a parallel thread while keeping main chat intact",
+                                    "开启并行子话题，不影响主话题上下文",
+                                    "開啟並行子話題，不影響主話題上下文",
+                                ),
+                                theme.fg_secondary,
+                                theme,
+                                move || {
+                                    quick_menu_open.set(false);
+                                    reply_quote.set(None);
+                                    reply_quote_item.set(None);
+                                    pending_outgoing.update(PendingOutgoingState::clear);
+                                    b_fresh.send(BotSpaceCommand::CreateDirectTopic {
+                                        bot_id: bid_fresh.clone(),
+                                        title: None,
+                                    });
+                                },
+                            ));
 
                         return view()
                             .w_full()
                             .max_w(content_max_w)
                             .flex_row()
                             .justify_start()
-                            .child(
-                                view()
-                                    .w(px(300.0))
-                                    .p(px(6.0))
-                                    .rounded(px(16.0))
-                                    .bg(theme.surface_elevated)
-                                    .shadow_xl()
-                                    .gap(px(2.0))
-                                    .on_press(|| {})
-                                    .child(render_quick_action_row(
-                                        icons::paperclip(),
-                                        locale.tr(
-                                            "Attach file or image",
-                                            "添加附件或图片",
-                                            "新增附件或圖片",
-                                        ),
-                                        locale.tr(
-                                            "Pick local files, or paste / drag into chat",
-                                            "选择本地文件，也支持粘贴图片或直接拖入",
-                                            "選擇本機檔案，也支援貼上圖片或直接拖入",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            quick_menu_open.set(false);
-                                            b_attach.send(
-                                                BotSpaceCommand::PickComposerAttachments {
-                                                    scope_key: sk_attach.clone(),
-                                                },
-                                            );
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::clock(),
-                                        locale.tr(
-                                            "New routine prompt",
-                                            "创建例行任务",
-                                            "建立例行任務",
-                                        ),
-                                        locale.tr(
-                                            "Schedule a recurring check-in in chat",
-                                            "用自然语言设定定时巡检或早报",
-                                            "用自然語言設定定時巡檢或早報",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            composer_text.set(routine_seed.clone());
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::sparkles(),
-                                        locale.tr(
-                                            "Spawn specialist Bot",
-                                            "创建协作 Bot",
-                                            "建立協作 Bot",
-                                        ),
-                                        locale.tr(
-                                            "Ask this Bot to spin up a teammate",
-                                            "让当前 Bot 帮你孵化一位专职队友",
-                                            "讓目前 Bot 幫你孵化一位專職隊友",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            composer_text.set(delegate_seed.clone());
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::book_open(),
-                                        locale.tr("Memory & DREAM", "记忆与蒸馏", "記憶與蒸餾"),
-                                        locale.tr(
-                                            "Inspect MEMORY.md, SOUL.md & topic notes",
-                                            "查看长期记忆、人格文档与主题笔记",
-                                            "查看長期記憶、人格文件與主題筆記",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            inspector_tab.set(1);
-                                            inspector_open.set(true);
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(render_quick_action_row(
-                                        icons::laptop(),
-                                        locale.tr(
-                                            "Computer & workspace",
-                                            "电脑与工作区",
-                                            "電腦與工作區",
-                                        ),
-                                        locale.tr(
-                                            "Browse home files & project permissions",
-                                            "浏览工作区文件与代码仓库授权",
-                                            "瀏覽工作區檔案與程式碼倉庫授權",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            inspector_tab.set(2);
-                                            inspector_open.set(true);
-                                            quick_menu_open.set(false);
-                                        },
-                                    ))
-                                    .child(
-                                        view()
-                                            .w_full()
-                                            .h(px(1.0))
-                                            .my(px(3.0))
-                                            .bg(theme.border_subtle),
-                                    )
-                                    .child(render_quick_action_row(
-                                        icons::message_plus(),
-                                        locale.tr("New topic", "新建话题", "新建話題"),
-                                        locale.tr(
-                                            "Open a parallel thread while keeping main chat intact",
-                                            "开启并行子话题，不影响主话题上下文",
-                                            "開啟並行子話題，不影響主話題上下文",
-                                        ),
-                                        theme.fg_secondary,
-                                        theme,
-                                        move || {
-                                            quick_menu_open.set(false);
-                                            reply_quote.set(None);
-                                            reply_quote_item.set(None);
-                                            pending_outgoing.update(PendingOutgoingState::clear);
-                                            b_fresh.send(BotSpaceCommand::CreateDirectTopic {
-                                                bot_id: bid_fresh.clone(),
-                                                title: None,
-                                            });
-                                        },
-                                    )),
-                            )
+                            .child(menu_card)
                             .into_element();
                     }
 
@@ -12235,14 +13175,47 @@ pub fn render_room_chat_stage(
                                 })
                                 .value(move || composer_text.get())
                                 .placeholder(move || {
-                                    locale_memo
-                                        .get()
-                                        .tr(
-                                            "Message group (@Bot, @everyone, or attach files)…",
-                                            "在群聊中发消息（支持 @Bot、@everyone 或附件）…",
-                                            "在群聊中傳訊息（支援 @Bot、@everyone 或附件）…",
-                                        )
-                                        .to_string()
+                                    let locale = locale_memo.get();
+                                    let full = locale.tr(
+                                        "Message group (@Bot, @everyone, or attach files)…",
+                                        "在群聊中发消息（支持 @Bot、@everyone 或附件）…",
+                                        "在群聊中傳訊息（支援 @Bot、@everyone 或附件）…",
+                                    );
+                                    let is_slim = is_slim_memo.get();
+                                    let geometry = composer_geometry.get();
+                                    if !is_slim
+                                        || (geometry.surface_width <= 0.0
+                                            && geometry.slim_input_width.is_none())
+                                    {
+                                        return full.to_string();
+                                    }
+                                    let slim_w = bot_composer_slim_input_width(
+                                        geometry.surface_width,
+                                        BOT_COMPOSER_SLIM_ROOM_LEADING_WIDTH,
+                                        BOT_COMPOSER_SLIM_PRIMARY_ACTION_WIDTH,
+                                        geometry.slim_input_width,
+                                    );
+                                    let max_w = (slim_w - BOT_COMPOSER_INPUT_TEXT_INSET).max(0.0);
+                                    let (font_weight, interface_font_family) = snapshot
+                                        .with_untracked(|snap| {
+                                            (
+                                                snap.appearance.clamped_interface_font_weight(),
+                                                snap.appearance.interface_font_family.clone(),
+                                            )
+                                        });
+                                    let font_spec = bot_composer_measure_font_spec(
+                                        font_weight,
+                                        font_scale(),
+                                        interface_font_family.as_deref(),
+                                    );
+                                    let measure = |s: &str| measure_text(&font_spec, s).0;
+                                    let short = locale.tr(
+                                        "Message group…",
+                                        "在群聊中发消息…",
+                                        "在群聊中傳訊息…",
+                                    );
+                                    let compact = locale.tr("Message…", "发消息…", "傳訊息…");
+                                    fit_slim_placeholder(full, short, compact, max_w, measure)
                                 })
                                 .placeholder_color(move || theme_memo.get().fg_muted)
                                 .caret_color(move || theme_memo.get().fg)
@@ -14298,7 +15271,7 @@ fn render_live_copilot_summary_card(
 ) -> impl IntoElement {
     let is_collapsed = collapsed_set.with(|set| set.contains(item_id));
     let toggle_id = item_id.to_string();
-    let title = locale.tr("Live co-pilot summary", "实时协同摘要", "即時協同摘要");
+    let title = locale.tr("Bot SayGo summary", "Bot SayGo 摘要", "Bot SayGo 摘要");
     let mode_label = live_summary_mode_label(summary.mode, locale);
     let duration_label = format_live_summary_duration(summary.duration_ms);
     let actions_label = locale.tr_fmt(
@@ -14517,7 +15490,7 @@ fn render_live_copilot_summary_card(
             let bid = current_bot_id.clone();
             footer = footer.child(action_btn(
                 icons::mic(),
-                locale.tr("Resume live", "继续协同", "繼續協同"),
+                locale.tr("Resume SayGo", "继续 SayGo", "繼續 SayGo"),
                 pal.accent,
                 pal.soft_tint,
                 with_alpha(pal.accent, 0.22),
@@ -17520,6 +18493,484 @@ mod tests {
     }
 
     #[test]
+    fn direct_chat_detaches_top_floating_capsule_during_saygo_and_return_flight() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLiveCapabilitySupport, BotLiveCaptureScope,
+            BotLiveCoPilotMode, BotLiveCoPilotPhase, BotLiveCoPilotSnapshot, BotLiveExpressionHint,
+            BotLivePlatformCapabilities, BotLiveSessionId, BotLookAroundConfig, BotMemoryConfig,
+            BotRecord, BotReplyStyle, BotStatusSnapshot, ComputerPlatform, SessionToolSettings,
+            WorkspaceId,
+        };
+
+        fn sample_live_snapshot(bot_id: BotId, bot_name: &str) -> BotLiveCoPilotSnapshot {
+            BotLiveCoPilotSnapshot {
+                seq: 1,
+                session_id: BotLiveSessionId::new(),
+                bot_id,
+                bot_name: bot_name.into(),
+                mode: BotLiveCoPilotMode::CoOp,
+                capture_scope: BotLiveCaptureScope::ActiveWindow,
+                phase: BotLiveCoPilotPhase::Listening,
+                expression_hint: BotLiveExpressionHint::Listening,
+                speaking: false,
+                muted: false,
+                speak_replies: false,
+                scene_generation: 1,
+                latest_pointer: None,
+                pending_confirm: None,
+                overlay_shapes: Vec::new(),
+                demo_recording: None,
+                linked_worker_sessions: Vec::new(),
+                capabilities: BotLivePlatformCapabilities {
+                    display_server: ComputerPlatform::LinuxWayland,
+                    audio_capture: BotLiveCapabilitySupport::Full,
+                    audio_playback: BotLiveCapabilitySupport::Full,
+                    cua_driver_version: None,
+                    cua_driver_meets_floor: true,
+                    cua_persistent_transport: true,
+                    cua_agent_cursor: false,
+                    cua_diff_observation: true,
+                    physical_input_monitor: BotLiveCapabilitySupport::Degraded,
+                    click_through_overlay: BotLiveCapabilitySupport::Full,
+                    capture_hud_exclusion: BotLiveCapabilitySupport::Degraded,
+                    virtual_desktop_fallback: BotLiveCapabilitySupport::Full,
+                    notes: Vec::new(),
+                },
+                started_at_ms: 1_000,
+                last_activity_at_ms: 1_000,
+            }
+        }
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum SayGoCase {
+            Inactive,
+            TakeoffPendingHere,
+            ActiveHere,
+            ReturningHere,
+            ActiveOtherBot,
+        }
+
+        fn build_stage(case: SayGoCase) -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-saygo".into(),
+                name: "SayGoCapsuleBot".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot::default();
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Idle,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            snap.direct_timeline.push(make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "hello".into(),
+                    ..Default::default()
+                }),
+            ));
+            match case {
+                SayGoCase::Inactive => {}
+                SayGoCase::TakeoffPendingHere => {
+                    snap.active_live_copilot =
+                        Some(sample_live_snapshot(bot_id.clone(), "SayGoCapsuleBot"));
+                    snap.takeoff_pending_live_bot_id = Some(bot_id.clone());
+                }
+                SayGoCase::ActiveHere => {
+                    snap.active_live_copilot =
+                        Some(sample_live_snapshot(bot_id.clone(), "SayGoCapsuleBot"));
+                }
+                SayGoCase::ReturningHere => {
+                    snap.returning_live_bot_id = Some(bot_id.clone());
+                }
+                SayGoCase::ActiveOtherBot => {
+                    snap.active_live_copilot = Some(sample_live_snapshot(BotId::new(), "OtherBot"));
+                }
+            }
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[component]
+        fn InactiveStage() -> impl IntoElement {
+            build_stage(SayGoCase::Inactive)
+        }
+        #[component]
+        fn TakeoffPendingHereStage() -> impl IntoElement {
+            build_stage(SayGoCase::TakeoffPendingHere)
+        }
+        #[component]
+        fn ActiveHereStage() -> impl IntoElement {
+            build_stage(SayGoCase::ActiveHere)
+        }
+        #[component]
+        fn ReturningHereStage() -> impl IntoElement {
+            build_stage(SayGoCase::ReturningHere)
+        }
+        #[component]
+        fn ActiveOtherStage() -> impl IntoElement {
+            build_stage(SayGoCase::ActiveOtherBot)
+        }
+
+        let count_mounted_capsule_nodes = |root: Root| -> usize {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(960.0),
+                    height: Points(680.0),
+                },
+            );
+            core.mount_root(&root);
+            let batch = core.commit().expect("commit stage");
+            batch
+                .items
+                .into_iter()
+                .filter(|item| {
+                    matches!(item, MountItem::Text { text, .. } if text.text == "SayGoCapsuleBot")
+                })
+                .count()
+        };
+
+        // Top Bot avatar & nameplate stay mounted normally and during the
+        // pre-configure takeoff handshake, then completely unmount (0 nodes)
+        // while SayGo is active or flying back for this Bot.
+        assert_eq!(
+            count_mounted_capsule_nodes(Root::new::<InactiveStage>(|| ())),
+            1
+        );
+        assert_eq!(
+            count_mounted_capsule_nodes(Root::new::<TakeoffPendingHereStage>(|| ())),
+            1
+        );
+        assert_eq!(
+            count_mounted_capsule_nodes(Root::new::<ActiveHereStage>(|| ())),
+            0
+        );
+        assert_eq!(
+            count_mounted_capsule_nodes(Root::new::<ReturningHereStage>(|| ())),
+            0
+        );
+        assert_eq!(
+            count_mounted_capsule_nodes(Root::new::<ActiveOtherStage>(|| ())),
+            1
+        );
+    }
+
+    #[test]
+    fn direct_chat_live_control_bar_renders_device_actions_and_hides_when_idle() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, MountItem, Points, Size, TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{
+                BotDeviceAttentionState, BotLiveDeviceControl, BotSpaceBridge, BotSpaceSnapshot,
+                BotStageModality,
+            },
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        fn build_stage(controls: Vec<BotLiveDeviceControl>) -> impl IntoElement {
+            let bot = BotRecord {
+                id: BotId::new(),
+                slug: "bot-live-stage".into(),
+                name: "StageBot".into(),
+                description: "Helper".into(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            };
+            let bot_id = bot.id.clone();
+            let mut snap = BotSpaceSnapshot {
+                active_device_controls: controls,
+                ..Default::default()
+            };
+            snap.statuses.push(BotStatusSnapshot {
+                bot,
+                expression: BotExpressionState::Working,
+                active_workers: Vec::new(),
+                needs_you: Vec::new(),
+                pending_waits: Vec::new(),
+                open_items: Vec::new(),
+                unread_count: 0,
+                first_look: None,
+                authority_host_label: "local".into(),
+                is_headless_server: false,
+                quota_resume_at_ms: None,
+                pending_offers: Vec::new(),
+                managed_sessions: Vec::new(),
+            });
+            snap.direct_timeline.push(make_item(
+                1,
+                1_000,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "check PR".into(),
+                    ..Default::default()
+                }),
+            ));
+            let snapshot = signal(snap.clone());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let (bridge, _rx) = BotSpaceBridge::new(snap);
+            let avatar_clock = use_avatar_clock();
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        #[component]
+        fn IdleStage() -> impl IntoElement {
+            build_stage(Vec::new())
+        }
+
+        #[component]
+        fn BrowserHandoffStage() -> impl IntoElement {
+            build_stage(vec![
+                BotLiveDeviceControl {
+                    modality: BotStageModality::Browser,
+                    target_id: "tab-1".into(),
+                    title: "github.com".into(),
+                    attention_reason: Some("Sign in required".into()),
+                    attention: BotDeviceAttentionState::NeedsHuman,
+                    can_hand_back: true,
+                    stage_open: false,
+                },
+                BotLiveDeviceControl {
+                    modality: BotStageModality::Phone,
+                    target_id: "dev-1".into(),
+                    title: "Pixel 8".into(),
+                    attention_reason: None,
+                    attention: BotDeviceAttentionState::Active,
+                    can_hand_back: false,
+                    stage_open: false,
+                },
+            ])
+        }
+
+        #[component]
+        fn ComputerStage() -> impl IntoElement {
+            build_stage(vec![BotLiveDeviceControl {
+                modality: BotStageModality::Computer,
+                target_id: "comp-1".into(),
+                title: "Figma".into(),
+                attention_reason: None,
+                attention: BotDeviceAttentionState::Active,
+                can_hand_back: false,
+                stage_open: false,
+            }])
+        }
+
+        let collect_texts = |root: Root| -> Vec<String> {
+            let mut core = Core::new(
+                SimpleTextEngine,
+                Size {
+                    width: Points(960.0),
+                    height: Points(680.0),
+                },
+            );
+            core.mount_root(&root);
+            let batch = core.commit().expect("commit stage");
+            batch
+                .items
+                .into_iter()
+                .filter_map(|item| match item {
+                    MountItem::Text { text, .. } => Some(text.text.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let idle_texts = collect_texts(Root::new::<IdleStage>(|| ()));
+        assert!(!idle_texts.iter().any(|t| t.contains("Emergency stop")));
+        assert!(!idle_texts.iter().any(|t| t.contains("Take over browser")));
+
+        let browser_texts = collect_texts(Root::new::<BrowserHandoffStage>(|| ()));
+        assert!(browser_texts.iter().any(|t| t.contains("github.com")));
+        assert!(browser_texts.iter().any(|t| t == "Take over browser"));
+        assert!(browser_texts.iter().any(|t| t == "Hand back to Bot"));
+        assert!(browser_texts.iter().any(|t| t == "Phone"));
+
+        let computer_texts = collect_texts(Root::new::<ComputerStage>(|| ()));
+        assert!(computer_texts.iter().any(|t| t.contains("Figma")));
+        assert!(computer_texts.iter().any(|t| t == "Emergency stop"));
+        assert!(computer_texts.iter().any(|t| t == "Live view"));
+    }
+
+    #[test]
     fn sending_in_room_or_other_bot_never_triggers_generating_on_idle_bot() {
         use crate::bridge::{BotSpaceSnapshot, BotSpaceViewTarget};
         use vibex_core::{
@@ -20353,6 +21804,8 @@ mod tests {
             worker_session_id: None,
             title: "Needs approval on Beta".into(),
             detail: "Unrelated".into(),
+            question_detail: None,
+            linked_pr_url: None,
             options: Vec::new(),
             approval_request_id: None,
             source_instance_id: None,
@@ -20425,6 +21878,8 @@ mod tests {
             worker_session_id: None,
             title: "Approve push".into(),
             detail: "Waiting for confirmation".into(),
+            question_detail: None,
+            linked_pr_url: None,
             options: Vec::new(),
             approval_request_id: Some("req-1".into()),
             source_instance_id: None,
@@ -23262,6 +24717,8 @@ mod tests {
             worker_session_id: Some(sid_worker_1),
             title: "Worker wants shell access".into(),
             detail: "cargo test".into(),
+            question_detail: None,
+            linked_pr_url: None,
             options: Vec::new(),
             approval_request_id: Some("req-worker-1".into()),
             source_instance_id: None,
@@ -23279,6 +24736,8 @@ mod tests {
             worker_session_id: None,
             title: "Side topic check".into(),
             detail: "Please review".into(),
+            question_detail: None,
+            linked_pr_url: None,
             options: Vec::new(),
             approval_request_id: Some("req-side-1".into()),
             source_instance_id: None,
@@ -23711,6 +25170,8 @@ mod tests {
                                                 worker_session_id: Some(sid_w1_ny.clone()),
                                                 title: "Approve worker tool".into(),
                                                 detail: "Run tests in worktree".into(),
+                                                question_detail: None,
+                                                linked_pr_url: None,
                                                 options: Vec::new(),
                                                 approval_request_id: Some("req-mounted-1".into()),
                                                 source_instance_id: None,
@@ -23728,6 +25189,8 @@ mod tests {
                                                 worker_session_id: None,
                                                 title: "CROSS_TOPIC_NEEDS_YOU".into(),
                                                 detail: "Waiting in another topic".into(),
+                                                question_detail: None,
+                                                linked_pr_url: None,
                                                 options: Vec::new(),
                                                 approval_request_id: None,
                                                 source_instance_id: None,
@@ -24371,6 +25834,8 @@ mod tests {
                     worker_session_id: None,
                     title: "Run git push".into(),
                     detail: "Approval required".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
                     options: Vec::new(),
                     approval_request_id: Some("req-push".into()),
                     source_instance_id: None,
@@ -24388,6 +25853,8 @@ mod tests {
                     worker_session_id: None,
                     title: "#32 Issue #46 roadmap".into(),
                     detail: "Pick Plan A or Plan B".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
                     options: vec!["Plan A".into(), "Plan B".into()],
                     approval_request_id: None,
                     source_instance_id: None,
@@ -24405,6 +25872,8 @@ mod tests {
                     worker_session_id: None,
                     title: "#30 Issue #101 rebase".into(),
                     detail: "Should I dispatch the worker?".into(),
+                    question_detail: None,
+                    linked_pr_url: None,
                     options: Vec::new(),
                     approval_request_id: None,
                     source_instance_id: None,
@@ -24606,5 +26075,731 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn fit_slim_placeholder_shortens_and_truncates_for_narrow_widths() {
+        use super::{fit_slim_placeholder, truncate_placeholder_to_width};
+
+        let measure = |s: &str| {
+            s.chars()
+                .map(|c| if c.is_ascii() { 7.0 } else { 13.5 })
+                .sum::<f32>()
+        };
+        let full = "给 方方 发消息…（/ 命令、@ 引用）";
+        let short = "给 方方 发消息…";
+        let compact = "发消息…";
+
+        // Wide enough for the complete hint.
+        assert_eq!(
+            fit_slim_placeholder(full, short, compact, 260.0, measure),
+            full
+        );
+        // Medium narrow screen drops the parenthetical hint cleanly.
+        assert_eq!(
+            fit_slim_placeholder(full, short, compact, 140.0, measure),
+            short
+        );
+        // Narrow screen falls back to compact placeholder.
+        assert_eq!(
+            fit_slim_placeholder(full, short, compact, 65.0, measure),
+            compact
+        );
+        // Ultra-narrow width truncates with an ellipsis without overflowing.
+        let tiny = fit_slim_placeholder(full, short, compact, 34.0, measure);
+        assert!(tiny.ends_with('…'));
+        assert!(measure(&tiny) <= 34.0);
+
+        let pred_cut =
+            truncate_placeholder_to_width("帮我检查一下这几个 PR 的最新进展", 90.0, measure);
+        assert!(pred_cut.ends_with('…'));
+        assert!(measure(&pred_cut) <= 90.0);
+    }
+
+    #[test]
+    fn direct_slim_composer_places_attachment_and_mic_before_runtime_chip() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Bounds, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotStatusSnapshot, SessionToolSettings, VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32 * 8.0).min(max_width.map_or(f32::INFINITY, |m| m.0));
+                Size {
+                    width: Points(w),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_slim_order").unwrap();
+        let sid_main = VibexSessionId::parse("session_slim_order").unwrap();
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main);
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        thread_local! {
+            static SLIM_SETUP: RefCell<Option<(BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+        SLIM_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge)));
+
+        #[component]
+        fn SlimOrderStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = SLIM_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("slim setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                signal(String::new()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(820.0),
+                height: Points(640.0),
+            },
+        );
+        let root = Root::new::<SlimOrderStage>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        let mut kinds: HashMap<NodeId, ViewKind> = HashMap::new();
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        for _ in 0..8 {
+            let mut evs = Vec::new();
+            core.take_events(&mut evs);
+            for ev in evs {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = ev
+                {
+                    core.component_layout(host, id, &listener, frame);
+                }
+            }
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Create { id, kind } => {
+                        kinds.insert(id, kind);
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        if let Some(prev) = parents.insert(child, parent)
+                            && let Some(sibs) = children.get_mut(&prev)
+                        {
+                            sibs.retain(|&c| c != child);
+                        }
+                        let sibs = children.entry(parent).or_default();
+                        if !sibs.contains(&child) {
+                            sibs.push(child);
+                        }
+                    }
+                    MountItem::Remove { id } | MountItem::Delete { id } => {
+                        if let Some(parent) = parents.remove(&id)
+                            && let Some(sibs) = children.get_mut(&parent)
+                        {
+                            sibs.retain(|&c| c != id);
+                        }
+                        pressable.remove(&id);
+                        frames.remove(&id);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let abs_x = |mut id: NodeId| -> f32 {
+            let mut x = 0.0f32;
+            for _ in 0..64 {
+                if let Some(frame) = frames.get(&id) {
+                    x += frame.origin.x.0;
+                }
+                let Some(&p) = parents.get(&id) else {
+                    break;
+                };
+                id = p;
+            }
+            x
+        };
+
+        let input_id = kinds
+            .iter()
+            .find(|&(&id, kind)| *kind == ViewKind::Input && frames.contains_key(&id))
+            .map(|(&id, _)| id)
+            .expect("slim input mounted");
+        let input_x = abs_x(input_id);
+
+        let rt_text_id = texts
+            .iter()
+            .find(|(_, t)| t.contains("Auto (default)") || t.contains("自动选择默认"))
+            .map(|(&id, _)| id)
+            .expect("runtime chip label mounted");
+        let rt_x = abs_x(rt_text_id);
+
+        // Walk up from the runtime chip label to its pressable chip, then its trailing row.
+        let mut rt_btn = rt_text_id;
+        for _ in 0..16 {
+            if pressable.contains(&rt_btn) {
+                break;
+            }
+            rt_btn = *parents.get(&rt_btn).expect("runtime chip pressable");
+        }
+        let trailing_row = *parents.get(&rt_btn).expect("top trailing row");
+
+        // Collect only the pressable buttons inside `trailing_row` (strictly deterministic).
+        let mut stack = vec![trailing_row];
+        let mut trailing_buttons = Vec::new();
+        while let Some(node) = stack.pop() {
+            if node != rt_btn && pressable.contains(&node) && frames.contains_key(&node) {
+                trailing_buttons.push(node);
+            }
+            if let Some(kids) = children.get(&node) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+
+        let mut attach_x = None;
+        let mut mic_x = None;
+        for pid in trailing_buttons {
+            core.component_event(pid, EventKind::Press, &EventPayload::None);
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    BotSpaceCommand::PickComposerAttachments { .. } => {
+                        attach_x = Some(abs_x(pid));
+                    }
+                    BotSpaceCommand::ToggleBotDictation { .. } => {
+                        mic_x = Some(abs_x(pid));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let ax = attach_x.expect("attachment button found in slim trailing bar");
+        let mx = mic_x.expect("mic button found in slim trailing bar");
+        assert!(
+            ax > input_x && mx > ax && mx < rt_x,
+            "expected input ({input_x}) < attach ({ax}) < mic ({mx}) < runtime chip ({rt_x})"
+        );
+    }
+
+    #[test]
+    fn needs_you_tray_question_detail_and_pr_url_validation() {
+        assert_eq!(
+            super::format_needs_you_question_detail("Pick a plan", Some("  Pick a plan ")),
+            None
+        );
+        assert_eq!(
+            super::format_needs_you_question_detail("Pick a plan", Some("  PICK A PLAN  ")),
+            None
+        );
+        assert_eq!(
+            super::format_needs_you_question_detail("Pick a plan", Some("  Line 1\n\n  Line 2  ")),
+            Some("Line 1\nLine 2".to_string())
+        );
+        assert_eq!(
+            super::format_needs_you_question_detail("Prompt", Some("l1\nl2\nl3\nl4\nl5\nl6")),
+            Some("l1\nl2\nl3\nl4…".to_string())
+        );
+
+        let long = "a".repeat(super::NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS + 20);
+        let bounded =
+            super::format_needs_you_question_detail("Prompt", Some(&long)).expect("bounded detail");
+        assert!(bounded.ends_with('…'));
+        assert_eq!(
+            bounded.chars().count(),
+            super::NEEDS_YOU_TRAY_QUESTION_DETAIL_MAX_CHARS + 1
+        );
+
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some(" https://github.com/vibex-ai/vibex/pull/115 ")),
+            Some("https://github.com/vibex-ai/vibex/pull/115".to_string())
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("http://example.com/pr/1")),
+            Some("http://example.com/pr/1".to_string())
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("javascript:alert(1)")),
+            None
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("file:///etc/passwd")),
+            None
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("https://example.com/has space")),
+            None
+        );
+        assert_eq!(
+            super::validated_needs_you_pr_url(Some("https://example.com/a\nb")),
+            None
+        );
+        assert_eq!(super::validated_needs_you_pr_url(Some("   ")), None);
+    }
+
+    #[test]
+    fn needs_you_tray_renders_question_detail_and_open_pr_without_clearing_composer_draft() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, JsEvent, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotExecutionPolicy,
+            BotExpressionState, BotId, BotItemId, BotLookAroundConfig, BotMemoryConfig,
+            BotNeedsYouEntry, BotRecord, BotReplyStyle, BotStatusSnapshot, SessionToolSettings,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceCommand, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32 * 8.0).min(max_width.map_or(f32::INFINITY, |m| m.0));
+                Size {
+                    width: Points(w),
+                    height: Points(18.0),
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_tray_pr").unwrap();
+        let sid_main = VibexSessionId::parse("session_tray_pr_main").unwrap();
+        let item_pr = BotItemId::new();
+        let item_bad_url = BotItemId::new();
+
+        let mut snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar::default(),
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_pr.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_pr.clone()),
+                    item_number: Some(115),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#115 Split NeedsYou PR".into(),
+                    detail: "Approve the split?".into(),
+                    question_detail: Some("CI passed; ready for review.".into()),
+                    linked_pr_url: Some("https://github.com/vibex-ai/vibex/pull/115".into()),
+                    options: vec!["Ship it".into()],
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 2_000,
+                },
+                BotNeedsYouEntry {
+                    id: format!("item:{}", item_bad_url.as_str()),
+                    bot_id: bot_id.clone(),
+                    bot_name: "Fang".into(),
+                    item_id: Some(item_bad_url.clone()),
+                    item_number: Some(116),
+                    session_id: sid_main.clone(),
+                    worker_session_id: None,
+                    title: "#116 Bad scheme".into(),
+                    detail: "Check link".into(),
+                    question_detail: None,
+                    linked_pr_url: Some("javascript:alert(1)".into()),
+                    options: Vec::new(),
+                    approval_request_id: None,
+                    source_instance_id: None,
+                    source_instance_label: None,
+                    unread: false,
+                    created_at_ms: 1_000,
+                },
+            ],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main.clone());
+
+        let (bridge, mut rx) = BotSpaceBridge::new(snap.clone());
+        let observed_draft = Arc::new(std::sync::Mutex::new(String::new()));
+        type TrayPrSetup = (
+            BotId,
+            BotSpaceSnapshot,
+            Arc<BotSpaceBridge>,
+            Arc<std::sync::Mutex<String>>,
+        );
+        thread_local! {
+            static TRAY_PR_SETUP: RefCell<Option<TrayPrSetup>> = const { RefCell::new(None) };
+        }
+        TRAY_PR_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge, observed_draft.clone()))
+        });
+
+        #[component]
+        fn TrayPrStage() -> impl IntoElement {
+            let (bot_id, snap, bridge, observed_draft) = TRAY_PR_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("tray pr setup");
+            let snapshot = signal(snap);
+            let draft_sig = signal("unsent composer draft".to_string());
+            effect(move || {
+                *observed_draft.lock().unwrap() = draft_sig.get();
+            });
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                draft_sig,
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<TrayPrStage>(|| ());
+        core.mount_root(&root);
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        let mut mounted: HashSet<NodeId> = HashSet::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    mounted: &mut HashSet<NodeId>| {
+            for _ in 0..6 {
+                let mut evs = Vec::new();
+                core.take_events(&mut evs);
+                for ev in evs {
+                    if let JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } = ev
+                    {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                }
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, .. } => {
+                            mounted.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                            mounted.insert(child);
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            parents.remove(&id);
+                            mounted.remove(&id);
+                            texts.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_pressable = |needle: &str,
+                              parents: &HashMap<NodeId, NodeId>,
+                              texts: &HashMap<NodeId, String>,
+                              pressable: &HashSet<NodeId>,
+                              mounted: &HashSet<NodeId>|
+         -> Option<NodeId> {
+            let mut cur = texts
+                .iter()
+                .find(|&(&id, txt)| mounted.contains(&id) && txt.as_str() == needle)
+                .map(|(&id, _)| id)?;
+            for _ in 0..24 {
+                if pressable.contains(&cur) {
+                    return Some(cur);
+                }
+                cur = *parents.get(&cur)?;
+            }
+            None
+        };
+
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        // Expand multi-item tray first.
+        let toggle = find_pressable("Expand", &parents, &texts, &pressable, &mounted)
+            .expect("multi-item tray should render Expand toggle");
+        core.component_event(toggle, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+
+        // Bounded question_detail is rendered.
+        assert!(
+            texts
+                .iter()
+                .any(|(&id, t)| mounted.contains(&id) && t == "CI passed; ready for review."),
+            "question_detail should be visible in expanded tray"
+        );
+
+        // Exactly one Open PR button is rendered (the javascript: URL is rejected).
+        let open_pr_count = texts
+            .iter()
+            .filter(|&(&id, t)| mounted.contains(&id) && t == "Open PR")
+            .count();
+        assert_eq!(
+            open_pr_count, 1,
+            "only http/https linked_pr_url should render Open PR"
+        );
+
+        // Pressing Open PR emits OpenExternalUrl without clearing composer draft.
+        let open_pr_btn = find_pressable("Open PR", &parents, &texts, &pressable, &mounted)
+            .expect("Open PR button should be pressable");
+        core.component_event(open_pr_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+        let cmd_pr = rx.try_recv().expect("OpenExternalUrl command");
+        assert!(matches!(
+            cmd_pr,
+            BotSpaceCommand::OpenExternalUrl(ref u) if u == "https://github.com/vibex-ai/vibex/pull/115"
+        ));
+        assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
+
+        // Pressing quick-option emits ReplyNeedsYouItem without clearing composer draft.
+        let ship_btn = find_pressable("Ship it", &parents, &texts, &pressable, &mounted)
+            .expect("quick option button should be pressable");
+        core.component_event(ship_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut parents,
+            &mut texts,
+            &mut pressable,
+            &mut mounted,
+        );
+        let cmd_reply = rx.try_recv().expect("ReplyNeedsYouItem command");
+        assert!(matches!(
+            cmd_reply,
+            BotSpaceCommand::ReplyNeedsYouItem {
+                ref item_id,
+                ref reply_text,
+                ..
+            } if *item_id == item_pr && reply_text == "Ship it"
+        ));
+        assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
     }
 }

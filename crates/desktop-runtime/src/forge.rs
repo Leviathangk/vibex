@@ -26,12 +26,12 @@ use vibex_core::{
     ForgeReviewDraft, ForgeStewardWorkflow, ForgeWorkflowDefinition, ForgeWorkspaceBinding,
     GitWorktreeCreateRequest, GitWorktreeDiscardRequest, IssueListQuery, IssuePage,
     LinkSessionForgeInput, MergeChangeRequestInput, MergeCleanupDecisionInput, MergeCleanupOffer,
-    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, ProjectId,
-    RedactedLogTail, ReplyReviewThreadInput, RepoStewardBinding, RequestId, RerunCiInput,
-    ReviewStrictness, RunAiPrReviewInput, SessionForgeLink, SetBotRepoGrantInput,
-    SetIssueStateInput, SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput,
-    TriageCiRunInput, UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError,
-    VibexResult, VibexSessionId, WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
+    MergeCleanupStatus, PostCommentInput, PreviewPrInput, PreviewPrOutcome, RedactedLogTail,
+    ReplyReviewThreadInput, RepoStewardBinding, RequestId, RerunCiInput, ReviewStrictness,
+    RunAiPrReviewInput, SessionForgeLink, SetBotRepoGrantInput, SetIssueStateInput,
+    SetReviewThreadResolvedInput, SubmitReviewInput, TeardownPrPreviewInput, TriageCiRunInput,
+    UpdateForgeEntityInput, UpdateProjectItemStatusInput, VibexError, VibexResult, VibexSessionId,
+    WorkspaceId, managed_worktree_name_slug, unix_timestamp_ms,
 };
 use vibex_db::{
     BotItemRepository, BotRepository, ForgeActionClaimOutcome, ForgeRepository,
@@ -728,8 +728,8 @@ impl ForgeHandle {
             .ok_or_else(|| VibexError::capability("forge_unsupported", "Issues not supported"))?;
 
         let cache_key = format!(
-            "issues:{:?}:{:?}:{:?}:{:?}:{:?}",
-            query.state, query.assignee, query.label, query.search, query.cursor
+            "issues:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            query.state, query.author, query.assignee, query.label, query.search, query.cursor
         );
 
         let mut page = match issue_provider.list_issues(&repo, &query, &ctx).await {
@@ -1907,10 +1907,19 @@ impl ForgeHandle {
             policy.downgrade_to_remote_only();
         }
 
+        let existing_binding = ForgeStewardRepository::get_steward_binding(&conn, &repo_key)?;
         let account_login = input
             .account_login
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                existing_binding
+                    .as_ref()
+                    .and_then(|b| b.account_login.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
             .or_else(|| {
                 ForgeRepository::find_account_login_for_repo(
                     &conn,
@@ -1967,7 +1976,22 @@ impl ForgeHandle {
         enabled: bool,
     ) -> VibexResult<Option<RepoStewardBinding>> {
         let conn = open_database(&self.inner.db_path)?;
-        ForgeStewardRepository::set_steward_enabled(&conn, repo_key, enabled)
+        let updated = ForgeStewardRepository::set_steward_enabled(&conn, repo_key, enabled)?;
+        if let Some(ref binding) = updated {
+            let next_level = if enabled {
+                ForgeRepoAccessLevel::PolicyAutoWrite
+            } else {
+                // Keep approval-gated write assistance working while automation is paused.
+                ForgeRepoAccessLevel::AskToWrite
+            };
+            let _ = ForgeStewardRepository::upsert_bot_repo_grant(
+                &conn,
+                &binding.bot_id,
+                &binding.repo_key,
+                next_level,
+            );
+        }
+        Ok(updated)
     }
 
     pub fn set_bot_repo_grant(
@@ -2029,63 +2053,7 @@ impl ForgeHandle {
                 primary_workspace_id: None,
             });
         };
-
-        let mut matched_project_id: Option<ProjectId> = None;
-        let mut matched_workspace_id: Option<WorkspaceId> = None;
-        if !bot.allowed_project_ids.is_empty() {
-            let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
-            for (project, ws) in WorkspaceRepository::list(&conn)? {
-                if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
-                    continue;
-                }
-                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)?
-                    && wb.repo.repo_key().eq_ignore_ascii_case(&normalized_key)
-                {
-                    matched_project_id = Some(project.id);
-                    matched_workspace_id = Some(ws.id);
-                    break;
-                }
-            }
-        }
-
-        let steward = ForgeStewardRepository::get_steward_binding(&conn, &normalized_key)?;
-        let is_primary_steward = steward.as_ref().is_some_and(|s| &s.bot_id == bot_id);
-        let steward_enabled = is_primary_steward && steward.as_ref().is_some_and(|s| s.enabled);
-
-        if is_primary_steward
-            && let Some(ref s) = steward
-            && matched_project_id.is_none()
-            && let Some(ref pid) = s.primary_project_id
-            && bot.allowed_project_ids.contains(pid)
-        {
-            matched_project_id = Some(pid.clone());
-            matched_workspace_id = s.primary_workspace_id.clone();
-        }
-
-        let has_local_project_access = matched_project_id.is_some();
-        let explicit_grant =
-            ForgeStewardRepository::get_bot_repo_grant(&conn, bot_id, &normalized_key)?;
-
-        let access_level = if let Some(grant) = explicit_grant {
-            grant.access_level
-        } else if steward_enabled {
-            ForgeRepoAccessLevel::PolicyAutoWrite
-        } else if has_local_project_access || is_primary_steward {
-            ForgeRepoAccessLevel::ReadOnly
-        } else {
-            ForgeRepoAccessLevel::None
-        };
-
-        Ok(EffectiveBotRepoAccess {
-            bot_id: bot_id.clone(),
-            repo_key: normalized_key,
-            access_level,
-            is_primary_steward,
-            steward_enabled,
-            has_local_project_access,
-            primary_project_id: matched_project_id,
-            primary_workspace_id: matched_workspace_id,
-        })
+        vibex_db::resolve_bot_forge_repo_access(&conn, &bot, &normalized_key)
     }
 
     /// Lists all repositories a Bot has at least `ReadOnly` effective access to
@@ -2099,37 +2067,7 @@ impl ForgeHandle {
         let Some(bot) = BotRepository::get(&conn, bot_id)? else {
             return Ok(Vec::new());
         };
-        let mut candidate_keys: HashSet<String> = HashSet::new();
-
-        if !bot.allowed_project_ids.is_empty() {
-            let allowed: HashSet<&ProjectId> = bot.allowed_project_ids.iter().collect();
-            for (project, ws) in WorkspaceRepository::list(&conn)? {
-                if ws.id == bot.home_workspace_id || !allowed.contains(&project.id) {
-                    continue;
-                }
-                if let Some(wb) = ForgeRepository::get_workspace_binding(&conn, &ws.id)? {
-                    candidate_keys.insert(wb.repo.repo_key());
-                }
-            }
-        }
-        for grant in ForgeStewardRepository::list_bot_repo_grants(&conn, Some(bot_id))? {
-            candidate_keys.insert(grant.repo_key);
-        }
-        for steward in ForgeStewardRepository::list_stewards_for_bot(&conn, bot_id)? {
-            candidate_keys.insert(steward.repo_key);
-        }
-        drop(conn);
-
-        let mut sorted: Vec<String> = candidate_keys.into_iter().collect();
-        sorted.sort();
-        let mut out = Vec::new();
-        for key in sorted {
-            let effective = self.resolve_bot_repo_access(bot_id, &key)?;
-            if effective.access_level.can_read() {
-                out.push(effective);
-            }
-        }
-        Ok(out)
+        vibex_db::list_bot_accessible_forge_repos(&conn, &bot)
     }
 
     // -----------------------------------------------------------------------

@@ -11,9 +11,21 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use vibex_core::unix_timestamp_ms;
+
+static LEDGER_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static LEDGER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn lock_ledger_io() -> std::sync::MutexGuard<'static, ()> {
+    LEDGER_IO_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 /// Default age after which an unclosed prepared-session entry is considered an
 /// orphan from a crashed process (10 minutes).
@@ -66,6 +78,7 @@ impl PreparedSessionLedger {
     /// Loads all currently tracked prepared-session entries. Missing or
     /// unreadable files return an empty list so discovery never blocks.
     pub fn entries(&self) -> Vec<PreparedSessionEntry> {
+        let _guard = lock_ledger_io();
         self.load_file().entries
     }
 
@@ -75,11 +88,33 @@ impl PreparedSessionLedger {
         if entry.native_session_id.trim().is_empty() {
             return;
         }
+        let _guard = lock_ledger_io();
         let mut file = self.load_file();
         file.entries
             .retain(|existing| existing.native_session_id != entry.native_session_id);
         file.entries.push(entry);
         self.save_file(&file);
+    }
+
+    /// Removes `native_session_id` from the ledger without deleting its native
+    /// transcript file on disk. Used when a hidden standby session is promoted
+    /// into a visible user topic so its transcript is preserved.
+    ///
+    /// Returns `true` when an entry was removed.
+    pub fn unregister(&self, native_session_id: &str) -> bool {
+        if native_session_id.trim().is_empty() {
+            return false;
+        }
+        let _guard = lock_ledger_io();
+        let mut file = self.load_file();
+        let before = file.entries.len();
+        file.entries
+            .retain(|entry| entry.native_session_id != native_session_id);
+        if file.entries.len() == before {
+            return false;
+        }
+        self.save_file(&file);
+        true
     }
 
     /// Marks `native_session_id` finished, removes it from the ledger, and
@@ -88,6 +123,7 @@ impl PreparedSessionLedger {
     ///
     /// Returns `true` when a transcript file was deleted on disk.
     pub fn finish_and_cleanup(&self, native_session_id: &str, home_dir: Option<&Path>) -> bool {
+        let _guard = lock_ledger_io();
         let mut file = self.load_file();
         let mut removed = None;
         file.entries.retain(|entry| {
@@ -106,11 +142,52 @@ impl PreparedSessionLedger {
         deleted
     }
 
+    /// Fallback cleanup for an unregistered empty standby session: removes any
+    /// matching ledger entry if present and deletes the corresponding native
+    /// transcript file inside a known native CLI state directory.
+    ///
+    /// Callers MUST verify the session was never claimed or promoted to a
+    /// visible user session before calling this.
+    pub fn cleanup_unregistered_transcript(
+        &self,
+        agent_id: &str,
+        native_session_id: &str,
+        home_dir: Option<&Path>,
+    ) -> bool {
+        if native_session_id.trim().is_empty() {
+            return false;
+        }
+        let _guard = lock_ledger_io();
+        let mut file = self.load_file();
+        let mut removed = None;
+        file.entries.retain(|entry| {
+            if entry.native_session_id == native_session_id {
+                removed = Some(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let had_entry = removed.is_some();
+        let entry = removed.unwrap_or_else(|| PreparedSessionEntry {
+            native_session_id: native_session_id.to_string(),
+            agent_id: agent_id.to_string(),
+            transcript_path: None,
+            created_at_ms: 0,
+        });
+        let deleted = cleanup_entry_transcript(&entry, home_dir);
+        if had_entry {
+            self.save_file(&file);
+        }
+        deleted
+    }
+
     /// Sweeps stale prepared-session entries older than `max_age_ms`, deleting
     /// any safe native probe transcripts left behind by a previous crash.
     ///
     /// Returns the number of stale entries removed from the ledger.
     pub fn sweep_stale(&self, max_age_ms: i64, now_ms: i64, home_dir: Option<&Path>) -> usize {
+        let _guard = lock_ledger_io();
         let mut file = self.load_file();
         if file.entries.is_empty() {
             return 0;
@@ -167,17 +244,22 @@ impl PreparedSessionLedger {
         let Ok(bytes) = serde_json::to_vec_pretty(file) else {
             return;
         };
+        let seq = LEDGER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".{}.tmp-{}",
+            ".{}.tmp-{}-{}",
             self.path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("prepared-sessions.json"),
-            std::process::id()
+            std::process::id(),
+            seq,
         );
         let tmp_path = self.path.with_file_name(tmp_name);
-        if fs::write(&tmp_path, &bytes).is_ok() {
-            let _ = fs::rename(&tmp_path, &self.path);
+        if fs::write(&tmp_path, &bytes).is_ok() && fs::rename(&tmp_path, &self.path).is_err() {
+            // On Windows, `rename` can fail if the target exists and is
+            // briefly held; fall back to direct overwrite and remove temp.
+            let _ = fs::write(&self.path, &bytes);
+            let _ = fs::remove_file(&tmp_path);
         }
     }
 }
@@ -266,12 +348,18 @@ pub fn locate_native_probe_transcript(
             find_named_file_bounded(&projects_dir, &expected_name, 2)
         }
         "codex" => {
+            // Require a non-trivial session ID length and exact stem / `-<id>.jsonl`
+            // suffix match (matching Codex's `rollout-<ts>-<uuid>.jsonl` naming) so
+            // short or unrelated IDs can never match another session's transcript.
+            if trimmed.len() < 8 {
+                return None;
+            }
             let codex_home = std::env::var_os("CODEX_HOME")
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home_dir.join(".codex"));
             let sessions_dir = codex_home.join("sessions");
-            find_file_containing_bounded(&sessions_dir, trimmed, ".jsonl", 4)
+            find_codex_transcript_bounded(&sessions_dir, trimmed, 4)
         }
         _ => None,
     }
@@ -295,23 +383,24 @@ fn find_named_file_bounded(dir: &Path, expected_name: &str, max_depth: usize) ->
     None
 }
 
-fn find_file_containing_bounded(
+fn find_codex_transcript_bounded(
     dir: &Path,
-    needle: &str,
-    suffix: &str,
+    session_id: &str,
     max_depth: usize,
 ) -> Option<PathBuf> {
+    let exact_name = format!("{session_id}.jsonl");
+    let suffixed_name = format!("-{session_id}.jsonl");
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
         if entry.file_type().is_ok_and(|ft| ft.is_file()) {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.ends_with(suffix) && name.contains(needle) {
+            if name == exact_name || name.ends_with(&suffixed_name) {
                 return Some(path);
             }
         } else if max_depth > 0
             && entry.file_type().is_ok_and(|ft| ft.is_dir())
-            && let Some(found) = find_file_containing_bounded(&path, needle, suffix, max_depth - 1)
+            && let Some(found) = find_codex_transcript_bounded(&path, session_id, max_depth - 1)
         {
             return Some(found);
         }
@@ -402,5 +491,110 @@ mod tests {
         let remaining = ledger.entries();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].native_session_id, "fresh-2");
+    }
+
+    #[test]
+    fn unregister_removes_ledger_entry_without_deleting_transcript() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+        let fake_home = dir.path().join("home");
+        let transcript = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-proj")
+            .join("standby-claimed-1.jsonl");
+        fs::create_dir_all(transcript.parent().expect("parent")).expect("mkdir");
+        fs::write(&transcript, "{\"type\":\"system\"}\n").expect("write transcript");
+
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "standby-claimed-1".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: Some(transcript.clone()),
+            created_at_ms: 1_000,
+        });
+        assert_eq!(ledger.entries().len(), 1);
+
+        assert!(ledger.unregister("standby-claimed-1"));
+        assert!(!ledger.unregister("standby-claimed-1"));
+        assert!(ledger.entries().is_empty());
+        assert!(
+            transcript.exists(),
+            "unregister must preserve the claimed session transcript on disk"
+        );
+    }
+
+    #[test]
+    fn cleanup_unregistered_transcript_deletes_safe_files_and_guards_codex_and_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = PreparedSessionLedger::new(dir.path().join("prepared-sessions.json"));
+        let fake_home = dir.path().join("home");
+
+        // 1. Unregistered Claude transcript is removed cleanly.
+        let claude_transcript = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-proj")
+            .join("unreg-claude-1234.jsonl");
+        fs::create_dir_all(claude_transcript.parent().unwrap()).expect("mkdir");
+        fs::write(&claude_transcript, "{\"type\":\"system\"}\n").expect("write");
+        assert!(ledger.cleanup_unregistered_transcript(
+            "claude",
+            "unreg-claude-1234",
+            Some(&fake_home)
+        ));
+        assert!(!claude_transcript.exists());
+
+        // 2. Also removes matching ledger entry when present.
+        let claude_registered = fake_home
+            .join(".claude")
+            .join("projects")
+            .join("-proj")
+            .join("reg-claude-5678.jsonl");
+        fs::write(&claude_registered, "{}\n").expect("write");
+        ledger.register(PreparedSessionEntry {
+            native_session_id: "reg-claude-5678".to_string(),
+            agent_id: "claude".to_string(),
+            transcript_path: None,
+            created_at_ms: 1_000,
+        });
+        assert!(ledger.cleanup_unregistered_transcript(
+            "claude",
+            "reg-claude-5678",
+            Some(&fake_home)
+        ));
+        assert!(!claude_registered.exists());
+        assert!(ledger.entries().is_empty());
+
+        // 3. Codex matching requires `-<id>.jsonl` suffix / non-trivial length (not arbitrary substring).
+        let codex_dir = fake_home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12");
+        fs::create_dir_all(&codex_dir).expect("mkdir codex");
+        let codex_target = codex_dir.join("rollout-2026-12-22-019b1234-5678-7000.jsonl");
+        let codex_other = codex_dir.join("rollout-2026-12-22-019b1234-5678-7000-extra.jsonl");
+        fs::write(&codex_target, "{}\n").expect("write target");
+        fs::write(&codex_other, "{}\n").expect("write other");
+
+        assert!(
+            !ledger.cleanup_unregistered_transcript("codex", "2026", Some(&fake_home)),
+            "short IDs must never match Codex transcripts"
+        );
+        assert!(codex_target.exists() && codex_other.exists());
+
+        assert!(ledger.cleanup_unregistered_transcript(
+            "codex",
+            "019b1234-5678-7000",
+            Some(&fake_home)
+        ));
+        assert!(!codex_target.exists());
+        assert!(
+            codex_other.exists(),
+            "suffix match must not delete unrelated Codex transcript with extra suffix"
+        );
+
+        // 4. Path traversal IDs are refused.
+        assert!(!ledger.cleanup_unregistered_transcript("claude", "../escape", Some(&fake_home)));
     }
 }

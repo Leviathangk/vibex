@@ -29,14 +29,17 @@ use nsh_core::prelude::*;
 use vibex_core::{BotId, BotRoomReplyMode};
 
 pub use crate::bridge::{
-    BotBrandIcon, BotComposerQueueItem, BotCreateRemoteGrantDraft, BotCreatingSnapshot,
-    BotDocEditorSnapshot, BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot,
-    BotIdleCandidate, BotMentionSessionChoice, BotPredictedInput, BotProjectChoice,
+    BOT_HTML_CANVAS_COMPONENT, BotBrandIcon, BotComposerQueueItem, BotCreateRemoteGrantDraft,
+    BotCreatingSnapshot, BotDeviceAttentionState, BotDeviceStageCapabilities, BotDocEditorSnapshot,
+    BotDocTarget, BotFavoriteRuntimeModel, BotFilePreviewSnapshot, BotIdleCandidate,
+    BotLiveDeviceControl, BotMentionSessionChoice, BotPredictedInput, BotProjectChoice,
     BotRoomStreamingReply, BotRoutinePreset, BotRuntimeHealthTone, BotRuntimeSectionSnapshot,
     BotSidebarGroup, BotSidebarMultiInstanceMode, BotSpaceAppearance, BotSpaceBridge,
     BotSpaceCommand, BotSpaceLocale, BotSpaceSnapshot, BotSpaceThemePalette, BotSpaceViewTarget,
-    BotWorkspaceChoice, BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
-    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, ThemeRgba,
+    BotStageModality, BotUiSurfaceInlineState, BotUiSurfaceSnapshotState, BotWorkspaceChoice,
+    BotWorkspaceFileItem, DEFAULT_BOT_INSPECTOR_WIDTH, MAX_BOT_INSPECTOR_WIDTH,
+    MIN_BOT_CHAT_PANE_WIDTH, MIN_BOT_INSPECTOR_WIDTH, OverlayDismissScope, RevealInspectorRequest,
+    RevealInspectorTarget, SidebarHoverPreview, SidebarHoverTarget, ThemeRgba,
     clamp_bot_inspector_width,
 };
 pub use crate::live_pill::{
@@ -52,7 +55,9 @@ pub use crate::live_pill::{
 
 use crate::{
     controls::icon_btn,
-    inspector::{BotInspectorSignals, render_bot_inspector, render_room_inspector},
+    inspector::{
+        BotInspectorRoute, BotInspectorSignals, render_bot_inspector, render_room_inspector,
+    },
     runtime_picker::{
         BotRuntimePickerSignals, render_runtime_popover_card, resolve_effective_selection,
     },
@@ -102,6 +107,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
     let avatar_clock = avatar::use_avatar_clock();
 
     let mut dismiss_rx = bridge.subscribe_dismiss_overlays();
+    let bridge_dismiss_hover = bridge.clone();
     spawn(async move {
         while let Some(scope) = dismiss_rx.next().await {
             if matches!(
@@ -110,6 +116,7 @@ pub fn BotSidebarRoot() -> impl IntoElement {
             ) {
                 sidebar_signals.close_menus();
                 sidebar_signals.clear_renames();
+                bridge_dismiss_hover.set_sidebar_hover_preview(None);
             }
         }
     });
@@ -124,17 +131,12 @@ pub fn BotSidebarRoot() -> impl IntoElement {
             let weight = snapshot.with(|snap| snap.appearance.clamped_interface_font_weight());
             s.font_weight(FontWeight(weight))
         })
-        .child(dynamic(move || {
-            let snap = snapshot.get();
-            let theme = SpaceTheme::from_snapshot(&snap);
-            sidebar::render_sidebar(
-                &snap,
-                theme,
-                bridge_render.clone(),
-                sidebar_signals,
-                avatar_clock,
-            )
-        }))
+        .child(sidebar::render_sidebar_root(
+            snapshot,
+            bridge_render,
+            sidebar_signals,
+            avatar_clock,
+        ))
         .child(sidebar::render_sidebar_overlays(
             snapshot,
             bridge_overlays,
@@ -310,7 +312,18 @@ pub fn BotMainRoot() -> impl IntoElement {
                 if renaming_topic.get_untracked() {
                     renaming_topic.set(false);
                 }
+                if inspector_signals.more_menu_open.get_untracked() {
+                    inspector_signals.more_menu_open.set(false);
+                }
             }
+        }
+    });
+
+    let pending_reveal = signal(Option::<RevealInspectorRequest>::None);
+    let mut reveal_rx = bridge.subscribe_reveal_inspector();
+    spawn(async move {
+        while let Some(req) = reveal_rx.next().await {
+            pending_reveal.set(Some(req));
         }
     });
 
@@ -436,10 +449,47 @@ pub fn BotMainRoot() -> impl IntoElement {
             renaming_topic.set(false);
             chat_runtime_picker.reset();
             if stage_changed {
-                inspector_signals.runtime_edit_open.set(false);
+                inspector_signals.reset_transient_overlays();
+                inspector_signals.route.set(BotInspectorRoute::WorkTabs);
                 inspector_resizing.set(false);
                 new_group_title_focused.set(false);
             }
+        }
+    });
+
+    // Apply pending cross-panel reveal requests once the target Bot stage is active.
+    effect(move || {
+        let Some(req) = pending_reveal.get() else {
+            return;
+        };
+        if let MainStageKey::DirectChat(active_bot_id) = stage_key.get()
+            && active_bot_id == req.bot_id
+        {
+            pending_reveal.set(None);
+            inspector_signals.reset_transient_overlays();
+            match req.target {
+                RevealInspectorTarget::Activity => {
+                    inspector_signals.open_work_tab(0);
+                }
+                RevealInspectorTarget::Item(item_id) => {
+                    inspector_signals
+                        .route_preserved_for_bot
+                        .set(Some(req.bot_id.clone()));
+                    inspector_signals
+                        .route
+                        .set(BotInspectorRoute::ItemDetail(item_id));
+                }
+                RevealInspectorTarget::Settings(page) => {
+                    inspector_signals
+                        .route_preserved_for_bot
+                        .set(Some(req.bot_id.clone()));
+                    inspector_signals
+                        .route
+                        .set(BotInspectorRoute::SettingsSubpage(page));
+                }
+            }
+            inspector_signals.trigger_reveal_highlight();
+            inspector_open.set(true);
         }
     });
 
@@ -484,8 +534,21 @@ pub fn BotMainRoot() -> impl IntoElement {
     });
 
     effect(move || {
-        if !inspector_open.get() {
+        let _tab = inspector_signals.tab.get();
+        if inspector_signals.route.get_untracked() != BotInspectorRoute::WorkTabs {
+            inspector_signals.more_menu_open.set(false);
             inspector_signals.runtime_edit_open.set(false);
+            inspector_signals.route.set(BotInspectorRoute::WorkTabs);
+        }
+        if inspector_signals.room_settings_open.get_untracked() {
+            inspector_signals.room_settings_open.set(false);
+        }
+    });
+
+    effect(move || {
+        if !inspector_open.get() {
+            inspector_signals.reset_transient_overlays();
+            inspector_signals.route.set(BotInspectorRoute::WorkTabs);
             inspector_resizing.set(false);
             let (has_doc, has_preview) = snapshot
                 .with_untracked(|snap| (snap.doc_editor.is_some(), snap.file_preview.is_some()));
@@ -512,6 +575,7 @@ pub fn BotMainRoot() -> impl IntoElement {
 
     let bridge_stage = bridge.clone();
     let bridge_inspector_rt = bridge.clone();
+    let bridge_hover = bridge.clone();
     let bridge_toast = bridge.clone();
     let bridge_idle = bridge.clone();
     let bridge_bubble_menu = bridge.clone();
@@ -820,6 +884,12 @@ pub fn BotMainRoot() -> impl IntoElement {
             bubble_context_menu,
             main_stage_size,
             reply_quote,
+        ))
+        // Cross-root zero-clip Hover Summary Card triggered from BotSidebarRoot
+        .child(sidebar::render_sidebar_hover_overlay(
+            snapshot,
+            bridge_hover,
+            main_stage_size,
         ))
         // Floating Agent & Model popover triggered from the Right Inspector
         .child(when(

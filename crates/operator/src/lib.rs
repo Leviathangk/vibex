@@ -933,6 +933,7 @@ mod tests {
                     authored_at_ms: Some(1_000),
                     subject: "init".to_string(),
                     refs: vec![],
+                    ref_decorations: vec![],
                 },
                 body: None,
                 files: vec![],
@@ -1415,6 +1416,7 @@ mod tests {
                 last_error_code: None,
                 last_error_message: None,
                 updated_at_ms: Some(1),
+                progress: None,
             })
         }
         async fn agent_auth_status(

@@ -13,15 +13,20 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use nsh_core::animation::{Easing, KeyframeTiming, MotionChannel, MotionSpec, PlaybackDirection};
+use nsh_core::element::{AnimatedValue, Motion, Spring, animated_value, motion, reduce_motion};
 use nsh_core::prelude::*;
-use vibex_core::{AgentBuiltinTool, AgentManagedInstallStatus};
+use vibex_core::{
+    AgentBuiltinTool, AgentManagedInstallActivity, AgentManagedInstallProgress,
+    AgentManagedInstallStage, AgentManagedInstallStatus, unix_timestamp_ms,
+};
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
     brand_mark_slot, card_grid, card_grid_columns, card_grid_from, centered_stage,
-    clamp_card_summary, danger_btn, empty_state, grouped_list_card, icons, muted_pill,
-    outline_action_btn, pill_filter_bar, search_bar, secondary_btn, section_heading,
-    segmented_control, skeleton_bar, status_badge, status_pill, toggle_switch, tonal_card,
-    tonal_tile, workbench_breadcrumb_bar, workbench_card,
+    clamp_card_summary, danger_btn, empty_state, format_bytes, grouped_list_card, icons,
+    muted_pill, outline_action_btn, pill_filter_bar, play_motion_from_start, search_bar,
+    secondary_btn, section_heading, segmented_control, skeleton_bar, status_badge, status_pill,
+    toggle_switch, tonal_card, tonal_tile, workbench_breadcrumb_bar, workbench_card,
 };
 
 use crate::{
@@ -89,10 +94,24 @@ pub struct AgentsLocalState {
     pub auth_env_values: Signal<BTreeMap<String, String>>,
     pub callback_nonce: Signal<u64>,
     pub callback_url: Signal<String>,
-    pub install_progress_key: Signal<Option<String>>,
-    pub install_progress_ticks: Signal<u32>,
+    pub install_clock_active: Signal<bool>,
+    pub install_clock_ms: Signal<i64>,
     pub install_timer_running: Signal<bool>,
     pub install_track_width: Signal<f32>,
+    pub install_fill_translate_x: AnimatedValue,
+    pub install_indeterminate_motion: Motion,
+    pub install_anim_state: Signal<InstallBarAnimState>,
+}
+
+/// Retained animation state for the Agent installation progress bar so native
+/// UI-thread `AnimatedValue` and `Motion` animations continue uninterrupted
+/// across snapshot refreshes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InstallBarAnimState {
+    pub agent_id: Option<String>,
+    pub stage: Option<AgentManagedInstallStage>,
+    pub percent: Option<u8>,
+    pub indeterminate_width: Option<f32>,
 }
 
 impl AgentsLocalState {
@@ -112,10 +131,13 @@ impl AgentsLocalState {
             auth_env_values: signal(BTreeMap::new()),
             callback_nonce: signal(0),
             callback_url: signal(String::new()),
-            install_progress_key: signal(None),
-            install_progress_ticks: signal(0),
+            install_clock_active: signal(false),
+            install_clock_ms: signal(unix_timestamp_ms()),
             install_timer_running: signal(false),
             install_track_width: signal(640.0),
+            install_fill_translate_x: animated_value(-640.0),
+            install_indeterminate_motion: motion(),
+            install_anim_state: signal(InstallBarAnimState::default()),
         }
     }
 
@@ -153,52 +175,362 @@ impl AgentsLocalState {
             self.category_filter.set(AgentCategoryFilter::All);
         }
 
-        let active_install_key = agents
+        let active_install = agents
             .selected_detail
             .as_ref()
-            .filter(|d| agents.detail_open && d.installation_pending)
-            .map(|d| format!("{}:{}", d.id, d.installation_pending_title));
+            .filter(|d| agents.detail_open && d.installation_pending);
+        let is_active = active_install.is_some();
 
-        if self.install_progress_key.get_untracked() != active_install_key {
-            self.install_progress_key.set(active_install_key.clone());
-            self.install_progress_ticks.set(0);
-            if active_install_key.is_some() && !self.install_timer_running.get_untracked() {
+        if self.install_clock_active.get_untracked() != is_active {
+            self.install_clock_active.set(is_active);
+        }
+        if let Some(detail) = active_install {
+            let stage = detail
+                .install_progress
+                .as_ref()
+                .map_or(AgentManagedInstallStage::ResolvingRelease, |p| p.stage);
+            let percent = detail
+                .install_progress
+                .as_ref()
+                .and_then(|p| p.percent.map(|v| v.min(100)));
+            self.sync_install_bar_animation(Some(detail.id.as_str()), Some(stage), percent, false);
+            self.install_clock_ms.set(unix_timestamp_ms());
+            if !self.install_timer_running.get_untracked() {
                 self.install_timer_running.set(true);
-                let key_sig = self.install_progress_key;
-                let ticks_sig = self.install_progress_ticks;
+                let active_sig = self.install_clock_active;
+                let clock_sig = self.install_clock_ms;
                 let running_sig = self.install_timer_running;
                 spawn(async move {
                     loop {
-                        timer(Duration::from_millis(250)).await;
-                        if key_sig.get_untracked().is_none() {
+                        timer(Duration::from_secs(1)).await;
+                        if !active_sig.get_untracked() {
                             break;
                         }
-                        let next = ticks_sig.get_untracked().saturating_add(1);
-                        ticks_sig.set(next);
+                        clock_sig.set(unix_timestamp_ms());
                     }
                     running_sig.set(false);
                 });
+            }
+        } else {
+            self.sync_install_bar_animation(None, None, None, false);
+        }
+    }
+
+    pub(crate) fn sync_install_bar_for_track_width(&self, width: f32) {
+        self.install_track_width.set(width);
+        let prev = self.install_anim_state.get_untracked();
+        if prev.agent_id.is_some() {
+            self.sync_install_bar_animation(
+                prev.agent_id.as_deref(),
+                prev.stage,
+                prev.percent,
+                true,
+            );
+        }
+    }
+
+    fn sync_install_bar_animation(
+        &self,
+        agent_id: Option<&str>,
+        stage: Option<AgentManagedInstallStage>,
+        percent: Option<u8>,
+        width_changed: bool,
+    ) {
+        let track_w = self.install_track_width.get_untracked().max(120.0);
+        let prev = self.install_anim_state.get_untracked();
+
+        let Some(agent_id) = agent_id else {
+            if prev.indeterminate_width.is_some() {
+                self.install_indeterminate_motion.stop();
+                self.install_indeterminate_motion.reset();
+            }
+            if prev.agent_id.is_some() {
+                self.install_anim_state.set(InstallBarAnimState::default());
+            }
+            return;
+        };
+
+        let same_agent = prev.agent_id.as_deref() == Some(agent_id);
+        let same_stage = same_agent && prev.stage == stage;
+        let reduced = reduce_motion();
+
+        if let Some(pct) = percent {
+            if prev.indeterminate_width.is_some() {
+                self.install_indeterminate_motion.stop();
+                self.install_indeterminate_motion.reset();
+            }
+            let target_tx = determinate_fill_translate_x(pct, track_w);
+            let should_snap = reduced || width_changed || !same_stage || prev.percent.is_none();
+            if should_snap {
+                self.install_fill_translate_x.set(target_tx);
+            } else if prev.percent != Some(pct) {
+                let _ = self
+                    .install_fill_translate_x
+                    .spring(target_tx, Spring::new(260.0));
+            }
+            let next = InstallBarAnimState {
+                agent_id: Some(agent_id.to_string()),
+                stage,
+                percent: Some(pct),
+                indeterminate_width: None,
+            };
+            if prev != next {
+                self.install_anim_state.set(next);
+            }
+        } else {
+            let next_width = if reduced {
+                if prev.indeterminate_width.is_some() {
+                    self.install_indeterminate_motion.stop();
+                    self.install_indeterminate_motion.reset();
+                }
+                None
+            } else {
+                let needs_restart = prev
+                    .indeterminate_width
+                    .is_none_or(|running_w| (running_w - track_w).abs() >= 2.0);
+                if needs_restart {
+                    play_motion_from_start(
+                        &self.install_indeterminate_motion,
+                        indeterminate_bar_motion_spec(track_w),
+                    );
+                }
+                Some(track_w)
+            };
+            let next = InstallBarAnimState {
+                agent_id: Some(agent_id.to_string()),
+                stage,
+                percent: None,
+                indeterminate_width: next_width,
+            };
+            if prev != next {
+                self.install_anim_state.set(next);
             }
         }
     }
 }
 
-/// Compute staged progress `(percentage, active_stage_idx, elapsed_secs)` for
-/// an active Agent install/upgrade operation driven by 250ms ticks.
-pub fn compute_agent_install_progress(ticks: u32) -> (u8, usize, u32) {
-    let elapsed_secs = (ticks as f32) * 0.25;
-    let raw = 8.0 + 87.0 * (1.0 - (-elapsed_secs / 14.0).exp());
-    let pct = (raw.round() as i32).clamp(8, 95) as u8;
-    let stage_idx = if pct < 20 {
-        0
-    } else if pct < 58 {
-        1
-    } else if pct < 82 {
-        2
+/// Computes the horizontal translation (`px`) of a full-width rounded fill bar
+/// inside an `overflow_hidden` track of `track_width` so the right cap stays
+/// circular at every percentage without stretching via `scale_x`.
+pub fn determinate_fill_translate_x(percent: u8, track_width: f32) -> f32 {
+    let track_w = track_width.max(1.0);
+    let clamped = percent.min(100);
+    let fill_w = if clamped == 0 {
+        0.0
     } else {
-        3
+        (track_w * (clamped as f32 / 100.0)).clamp(6.0, track_w)
     };
-    (pct, stage_idx, ticks / 4)
+    fill_w - track_w
+}
+
+/// Width (`px`) of the sweeping indeterminate pill for a given track width.
+pub fn indeterminate_bar_segment_width(track_width: f32) -> f32 {
+    let track_w = track_width.max(1.0);
+    (track_w * 0.30).clamp(48.0, 160.0).min(track_w)
+}
+
+/// Native UI-thread infinite left-to-right sweep specification for an
+/// indeterminate Agent install progress bar.
+pub fn indeterminate_bar_motion_spec(track_width: f32) -> MotionSpec {
+    let track_w = track_width.max(1.0);
+    let seg_w = indeterminate_bar_segment_width(track_w);
+    MotionSpec::new(
+        KeyframeTiming::new(1300.0)
+            .easing(Easing::Bezier(0.4, 0.0, 0.2, 1.0))
+            .infinite()
+            .direction(PlaybackDirection::Normal),
+    )
+    .values(MotionChannel::TranslateX, [-seg_w, track_w])
+}
+
+/// View projection derived strictly from the authoritative runtime's live
+/// [`AgentManagedInstallProgress`] snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentInstallProgressDisplay {
+    pub active_stage: usize,
+    pub percent: Option<u8>,
+    pub primary_label: String,
+    pub secondary_label: String,
+    pub subtitle: String,
+}
+
+/// Format elapsed install duration concisely (`12s`, `1m 05s`).
+pub fn format_agent_install_elapsed(elapsed_secs: u64) -> String {
+    if elapsed_secs >= 60 {
+        let mins = elapsed_secs / 60;
+        let secs = elapsed_secs % 60;
+        format!("{mins}m {secs:02}s")
+    } else {
+        format!("{elapsed_secs}s")
+    }
+}
+
+/// Derive honest progress presentation from authoritative runtime install
+/// progress. Never fabricates a percentage when the current step is
+/// indeterminate.
+pub fn present_agent_install_progress(
+    progress: Option<&AgentManagedInstallProgress>,
+    fallback_subtitle: &str,
+    now_ms: i64,
+    locale: NshLocale,
+) -> AgentInstallProgressDisplay {
+    let stage = progress.map_or(AgentManagedInstallStage::ResolvingRelease, |p| p.stage);
+    let activity = progress.and_then(|p| p.activity);
+    let percent = progress.and_then(|p| p.percent.map(|v| v.min(100)));
+    let downloaded_bytes = progress.and_then(|p| p.downloaded_bytes);
+    let total_bytes = progress.and_then(|p| p.total_bytes).filter(|&b| b > 0);
+    let elapsed_secs = progress
+        .map(|p| now_ms.saturating_sub(p.started_at_ms).max(0) as u64 / 1000)
+        .unwrap_or(0);
+    let elapsed_label = format_agent_install_elapsed(elapsed_secs);
+
+    let transfer_label = match (downloaded_bytes, total_bytes) {
+        (Some(dl), Some(total)) => Some(format!("{} / {}", format_bytes(dl), format_bytes(total))),
+        (Some(dl), None) if dl > 0 => Some(format_bytes(dl)),
+        _ => None,
+    };
+
+    let primary_label = if let Some(pct) = percent {
+        format!("{pct}%")
+    } else if let Some(dl) = downloaded_bytes.filter(|&b| b > 0) {
+        format_bytes(dl)
+    } else {
+        match (stage, activity) {
+            (AgentManagedInstallStage::ResolvingRelease, _) => {
+                locale.tr("Resolving", "解析中", "解析中")
+            }
+            (
+                AgentManagedInstallStage::DownloadingPackage,
+                Some(
+                    AgentManagedInstallActivity::InstallingNpmPackages
+                    | AgentManagedInstallActivity::CreatingPythonEnvironment
+                    | AgentManagedInstallActivity::InstallingPythonPackages,
+                ),
+            ) => locale.tr("Installing", "安装中", "安裝中"),
+            (
+                AgentManagedInstallStage::DownloadingPackage,
+                Some(
+                    AgentManagedInstallActivity::ExtractingNodeRuntime
+                    | AgentManagedInstallActivity::ExtractingUvRuntime,
+                ),
+            ) => locale.tr("Extracting", "解压中", "解壓中"),
+            (AgentManagedInstallStage::DownloadingPackage, _) => {
+                locale.tr("Downloading", "下载中", "下載中")
+            }
+            (
+                AgentManagedInstallStage::ExtractingAndVerifying,
+                Some(AgentManagedInstallActivity::InstallingNpmPackages),
+            ) => locale.tr("Installing", "安装中", "安裝中"),
+            (AgentManagedInstallStage::ExtractingAndVerifying, _) => {
+                locale.tr("Verifying", "校验中", "驗證中")
+            }
+            (AgentManagedInstallStage::ProbingRuntime, _) => {
+                locale.tr("Probing", "探测中", "探測中")
+            }
+        }
+        .to_string()
+    };
+
+    let secondary_label = match (percent.is_some(), transfer_label) {
+        (true, Some(transfer)) => format!("{transfer} · {elapsed_label}"),
+        _ => elapsed_label,
+    };
+
+    let subtitle = match activity {
+        Some(AgentManagedInstallActivity::ResolvingRelease) => locale
+            .tr(
+                "Resolving release metadata and package manifest.",
+                "正在解析最新版本与托管安装包清单。",
+                "正在解析最新版本與託管安裝套件清單。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::DownloadingNodeRuntime) => locale
+            .tr(
+                "Downloading managed Node.js runtime required by this Agent.",
+                "正在下载此 Agent 所需的托管 Node.js 运行时。",
+                "正在下載此 Agent 所需的託管 Node.js 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ExtractingNodeRuntime) => locale
+            .tr(
+                "Extracting managed Node.js runtime.",
+                "正在解压托管 Node.js 运行时。",
+                "正在解壓託管 Node.js 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::DownloadingUvRuntime) => locale
+            .tr(
+                "Downloading managed uv runtime required by this Agent.",
+                "正在下载此 Agent 所需的托管 uv 运行时。",
+                "正在下載此 Agent 所需的託管 uv 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ExtractingUvRuntime) => locale
+            .tr(
+                "Extracting managed uv runtime.",
+                "正在解压托管 uv 运行时。",
+                "正在解壓託管 uv 執行階段。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::DownloadingPackage) => locale
+            .tr(
+                "Downloading managed package and verifying stream integrity.",
+                "正在下载托管安装包并实时校验数据。",
+                "正在下載託管安裝套件並即時驗證資料。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::InstallingNpmPackages) => locale
+            .tr(
+                "Installing managed npm packages and dependencies.",
+                "正在通过 npm 拉取并安装托管依赖包。",
+                "正在透過 npm 拉取並安裝託管相依套件。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::CreatingPythonEnvironment) => locale
+            .tr(
+                "Preparing isolated Python environment via uv.",
+                "正在通过 uv 准备独立的 Python 运行环境。",
+                "正在透過 uv 準備獨立的 Python 執行環境。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::InstallingPythonPackages) => locale
+            .tr(
+                "Installing Python packages and dependencies via uv.",
+                "正在通过 uv 拉取并安装 Python 依赖包。",
+                "正在透過 uv 拉取並安裝 Python 相依套件。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ExtractingAndVerifying) => locale
+            .tr(
+                "Verifying checksums and extracting installation files.",
+                "正在校验完整性并解压安装文件。",
+                "正在驗證完整性並解壓安裝檔案。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ConfiguringRuntime) => locale
+            .tr(
+                "Registering managed ACP runtime configuration.",
+                "正在写入并关联托管 ACP 运行时配置。",
+                "正在寫入並關聯託管 ACP 執行階段設定。",
+            )
+            .to_string(),
+        Some(AgentManagedInstallActivity::ProbingRuntime) => locale
+            .tr(
+                "Probing runtime capabilities, models, and authentication methods.",
+                "正在探测运行时能力、模型列表与认证方式。",
+                "正在探測執行階段能力、模型清單與驗證方式。",
+            )
+            .to_string(),
+        None => fallback_subtitle.to_string(),
+    };
+
+    AgentInstallProgressDisplay {
+        active_stage: stage.step_index(),
+        percent,
+        primary_label,
+        secondary_label,
+        subtitle,
+    }
 }
 
 /// Returns true when an Agent belongs to the pinned "Enabled" group on the
@@ -1405,7 +1737,8 @@ fn render_install_loading_card(
     theme: NshTheme,
 ) -> AnyElement {
     let title = detail.installation_pending_title.clone();
-    let subtitle = detail.installation_pending_subtitle.clone();
+    let fallback_subtitle = detail.installation_pending_subtitle.clone();
+    let progress = detail.install_progress.clone();
     let version_transition = match (
         detail.install.current_version.as_deref(),
         detail.install.latest_version.as_deref(),
@@ -1422,179 +1755,230 @@ fn render_install_loading_card(
         locale.tr("Probing runtime", "探测运行时", "探測執行階段"),
     ];
 
-    dynamic(move || {
-        let ticks = local.install_progress_ticks.get();
-        let track_w = local.install_track_width.get().max(120.0);
-        let (pct, active_stage, elapsed_secs) = compute_agent_install_progress(ticks);
-        let fill_w = (track_w * (pct as f32 / 100.0)).clamp(14.0, track_w);
+    let initial_now_ms = local.install_clock_ms.get_untracked();
+    let display = present_agent_install_progress(
+        progress.as_ref(),
+        &fallback_subtitle,
+        initial_now_ms,
+        locale,
+    );
 
-        let mut title_row = view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(
-                text(title.clone())
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.fg),
-            );
-        if let Some(ver) = version_transition.as_ref() {
-            title_row = title_row.child(muted_pill(ver.clone(), true, theme));
-        }
+    let mut title_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap(px(8.0))
+        .child(
+            text(title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+        );
+    if let Some(ver) = version_transition.as_ref() {
+        title_row = title_row.child(muted_pill(ver.clone(), true, theme));
+    }
 
-        let header = view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(
-                        view()
-                            .size(px(28.0))
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .justify_center()
-                            .child(svg(icons::download()).size(px(20.0)).text_color(theme.info)),
-                    )
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(title_row)
-                            .child(
-                                text(subtitle.clone())
-                                    .w_full()
-                                    .min_w(px(0.0))
-                                    .text_size(px(12.0))
-                                    .text_color(theme.fg_muted)
-                                    .truncate(),
-                            ),
-                    ),
-            )
-            .child(
-                view()
-                    .flex_shrink_0()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(1.0))
-                    .child(
-                        text(format!("{pct}%"))
-                            .text_size(px(14.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .tabular_nums()
-                            .text_color(theme.info),
-                    )
-                    .child(
-                        text(format!("{elapsed_secs}s"))
-                            .text_size(px(11.0))
-                            .tabular_nums()
-                            .text_color(theme.fg_muted),
-                    ),
-            );
-
-        let progress_track = view()
-            .w_full()
-            .h(px(6.0))
-            .rounded_full()
-            .bg(theme.pill_track)
-            .overflow_hidden()
-            .on_layout(move |bounds: &Bounds<Points>| {
-                let w = bounds.size.width.0;
-                if w.is_finite()
-                    && w > 0.0
-                    && (local.install_track_width.get_untracked() - w).abs() >= 2.0
-                {
-                    local.install_track_width.set(w);
-                }
-            })
-            .child(
-                view()
-                    .h_full()
-                    .w(px(fill_w))
-                    .rounded_full()
-                    .bg(theme.info)
-                    .transition_all()
-                    .duration(240.0),
-            );
-
-        let mut steps_row = view()
-            .w_full()
-            .min_w(px(0.0))
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(18.0))
-            .gap_y(px(6.0));
-
-        for (idx, stage_label) in stages.iter().enumerate() {
-            let done = idx < active_stage;
-            let active = idx == active_stage;
-            let indicator: AnyElement = if done {
-                svg(icons::check())
-                    .size(px(12.0))
-                    .text_color(theme.success)
-                    .flex_shrink_0()
-                    .into_element()
-            } else {
-                view()
-                    .size(px(6.0))
-                    .rounded_full()
-                    .flex_shrink_0()
-                    .bg(if active {
-                        theme.info
-                    } else {
-                        theme.divider_border
-                    })
-                    .into_element()
-            };
-            steps_row = steps_row.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(indicator)
-                    .child(
-                        text(*stage_label)
-                            .text_size(px(11.5))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme.fg
-                            } else if done {
-                                theme.fg_secondary
-                            } else {
-                                theme.fg_muted
-                            }),
-                    ),
-            );
-        }
-
-        tonal_card(theme)
-            .p(px(18.0))
-            .gap(px(13.0))
-            .child(header)
-            .child(progress_track)
-            .child(steps_row)
+    let progress_for_clock = progress.clone();
+    let fallback_for_clock = fallback_subtitle;
+    let secondary_readout = dynamic(move || {
+        let now_ms = local.install_clock_ms.get();
+        let live = present_agent_install_progress(
+            progress_for_clock.as_ref(),
+            &fallback_for_clock,
+            now_ms,
+            locale,
+        );
+        text(live.secondary_label)
+            .text_size(px(11.0))
+            .tabular_nums()
+            .text_color(theme.fg_muted)
             .into_element()
-    })
-    .into_element()
+    });
+
+    let header = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(svg(icons::download()).size(px(20.0)).text_color(theme.info)),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(title_row)
+                        .child(
+                            text(display.subtitle.clone())
+                                .w_full()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            view()
+                .flex_shrink_0()
+                .flex_col()
+                .items_end()
+                .gap(px(1.0))
+                .child(
+                    text(display.primary_label.clone())
+                        .text_size(if display.percent.is_some() {
+                            px(14.5)
+                        } else {
+                            px(12.5)
+                        })
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tabular_nums()
+                        .text_color(theme.info),
+                )
+                .child(secondary_readout),
+        );
+
+    let is_determinate = display.percent.is_some();
+    let bar_layer = dynamic(move || {
+        let track_w = local.install_track_width.get().max(120.0);
+        if is_determinate {
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .h(px(6.0))
+                .w(px(track_w))
+                .rounded_full()
+                .bg(theme.info)
+                .bind_translate_x(&local.install_fill_translate_x)
+                .into_element()
+        } else if reduce_motion() {
+            let seg_w = indeterminate_bar_segment_width(track_w);
+            let left = ((track_w - seg_w) * 0.5).max(0.0);
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(left))
+                .h(px(6.0))
+                .w(px(seg_w))
+                .rounded_full()
+                .bg(theme.info)
+                .opacity(0.6)
+                .into_element()
+        } else {
+            let seg_w = indeterminate_bar_segment_width(track_w);
+            view()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .h(px(6.0))
+                .w(px(seg_w))
+                .rounded_full()
+                .bg(theme.info)
+                .bind_motion(&local.install_indeterminate_motion)
+                .into_element()
+        }
+    });
+
+    let progress_track = view()
+        .relative()
+        .w_full()
+        .h(px(6.0))
+        .rounded_full()
+        .bg(theme.pill_track)
+        .overflow_hidden()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let w = bounds.size.width.0;
+            if w.is_finite()
+                && w > 0.0
+                && (local.install_track_width.get_untracked() - w).abs() >= 2.0
+            {
+                local.sync_install_bar_for_track_width(w);
+            }
+        })
+        .child(bar_layer);
+
+    let mut steps_row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(18.0))
+        .gap_y(px(6.0));
+
+    for (idx, stage_label) in stages.iter().enumerate() {
+        let done = idx < display.active_stage;
+        let active = idx == display.active_stage;
+        let indicator: AnyElement = if done {
+            svg(icons::check())
+                .size(px(12.0))
+                .text_color(theme.success)
+                .flex_shrink_0()
+                .into_element()
+        } else {
+            view()
+                .size(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(if active {
+                    theme.info
+                } else {
+                    theme.divider_border
+                })
+                .into_element()
+        };
+        steps_row = steps_row.child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(indicator)
+                .child(
+                    text(*stage_label)
+                        .text_size(px(11.5))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            theme.fg
+                        } else if done {
+                            theme.fg_secondary
+                        } else {
+                            theme.fg_muted
+                        }),
+                ),
+        );
+    }
+
+    tonal_card(theme)
+        .p(px(18.0))
+        .gap(px(13.0))
+        .child(header)
+        .child(progress_track)
+        .child(steps_row)
+        .into_element()
 }
 
 fn render_agents_grid_skeleton(columns: usize, theme: NshTheme) -> AnyElement {

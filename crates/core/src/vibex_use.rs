@@ -1025,6 +1025,8 @@ pub enum VibexUseTool {
     RenderHtml,
     BotMemorySave,
     BotMemoryForget,
+    BotItemList,
+    BotItemGet,
     BotItemUpsert,
     BotCheckBack,
     BotWatchPr,
@@ -1074,7 +1076,7 @@ pub enum VibexUseTool {
 }
 
 impl VibexUseTool {
-    pub const ALL: [Self; 79] = [
+    pub const ALL: [Self; 81] = [
         Self::Discover,
         Self::ListSessions,
         Self::GetSession,
@@ -1108,6 +1110,8 @@ impl VibexUseTool {
         Self::RenderHtml,
         Self::BotMemorySave,
         Self::BotMemoryForget,
+        Self::BotItemList,
+        Self::BotItemGet,
         Self::BotItemUpsert,
         Self::BotCheckBack,
         Self::BotWatchPr,
@@ -1191,6 +1195,8 @@ impl VibexUseTool {
             Self::RenderHtml => "vibex_render_html",
             Self::BotMemorySave => "vibex_bot_memory_save",
             Self::BotMemoryForget => "vibex_bot_memory_forget",
+            Self::BotItemList => "vibex_bot_item_list",
+            Self::BotItemGet => "vibex_bot_item_get",
             Self::BotItemUpsert => "vibex_bot_item_upsert",
             Self::BotCheckBack => "vibex_bot_check_back",
             Self::BotWatchPr => "vibex_bot_watch_pr",
@@ -1250,6 +1256,8 @@ impl VibexUseTool {
             self,
             Self::BotMemorySave
                 | Self::BotMemoryForget
+                | Self::BotItemList
+                | Self::BotItemGet
                 | Self::BotItemUpsert
                 | Self::BotCheckBack
                 | Self::BotWatchPr
@@ -1332,6 +1340,8 @@ impl VibexUseTool {
                 | Self::ListGroups
                 | Self::ReadApprovals
                 | Self::BotNoop
+                | Self::BotItemList
+                | Self::BotItemGet
                 | Self::BotRoutineList
                 | Self::BotTopicList
                 | Self::ForgeGetStatus
@@ -1501,8 +1511,9 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              top-level list and parent_session_ref for the delegated children of one session."
         }
         VibexUseTool::GetSession => {
-            "Read the status, desired/effective runtime configuration, current execution and \
-             pending attention of one session."
+            "Read the status, desired/effective runtime configuration, current execution, \
+             native steering capability (supportsNativeSteering) and pending attention of one \
+             session."
         }
         VibexUseTool::ReadSession => {
             "Read bounded, ordered content of one session. Pick exactly one of latest, after or \
@@ -1532,8 +1543,9 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
              execution_ref come back immediately."
         }
         VibexUseTool::SendMessage => {
-            "Queue one more message to a task's session. This is a durable enqueue: the response \
-             reports the submission/execution reference and the queue position, not the reply."
+            "Deliver a message to a task's session. Defaults to durable queueing (delivery=queue); \
+             supports native mid-turn steering (steer), two-layer steer-or-interrupt \
+             (steer_or_interrupt), and atomic interrupt-and-send (interrupt_and_send)."
         }
         VibexUseTool::GetOperation => {
             "Read the durable outcome of a write request by operation_ref or by its original \
@@ -1657,9 +1669,19 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
             "Explicitly forget an outdated or incorrect line from this Bot's managed Markdown \
              memory and record an undoable audit entry."
         }
+        VibexUseTool::BotItemList => {
+            "List work items owned by this Bot, optionally filtered by status (planned, working, \
+             waiting, needs_you, done, canceled) and capped by limit."
+        }
+        VibexUseTool::BotItemGet => {
+            "Fetch the latest details of a single work item owned by this Bot by itemId or \
+             sequential item number, including status, linkedDelegationIds, linkedPrRefs, and \
+             originSessionId."
+        }
         VibexUseTool::BotItemUpsert => {
             "Create or update a human-facing Bot work item (status: planned, working, waiting, \
-             needs_you, done, canceled) linked to workers, pull requests, or blocking questions."
+             needs_you, done, canceled) linked to workers, pull requests, or blocking questions. \
+             Pass expectedStatus with itemId to perform an atomic status compare-and-swap."
         }
         VibexUseTool::BotCheckBack => {
             "Schedule a one-shot follow-up check in this conversation between 1 minute and 90 \
@@ -1690,18 +1712,22 @@ fn tool_description(tool: VibexUseTool) -> &'static str {
         }
         VibexUseTool::BotRoutineList => {
             "List scheduled Routines for this Bot (or another named Bot on direct owner turns), \
-             including status, paused state, schedule, next/last run timestamps, prompt, and \
-             whether each entry is a built-in system routine such as look_around."
+             including status, paused state, schedule, next/last run timestamps, prompt, execution \
+             mode, targetSessionId/deliverySessionId bindings, and whether each entry is a built-in \
+             system routine such as look_around."
         }
         VibexUseTool::BotRoutineCreate => {
             "Create a recurring or one-shot scheduled Routine for this Bot (or another named \
-             Bot) such as a daily digest, periodic check, or reminder, and emit an inline \
-             routine-created notice in the conversation."
+             Bot) such as a daily digest, periodic check, or reminder. Supports execution mode \
+             ('home_session' with optional targetSessionId, or 'fresh_routine_session' with optional \
+             deliverySessionId for conditional reporting), and emits an inline routine-created \
+             notice in the conversation."
         }
         VibexUseTool::BotRoutineUpdate => {
             "Update an existing custom Bot Routine by taskId: pause or resume it, or modify its \
-             title, prompt, or schedule. Call vibex_bot_routine_list first to confirm the taskId. \
-             Built-in system routines (such as look_around) cannot be modified via this tool."
+             title, prompt, schedule, execution mode, targetSessionId, or deliverySessionId. Call \
+             vibex_bot_routine_list first to confirm the taskId. Built-in system routines (such as \
+             look_around) cannot be modified via this tool."
         }
         VibexUseTool::BotRoutineDelete => {
             "Soft-delete an existing custom Bot Routine by taskId. Call vibex_bot_routine_list \
@@ -2051,6 +2077,12 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "sessionRef": string("vibex://session/..."),
                 "taskRef": string("vibex://task/... when the message belongs to a task."),
                 "text": string("The message text."),
+                "delivery": {
+                    "type": "string",
+                    "enum": ["queue", "steer", "steer_or_interrupt", "interrupt_and_send"],
+                    "default": "queue",
+                    "description": "Delivery mode: queue (default durable enqueue), steer (native mid-turn steering only), steer_or_interrupt (prefer native steering when supported and active, else atomically interrupt and dispatch ahead of queue), or interrupt_and_send (atomically interrupt active turn and dispatch ahead of queue)."
+                },
                 "expectedControllerRevision": { "type": "integer" },
                 "expectedExecutionRef": string("Reject the send when another execution started."),
                 "context": { "type": "array", "items": { "type": "object" } },
@@ -2404,6 +2436,33 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             },
             "required": ["query"]
         }),
+        VibexUseTool::BotItemList => json!({
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"],
+                    "description": "Optional status filter. Omit to list items across all statuses."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "description": "Optional maximum number of items to return (default 50, max 200)."
+                }
+            }
+        }),
+        VibexUseTool::BotItemGet => json!({
+            "type": "object",
+            "properties": {
+                "itemId": string("Optional BotItemId (or '#N' / numeric string) to fetch. Provide itemId or number."),
+                "number": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional Bot-scoped sequential item number (for example 3 for #3). Provide itemId or number."
+                }
+            }
+        }),
         VibexUseTool::BotItemUpsert => json!({
             "type": "object",
             "properties": {
@@ -2413,6 +2472,11 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "status": {
                     "type": "string",
                     "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"]
+                },
+                "expectedStatus": {
+                    "type": "string",
+                    "enum": ["planned", "working", "waiting", "needs_you", "done", "canceled"],
+                    "description": "Optional optimistic-lock precondition for updating an existing item (requires itemId). Returns bot_item_conflict with the current status and linkedDelegationIds if the item's status has changed."
                 },
                 "delegationId": string("Optional AgentDelegationId to link."),
                 "prRepo": string("Optional repository identifier for a linked pull request."),
@@ -2448,7 +2512,12 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
             "properties": {
                 "repo": string("Repository identifier (for example owner/repo)."),
                 "prNumber": { "type": "integer", "minimum": 1 },
-                "note": string("What condition to check when woken."),
+                "prUrl": string("Optional pull request web URL (http:// or https://)."),
+                "headSha": string("Optional current PR head commit SHA."),
+                "workerSessionId": string("Optional worker session ID to receive autofix instructions."),
+                "delegationId": string("Optional AgentDelegationId associated with this PR."),
+                "ownerLogin": string("Optional PR owner login whose review comments trigger autofix."),
+                "note": string("Optional note describing what condition to check when woken."),
                 "maxAttempts": { "type": "integer", "minimum": 1, "maximum": 5 },
                 "timeoutMinutes": { "type": "integer", "minimum": 5, "maximum": 1440 },
                 "itemId": string("Optional BotItemId associated with this pull request.")
@@ -2540,6 +2609,13 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 "title": string("Short routine title shown in the Details panel and timeline notice."),
                 "prompt": string("Instructions executed whenever the routine runs."),
                 "targetBot": string("Optional Bot ID, slug, or display name. Defaults to the current Bot."),
+                "mode": {
+                    "type": "string",
+                    "enum": ["home_session", "fresh_routine_session"],
+                    "description": "Optional execution mode. Defaults to 'home_session' (runs in-place in targetSessionId or the Bot's main home session). Use 'fresh_routine_session' to run in an isolated inspection session and optionally deliver non-quiet results to deliverySessionId."
+                },
+                "targetSessionId": string("Optional active direct-topic sessionId owned by the target Bot for 'home_session' mode (defaults to the Bot's main home session). Rejected for 'fresh_routine_session'."),
+                "deliverySessionId": string("Optional active direct-topic sessionId owned by the target Bot for 'fresh_routine_session' mode to receive concise routine reports when output is non-empty and not quiet/noop. Rejected for 'home_session'."),
                 "scheduleKind": {
                     "type": "string",
                     "enum": ["daily", "interval", "once"],
@@ -2564,6 +2640,19 @@ fn tool_input_schema(tool: VibexUseTool) -> Value {
                 },
                 "title": string("Optional new routine title shown in the Details panel."),
                 "prompt": string("Optional new instructions executed whenever the routine runs."),
+                "mode": {
+                    "type": "string",
+                    "enum": ["home_session", "fresh_routine_session"],
+                    "description": "Optional new execution mode ('home_session' or 'fresh_routine_session')."
+                },
+                "targetSessionId": {
+                    "type": ["string", "null"],
+                    "description": "Optional active direct-topic sessionId owned by the target Bot for 'home_session' mode. Pass null or empty string to clear and fall back to the Bot's main home session."
+                },
+                "deliverySessionId": {
+                    "type": ["string", "null"],
+                    "description": "Optional active direct-topic sessionId owned by the target Bot for 'fresh_routine_session' mode. Pass null or empty string to clear and disable topic delivery."
+                },
                 "scheduleKind": {
                     "type": "string",
                     "enum": ["daily", "interval", "once"],
@@ -4220,23 +4309,75 @@ impl DelegationAccepted {
     pub const ACCEPTED: &'static str = "accepted";
 }
 
+/// How `vibex_send_message` delivers a message to the target session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VibexUseSendDelivery {
+    /// Durable enqueue behind any active turn or queued submissions (default).
+    #[default]
+    Queue,
+    /// Attempt native mid-turn steering only; fail cleanly if the session's
+    /// active runtime does not support native steering or is not steerable.
+    Steer,
+    /// Two-layer delivery aligned with desktop `send_queued_message_now`:
+    /// prefer native mid-turn steering when supported and active, otherwise
+    /// atomically interrupt the active turn and dispatch ahead of normal queue
+    /// order without emitting a spurious `worker_wake`.
+    SteerOrInterrupt,
+    /// Atomically interrupt any active execution and immediately dispatch the
+    /// message ahead of normal queue order without emitting a spurious
+    /// `worker_wake`.
+    InterruptAndSend,
+}
+
+impl VibexUseSendDelivery {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Steer => "steer",
+            Self::SteerOrInterrupt => "steer_or_interrupt",
+            Self::InterruptAndSend => "interrupt_and_send",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "queue" => Some(Self::Queue),
+            "steer" => Some(Self::Steer),
+            "steer_or_interrupt" => Some(Self::SteerOrInterrupt),
+            "interrupt_and_send" => Some(Self::InterruptAndSend),
+            _ => None,
+        }
+    }
+}
+
 /// Acceptance response of `vibex_send_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageAccepted {
     pub status: &'static str,
     pub session_ref: VibexUseRef,
-    pub submission_id: MessageSubmissionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<MessageSubmissionId>,
     pub operation_ref: VibexUseRef,
-    pub execution_ref: VibexUseRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_ref: Option<VibexUseRef>,
     /// Where the message sits in this session's durable queue.
     pub queued: bool,
     pub queue_position: usize,
     pub provenance: MessageProvenance,
+    /// Effective delivery mechanism used (`queue`, `steer`, or `interrupt_and_send`).
+    #[serde(default)]
+    pub delivery: VibexUseSendDelivery,
+    /// Whether an active execution or session turn was interrupted before
+    /// dispatching this message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
 }
 
 impl MessageAccepted {
     pub const ENQUEUED: &'static str = "enqueued";
+    pub const STEERED: &'static str = "steered";
 }
 
 // ---------------------------------------------------------------------------
@@ -4258,6 +4399,8 @@ pub mod codes {
     pub const TARGET_MISMATCH: &str = "target_mismatch";
     /// This runtime cannot offer the requested capability.
     pub const CAPABILITY_UNAVAILABLE: &str = "capability_unavailable";
+    /// The target session is not in an actively running steerable state.
+    pub const SESSION_NOT_STEERABLE: &str = "session_not_steerable";
     /// The caller may not act on this resource.
     pub const SCOPE_DENIED: &str = "scope_denied";
     /// The resource is invisible, so its existence is not disclosed.
@@ -4580,6 +4723,9 @@ mod tests {
         assert!(names.contains(&"vibex_update_ui"));
         assert!(names.contains(&"vibex_render_html"));
         assert!(!names.contains(&"vibex_bot_memory_save"));
+        assert!(!names.contains(&"vibex_bot_item_list"));
+        assert!(!names.contains(&"vibex_bot_item_get"));
+        assert!(!names.contains(&"vibex_bot_item_upsert"));
         assert!(!names.contains(&"vibex_bot_routine_list"));
         assert!(!names.contains(&"vibex_bot_routine_create"));
         assert!(!names.contains(&"vibex_bot_routine_update"));
@@ -4645,6 +4791,9 @@ mod tests {
             .map(|t| t.name)
             .collect();
         assert!(bot_names.iter().any(|n| n == "vibex_bot_memory_save"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_item_list"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_item_get"));
+        assert!(bot_names.iter().any(|n| n == "vibex_bot_item_upsert"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_noop"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_list"));
         assert!(bot_names.iter().any(|n| n == "vibex_bot_routine_create"));
@@ -4812,12 +4961,38 @@ mod tests {
         let list_schema = tool_input_schema(VibexUseTool::BotRoutineList);
         assert_eq!(list_schema["properties"]["targetBot"]["type"], "string");
 
+        let create_schema = tool_input_schema(VibexUseTool::BotRoutineCreate);
+        assert_eq!(
+            create_schema["properties"]["mode"]["enum"],
+            json!(["home_session", "fresh_routine_session"])
+        );
+        assert_eq!(
+            create_schema["properties"]["targetSessionId"]["type"],
+            "string"
+        );
+        assert_eq!(
+            create_schema["properties"]["deliverySessionId"]["type"],
+            "string"
+        );
+
         let update_schema = tool_input_schema(VibexUseTool::BotRoutineUpdate);
         assert_eq!(update_schema["properties"]["taskId"]["type"], "string");
         assert_eq!(update_schema["properties"]["targetBot"]["type"], "string");
         assert_eq!(update_schema["properties"]["paused"]["type"], "boolean");
         assert_eq!(update_schema["properties"]["title"]["type"], "string");
         assert_eq!(update_schema["properties"]["prompt"]["type"], "string");
+        assert_eq!(
+            update_schema["properties"]["mode"]["enum"],
+            json!(["home_session", "fresh_routine_session"])
+        );
+        assert_eq!(
+            update_schema["properties"]["targetSessionId"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(
+            update_schema["properties"]["deliverySessionId"]["type"],
+            json!(["string", "null"])
+        );
         assert_eq!(
             update_schema["properties"]["scheduleKind"]["enum"],
             json!(["daily", "interval", "once"])
@@ -4842,6 +5017,53 @@ mod tests {
     }
 
     #[test]
+    fn bot_item_tool_schemas_and_classifiers_match_contract() {
+        for tool in [
+            VibexUseTool::BotItemList,
+            VibexUseTool::BotItemGet,
+            VibexUseTool::BotItemUpsert,
+        ] {
+            assert!(tool.is_bot_only());
+            assert!(!tool.is_bot_home_only());
+        }
+        assert!(VibexUseTool::BotItemList.is_read_only());
+        assert!(VibexUseTool::BotItemGet.is_read_only());
+        assert!(!VibexUseTool::BotItemUpsert.is_read_only());
+
+        let list_schema = tool_input_schema(VibexUseTool::BotItemList);
+        assert_eq!(
+            list_schema["properties"]["status"]["enum"],
+            json!([
+                "planned",
+                "working",
+                "waiting",
+                "needs_you",
+                "done",
+                "canceled"
+            ])
+        );
+        assert_eq!(list_schema["properties"]["limit"]["type"], "integer");
+
+        let get_schema = tool_input_schema(VibexUseTool::BotItemGet);
+        assert_eq!(get_schema["properties"]["itemId"]["type"], "string");
+        assert_eq!(get_schema["properties"]["number"]["type"], "integer");
+
+        let upsert_schema = tool_input_schema(VibexUseTool::BotItemUpsert);
+        assert_eq!(
+            upsert_schema["properties"]["expectedStatus"]["enum"],
+            json!([
+                "planned",
+                "working",
+                "waiting",
+                "needs_you",
+                "done",
+                "canceled"
+            ])
+        );
+        assert_eq!(upsert_schema["required"], json!(["title", "status"]));
+    }
+
+    #[test]
     fn archive_and_set_session_title_schemas_expose_session_ref_contract() {
         for tool in [VibexUseTool::ArchiveSession, VibexUseTool::UnarchiveSession] {
             let schema = tool_input_schema(tool);
@@ -4855,6 +5077,44 @@ mod tests {
         assert_eq!(title_schema["properties"]["title"]["type"], "string");
         assert_eq!(title_schema["properties"]["sessionRef"]["type"], "string");
         assert_eq!(title_schema["required"], json!(["title"]));
+    }
+
+    #[test]
+    fn send_message_delivery_schema_and_serde_defaults() {
+        let schema = tool_input_schema(VibexUseTool::SendMessage);
+        assert_eq!(schema["properties"]["delivery"]["type"], "string");
+        assert_eq!(schema["properties"]["delivery"]["default"], "queue");
+        assert_eq!(
+            schema["properties"]["delivery"]["enum"],
+            json!(["queue", "steer", "steer_or_interrupt", "interrupt_and_send"])
+        );
+        assert_eq!(VibexUseSendDelivery::default(), VibexUseSendDelivery::Queue);
+        for (wire, expected) in [
+            ("queue", VibexUseSendDelivery::Queue),
+            ("steer", VibexUseSendDelivery::Steer),
+            ("steer_or_interrupt", VibexUseSendDelivery::SteerOrInterrupt),
+            ("interrupt_and_send", VibexUseSendDelivery::InterruptAndSend),
+        ] {
+            assert_eq!(VibexUseSendDelivery::parse(wire), Some(expected));
+            assert_eq!(expected.as_str(), wire);
+            let encoded = serde_json::to_string(&expected).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            let decoded: VibexUseSendDelivery = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, expected);
+        }
+        assert_eq!(VibexUseSendDelivery::parse("invalid"), None);
+
+        // SteerAgentMessageRequest defaults provenance to HumanInput and prompt_context to None
+        // when deserialized from older payloads without those fields.
+        let legacy_steer = json!({
+            "sessionId": VibexSessionId::new().as_str(),
+            "text": "focus on unit tests",
+            "attachments": [],
+            "correlationId": null
+        });
+        let parsed: crate::SteerAgentMessageRequest = serde_json::from_value(legacy_steer).unwrap();
+        assert_eq!(parsed.provenance, MessageProvenance::HumanInput);
+        assert_eq!(parsed.prompt_context, None);
     }
 
     #[test]

@@ -3499,6 +3499,1196 @@ const ROWS: &[TranslationRow] = &[
         "Tópico",
         "Тема"
     ),
+    row!(
+        "Access",
+        "アクセスと機器",
+        "기기 및 권한",
+        "Zugriff",
+        "Accès",
+        "Acceso",
+        "Acesso",
+        "Доступ"
+    ),
+    row!(
+        "Access & devices",
+        "アクセスとデバイス",
+        "기기 및 권한",
+        "Zugriff & Geräte",
+        "Accès et appareils",
+        "Acceso y dispositivos",
+        "Acesso e dispositivos",
+        "Доступ и устройства"
+    ),
+    row!(
+        "Active · {count} routines",
+        "稼働中 · {count} 件のルーチン",
+        "활성 · 루틴 {count}개",
+        "Aktiv · {count} Routinen",
+        "Actif · {count} routines",
+        "Activo · {count} rutinas",
+        "Ativo · {count} rotinas",
+        "Активен · {count} задач"
+    ),
+    row!(
+        "Activity",
+        "アクティビティ",
+        "활동",
+        "Aktivität",
+        "Activité",
+        "Actividad",
+        "Atividade",
+        "Активность"
+    ),
+    row!(
+        "Agent & Identity",
+        "エージェントとプロフィール",
+        "에이전트 및 프로필",
+        "Agent & Identität",
+        "Agent et identité",
+        "Agente e identidad",
+        "Agente e identidade",
+        "Агент и профиль"
+    ),
+    row!(
+        "All clear",
+        "すべて完了",
+        "대기 작업 없음",
+        "Alles erledigt",
+        "Tout est à jour",
+        "Todo al día",
+        "Tudo em dia",
+        "Всё спокойно"
+    ),
+    row!(
+        "Appearance",
+        "外観",
+        "외형",
+        "Erscheinungsbild",
+        "Apparence",
+        "Apariencia",
+        "Aparência",
+        "Внешний вид"
+    ),
+    row!(
+        "Ask or hand off a task",
+        "質問またはタスクを引き継ぐ",
+        "질문하거나 작업 인계",
+        "Fragen oder Aufgabe übergeben",
+        "Demander ou confier une tâche",
+        "Consultar o delegar una tarea",
+        "Consultar ou delegar tarefa",
+        "Спросить или передать задачу"
+    ),
+    row!(
+        "Automation",
+        "自動化",
+        "자동화",
+        "Automatisierung",
+        "Automatisation",
+        "Automatización",
+        "Automação",
+        "Автоматизация"
+    ),
+    row!(
+        "Automation & Memory",
+        "自動化とメモリ",
+        "자동화 및 메모리",
+        "Automatisierung & Speicher",
+        "Automatisation et mémoire",
+        "Automatización y memoria",
+        "Automação e memória",
+        "Автоматизация и память"
+    ),
+    row!(
+        "Behavior",
+        "振る舞い",
+        "동작 방식",
+        "Verhalten",
+        "Comportement",
+        "Comportamiento",
+        "Comportamento",
+        "Поведение"
+    ),
+    row!(
+        "Bot settings",
+        "Bot 設定",
+        "Bot 설정",
+        "Bot-Einstellungen",
+        "Paramètres du Bot",
+        "Ajustes del Bot",
+        "Configurações do Bot",
+        "Настройки Bot"
+    ),
+    row!(
+        "Click the model row above to switch Agent, Provider, or reasoning effort.",
+        "上のモデル行をクリックして、エージェント・プロバイダー・推論強度を切り替えます。",
+        "위의 모델 행을 클릭해 에이전트, 프로바이더 또는 추론 강도를 전환하세요.",
+        "Klicke oben auf die Modellzeile, um Agent, Anbieter oder Denkaufwand zu wechseln.",
+        "Cliquez sur la ligne de modèle ci-dessus pour changer d'agent, de fournisseur ou d'effort de raisonnement.",
+        "Haz clic en la fila del modelo arriba para cambiar de agente, proveedor o esfuerzo de razonamiento.",
+        "Clique na linha de modelo acima para trocar de agente, provedor ou esforço de raciocínio.",
+        "Нажмите на строку модели выше, чтобы сменить агента, провайдера или глубину рассуждений."
+    ),
+    row!(
+        "Copy workspace path",
+        "ワークスペースのパスをコピー",
+        "워크스페이스 경로 복사",
+        "Workspace-Pfad kopieren",
+        "Copier le chemin de l'espace de travail",
+        "Copiar ruta del espacio de trabajo",
+        "Copiar caminho do workspace",
+        "Копировать путь рабочей области"
+    ),
+    row!(
+        "Edit SOUL.md",
+        "SOUL.md を編集",
+        "SOUL.md 편집",
+        "SOUL.md bearbeiten",
+        "Modifier SOUL.md",
+        "Editar SOUL.md",
+        "Editar SOUL.md",
+        "Редактировать SOUL.md"
+    ),
+    row!(
+        "Enable Look Around",
+        "巡回チェックを有効化",
+        "자동 둘러보기 활성화",
+        "Umschauen aktivieren",
+        "Activer la veille proactive",
+        "Activar supervisión activa",
+        "Ativar inspeção automática",
+        "Включить автообзор"
+    ),
+    row!(
+        "Enter keyword to forget",
+        "忘却するキーワードを入力",
+        "잊을 키워드를 입력하세요",
+        "Stichwort zum Vergessen eingeben",
+        "Saisir un mot-clé à oublier",
+        "Introduce una palabra clave a olvidar",
+        "Digite a palavra-chave para esquecer",
+        "Введите ключевое слово для удаления"
+    ),
+    row!(
+        "Forget Keyword",
+        "キーワードを忘却",
+        "키워드 잊기",
+        "Stichwort vergessen",
+        "Oublier un mot-clé",
+        "Olvidar palabra clave",
+        "Esquecer palavra-chave",
+        "Забыть ключевое слово"
+    ),
+    row!(
+        "Group Assignment",
+        "グループ割り当て",
+        "그룹 지정",
+        "Gruppenzuweisung",
+        "Attribution de groupe",
+        "Asignación de grupo",
+        "Atribuição de grupo",
+        "Назначение группы"
+    ),
+    row!(
+        "Host Readiness",
+        "ホスト準備状況",
+        "호스트 준비 상태",
+        "Host-Bereitschaft",
+        "État de l'hôte",
+        "Disponibilidad del host",
+        "Prontidão do host",
+        "Готовность хоста"
+    ),
+    row!(
+        "Inspect MEMORY.md, SOUL.md, notes & files",
+        "MEMORY.md・SOUL.md・ノート・ファイルを確認",
+        "MEMORY.md, SOUL.md, 노트 및 파일 확인",
+        "MEMORY.md, SOUL.md, Notizen & Dateien prüfen",
+        "Consulter MEMORY.md, SOUL.md, notes et fichiers",
+        "Ver MEMORY.md, SOUL.md, notas y archivos",
+        "Ver MEMORY.md, SOUL.md, notas e arquivos",
+        "Просмотр MEMORY.md, SOUL.md, заметок и файлов"
+    ),
+    row!(
+        "Look Around & Routines",
+        "巡回チェックとルーチン",
+        "자동 둘러보기 및 루틴",
+        "Umschauen & Routinen",
+        "Veille et routines",
+        "Supervisión y rutinas",
+        "Inspeção e rotinas",
+        "Автообзор и задачи"
+    ),
+    row!(
+        "Look Around on",
+        "巡回チェック有効",
+        "자동 둘러보기 켜짐",
+        "Umschauen an",
+        "Veille active",
+        "Supervisión activa",
+        "Inspeção ativa",
+        "Автообзор вкл."
+    ),
+    row!(
+        "Manage",
+        "管理",
+        "관리",
+        "Verwalten",
+        "Gérer",
+        "Gestionar",
+        "Gerenciar",
+        "Управление"
+    ),
+    row!(
+        "Manage project access, SayGo & device stages",
+        "プロジェクト権限・SayGo・デバイスステージを管理",
+        "프로젝트 권한, SayGo 및 기기 스테이지 관리",
+        "Projektzugriff, SayGo & Gerätestages verwalten",
+        "Gérer l'accès aux projets, SayGo et les scènes d'appareils",
+        "Gestionar acceso a proyectos, SayGo y vistas de dispositivos",
+        "Gerenciar acesso a projetos, SayGo e palcos de dispositivos",
+        "Управление доступом к проектам, SayGo и устройствами"
+    ),
+    row!(
+        "Memory & Persona",
+        "メモリとペルソナ",
+        "메모리 및 페르소나",
+        "Speicher & Persona",
+        "Mémoire et persona",
+        "Memoria y personalidad",
+        "Memória e persona",
+        "Память и личность"
+    ),
+    row!(
+        "Memory & library",
+        "メモリとライブラリ",
+        "메모리 및 라이브러리",
+        "Speicher & Bibliothek",
+        "Mémoire et bibliothèque",
+        "Memoria y biblioteca",
+        "Memória e biblioteca",
+        "Память и библиотека"
+    ),
+    row!(
+        "Memory Maintenance",
+        "メモリメンテナンス",
+        "메모리 유지 관리",
+        "Speicherwartung",
+        "Maintenance mémoire",
+        "Mantenimiento de memoria",
+        "Manutenção de memória",
+        "Обслуживание памяти"
+    ),
+    row!(
+        "No remote devices connected.",
+        "接続中のリモートデバイスはありません。",
+        "연결된 원격 기기가 없습니다.",
+        "Keine entfernten Geräte verbunden.",
+        "Aucun appareil distant connecté.",
+        "No hay dispositivos remotos conectados.",
+        "Nenhum dispositivo remoto conectado.",
+        "Удалённые устройства не подключены."
+    ),
+    row!(
+        "Pause Bot",
+        "Bot を一時停止",
+        "Bot 일시 중지",
+        "Bot pausieren",
+        "Mettre le Bot en pause",
+        "Pausar Bot",
+        "Pausar Bot",
+        "Приостановить Bot"
+    ),
+    row!(
+        "Permanently delete \"{name}\" and its memory?",
+        "「{name}」とそのメモリを完全に削除しますか？",
+        "\"{name}\" 및 모든 메모리를 영구 삭제할까요?",
+        "„{name}“ und seinen Speicher dauerhaft löschen?",
+        "Supprimer définitivement « {name} » et sa mémoire ?",
+        "¿Eliminar permanentemente «{name}» y su memoria?",
+        "Excluir permanentemente \"{name}\" e sua memória?",
+        "Навсегда удалить «{name}» и его память?"
+    ),
+    row!(
+        "Profile",
+        "プロフィール",
+        "프로필",
+        "Profil",
+        "Profil",
+        "Perfil",
+        "Perfil",
+        "Профиль"
+    ),
+    row!(
+        "Resume Bot",
+        "Bot を再開",
+        "Bot 재개",
+        "Bot fortsetzen",
+        "Reprendre le Bot",
+        "Reanudar Bot",
+        "Retomar Bot",
+        "Возобновить Bot"
+    ),
+    row!(
+        "Runtime Selection",
+        "ランタイム選択",
+        "런타임 선택",
+        "Laufzeitauswahl",
+        "Sélection du runtime",
+        "Selección de entorno",
+        "Seleção de runtime",
+        "Выбор среды выполнения"
+    ),
+    row!(
+        "SayGo & Environment",
+        "SayGo と環境",
+        "SayGo 및 환경",
+        "SayGo & Umgebung",
+        "SayGo et environnement",
+        "SayGo y entorno",
+        "SayGo e ambiente",
+        "SayGo и окружение"
+    ),
+    row!(
+        "SayGo & Host",
+        "SayGo とホスト",
+        "SayGo 및 호스트",
+        "SayGo & Host",
+        "SayGo et hôte",
+        "SayGo y host",
+        "SayGo e host",
+        "SayGo и хост"
+    ),
+    row!(
+        "SayGo Backend",
+        "SayGo バックエンド",
+        "SayGo 백엔드",
+        "SayGo-Backend",
+        "Backend SayGo",
+        "Backend de SayGo",
+        "Backend SayGo",
+        "Бэкенд SayGo"
+    ),
+    row!(
+        "Scheduled Routines",
+        "スケジュール済みルーチン",
+        "예약된 루틴",
+        "Geplante Routinen",
+        "Routines planifiées",
+        "Rutinas programadas",
+        "Rotinas agendadas",
+        "Задачи по расписанию"
+    ),
+    row!(
+        "Settings",
+        "設定",
+        "설정",
+        "Einstellungen",
+        "Paramètres",
+        "Ajustes",
+        "Configurações",
+        "Настройки"
+    ),
+    row!(
+        "Sidebar Tag",
+        "サイドバータグ",
+        "사이드바 태그",
+        "Seitenleisten-Tag",
+        "Étiquette latérale",
+        "Etiqueta lateral",
+        "Etiqueta lateral",
+        "Тег в боковой панели"
+    ),
+    row!(
+        "Tasks, background workers, watches, and routines will appear here as this Bot works.",
+        "この Bot が作業を始めると、タスク・バックグラウンドワーカー・監視・ルーチンがここに表示されます。",
+        "이 Bot이 작업을 시작하면 할 일, 백그라운드 워커, 감시 및 루틴이 여기에 표시됩니다.",
+        "Aufgaben, Hintergrund-Worker, Beobachtungen und Routinen erscheinen hier, sobald dieser Bot arbeitet.",
+        "Les tâches, workers en arrière-plan, surveillances et routines apparaîtront ici dès que ce Bot travaille.",
+        "Las tareas, workers en segundo plano, seguimientos y rutinas aparecerán aquí mientras este Bot trabaja.",
+        "Tarefas, workers em segundo plano, monitoramentos e rotinas aparecerão aqui conforme este Bot trabalha.",
+        "Задачи, фоновые воркеры, отслеживания и расписания появятся здесь по мере работы Bot."
+    ),
+    row!(
+        "Tidy memory now",
+        "今すぐメモリを整理",
+        "지금 메모리 정리",
+        "Speicher jetzt aufräumen",
+        "Ranger la mémoire maintenant",
+        "Ordenar memoria ahora",
+        "Organizar memória agora",
+        "Привести память в порядок"
+    ),
+    row!(
+        "Voice & pointer co-pilot on this desktop",
+        "このデスクトップでの音声・ポインター共同操作",
+        "이 데스크톱의 음성 및 포인터 코파일럿",
+        "Sprach- & Zeiger-Copilot auf diesem Desktop",
+        "Copilote vocal et pointeur sur ce bureau",
+        "Copiloto de voz y puntero en este escritorio",
+        "Copiloto de voz e ponteiro neste desktop",
+        "Голосовой и курсорный помощник на этом рабочем столе"
+    ),
+    row!(
+        "{count} devices",
+        "{count} 台のデバイス",
+        "기기 {count}대",
+        "{count} Geräte",
+        "{count} appareils",
+        "{count} dispositivos",
+        "{count} dispositivos",
+        "{count} устр."
+    ),
+    row!(
+        "{count} routines",
+        "{count} 件のルーチン",
+        "루틴 {count}개",
+        "{count} Routinen",
+        "{count} routines",
+        "{count} rutinas",
+        "{count} rotinas",
+        "{count} задач"
+    ),
+    row!(
+        "now",
+        "たった今",
+        "방금",
+        "gerade",
+        "à l'instant",
+        "ahora",
+        "agora",
+        "сейчас"
+    ),
+    row!(
+        "Yesterday",
+        "昨日",
+        "어제",
+        "Gestern",
+        "Hier",
+        "Ayer",
+        "Ontem",
+        "Вчера"
+    ),
+    row!(
+        "Search bots, tags & groups",
+        "Bot・タグ・グループを検索",
+        "Bot, 태그 및 그룹 검색",
+        "Bots, Tags & Gruppen durchsuchen",
+        "Rechercher des Bots, tags et groupes",
+        "Buscar Bots, etiquetas y grupos",
+        "Buscar Bots, tags e grupos",
+        "Поиск Bot, тегов и групп"
+    ),
+    row!(
+        "New group name",
+        "新しいグループ名",
+        "새 그룹 이름",
+        "Neuer Gruppenname",
+        "Nom du nouveau groupe",
+        "Nombre del nuevo grupo",
+        "Nome do novo grupo",
+        "Название новой группы"
+    ),
+    row!(
+        "Requires at least 2 Bots",
+        "少なくとも 2 体の Bot が必要です",
+        "최소 2개의 Bot이 필요합니다",
+        "Mindestens 2 Bots erforderlich",
+        "Nécessite au moins 2 Bots",
+        "Requiere al menos 2 Bots",
+        "Requer pelo menos 2 Bots",
+        "Требуется минимум 2 Bot"
+    ),
+    row!(
+        "Import from Disk",
+        "ディスクからインポート",
+        "디스크에서 가져오기",
+        "Von Datenträger importieren",
+        "Importer depuis le disque",
+        "Importar desde el disco",
+        "Importar do disco",
+        "Импорт с диска"
+    ),
+    row!(
+        "Running 1 background task",
+        "1 件のバックグラウンドタスクを実行中",
+        "백그라운드 작업 1개 실행 중",
+        "1 Hintergrundaufgabe läuft",
+        "1 tâche en arrière-plan en cours",
+        "Ejecutando 1 tarea en segundo plano",
+        "Executando 1 tarefa em segundo plano",
+        "Выполняется 1 фоновая задача"
+    ),
+    row!(
+        "Running {count} background tasks",
+        "{count} 件のバックグラウンドタスクを実行中",
+        "백그라운드 작업 {count}개 실행 중",
+        "{count} Hintergrundaufgaben laufen",
+        "{count} tâches en arrière-plan en cours",
+        "Ejecutando {count} tareas en segundo plano",
+        "Executando {count} tarefas em segundo plano",
+        "Выполняется фоновых задач: {count}"
+    ),
+    row!(
+        "1 managed session active",
+        "1 件の管理セッションが稼働中",
+        "관리 세션 1개 활성",
+        "1 verwaltete Sitzung aktiv",
+        "1 session gérée active",
+        "1 sesión gestionada activa",
+        "1 sessão gerenciada ativa",
+        "Активна 1 управляемая сессия"
+    ),
+    row!(
+        "{count} managed sessions active",
+        "{count} 件の管理セッションが稼働中",
+        "관리 세션 {count}개 활성",
+        "{count} verwaltete Sitzungen aktiv",
+        "{count} sessions gérées actives",
+        "{count} sesiones gestionadas activas",
+        "{count} sessões gerenciadas ativas",
+        "Активных управляемых сессий: {count}"
+    ),
+    row!(
+        "Waiting · {title}",
+        "待機中 · {title}",
+        "대기 중 · {title}",
+        "Wartet · {title}",
+        "En attente · {title}",
+        "Esperando · {title}",
+        "Aguardando · {title}",
+        "Ожидание · {title}"
+    ),
+    row!(
+        "Show {count} earlier topics",
+        "以前の {count} 件のトピックを表示",
+        "이전 토픽 {count}개 더 보기",
+        "{count} frühere Themen anzeigen",
+        "Afficher {count} sujets plus anciens",
+        "Mostrar {count} temas anteriores",
+        "Mostrar {count} tópicos anteriores",
+        "Показать более ранние темы ({count})"
+    ),
+    row!(
+        "Hide earlier topics",
+        "以前のトピックを折りたたむ",
+        "이전 토픽 접기",
+        "Frühere Themen ausblenden",
+        "Masquer les sujets plus anciens",
+        "Ocultar temas anteriores",
+        "Ocultar tópicos anteriores",
+        "Скрыть более ранние темы"
+    ),
+    row!(
+        "PR watch",
+        "PR 監視",
+        "PR 감시",
+        "PR-Beobachtung",
+        "Suivi de PR",
+        "Seguimiento de PR",
+        "Monitor de PR",
+        "Отслеживание PR"
+    ),
+    row!(
+        "Check back",
+        "定期確認",
+        "다시 확인",
+        "Später prüfen",
+        "Vérification ultérieure",
+        "Revisar luego",
+        "Verificar depois",
+        "Проверить позже"
+    ),
+    row!(
+        "Quota resume",
+        "クォータ再開",
+        "할당량 복구",
+        "Kontingent-Fortsetzung",
+        "Reprise du quota",
+        "Reanudación de cuota",
+        "Retomada de cota",
+        "Возобновление квоты"
+    ),
+    row!(
+        "Remote task",
+        "リモートタスク",
+        "원격 작업",
+        "Remote-Aufgabe",
+        "Tâche distante",
+        "Tarea remota",
+        "Tarefa remota",
+        "Удалённая задача"
+    ),
+    row!(
+        "Allow",
+        "許可",
+        "허용",
+        "Erlauben",
+        "Autoriser",
+        "Permitir",
+        "Permitir",
+        "Разрешить"
+    ),
+    row!(
+        "Always",
+        "常に許可",
+        "항상 허용",
+        "Immer",
+        "Toujours",
+        "Siempre",
+        "Sempre",
+        "Всегда"
+    ),
+    row!(
+        "Back to Activity",
+        "アクティビティへ戻る",
+        "활동으로 돌아가기",
+        "Zurück zur Aktivität",
+        "Retour à l'activité",
+        "Volver a Actividad",
+        "Voltar para Atividade",
+        "Назад к активности"
+    ),
+    row!(
+        "Cancel all",
+        "すべてキャンセル",
+        "모두 취소",
+        "Alle abbrechen",
+        "Tout annuler",
+        "Cancelar todo",
+        "Cancelar tudo",
+        "Отменить все"
+    ),
+    row!(
+        "Cancel all {count} stale items?",
+        "滞留中の {count} 件をすべてキャンセルしますか？",
+        "오래된 항목 {count}개를 모두 취소할까요?",
+        "Alle {count} veralteten Einträge abbrechen?",
+        "Annuler les {count} éléments inactifs ?",
+        "¿Cancelar los {count} elementos inactivos?",
+        "Cancelar todos os {count} itens parados?",
+        "Отменить все устаревшие задачи ({count})?"
+    ),
+    row!(
+        "Cancel items",
+        "項目をキャンセル",
+        "항목 취소",
+        "Einträge abbrechen",
+        "Annuler les éléments",
+        "Cancelar elementos",
+        "Cancelar itens",
+        "Отменить задачи"
+    ),
+    row!(
+        "Canceled",
+        "キャンセル済み",
+        "취소됨",
+        "Abgebrochen",
+        "Annulé",
+        "Cancelado",
+        "Cancelado",
+        "Отменено"
+    ),
+    row!(
+        "Closed",
+        "クローズ済み",
+        "종료됨",
+        "Geschlossen",
+        "Fermés",
+        "Cerrados",
+        "Fechados",
+        "Закрытые"
+    ),
+    row!(
+        "Deny",
+        "拒否",
+        "거부",
+        "Ablehnen",
+        "Refuser",
+        "Denegar",
+        "Negar",
+        "Запретить"
+    ),
+    row!(
+        "In Progress",
+        "進行中",
+        "진행 중",
+        "In Bearbeitung",
+        "En cours",
+        "En curso",
+        "Em andamento",
+        "В работе"
+    ),
+    row!(
+        "Item",
+        "項目",
+        "항목",
+        "Eintrag",
+        "Élément",
+        "Elemento",
+        "Item",
+        "Задача"
+    ),
+    row!(
+        "Loading closed items",
+        "クローズ済み項目を読み込み中",
+        "종료된 항목을 불러오는 중",
+        "Geschlossene Einträge werden geladen",
+        "Chargement des éléments fermés",
+        "Cargando elementos cerrados",
+        "Carregando itens fechados",
+        "Загрузка закрытых задач"
+    ),
+    row!(
+        "Main",
+        "メイン",
+        "메인",
+        "Hauptthema",
+        "Principal",
+        "Principal",
+        "Principal",
+        "Основная"
+    ),
+    row!(
+        "No additional summary recorded yet.",
+        "追加の要約はまだ記録されていません。",
+        "기록된 추가 요약이 아직 없습니다.",
+        "Noch keine zusätzliche Zusammenfassung vorhanden.",
+        "Aucun résumé supplémentaire enregistré.",
+        "Aún no hay un resumen adicional.",
+        "Nenhum resumo adicional registrado ainda.",
+        "Дополнительное описание пока отсутствует."
+    ),
+    row!(
+        "No closed items yet.",
+        "クローズ済みの項目はまだありません。",
+        "종료된 항목이 아직 없습니다.",
+        "Noch keine geschlossenen Einträge.",
+        "Aucun élément fermé pour le moment.",
+        "Aún no hay elementos cerrados.",
+        "Nenhum item fechado ainda.",
+        "Закрытых задач пока нет."
+    ),
+    row!(
+        "No items waiting on you.",
+        "確認待ちの項目はありません。",
+        "확인이 필요한 항목이 없습니다.",
+        "Keine Einträge warten auf dich.",
+        "Aucun élément n'attend votre réponse.",
+        "No hay elementos esperando tu respuesta.",
+        "Nenhum item aguardando você.",
+        "Нет задач, ожидающих вашего ответа."
+    ),
+    row!(
+        "No matching items.",
+        "一致する項目がありません。",
+        "일치하는 항목이 없습니다.",
+        "Keine passenden Einträge.",
+        "Aucun élément correspondant.",
+        "No hay elementos coincidentes.",
+        "Nenhum item correspondente.",
+        "Подходящих задач не найдено."
+    ),
+    row!(
+        "Open details",
+        "詳細を開く",
+        "상세 보기",
+        "Details öffnen",
+        "Ouvrir les détails",
+        "Abrir detalles",
+        "Abrir detalhes",
+        "Открыть детали"
+    ),
+    row!(
+        "Planned",
+        "予定",
+        "계획됨",
+        "Geplant",
+        "Planifié",
+        "Planificado",
+        "Planejado",
+        "Запланировано"
+    ),
+    row!(
+        "Reply about #{number}",
+        "#{number} について返信",
+        "#{number}에 대해 답장",
+        "Zu #{number} antworten",
+        "Répondre à propos de #{number}",
+        "Responder sobre #{number}",
+        "Responder sobre #{number}",
+        "Ответить по #{number}"
+    ),
+    row!(
+        "Search items",
+        "項目を検索",
+        "항목 검색",
+        "Einträge durchsuchen",
+        "Rechercher des éléments",
+        "Buscar elementos",
+        "Buscar itens",
+        "Поиск задач"
+    ),
+    row!(
+        "Snooze",
+        "スヌーズ",
+        "다시 알림",
+        "Schlummern",
+        "Reporter",
+        "Posponer",
+        "Adiar",
+        "Отложить"
+    ),
+    row!(
+        "Snooze until",
+        "次の時刻まで保留",
+        "다시 알림 시점",
+        "Erinnern bis",
+        "Reporter jusqu'à",
+        "Posponer hasta",
+        "Adiar até",
+        "Отложить до"
+    ),
+    row!(
+        "Snoozed",
+        "スヌーズ中",
+        "보류됨",
+        "Verschoben",
+        "Reporté",
+        "Pospuesto",
+        "Adiado",
+        "Отложено"
+    ),
+    row!(
+        "Snoozed · {time}",
+        "スヌーズ · {time}",
+        "보류 · {time}",
+        "Verschoben · {time}",
+        "Reporté · {time}",
+        "Pospuesto · {time}",
+        "Adiado · {time}",
+        "Отложено · {time}"
+    ),
+    row!(
+        "Stale",
+        "滞留中",
+        "오래됨",
+        "Veraltet",
+        "Inactif",
+        "Inactivo",
+        "Parado",
+        "Устарело"
+    ),
+    row!(
+        "Stale >5d",
+        "5日以上滞留",
+        "5일 이상 정체",
+        "Veraltet >5T",
+        "Inactif >5j",
+        "Inactivo >5d",
+        "Parado >5d",
+        "Без движения >5д"
+    ),
+    row!(
+        "Summary",
+        "要約",
+        "요약",
+        "Zusammenfassung",
+        "Résumé",
+        "Resumen",
+        "Resumo",
+        "Сводка"
+    ),
+    row!(
+        "This item is no longer open.",
+        "この項目はすでにクローズされています。",
+        "이 항목은 더 이상 열려 있지 않습니다.",
+        "Dieser Eintrag ist nicht mehr offen.",
+        "Cet élément n'est plus ouvert.",
+        "Este elemento ya no está abierto.",
+        "Este item não está mais aberto.",
+        "Эта задача больше не открыта."
+    ),
+    row!(
+        "Topic · {name}",
+        "トピック · {name}",
+        "토픽 · {name}",
+        "Thema · {name}",
+        "Sujet · {name}",
+        "Tema · {name}",
+        "Tópico · {name}",
+        "Тема · {name}"
+    ),
+    row!(
+        "Updated {time}",
+        "更新: {time}",
+        "업데이트: {time}",
+        "Aktualisiert: {time}",
+        "Mis à jour : {time}",
+        "Actualizado: {time}",
+        "Atualizado: {time}",
+        "Обновлено: {time}"
+    ),
+    row!(
+        "Waiting on your decision",
+        "あなたの確認を待っています",
+        "결정을 기다리는 중",
+        "Wartet auf deine Entscheidung",
+        "En attente de votre décision",
+        "Esperando tu decisión",
+        "Aguardando sua decisão",
+        "Ожидает вашего решения"
+    ),
+    row!(
+        "Active & needs you only",
+        "稼働中・確認待ちのみ",
+        "활성 및 확인 필요만 보기",
+        "Nur aktive & offene",
+        "Actifs et en attente uniquement",
+        "Solo activos y pendientes",
+        "Apenas ativos e pendentes",
+        "Только активные и ожидающие"
+    ),
+    row!(
+        "Active Work",
+        "進行中の作業",
+        "진행 중인 작업",
+        "Aktive Aufgaben",
+        "Travaux en cours",
+        "Trabajo activo",
+        "Trabalho ativo",
+        "Активные задачи"
+    ),
+    row!(
+        "All quiet in this group",
+        "このグループに進行中の動きはありません",
+        "이 그룹에 진행 중인 활동이 없습니다",
+        "Derzeit ruhig in dieser Gruppe",
+        "Aucune activité en cours dans ce groupe",
+        "Sin actividad en curso en este grupo",
+        "Nenhuma atividade em andamento neste grupo",
+        "В этой группе сейчас нет активных задач"
+    ),
+    row!(
+        "Background worker",
+        "バックグラウンドタスク",
+        "백그라운드 작업",
+        "Hintergrundaufgabe",
+        "Tâche d'arrière-plan",
+        "Tarea en segundo plano",
+        "Tarefa em segundo plano",
+        "Фоновая задача"
+    ),
+    row!(
+        "Clear filters",
+        "フィルターを解除",
+        "필터 초기화",
+        "Filter zurücksetzen",
+        "Effacer les filtres",
+        "Limpiar filtros",
+        "Limpar filtros",
+        "Сбросить фильтры"
+    ),
+    row!(
+        "Confirm delete group",
+        "グループ削除を確定",
+        "그룹 삭제 확인",
+        "Löschen bestätigen",
+        "Confirmer la suppression",
+        "Confirmar eliminación",
+        "Confirmar exclusão",
+        "Подтвердить удаление группы"
+    ),
+    row!(
+        "Filters active",
+        "フィルター適用中",
+        "필터 적용됨",
+        "Filter aktiv",
+        "Filtres actifs",
+        "Filtros activos",
+        "Filtros ativos",
+        "Фильтры активны"
+    ),
+    row!(
+        "Hide paused Bots",
+        "一時停止中の Bot を非表示",
+        "일시중지된 Bot 숨기기",
+        "Pausierte Bots ausblenden",
+        "Masquer les Bots en pause",
+        "Ocultar Bots en pausa",
+        "Ocultar Bots pausados",
+        "Скрыть приостановленных Bot"
+    ),
+    row!(
+        "Manage members & routing",
+        "メンバーとルーティングを管理",
+        "멤버 및 라우팅 관리",
+        "Mitglieder & Routing verwalten",
+        "Gérer les membres et le routage",
+        "Gestionar miembros y enrutamiento",
+        "Gerenciar membros e roteamento",
+        "Управлять участниками и маршрутизацией"
+    ),
+    row!(
+        "Move down",
+        "下へ移動",
+        "아래로 이동",
+        "Nach unten",
+        "Descendre",
+        "Mover abajo",
+        "Mover para baixo",
+        "Переместить вниз"
+    ),
+    row!(
+        "Move up",
+        "上へ移動",
+        "위로 이동",
+        "Nach oben",
+        "Monter",
+        "Mover arriba",
+        "Mover para cima",
+        "Переместить вверх"
+    ),
+    row!(
+        "No matching activity",
+        "条件に一致するアクティビティはありません",
+        "조건에 맞는 활동이 없습니다",
+        "Keine passende Aktivität",
+        "Aucune activité correspondante",
+        "No hay actividad coincidente",
+        "Nenhuma atividade correspondente",
+        "Нет подходящей активности"
+    ),
+    row!(
+        "Only dissolves the group; Bots stay intact",
+        "グループのみを解除し、Bot は削除されません",
+        "그룹만 해제되며 Bot은 삭제되지 않습니다",
+        "Löst nur die Gruppe auf; Bots bleiben erhalten",
+        "Dissout uniquement le groupe ; les Bots restent intacts",
+        "Solo disuelve el grupo; los Bots permanecen intactos",
+        "Apenas dissolve o grupo; os Bots permanecem intactos",
+        "Удаляется только группа; сами Bot сохраняются"
+    ),
+    row!(
+        "Open group",
+        "グループを開く",
+        "그룹 열기",
+        "Gruppe öffnen",
+        "Ouvrir le groupe",
+        "Abrir grupo",
+        "Abrir grupo",
+        "Открыть группу"
+    ),
+    row!(
+        "Open inspector",
+        "詳細パネルを開く",
+        "상세 패널 열기",
+        "Inspektor öffnen",
+        "Ouvrir l'inspecteur",
+        "Abrir inspector",
+        "Abrir inspetor",
+        "Открыть инспектор"
+    ),
+    row!(
+        "Reset filters",
+        "フィルターをリセット",
+        "필터 재설정",
+        "Filter zurücksetzen",
+        "Réinitialiser les filtres",
+        "Restablecer filtros",
+        "Redefinir filtros",
+        "Сбросить фильтры"
+    ),
+    row!(
+        "Smart",
+        "スマート",
+        "스마트 정렬",
+        "Intelligent",
+        "Intelligent",
+        "Inteligente",
+        "Inteligente",
+        "Умная"
+    ),
+    row!(
+        "Status filter",
+        "状態フィルター",
+        "상태 필터",
+        "Statusfilter",
+        "Filtre d'état",
+        "Filtro de estado",
+        "Filtro de status",
+        "Фильтр статуса"
+    ),
+    row!(
+        "View",
+        "表示",
+        "보기",
+        "Anzeigen",
+        "Voir",
+        "Ver",
+        "Ver",
+        "Открыть"
+    ),
+    row!(
+        "{count} active background tasks",
+        "バックグラウンドタスク {count} 件が進行中",
+        "백그라운드 작업 {count}개 진행 중",
+        "{count} aktive Hintergrundaufgaben",
+        "{count} tâches d'arrière-plan actives",
+        "{count} tareas en segundo plano activas",
+        "{count} tarefas em segundo plano ativas",
+        "{count} активных фоновых задач"
+    ),
+    row!(
+        "{count} need you",
+        "確認待ち {count} 件",
+        "확인 필요 {count}건",
+        "{count} warten auf dich",
+        "{count} en attente",
+        "{count} pendientes",
+        "{count} pendentes",
+        "Ждут вас: {count}"
+    ),
+    row!(
+        "{members} members · {mode}",
+        "{members} 人のメンバー · {mode}",
+        "멤버 {members}명 · {mode}",
+        "{members} Mitglieder · {mode}",
+        "{members} membres · {mode}",
+        "{members} miembros · {mode}",
+        "{members} membros · {mode}",
+        "Участников: {members} · {mode}"
+    ),
+    row!(
+        "{ny} need you · {members} members",
+        "確認待ち {ny} 件 · {members} 人のメンバー",
+        "확인 필요 {ny}건 · 멤버 {members}명",
+        "{ny} warten auf dich · {members} Mitglieder",
+        "{ny} en attente · {members} membres",
+        "{ny} pendientes · {members} miembros",
+        "{ny} pendentes · {members} membros",
+        "Ждут вас: {ny} · Участников: {members}"
+    ),
+    row!(
+        "{ny} need you · {run} running",
+        "確認待ち {ny} 件 · {run} 件稼働中",
+        "확인 필요 {ny}건 · {run}개 실행 중",
+        "{ny} warten auf dich · {run} aktiv",
+        "{ny} en attente · {run} en cours",
+        "{ny} pendientes · {run} en curso",
+        "{ny} pendentes · {run} em execução",
+        "Ждут вас: {ny} · В работе: {run}"
+    ),
+    row!(
+        "{run} running · {members} members",
+        "{run} 件稼働中 · {members} 人のメンバー",
+        "{run}개 실행 중 · 멤버 {members}명",
+        "{run} aktiv · {members} Mitglieder",
+        "{run} en cours · {members} membres",
+        "{run} en curso · {members} miembros",
+        "{run} em execução · {members} membros",
+        "В работе: {run} · Участников: {members}"
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

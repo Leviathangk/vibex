@@ -42,6 +42,7 @@ pub(super) struct DesktopSpeechState {
     pub(super) snapshot: SpeechStatusSnapshot,
     pub(super) level: f32,
     pub(super) elapsed_ms: u64,
+    pub(super) pending_live_model_download: Option<String>,
     pub(super) event_task: Option<Task<()>>,
     pub(super) action_task: Option<Task<()>>,
 }
@@ -67,6 +68,7 @@ impl VibexWorkbench {
             {
                 let _ = this.update(cx, |wb, cx| {
                     wb.speech_state.snapshot = initial;
+                    wb.notify_speech_settings_view(cx);
                     cx.notify();
                 });
             }
@@ -94,6 +96,7 @@ impl VibexWorkbench {
                         if this
                             .update(cx, |wb, cx| {
                                 wb.speech_state.snapshot = fresh;
+                                wb.notify_speech_settings_view(cx);
                                 cx.notify();
                             })
                             .is_err()
@@ -105,6 +108,17 @@ impl VibexWorkbench {
                 }
             }
         }));
+    }
+
+    fn notify_speech_settings_view(&self, cx: &mut Context<Self>) {
+        if self.settings_open {
+            let settings_view = self.settings_view.clone();
+            cx.defer(move |cx| {
+                settings_view.update(cx, |settings, cx| {
+                    settings.notify_settings_changed(cx);
+                });
+            });
+        }
     }
 
     fn handle_speech_event(&mut self, event: SpeechEvent, cx: &mut Context<Self>) {
@@ -121,6 +135,29 @@ impl VibexWorkbench {
                     self.speech_state.elapsed_ms = 0;
                 }
                 self.speech_state.snapshot = *snap;
+                if let Some(pending_id) = self.speech_state.pending_live_model_download.clone() {
+                    let s = &self.speech_state.snapshot;
+                    let model_installed = s.runtime_installed
+                        && s.models
+                            .iter()
+                            .any(|m| m.entry.id == pending_id && m.installed);
+                    if s.download.is_none() && model_installed {
+                        self.speech_state.pending_live_model_download = None;
+                        let model_name = vibex_speech::find_speech_model(&pending_id)
+                            .map(|m| m.name)
+                            .unwrap_or(pending_id);
+                        let msg = locale::text(
+                            "{model} installed. Live Co-Pilot voice conversation is now ready.",
+                            "语音识别模型（{model}）下载安装完成，现在可以正常使用实时协同的语音对话功能。",
+                            "語音辨識模型（{model}）下載安裝完成，現在可以正常使用即時協同的語音對話功能。",
+                        )
+                        .replace("{model}", &model_name);
+                        self.push_speech_notice_with_tone(msg, NotificationType::Success, cx);
+                    } else if s.download.is_none() && s.last_error.is_some() {
+                        self.speech_state.pending_live_model_download = None;
+                    }
+                }
+                self.notify_speech_settings_view(cx);
                 cx.notify();
             }
             SpeechEvent::DictationLevel {
@@ -176,23 +213,27 @@ impl VibexWorkbench {
         auto_send: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(window_handle) = self.window_handle else {
+        let Some(handle) = self.window_handle else {
             return;
         };
-        let entity = cx.entity().downgrade();
-        let _ = window_handle.update(cx, |_, window, cx| {
-            let _ = entity.update(cx, |wb, cx| {
-                let input = wb.ensure_composer_input(window, cx);
-                let current = input.read(cx).value().to_string();
-                let next = append_dictated_text(&current, &transcript);
-                input.update(cx, |state, cx| {
-                    state.set_value(next, window, cx);
+        // Defer so the workbench lease held by `handle_speech_event` is released
+        // before re-entering the workbench inside the window update.
+        let entity = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = cx.update_window(handle, move |_, window, cx| {
+                let _ = entity.update(cx, |wb, cx| {
+                    let input = wb.ensure_composer_input(window, cx);
+                    let current = input.read(cx).value().to_string();
+                    let next = append_dictated_text(&current, &transcript);
+                    input.update(cx, |state, cx| {
+                        state.set_value(next, window, cx);
+                    });
+                    if auto_send {
+                        wb.submit_composer(window, cx);
+                    } else {
+                        cx.notify();
+                    }
                 });
-                if auto_send {
-                    wb.submit_composer(window, cx);
-                } else {
-                    cx.notify();
-                }
             });
         });
     }
@@ -203,19 +244,91 @@ impl VibexWorkbench {
         is_warning: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(window_handle) = self.window_handle else {
+        let tone = if is_warning {
+            NotificationType::Warning
+        } else {
+            NotificationType::Info
+        };
+        self.push_speech_notice_with_tone(message, tone, cx);
+    }
+
+    fn push_speech_notice_with_tone(
+        &self,
+        message: impl Into<String>,
+        tone: NotificationType,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.window_handle else {
             return;
         };
         let msg = message.into();
-        let _ = window_handle.update(cx, |_, window, cx| {
-            let tone = if is_warning {
-                NotificationType::Warning
-            } else {
-                NotificationType::Info
-            };
-            let hint = hint_notification(tone, msg);
-            hint_layer::push(window, hint, cx);
+        cx.defer(move |cx| {
+            let _ = cx.update_window(handle, move |_, window, cx| {
+                let hint = hint_notification(tone, msg);
+                hint_layer::push(window, hint, cx);
+            });
         });
+    }
+
+    /// Ensures Speech-to-Text is automatically enabled with the recommended built-in
+    /// offline model (`SenseVoice Small`) when opening Bot Live Co-Pilot without
+    /// STT configured or installed, starting the download in the background and
+    /// notifying the user.
+    pub(super) fn ensure_speech_ready_for_bot_live(&mut self, cx: &mut Context<Self>) {
+        let auto_enabled = !self.ui_state.speech.enabled
+            || self.ui_state.speech.stt_source == SpeechSttSource::Off;
+        if auto_enabled {
+            self.ui_state.speech.enabled = true;
+            self.ui_state.speech.stt_source = SpeechSttSource::Builtin;
+            if self.ui_state.speech.builtin_model_id.trim().is_empty() {
+                self.ui_state.speech.builtin_model_id = DEFAULT_SPEECH_BUILTIN_MODEL_ID.to_string();
+            }
+            self.ui_state.speech.normalize();
+            self.queue_ui_state();
+            self.notify_speech_settings_view(cx);
+        }
+
+        if self.ui_state.speech.stt_source != SpeechSttSource::Builtin {
+            return;
+        }
+        let Some(runtime) = self.local_authority() else {
+            return;
+        };
+        let model_id = if self.ui_state.speech.builtin_model_id.trim().is_empty() {
+            DEFAULT_SPEECH_BUILTIN_MODEL_ID.to_string()
+        } else {
+            self.ui_state.speech.builtin_model_id.clone()
+        };
+        let speech = runtime.speech();
+        if speech.is_builtin_model_ready(&model_id) {
+            return;
+        }
+
+        let model_name = vibex_speech::find_speech_model(&model_id)
+            .map(|m| m.name)
+            .unwrap_or_else(|| model_id.clone());
+        self.speech_state.pending_live_model_download = Some(model_id.clone());
+        let tokio = gpui_tokio::Tokio::handle(cx);
+        tokio.spawn(async move {
+            let _ = speech.start_model_download(model_id).await;
+        });
+
+        let msg = if auto_enabled {
+            locale::text(
+                "Built-in offline speech recognition enabled ({model}). Downloading in the background — live voice conversation will work automatically once installation finishes.",
+                "已自动启用内置离线语音识别并选择推荐模型（{model}），正在后台下载，下载安装完成后即可正常使用实时协同的对话功能。",
+                "已自動啟用內建離線語音辨識並選擇推薦模型（{model}），正在背景下載，下載安裝完成後即可正常使用即時協同的對話功能。",
+            )
+            .replace("{model}", &model_name)
+        } else {
+            locale::text(
+                "Downloading offline speech recognition model ({model}) in the background — live voice conversation will work automatically once installation finishes.",
+                "正在后台下载离线语音识别模型（{model}），下载安装完成后即可正常使用实时协同的对话功能。",
+                "正在背景下載離線語音辨識模型（{model}），下載安裝完成後即可正常使用即時協同的對話功能。",
+            )
+            .replace("{model}", &model_name)
+        };
+        self.push_speech_notice(msg, false, cx);
     }
 
     /// True when the Project Chat composer is actively recording voice dictation.
@@ -404,6 +517,7 @@ impl VibexWorkbench {
                 match res {
                     Ok(Ok(snap)) => {
                         wb.speech_state.snapshot = snap;
+                        wb.notify_speech_settings_view(cx);
                         wb.push_speech_notice(
                             locale::text(
                                 "Local GGUF speech model linked.",
@@ -457,6 +571,7 @@ impl VibexWorkbench {
             if let Ok(snap) = join.await {
                 let _ = this.update(cx, |wb, cx| {
                     wb.speech_state.snapshot = snap;
+                    wb.notify_speech_settings_view(cx);
                     cx.notify();
                 });
             }
