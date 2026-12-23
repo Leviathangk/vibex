@@ -17,7 +17,56 @@ use crate::{
 
 use super::{
     BotSidebarSignals, RuntimeSectionDragPayload, SidebarContextMenuState, SidebarContextTarget,
+    SidebarHoveredRow,
 };
+
+/// Read-only custom Bot group header mirrored for non-focal / offline runtime
+/// tabs so cached group structure stays visible without flashing on reconnect.
+pub(crate) fn render_mirrored_custom_group_header(
+    group: &BotSidebarGroup,
+    bot_count: usize,
+    is_expanded: bool,
+    online: bool,
+    theme: SpaceTheme,
+) -> impl IntoElement {
+    let label = if !is_expanded && bot_count > 0 {
+        format!("{} · {bot_count}", group.name)
+    } else {
+        group.name.clone()
+    };
+    let fg = if online {
+        theme.fg_muted
+    } else {
+        with_alpha(theme.fg_muted, 0.72)
+    };
+    view()
+        .w_full()
+        .px(px(8.0))
+        .pt(px(8.0))
+        .pb(px(3.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .child(
+            svg(if is_expanded {
+                icons::chevron_down()
+            } else {
+                icons::chevron_right()
+            })
+            .size(px(11.0))
+            .flex_shrink_0()
+            .text_color(fg),
+        )
+        .child(
+            text(label)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .truncate(),
+        )
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_custom_group_header(
@@ -122,7 +171,12 @@ pub(crate) fn render_custom_group_header(
             ));
     }
 
-    let hovered = signal(false);
+    let hover_key = SidebarHoveredRow::Group(group.id.clone());
+    let hover_key_memo = hover_key.clone();
+    let hover_key_enter = hover_key.clone();
+    let hover_key_move = hover_key.clone();
+    let hover_key_leave = hover_key;
+    let hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
     let gid_toggle = group.id.clone();
     let gid_ctx = group.id.clone();
     let gid_more = group.id.clone();
@@ -141,8 +195,9 @@ pub(crate) fn render_custom_group_header(
     let collapsed_has_unread = !is_expanded && unread_count > 0;
 
     let mut header = view()
-        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
+        .on_mouse_enter(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_enter.clone()))
+        .on_mouse_move(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_move.clone()))
+        .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave))
         .on_context_menu(move |ev: &ContextMenuEvent| {
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);
             signals.cancel_drag();
@@ -506,7 +561,12 @@ pub(crate) fn render_runtime_section_header(
         scale_alpha(theme.fg, 0.58)
     };
 
-    let hovered = signal(false);
+    let hover_key = SidebarHoveredRow::RuntimeSection(section.runtime_id.clone());
+    let hover_key_memo = hover_key.clone();
+    let hover_key_enter = hover_key.clone();
+    let hover_key_move = hover_key.clone();
+    let hover_key_leave = hover_key;
+    let hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
     let show_create_action =
         section.is_online && !section.needs_attention_home_conflict && !section.is_connecting;
     let rt_toggle = section.runtime_id.clone();
@@ -711,7 +771,11 @@ pub(crate) fn render_runtime_section_header(
                     }) if id == &rt_ctx_bg
                 )
             });
-            if is_ctx { header_hover } else { header_bg }
+            if is_ctx || (hovered.get() && !signals.runtime_drag_active.get()) {
+                header_hover
+            } else {
+                header_bg
+            }
         })
         .border_1()
         .border_color(move || {
@@ -737,8 +801,9 @@ pub(crate) fn render_runtime_section_header(
         .duration(120.0)
         .ease_out()
         .hover(move |s| s.bg(header_hover))
-        .on_mouse_enter(move |_ev: &MouseEvent| hovered.set(true))
-        .on_mouse_leave(move |_ev: &MouseEvent| hovered.set(false))
+        .on_mouse_enter(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_enter.clone()))
+        .on_mouse_move(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_move.clone()))
+        .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave))
         .on_context_menu(move |ev: &ContextMenuEvent| {
             signals.cancel_drag();
             b_ctx.dismiss_overlays(OverlayDismissScope::Main);

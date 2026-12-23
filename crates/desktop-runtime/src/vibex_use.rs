@@ -6056,6 +6056,28 @@ impl VibexUseService {
                 }),
                 requested_at_ms: request.requested_at_ms,
                 expires_at_ms: request.expires_at_ms,
+                options: request
+                    .response_options
+                    .iter()
+                    // An id longer than `optionId` accepts could not be sent
+                    // back, so it is not offered.
+                    .filter(|option| option.option_id.chars().count() <= VIBEX_USE_OPTION_ID_CHARS)
+                    .filter_map(|option| {
+                        let decision = match option.response {
+                            vibex_core::PermissionResponseKind::Approve => "approve",
+                            vibex_core::PermissionResponseKind::Deny => "deny",
+                            vibex_core::PermissionResponseKind::AlwaysAllowForSession => {
+                                return None;
+                            }
+                        };
+                        Some(vibex_core::ApprovalOptionView {
+                            option_id: option.option_id.clone(),
+                            label: vibex_core::bounded_chars(&option.label, VIBEX_USE_TITLE_CHARS)
+                                .0,
+                            decision: decision.to_string(),
+                        })
+                    })
+                    .collect(),
             });
         }
         let remote_cards = self.remote_approval_cards(
@@ -6099,6 +6121,10 @@ impl VibexUseService {
         let request_id = required_string(arguments, "requestId", 256)?;
         let decision = required_string(arguments, "decision", 32)?;
         let reason = optional_string(arguments, "reason", 2_000);
+        // The exact option, when the card offers more than one per decision.
+        // The manager checks that it belongs to this card and to `decision`,
+        // so an always-allow option cannot ride in under `approve`.
+        let option_id = optional_option_id(arguments)?;
         let response = match decision.as_str() {
             "approve" => vibex_core::PermissionResponseKind::Approve,
             "deny" => vibex_core::PermissionResponseKind::Deny,
@@ -6194,13 +6220,26 @@ impl VibexUseService {
             )
             .with_diagnostic("riskCategory", format!("{:?}", request.risk_category)));
         }
+        // The named option has to be this card's, and of the kind decided: an
+        // always-allow option is a category, which a parent never answers.
+        if let Some(option_id) = option_id.as_deref()
+            && !request
+                .response_options
+                .iter()
+                .any(|option| option.option_id == option_id && option.response == response)
+        {
+            return Err(VibexError::validation(
+                "permission_response_option_invalid",
+                "optionId is not one of this card's options for that decision",
+            ));
+        }
         self.record_operation_resource(&conn, &operation, "task", VibexUseRef::task(&task.id))?;
         let resolution = vibex_core::PermissionResolution {
             request_id: request.id.clone(),
             session_id: child.clone(),
             response,
             responder_device_id: None,
-            provider_resolution_id: None,
+            provider_resolution_id: option_id,
             note: reason
                 .clone()
                 .or_else(|| Some("answered by the owning Agent".to_string())),
@@ -6646,37 +6685,49 @@ impl VibexUseToolHost for VibexUseService {
             self.authorize_actor(&actor)?;
             let _operation_guard = self.lock_operation(&actor, tool, &arguments).await?;
             let result = match tool {
-                VibexUseTool::Discover => self.discover(&actor, &arguments).await,
+                VibexUseTool::Discover => Box::pin(self.discover(&actor, &arguments)).await,
                 VibexUseTool::ListSessions => self.list_sessions(&actor, &arguments),
-                VibexUseTool::GetSession => self.get_session(&actor, &arguments).await,
-                VibexUseTool::ReadSession => self.read_session(&actor, &arguments).await,
+                VibexUseTool::GetSession => Box::pin(self.get_session(&actor, &arguments)).await,
+                VibexUseTool::ReadSession => Box::pin(self.read_session(&actor, &arguments)).await,
                 VibexUseTool::SearchSession => self.search_session(&actor, &arguments),
-                VibexUseTool::CreateSession => self.create_session(&actor, &arguments).await,
-                VibexUseTool::ArchiveSession => self.archive_session(&actor, &arguments).await,
-                VibexUseTool::UnarchiveSession => self.unarchive_session(&actor, &arguments).await,
-                VibexUseTool::Delegate => self.delegate(&actor, &arguments).await,
-                VibexUseTool::SendMessage => self.send_message(&actor, &arguments).await,
+                VibexUseTool::CreateSession => {
+                    Box::pin(self.create_session(&actor, &arguments)).await
+                }
+                VibexUseTool::ArchiveSession => {
+                    Box::pin(self.archive_session(&actor, &arguments)).await
+                }
+                VibexUseTool::UnarchiveSession => {
+                    Box::pin(self.unarchive_session(&actor, &arguments)).await
+                }
+                VibexUseTool::Delegate => Box::pin(self.delegate(&actor, &arguments)).await,
+                VibexUseTool::SendMessage => Box::pin(self.send_message(&actor, &arguments)).await,
                 VibexUseTool::GetOperation => self.get_operation(&actor, &arguments),
                 VibexUseTool::GetTasks => self.get_tasks(&actor, &arguments),
-                VibexUseTool::Wait => self.wait(&actor, &arguments).await,
+                VibexUseTool::Wait => Box::pin(self.wait(&actor, &arguments)).await,
                 VibexUseTool::FinishTask => self.finish_task(&actor, &arguments),
-                VibexUseTool::Interrupt => self.interrupt(&actor, &arguments).await,
-                VibexUseTool::CancelTask => self.cancel_task(&actor, &arguments).await,
-                VibexUseTool::DecideApproval => self.decide_approval(&actor, &arguments).await,
+                VibexUseTool::Interrupt => Box::pin(self.interrupt(&actor, &arguments)).await,
+                VibexUseTool::CancelTask => Box::pin(self.cancel_task(&actor, &arguments)).await,
+                VibexUseTool::DecideApproval => {
+                    Box::pin(self.decide_approval(&actor, &arguments)).await
+                }
                 VibexUseTool::ReadApprovals => self.read_approvals(&actor, &arguments),
                 VibexUseTool::GetEvents => self.get_events(&actor, &arguments),
                 VibexUseTool::AckEvents => self.ack_events(&actor, &arguments),
                 VibexUseTool::ListGroups => self.list_groups(&actor, &arguments),
-                VibexUseTool::CreateGroup => self.create_group(&actor, &arguments).await,
-                VibexUseTool::UpdateGroup => self.update_group(&actor, &arguments).await,
-                VibexUseTool::PresentGroup => self.present_group(&actor, &arguments).await,
-                VibexUseTool::DissolveGroup => self.dissolve_group(&actor, &arguments).await,
+                VibexUseTool::CreateGroup => Box::pin(self.create_group(&actor, &arguments)).await,
+                VibexUseTool::UpdateGroup => Box::pin(self.update_group(&actor, &arguments)).await,
+                VibexUseTool::PresentGroup => {
+                    Box::pin(self.present_group(&actor, &arguments)).await
+                }
+                VibexUseTool::DissolveGroup => {
+                    Box::pin(self.dissolve_group(&actor, &arguments)).await
+                }
                 VibexUseTool::React => self.react(&actor, &arguments),
                 VibexUseTool::SetSessionTitle => self.set_session_title(&actor, &arguments),
                 VibexUseTool::PredictInput => self.predict_input(&actor, &arguments),
-                VibexUseTool::RenderUi => self.render_ui(&actor, &arguments).await,
-                VibexUseTool::RenderHtml => self.render_html(&actor, &arguments).await,
-                VibexUseTool::UpdateUi => self.update_ui(&actor, &arguments).await,
+                VibexUseTool::RenderUi => Box::pin(self.render_ui(&actor, &arguments)).await,
+                VibexUseTool::RenderHtml => Box::pin(self.render_html(&actor, &arguments)).await,
+                VibexUseTool::UpdateUi => Box::pin(self.update_ui(&actor, &arguments)).await,
                 VibexUseTool::BotMemorySave => self.bot_memory_save(&actor, &arguments),
                 VibexUseTool::BotMemoryForget => self.bot_memory_forget(&actor, &arguments),
                 VibexUseTool::BotItemList => self.bot_item_list(&actor, &arguments),
@@ -6686,15 +6737,19 @@ impl VibexUseToolHost for VibexUseService {
                 VibexUseTool::BotWatchPr => self.bot_watch_pr(&actor, &arguments),
                 VibexUseTool::BotNoop => self.bot_noop(&actor, &arguments),
                 VibexUseTool::BotOffer => self.bot_offer(&actor, &arguments),
-                VibexUseTool::BotCreate => self.bot_create(&actor, &arguments).await,
-                VibexUseTool::BotMessagePeer => self.bot_message_peer(&actor, &arguments).await,
+                VibexUseTool::BotCreate => Box::pin(self.bot_create(&actor, &arguments)).await,
+                VibexUseTool::BotMessagePeer => {
+                    Box::pin(self.bot_message_peer(&actor, &arguments)).await
+                }
                 VibexUseTool::BotRoutineList => self.bot_routine_list(&actor, &arguments),
                 VibexUseTool::BotRoutineCreate => self.bot_routine_create(&actor, &arguments),
                 VibexUseTool::BotRoutineUpdate => self.bot_routine_update(&actor, &arguments),
                 VibexUseTool::BotRoutineDelete => self.bot_routine_delete(&actor, &arguments),
                 VibexUseTool::BotUpdateAvatar => self.bot_update_avatar(&actor, &arguments),
                 VibexUseTool::BotTopicList => self.bot_topic_list(&actor, &arguments),
-                VibexUseTool::BotTopicCreate => self.bot_topic_create(&actor, &arguments).await,
+                VibexUseTool::BotTopicCreate => {
+                    Box::pin(self.bot_topic_create(&actor, &arguments)).await
+                }
                 VibexUseTool::BotTopicRename => self.bot_topic_rename(&actor, &arguments),
                 VibexUseTool::BotTopicArchive => self.bot_topic_archive(&actor, &arguments),
                 VibexUseTool::ForgeGetStatus
@@ -6724,11 +6779,13 @@ impl VibexUseToolHost for VibexUseService {
                 | VibexUseTool::ForgeListCheckAnnotations
                 | VibexUseTool::ForgeTriageCiRun
                 | VibexUseTool::ForgeCreateReleaseDraft => {
-                    self.dispatch_forge_tool(&actor, tool, &arguments).await
+                    Box::pin(self.dispatch_forge_tool(&actor, tool, &arguments)).await
                 }
-                VibexUseTool::RemoteExec => self.remote_exec(&actor, &arguments).await,
-                VibexUseTool::RemoteJob => self.remote_job(&actor, &arguments).await,
-                VibexUseTool::RemoteJobCancel => self.remote_job_cancel(&actor, &arguments).await,
+                VibexUseTool::RemoteExec => Box::pin(self.remote_exec(&actor, &arguments)).await,
+                VibexUseTool::RemoteJob => Box::pin(self.remote_job(&actor, &arguments)).await,
+                VibexUseTool::RemoteJobCancel => {
+                    Box::pin(self.remote_job_cancel(&actor, &arguments)).await
+                }
             };
             if result.is_ok()
                 && !matches!(tool, VibexUseTool::BotNoop)
@@ -9637,6 +9694,21 @@ fn parse_layout_intent(arguments: &serde_json::Value) -> VibexResult<SessionGrou
         )?,
         preferred_live_panes,
     })
+}
+
+/// The longest provider option id `vibex_decide_approval` accepts.
+const VIBEX_USE_OPTION_ID_CHARS: usize = 256;
+
+/// `optionId`, when given: a non-empty string of at most
+/// [`VIBEX_USE_OPTION_ID_CHARS`] characters. A value that is present but not
+/// usable is refused rather than read as "no option", which would leave the
+/// runtime to pick by kind; a long one is refused rather than cut to some
+/// other id.
+fn optional_option_id(arguments: &serde_json::Value) -> VibexResult<Option<String>> {
+    match arguments.get("optionId") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(_) => required_string(arguments, "optionId", VIBEX_USE_OPTION_ID_CHARS).map(Some),
+    }
 }
 
 fn optional_string(arguments: &serde_json::Value, key: &str, limit: usize) -> Option<String> {

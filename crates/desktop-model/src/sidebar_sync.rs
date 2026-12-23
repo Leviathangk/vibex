@@ -77,6 +77,95 @@ pub struct SidebarOrganizationView {
     pub side_chat_session_ids: BTreeSet<String>,
     /// Mapping from side-chat session id to its parent main session id.
     pub side_chat_parents: BTreeMap<String, String>,
+    /// Active built-in control tools (browser / computer / phone) currently
+    /// driven by each session on the authoritative host.
+    pub active_control_tools: BTreeMap<String, Vec<vibex_core::AgentBuiltinTool>>,
+    /// Pinned Bot & Group Room keys (`"bot:{bot_id}"`, `"room:{room_id}"`)
+    /// displayed in the Bot sidebar's top Favorites Showcase, in user order.
+    pub bot_pinned_keys: Vec<String>,
+    /// User-defined collapsible Bot sidebar groups, in display order.
+    pub bot_custom_groups: Vec<crate::BotCustomGroupState>,
+    /// Assignment from Bot id -> custom Bot group id.
+    pub bot_group_assignments: BTreeMap<String, String>,
+    /// Short per-Bot display tags (max 24 chars), keyed by Bot id.
+    pub bot_tags: BTreeMap<String, String>,
+}
+
+fn normalize_bot_tags(tags: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    tags.iter()
+        .filter_map(|(bot_id, tag)| {
+            let bid = bot_id.trim();
+            let clean: String = tag.trim().chars().take(24).collect();
+            if bid.is_empty() || clean.is_empty() {
+                None
+            } else {
+                Some((bid.to_string(), clean))
+            }
+        })
+        .take(512)
+        .collect()
+}
+
+fn normalize_bot_custom_groups(
+    groups: &[crate::BotCustomGroupState],
+    assignments: &BTreeMap<String, String>,
+) -> (Vec<crate::BotCustomGroupState>, BTreeMap<String, String>) {
+    let mut seen_ids = BTreeSet::new();
+    let mut clean_groups = Vec::with_capacity(groups.len().min(64));
+    for group in groups {
+        let id: String = group.id.trim().chars().take(64).collect();
+        let name: String = group.name.trim().chars().take(48).collect();
+        if id.is_empty() || name.is_empty() || !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        clean_groups.push(crate::BotCustomGroupState {
+            id,
+            name,
+            collapsed: group.collapsed,
+        });
+        if clean_groups.len() >= 64 {
+            break;
+        }
+    }
+    let valid_ids: BTreeSet<&str> = clean_groups.iter().map(|g| g.id.as_str()).collect();
+    let clean_assignments = assignments
+        .iter()
+        .filter_map(|(bot_id, group_id)| {
+            let bid = bot_id.trim();
+            let gid = group_id.trim();
+            if bid.is_empty() || !valid_ids.contains(gid) {
+                None
+            } else {
+                Some((bid.to_string(), gid.to_string()))
+            }
+        })
+        .collect();
+    (clean_groups, clean_assignments)
+}
+
+fn normalize_bot_pinned_key(raw: &str) -> Option<String> {
+    let trimmed: String = raw.trim().chars().take(128).collect();
+    let valid = trimmed
+        .strip_prefix("bot:")
+        .or_else(|| trimmed.strip_prefix("room:"))
+        .is_some_and(|id| !id.trim().is_empty());
+    valid.then_some(trimmed)
+}
+
+fn normalize_bot_pinned_keys(keys: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(keys.len().min(64));
+    for key in keys {
+        let trimmed: String = key.trim().chars().take(128).collect();
+        if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
+            continue;
+        }
+        out.push(trimmed);
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    out
 }
 
 /// Moves one entry inside its session's block of `queue`.
@@ -491,6 +580,29 @@ impl SidebarOrganizationView {
                 .into_iter()
                 .collect(),
             side_chat_parents: self.side_chat_parents.clone(),
+            active_control_tools: self.active_control_tools.clone(),
+            bot_sidebar_synced: true,
+            bot_pinned_keys: normalize_bot_pinned_keys(&self.bot_pinned_keys),
+            bot_custom_groups: {
+                let (groups, _) = normalize_bot_custom_groups(
+                    &self.bot_custom_groups,
+                    &self.bot_group_assignments,
+                );
+                groups
+                    .into_iter()
+                    .map(|group| vibex_core::RemoteBotSidebarGroup {
+                        id: group.id,
+                        name: group.name,
+                        collapsed: group.collapsed,
+                    })
+                    .collect()
+            },
+            bot_group_assignments: normalize_bot_custom_groups(
+                &self.bot_custom_groups,
+                &self.bot_group_assignments,
+            )
+            .1,
+            bot_tags: normalize_bot_tags(&self.bot_tags),
         }
     }
 
@@ -649,6 +761,33 @@ impl SidebarOrganizationView {
                 .cloned()
                 .collect(),
             side_chat_parents: snapshot.side_chat_parents.clone(),
+            active_control_tools: snapshot.active_control_tools.clone(),
+            bot_pinned_keys: normalize_bot_pinned_keys(&snapshot.bot_pinned_keys),
+            bot_custom_groups: {
+                let raw: Vec<crate::BotCustomGroupState> = snapshot
+                    .bot_custom_groups
+                    .iter()
+                    .map(|g| crate::BotCustomGroupState {
+                        id: g.id.clone(),
+                        name: g.name.clone(),
+                        collapsed: g.collapsed,
+                    })
+                    .collect();
+                normalize_bot_custom_groups(&raw, &snapshot.bot_group_assignments).0
+            },
+            bot_group_assignments: {
+                let raw: Vec<crate::BotCustomGroupState> = snapshot
+                    .bot_custom_groups
+                    .iter()
+                    .map(|g| crate::BotCustomGroupState {
+                        id: g.id.clone(),
+                        name: g.name.clone(),
+                        collapsed: g.collapsed,
+                    })
+                    .collect();
+                normalize_bot_custom_groups(&raw, &snapshot.bot_group_assignments).1
+            },
+            bot_tags: normalize_bot_tags(&snapshot.bot_tags),
         }
     }
 
@@ -669,6 +808,11 @@ impl SidebarOrganizationView {
     pub fn from_desktop_ui_state(state: &crate::DesktopUiStateV1) -> Self {
         let sidebar = &state.sidebar;
         let arrangement = sidebar.arrangement_for(crate::SidebarUiState::LOCAL_AUTHORITY);
+        let bot_state = state
+            .bot_sidebar
+            .state_for(crate::SidebarUiState::LOCAL_AUTHORITY);
+        let (bot_custom_groups, bot_group_assignments) =
+            normalize_bot_custom_groups(&bot_state.groups, &bot_state.bot_group_assignments);
         let mut view = Self {
             revision: 0,
             organization: arrangement.organization,
@@ -763,6 +907,11 @@ impl SidebarOrganizationView {
                 .filter(|(parent, side)| parent != side)
                 .map(|(parent, side)| (side.clone(), parent.clone()))
                 .collect(),
+            active_control_tools: BTreeMap::new(),
+            bot_pinned_keys: normalize_bot_pinned_keys(&bot_state.pinned_keys),
+            bot_custom_groups,
+            bot_group_assignments,
+            bot_tags: normalize_bot_tags(&bot_state.bot_tags),
         };
         view.refresh_revision();
         view
@@ -838,6 +987,18 @@ impl SidebarOrganizationView {
         } else {
             crate::ComposerQueueSendMode::Manual
         };
+        let bot_pinned_keys = normalize_bot_pinned_keys(&self.bot_pinned_keys);
+        let (clean_groups, clean_assignments) =
+            normalize_bot_custom_groups(&self.bot_custom_groups, &self.bot_group_assignments);
+        let bot_tags = normalize_bot_tags(&self.bot_tags);
+        state
+            .bot_sidebar
+            .mutate_state_for(crate::SidebarUiState::LOCAL_AUTHORITY, |bot_state| {
+                bot_state.pinned_keys = bot_pinned_keys;
+                bot_state.groups = clean_groups;
+                bot_state.bot_group_assignments = clean_assignments;
+                bot_state.bot_tags = bot_tags;
+            });
     }
 
     /// Whether this arrangement says anything at all about where rows go.
@@ -1598,6 +1759,180 @@ impl SidebarOrganizationView {
                     self.pinned_session_ids.insert(session_id.clone())
                 } else {
                     self.pinned_session_ids.remove(session_id)
+                };
+                if changed {
+                    SidebarMutationEffect::NAVIGATION.into()
+                } else {
+                    SidebarMutationOutcome::AlreadyApplied
+                }
+            }
+            RemoteSidebarOrganizationMutation::SetBotPinned { key, pinned } => {
+                let Some(normalized) = normalize_bot_pinned_key(key) else {
+                    return Err(SidebarMutationRejection::Rejected);
+                };
+                let existing_pos = self
+                    .bot_pinned_keys
+                    .iter()
+                    .position(|candidate| candidate == &normalized);
+                let changed = if *pinned {
+                    if existing_pos.is_some() {
+                        false
+                    } else {
+                        self.bot_pinned_keys.push(normalized);
+                        self.bot_pinned_keys = normalize_bot_pinned_keys(&self.bot_pinned_keys);
+                        true
+                    }
+                } else if let Some(pos) = existing_pos {
+                    self.bot_pinned_keys.remove(pos);
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    SidebarMutationEffect::NAVIGATION.into()
+                } else {
+                    SidebarMutationOutcome::AlreadyApplied
+                }
+            }
+            RemoteSidebarOrganizationMutation::CreateBotGroup { name } => {
+                let trimmed: String = name.trim().chars().take(48).collect();
+                if trimmed.is_empty() || self.bot_custom_groups.len() >= 64 {
+                    return Err(SidebarMutationRejection::Rejected);
+                }
+                let id = if new_group_id.starts_with("grp-") {
+                    new_group_id.to_owned()
+                } else {
+                    format!("grp-{new_group_id}")
+                };
+                self.bot_custom_groups.push(crate::BotCustomGroupState {
+                    id,
+                    name: trimmed,
+                    collapsed: false,
+                });
+                let (groups, assignments) = normalize_bot_custom_groups(
+                    &self.bot_custom_groups,
+                    &self.bot_group_assignments,
+                );
+                self.bot_custom_groups = groups;
+                self.bot_group_assignments = assignments;
+                SidebarMutationEffect::NAVIGATION.into()
+            }
+            RemoteSidebarOrganizationMutation::RenameBotGroup { group_id, name } => {
+                let trimmed: String = name.trim().chars().take(48).collect();
+                if trimmed.is_empty() {
+                    return Err(SidebarMutationRejection::Rejected);
+                }
+                let Some(group) = self
+                    .bot_custom_groups
+                    .iter_mut()
+                    .find(|g| g.id == *group_id)
+                else {
+                    return Err(SidebarMutationRejection::Rejected);
+                };
+                if group.name == trimmed {
+                    SidebarMutationOutcome::AlreadyApplied
+                } else {
+                    group.name = trimmed;
+                    SidebarMutationEffect::NAVIGATION.into()
+                }
+            }
+            RemoteSidebarOrganizationMutation::DeleteBotGroup { group_id } => {
+                let before = self.bot_custom_groups.len();
+                self.bot_custom_groups.retain(|g| g.id != *group_id);
+                if self.bot_custom_groups.len() == before {
+                    SidebarMutationOutcome::AlreadyApplied
+                } else {
+                    self.bot_group_assignments
+                        .retain(|_, assigned| assigned != group_id);
+                    SidebarMutationEffect::NAVIGATION.into()
+                }
+            }
+            RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
+                group_id,
+                collapsed,
+            } => {
+                let Some(group) = self
+                    .bot_custom_groups
+                    .iter_mut()
+                    .find(|g| g.id == *group_id)
+                else {
+                    return Err(SidebarMutationRejection::Rejected);
+                };
+                if group.collapsed == *collapsed {
+                    SidebarMutationOutcome::AlreadyApplied
+                } else {
+                    group.collapsed = *collapsed;
+                    SidebarMutationEffect::NAVIGATION.into()
+                }
+            }
+            RemoteSidebarOrganizationMutation::MoveBotGroup { group_id, delta } => {
+                let Some(idx) = self
+                    .bot_custom_groups
+                    .iter()
+                    .position(|g| g.id == *group_id)
+                else {
+                    return Err(SidebarMutationRejection::Rejected);
+                };
+                let target_idx = if *delta < 0 {
+                    idx.checked_sub(1)
+                } else if *delta > 0 && idx + 1 < self.bot_custom_groups.len() {
+                    Some(idx + 1)
+                } else {
+                    None
+                };
+                if let Some(next_idx) = target_idx {
+                    self.bot_custom_groups.swap(idx, next_idx);
+                    SidebarMutationEffect::NAVIGATION.into()
+                } else {
+                    SidebarMutationOutcome::AlreadyApplied
+                }
+            }
+            RemoteSidebarOrganizationMutation::AssignBotGroup { bot_id, group_id } => {
+                let bid = bot_id.trim();
+                if bid.is_empty() {
+                    return Err(SidebarMutationRejection::Rejected);
+                }
+                let changed = match group_id.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+                    Some(gid) => {
+                        if !self.bot_custom_groups.iter().any(|g| g.id == gid) {
+                            return Err(SidebarMutationRejection::Rejected);
+                        }
+                        if self.bot_group_assignments.get(bid).map(String::as_str) == Some(gid) {
+                            false
+                        } else {
+                            self.bot_group_assignments
+                                .insert(bid.to_string(), gid.to_string());
+                            true
+                        }
+                    }
+                    None => self.bot_group_assignments.remove(bid).is_some(),
+                };
+                if changed {
+                    SidebarMutationEffect::NAVIGATION.into()
+                } else {
+                    SidebarMutationOutcome::AlreadyApplied
+                }
+            }
+            RemoteSidebarOrganizationMutation::SetBotTag { bot_id, tag } => {
+                let bid = bot_id.trim();
+                if bid.is_empty() {
+                    return Err(SidebarMutationRejection::Rejected);
+                }
+                let clean = tag
+                    .as_deref()
+                    .map(|t| t.trim().chars().take(24).collect::<String>())
+                    .filter(|t| !t.is_empty());
+                let changed = match clean {
+                    Some(value) => {
+                        if self.bot_tags.get(bid).map(String::as_str) == Some(value.as_str()) {
+                            false
+                        } else {
+                            self.bot_tags.insert(bid.to_string(), value);
+                            self.bot_tags = normalize_bot_tags(&self.bot_tags);
+                            true
+                        }
+                    }
+                    None => self.bot_tags.remove(bid).is_some(),
                 };
                 if changed {
                     SidebarMutationEffect::NAVIGATION.into()
@@ -4309,6 +4644,401 @@ mod tests {
         assert_eq!(
             view.session_order,
             vec!["session-b".to_string(), "session-a".to_string()]
+        );
+    }
+
+    #[test]
+    fn bot_pinned_keys_round_trip_and_mutate() {
+        let mut ui_state = crate::DesktopUiStateV1::default();
+        ui_state.bot_sidebar.pinned_keys = vec!["bot:bot-1".to_string(), "room:room-1".to_string()];
+
+        let mut view = SidebarOrganizationView::from_desktop_ui_state(&ui_state);
+        assert_eq!(
+            view.bot_pinned_keys,
+            vec!["bot:bot-1".to_string(), "room:room-1".to_string()]
+        );
+
+        let remote = view.to_remote();
+        assert_eq!(remote.bot_pinned_keys, view.bot_pinned_keys);
+        let decoded = SidebarOrganizationView::from_remote(&remote);
+        assert_eq!(decoded.bot_pinned_keys, view.bot_pinned_keys);
+
+        let empty_projects = BTreeMap::new();
+        let empty_workspaces = BTreeMap::new();
+
+        // Duplicate pin is idempotent.
+        let dup = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotPinned {
+                    key: "bot:bot-1".to_string(),
+                    pinned: true,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("duplicate pin is a no-op");
+        assert_eq!(dup, SidebarMutationOutcome::AlreadyApplied);
+
+        // Pinning a new Bot appends in order.
+        let added = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotPinned {
+                    key: "bot:bot-2".to_string(),
+                    pinned: true,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("pinning new bot succeeds");
+        assert!(matches!(
+            added,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(
+            view.bot_pinned_keys,
+            vec![
+                "bot:bot-1".to_string(),
+                "room:room-1".to_string(),
+                "bot:bot-2".to_string()
+            ]
+        );
+
+        // Unpinning removes only the targeted key.
+        let removed = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotPinned {
+                    key: "room:room-1".to_string(),
+                    pinned: false,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("unpinning room succeeds");
+        assert!(matches!(
+            removed,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(
+            view.bot_pinned_keys,
+            vec!["bot:bot-1".to_string(), "bot:bot-2".to_string()]
+        );
+
+        // Invalid keys are rejected.
+        let rejected = view.apply_remote(
+            &RemoteSidebarOrganizationMutation::SetBotPinned {
+                key: "session:bad".to_string(),
+                pinned: true,
+            },
+            &empty_projects,
+            &empty_workspaces,
+            "unused",
+            "unused",
+        );
+        assert_eq!(rejected, Err(SidebarMutationRejection::Rejected));
+
+        // Persists cleanly back into DesktopUiStateV1.
+        let mut persisted = crate::DesktopUiStateV1::default();
+        view.apply_to_desktop_ui_state(&mut persisted);
+        assert_eq!(
+            persisted.bot_sidebar.pinned_keys,
+            vec!["bot:bot-1".to_string(), "bot:bot-2".to_string()]
+        );
+    }
+
+    #[test]
+    fn bot_custom_groups_round_trip_and_mutate() {
+        let mut ui_state = crate::DesktopUiStateV1::default();
+        ui_state.bot_sidebar.groups = vec![crate::BotCustomGroupState {
+            id: "grp-work".to_string(),
+            name: "Work".to_string(),
+            collapsed: false,
+        }];
+        ui_state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("bot-cat".to_string(), "grp-work".to_string());
+
+        let mut view = SidebarOrganizationView::from_desktop_ui_state(&ui_state);
+        assert_eq!(view.bot_custom_groups.len(), 1);
+        assert_eq!(
+            view.bot_group_assignments
+                .get("bot-cat")
+                .map(String::as_str),
+            Some("grp-work")
+        );
+
+        let remote = view.to_remote();
+        let decoded = SidebarOrganizationView::from_remote(&remote);
+        assert_eq!(decoded.bot_custom_groups, view.bot_custom_groups);
+        assert_eq!(decoded.bot_group_assignments, view.bot_group_assignments);
+
+        let empty_projects = BTreeMap::new();
+        let empty_workspaces = BTreeMap::new();
+
+        let created = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::CreateBotGroup {
+                    name: "  Personal  ".to_string(),
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "personal",
+            )
+            .expect("creating group succeeds");
+        assert!(matches!(
+            created,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(view.bot_custom_groups.len(), 2);
+        assert_eq!(view.bot_custom_groups[1].id, "grp-personal");
+        assert_eq!(view.bot_custom_groups[1].name, "Personal");
+
+        let moved = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::MoveBotGroup {
+                    group_id: "grp-personal".to_string(),
+                    delta: -1,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("moving group succeeds");
+        assert!(matches!(
+            moved,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(view.bot_custom_groups[0].id, "grp-personal");
+
+        view.apply_remote(
+            &RemoteSidebarOrganizationMutation::RenameBotGroup {
+                group_id: "grp-personal".to_string(),
+                name: "Daily".to_string(),
+            },
+            &empty_projects,
+            &empty_workspaces,
+            "unused",
+            "unused",
+        )
+        .expect("renaming group succeeds");
+        assert_eq!(view.bot_custom_groups[0].name, "Daily");
+
+        view.apply_remote(
+            &RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
+                group_id: "grp-personal".to_string(),
+                collapsed: true,
+            },
+            &empty_projects,
+            &empty_workspaces,
+            "unused",
+            "unused",
+        )
+        .expect("collapsing group succeeds");
+        assert!(view.bot_custom_groups[0].collapsed);
+
+        view.apply_remote(
+            &RemoteSidebarOrganizationMutation::AssignBotGroup {
+                bot_id: "bot-cat".to_string(),
+                group_id: Some("grp-personal".to_string()),
+            },
+            &empty_projects,
+            &empty_workspaces,
+            "unused",
+            "unused",
+        )
+        .expect("assigning bot succeeds");
+        assert_eq!(
+            view.bot_group_assignments
+                .get("bot-cat")
+                .map(String::as_str),
+            Some("grp-personal")
+        );
+
+        view.apply_remote(
+            &RemoteSidebarOrganizationMutation::DeleteBotGroup {
+                group_id: "grp-personal".to_string(),
+            },
+            &empty_projects,
+            &empty_workspaces,
+            "unused",
+            "unused",
+        )
+        .expect("deleting group succeeds");
+        assert_eq!(view.bot_custom_groups.len(), 1);
+        assert!(!view.bot_group_assignments.contains_key("bot-cat"));
+
+        let mut persisted = crate::DesktopUiStateV1::default();
+        view.apply_to_desktop_ui_state(&mut persisted);
+        assert_eq!(persisted.bot_sidebar.groups.len(), 1);
+        assert_eq!(persisted.bot_sidebar.groups[0].id, "grp-work");
+    }
+
+    #[test]
+    fn bot_tags_round_trip_and_mutate() {
+        let mut ui_state = crate::DesktopUiStateV1::default();
+        ui_state
+            .bot_sidebar
+            .bot_tags
+            .insert("bot-capsule".to_string(), "研发助手".to_string());
+
+        let mut view = SidebarOrganizationView::from_desktop_ui_state(&ui_state);
+        assert_eq!(
+            view.bot_tags.get("bot-capsule").map(String::as_str),
+            Some("研发助手")
+        );
+
+        let remote = view.to_remote();
+        let decoded = SidebarOrganizationView::from_remote(&remote);
+        assert_eq!(decoded.bot_tags, view.bot_tags);
+
+        let empty_projects = BTreeMap::new();
+        let empty_workspaces = BTreeMap::new();
+
+        // Setting the same tag is idempotent.
+        let dup = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotTag {
+                    bot_id: "bot-capsule".to_string(),
+                    tag: Some("  研发助手 ".to_string()),
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("duplicate tag is a no-op");
+        assert_eq!(dup, SidebarMutationOutcome::AlreadyApplied);
+
+        // Updating and truncating to 24 chars.
+        let updated = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotTag {
+                    bot_id: "bot-cloud".to_string(),
+                    tag: Some("  DevOps ".to_string()),
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("setting new tag succeeds");
+        assert!(matches!(
+            updated,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert_eq!(
+            view.bot_tags.get("bot-cloud").map(String::as_str),
+            Some("DevOps")
+        );
+
+        // Clearing removes the tag.
+        let cleared = view
+            .apply_remote(
+                &RemoteSidebarOrganizationMutation::SetBotTag {
+                    bot_id: "bot-capsule".to_string(),
+                    tag: None,
+                },
+                &empty_projects,
+                &empty_workspaces,
+                "unused",
+                "unused",
+            )
+            .expect("clearing tag succeeds");
+        assert!(matches!(
+            cleared,
+            SidebarMutationOutcome::Applied(effect) if effect.navigation
+        ));
+        assert!(!view.bot_tags.contains_key("bot-capsule"));
+
+        let mut persisted = crate::DesktopUiStateV1::default();
+        view.apply_to_desktop_ui_state(&mut persisted);
+        assert_eq!(
+            persisted
+                .bot_sidebar
+                .bot_tags
+                .get("bot-cloud")
+                .map(String::as_str),
+            Some("DevOps")
+        );
+    }
+
+    #[test]
+    fn desktop_ui_state_bot_sync_targets_local_authority_when_remote_is_active() {
+        let mut state = crate::DesktopUiStateV1::default();
+        state.bot_sidebar.pinned_keys = vec!["bot:local-1".to_string()];
+        state.bot_sidebar.groups = vec![crate::BotCustomGroupState {
+            id: "grp-local".to_string(),
+            name: "Local Group".to_string(),
+            collapsed: false,
+        }];
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("local-1".to_string(), "grp-local".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("local-1".to_string(), "LocalTag".to_string());
+
+        state.sidebar.switch_authority("server:remote-a");
+        state.bot_sidebar.switch_authority("server:remote-a");
+        state.bot_sidebar.pinned_keys = vec!["bot:remote-1".to_string()];
+        state.bot_sidebar.groups = vec![crate::BotCustomGroupState {
+            id: "grp-remote".to_string(),
+            name: "Remote Group".to_string(),
+            collapsed: false,
+        }];
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("remote-1".to_string(), "grp-remote".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("remote-1".to_string(), "RemoteTag".to_string());
+
+        // Headless/local sidebar view must read LOCAL_AUTHORITY, never the active remote.
+        let mut local_view = SidebarOrganizationView::from_desktop_ui_state(&state);
+        assert!(local_view.to_remote().bot_sidebar_synced);
+        assert_eq!(local_view.bot_pinned_keys, vec!["bot:local-1".to_string()]);
+        assert_eq!(local_view.bot_custom_groups.len(), 1);
+        assert_eq!(local_view.bot_custom_groups[0].id, "grp-local");
+        assert_eq!(
+            local_view.bot_tags.get("local-1").map(String::as_str),
+            Some("LocalTag")
+        );
+        assert!(!local_view.bot_tags.contains_key("remote-1"));
+
+        // Applying a local mutation back must leave the active remote untouched.
+        local_view.bot_custom_groups.clear();
+        local_view.bot_group_assignments.clear();
+        local_view.apply_to_desktop_ui_state(&mut state);
+
+        assert_eq!(state.bot_sidebar.active_authority(), "server:remote-a");
+        assert_eq!(state.bot_sidebar.groups.len(), 1);
+        assert_eq!(state.bot_sidebar.groups[0].id, "grp-remote");
+        assert_eq!(
+            state
+                .bot_sidebar
+                .bot_tags
+                .get("remote-1")
+                .map(String::as_str),
+            Some("RemoteTag")
+        );
+        assert!(
+            state
+                .bot_sidebar
+                .state_for(crate::SidebarUiState::LOCAL_AUTHORITY)
+                .groups
+                .is_empty()
         );
     }
 }

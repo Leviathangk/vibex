@@ -9,8 +9,9 @@ use vibex_core::{
     BotAutonomyPreset, BotAvatarColor, BotLiveBackendSelection, BotLiveBrainSource,
     BotLiveCapabilitySupport, BotLiveCaptureScope, BotLiveCoPilotConfig, BotLiveCoPilotMode,
     BotLiveCoPilotPhase, BotLiveSttConfig, BotLiveTtsConfig, BotMemoryScope, BotRemoteGrantKind,
-    BotReplyStyle, BotStatusSnapshot, ComputerPlatform, REMOTE_CAPABILITY_BOT_EVENTS_V1,
-    REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus, default_bot_silhouette,
+    BotReplyStyle, BotStatusSnapshot, ComputerPlatform, DEFAULT_GEMINI_LIVE_MODEL,
+    REMOTE_CAPABILITY_BOT_EVENTS_V1, REMOTE_CAPABILITY_PEER_FEDERATION_V1, ScheduledTaskStatus,
+    default_bot_silhouette, default_native_realtime_model,
 };
 use vibex_ui::bot_avatar::{parse_silhouette_json, to_silhouette_json};
 
@@ -257,6 +258,7 @@ fn render_settings_root(
         }
     };
 
+    let is_narrow = sig.is_narrow();
     let is_paused = bot.paused;
     let b_pause = bridge.clone();
     let bid_pause = bot.id.clone();
@@ -269,7 +271,7 @@ fn render_settings_root(
             Some(icons::cpu()),
             locale.tr("Agent & Model", "Agent 与模型", "Agent 與模型"),
             None,
-            Some(runtime_summary.provider_model_label),
+            (!is_narrow).then_some(runtime_summary.provider_model_label),
             None,
             theme,
             move || {
@@ -283,7 +285,7 @@ fn render_settings_root(
             Some(icons::sliders()),
             locale.tr("Identity & Behavior", "形象与行为", "形象與行為"),
             None,
-            Some(identity_value),
+            (!is_narrow).then_some(identity_value),
             None,
             theme,
             move || {
@@ -297,7 +299,7 @@ fn render_settings_root(
             Some(icons::tag()),
             locale.tr("Tag & Group", "标签与分组", "標籤與分組"),
             None,
-            Some(tag_group_value),
+            (!is_narrow).then_some(tag_group_value),
             None,
             theme,
             move || {
@@ -334,7 +336,7 @@ fn render_settings_root(
                 "主動巡檢與例行任務",
             ),
             None,
-            automation_value,
+            if is_narrow { None } else { automation_value },
             look_enabled,
             theme.primary,
             theme,
@@ -355,7 +357,7 @@ fn render_settings_root(
             Some(icons::brain()),
             locale.tr("Memory & Persona", "记忆整理与性格", "記憶整理與性格"),
             None,
-            mem_value,
+            if is_narrow { None } else { mem_value },
             has_soul_drift.then_some(theme.warning),
             theme,
             move || {
@@ -370,7 +372,7 @@ fn render_settings_root(
         Some(icons::mic()),
         locale.tr("SayGo & Host", "SayGo 与本机环境", "SayGo 與本機環境"),
         None,
-        Some(saygo_value),
+        (!is_narrow).then_some(saygo_value),
         None,
         theme,
         move || {
@@ -623,13 +625,25 @@ fn render_agent_model_subpage(
     let mut rows = view()
         .child(picker_trigger)
         .child(inset_divider(false, theme))
-        .child(view().px(px(12.0)).py(px(9.0)).child(info_row(
+        .child(view().px(px(13.0)).py(px(9.0)).child(info_row(
             locale.tr("Agent", "Agent", "Agent"),
             runtime_summary.agent_label,
             theme,
         )))
         .child(inset_divider(false, theme))
-        .child(view().px(px(12.0)).py(px(9.0)).child(info_row(
+        .child(view().px(px(13.0)).py(px(9.0)).child(info_row(
+            locale.tr("Provider", "模型供应商", "模型供應商"),
+            runtime_summary.auth_source_label,
+            theme,
+        )))
+        .child(inset_divider(false, theme))
+        .child(view().px(px(13.0)).py(px(9.0)).child(info_row(
+            locale.tr("Model", "模型", "模型"),
+            runtime_summary.model_label,
+            theme,
+        )))
+        .child(inset_divider(false, theme))
+        .child(view().px(px(13.0)).py(px(9.0)).child(info_row(
             locale.tr("Options", "运行选项", "執行選項"),
             runtime_summary.options_summary,
             theme,
@@ -716,6 +730,42 @@ fn render_identity_behavior_subpage(
     let cur_autonomy = sig.profile_autonomy.get();
     let cur_delegate = sig.profile_delegate.get();
 
+    // Instant-apply helper for color, preset, reply style, autonomy & delegate switches
+    let dispatch_instant = {
+        let b_inst = bridge.clone();
+        let bid_inst = bot.id.clone();
+        let fallback_name = bot.name.clone();
+        let fallback_bio = crate::controls::resolved_bot_description(bot, locale);
+        move |tile_color: BotAvatarColor,
+              custom_silhouette: Option<vibex_core::BotSilhouetteSpec>,
+              reply_style: BotReplyStyle,
+              autonomy_preset: BotAutonomyPreset,
+              delegate_code_work: bool| {
+            let trimmed_name = sig.profile_name.get_untracked().trim().to_string();
+            let effective_name = if trimmed_name.is_empty() {
+                fallback_name.clone()
+            } else {
+                trimmed_name
+            };
+            let raw_desc = sig.profile_desc.get_untracked().trim().to_string();
+            let effective_desc = if raw_desc.is_empty() {
+                fallback_bio.clone()
+            } else {
+                raw_desc
+            };
+            b_inst.send(BotSpaceCommand::UpdateBotProfile {
+                bot_id: bid_inst.clone(),
+                name: effective_name,
+                description: effective_desc,
+                custom_silhouette,
+                tile_color,
+                reply_style,
+                autonomy_preset,
+                delegate_code_work,
+            });
+        }
+    };
+
     let mut color_row = view()
         .w_full()
         .flex_row()
@@ -725,9 +775,19 @@ fn render_identity_behavior_subpage(
     for c in ALL_AVATAR_COLORS {
         let p = bot_palette(c, theme.dark);
         let is_sel = cur_color == c;
+        let apply_col = dispatch_instant.clone();
         color_row = color_row.child(
             button()
-                .on_press(move || sig.profile_color.set(c))
+                .on_press(move || {
+                    sig.profile_color.set(c);
+                    apply_col(
+                        c,
+                        sig.profile_custom_silhouette.get_untracked(),
+                        sig.profile_reply.get_untracked(),
+                        sig.profile_autonomy.get_untracked(),
+                        sig.profile_delegate.get_untracked(),
+                    );
+                })
                 .size(px(24.0))
                 .rounded_full()
                 .bg_linear_to_br()
@@ -762,17 +822,28 @@ fn render_identity_behavior_subpage(
 
     let mut color_section = view().w_full().gap(px(8.0)).child(color_row);
     if cur_color_picker_open {
+        let apply_picked = dispatch_instant.clone();
         color_section = color_section.child(render_color_picker_panel(
             cur_color,
             sig.color_picker,
             locale,
             theme,
-            move |picked| sig.profile_color.set(picked),
+            move |picked| {
+                sig.profile_color.set(picked);
+                apply_picked(
+                    picked,
+                    sig.profile_custom_silhouette.get_untracked(),
+                    sig.profile_reply.get_untracked(),
+                    sig.profile_autonomy.get_untracked(),
+                    sig.profile_delegate.get_untracked(),
+                );
+            },
             move || sig.profile_color_picker_open.set(false),
         ));
     }
 
     let selected_preset_id = cur_custom.as_ref().map(|c| c.id.clone());
+    let apply_preset = dispatch_instant.clone();
     let preset_carousel = avatar_preset_carousel(
         selected_preset_id,
         cur_color,
@@ -788,6 +859,13 @@ fn render_identity_behavior_subpage(
             if sig.profile_json_open.with_untracked(|v| *v) {
                 sig.profile_json_text.set(to_silhouette_json(&preset.spec));
             }
+            apply_preset(
+                preset.default_color,
+                Some(preset.spec.clone()),
+                sig.profile_reply.get_untracked(),
+                sig.profile_autonomy.get_untracked(),
+                sig.profile_delegate.get_untracked(),
+            );
         },
     );
 
@@ -875,13 +953,23 @@ fn render_identity_behavior_subpage(
         BotReplyStyle::BulletPoints,
         BotReplyStyle::ChattyBurst,
     ] {
+        let apply_rs = dispatch_instant.clone();
         reply_row = reply_row.child(choice_pill(
             reply_style_label(rs, locale),
             cur_reply == rs,
             theme.fg,
             theme.surface_active,
             theme,
-            move || sig.profile_reply.set(rs),
+            move || {
+                sig.profile_reply.set(rs);
+                apply_rs(
+                    sig.profile_color.get_untracked(),
+                    sig.profile_custom_silhouette.get_untracked(),
+                    rs,
+                    sig.profile_autonomy.get_untracked(),
+                    sig.profile_delegate.get_untracked(),
+                );
+            },
         ));
     }
 
@@ -891,21 +979,40 @@ fn render_identity_behavior_subpage(
         BotAutonomyPreset::StandardEngineering,
         BotAutonomyPreset::HighAutonomy,
     ] {
+        let apply_au = dispatch_instant.clone();
         autonomy_row = autonomy_row.child(choice_pill(
             autonomy_label(au, locale),
             cur_autonomy == au,
             theme.fg,
             theme.surface_active,
             theme,
-            move || sig.profile_autonomy.set(au),
+            move || {
+                sig.profile_autonomy.set(au);
+                apply_au(
+                    sig.profile_color.get_untracked(),
+                    sig.profile_custom_silhouette.get_untracked(),
+                    sig.profile_reply.get_untracked(),
+                    au,
+                    sig.profile_delegate.get_untracked(),
+                );
+            },
         ));
     }
 
+    let apply_delegate = dispatch_instant;
     let b_save = bridge;
     let bid_save = bot.id.clone();
     let save_name = cur_name.clone();
     let save_desc = cur_desc.clone();
     let save_custom = cur_custom;
+    let resolved_bio = crate::controls::resolved_bot_description(bot, locale);
+    let baseline_desc = if vibex_ui::bot_avatar::is_generic_bot_description(&bot.description) {
+        ""
+    } else {
+        bot.description.trim()
+    };
+    let text_dirty =
+        save_name.trim() != bot.name.trim() || save_desc.trim() != baseline_desc || cur_json_open;
 
     let profile_group = inset_group(
         Some(locale.tr("Profile", "基本资料", "基本資料")),
@@ -923,7 +1030,7 @@ fn render_identity_behavior_subpage(
             ))
             .child(styled_input(
                 cur_desc,
-                locale.tr("Short role description", "简短职责描述", "簡短職責描述"),
+                &resolved_bio,
                 theme.fg,
                 theme,
                 false,
@@ -983,18 +1090,29 @@ fn render_identity_behavior_subpage(
                 theme.primary,
                 theme,
                 None,
-                move || sig.profile_delegate.set(!cur_delegate),
+                move || {
+                    let next = !cur_delegate;
+                    sig.profile_delegate.set(next);
+                    apply_delegate(
+                        sig.profile_color.get_untracked(),
+                        sig.profile_custom_silhouette.get_untracked(),
+                        sig.profile_reply.get_untracked(),
+                        sig.profile_autonomy.get_untracked(),
+                        next,
+                    );
+                },
             )),
         theme,
     );
 
-    view()
+    let mut out = view()
         .w_full()
         .gap(px(14.0))
         .child(profile_group)
         .child(appearance_group)
-        .child(behavior_group)
-        .child(
+        .child(behavior_group);
+    if text_dirty {
+        out = out.child(
             view()
                 .w_full()
                 .flex_row()
@@ -1007,10 +1125,18 @@ fn render_identity_behavior_subpage(
                     theme.primary_fg,
                     save_name.trim().is_empty(),
                     move || {
+                        let next_desc = {
+                            let trimmed = save_desc.trim();
+                            if trimmed.is_empty() {
+                                resolved_bio.clone()
+                            } else {
+                                trimmed.to_string()
+                            }
+                        };
                         b_save.send(BotSpaceCommand::UpdateBotProfile {
                             bot_id: bid_save.clone(),
                             name: save_name.trim().to_string(),
-                            description: save_desc.trim().to_string(),
+                            description: next_desc,
                             custom_silhouette: save_custom.clone(),
                             tile_color: cur_color,
                             reply_style: cur_reply,
@@ -1020,7 +1146,9 @@ fn render_identity_behavior_subpage(
                         sig.profile_color_picker_open.set(false);
                     },
                 )),
-        )
+        );
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1870,7 +1998,6 @@ fn render_memory_maintenance_subpage(
 // Subpage 6: Bot SayGo & Host Readiness
 // ---------------------------------------------------------------------------
 
-const DEFAULT_NATIVE_REALTIME_MODEL: &str = "gpt-realtime";
 const DEFAULT_COMPOSED_BRAIN_MODEL: &str = "default";
 
 pub(crate) fn is_loopback_endpoint(url: &str) -> bool {
@@ -2018,11 +2145,7 @@ fn live_backend_fingerprint(backend: Option<&BotLiveBackendSelection>) -> String
 }
 
 fn default_native_backend(protocol: &str) -> BotLiveBackendSelection {
-    let model = match protocol {
-        "gemini_live" => "gemini-2.5-flash-native-audio",
-        "qwen_omni_dashscope" => "qwen-omni-turbo-realtime",
-        _ => DEFAULT_NATIVE_REALTIME_MODEL,
-    };
+    let model = default_native_realtime_model(protocol);
     BotLiveBackendSelection::NativeRealtime {
         protocol: protocol.to_string(),
         provider_profile_id: None,
@@ -2487,11 +2610,7 @@ fn render_saygo_host_subpage(
                     theme,
                     move || {
                         let mut next = cfg_proto.clone();
-                        let default_model = match proto_id {
-                            "gemini_live" => "gemini-2.5-flash-native-audio",
-                            "qwen_omni_dashscope" => "qwen-omni-turbo-realtime",
-                            _ => DEFAULT_NATIVE_REALTIME_MODEL,
-                        };
+                        let default_model = default_native_realtime_model(proto_id);
                         next.backend = Some(BotLiveBackendSelection::NativeRealtime {
                             protocol: proto_id.to_string(),
                             provider_profile_id: cur_profile.clone(),
@@ -2578,6 +2697,23 @@ fn render_saygo_host_subpage(
             let proto_save = protocol;
             let prof_save = provider_profile_id;
 
+            let model_placeholder = if proto_save == "gemini_live" {
+                locale.tr_fmt(
+                    "Realtime model ID (e.g. {model})",
+                    "实时模型名（如 {model}）",
+                    "即時模型名稱（如 {model}）",
+                    &[("model", DEFAULT_GEMINI_LIVE_MODEL.to_string())],
+                )
+            } else {
+                locale
+                    .tr(
+                        "Realtime model ID (e.g. gpt-realtime)",
+                        "实时模型名（如 gpt-realtime）",
+                        "即時模型名稱（如 gpt-realtime）",
+                    )
+                    .to_string()
+            };
+
             backend_body = backend_body
                 .child(styled_input(
                     endpoint_draft,
@@ -2593,11 +2729,7 @@ fn render_saygo_host_subpage(
                 ))
                 .child(styled_input(
                     model_draft,
-                    locale.tr(
-                        "Realtime model ID (e.g. gpt-realtime)",
-                        "实时模型名（如 gpt-realtime）",
-                        "即時模型名稱（如 gpt-realtime）",
-                    ),
+                    &model_placeholder,
                     pal.accent,
                     theme,
                     false,
@@ -2621,7 +2753,7 @@ fn render_saygo_host_subpage(
                                 provider_profile_id: prof_save.clone(),
                                 endpoint_url: (!ep.is_empty()).then_some(ep),
                                 model: if mdl.is_empty() {
-                                    DEFAULT_NATIVE_REALTIME_MODEL.to_string()
+                                    default_native_realtime_model(&proto_save).to_string()
                                 } else {
                                     mdl
                                 },
@@ -2894,6 +3026,30 @@ fn render_saygo_host_subpage(
                 });
             },
         ))
+        .child(inset_divider(false, theme))
+        .child({
+            let cfg_sub = cfg.clone();
+            let b_sub = bridge.clone();
+            let bid_sub = bot.id.clone();
+            inset_toggle_row(
+                None,
+                locale.tr("Floating subtitles", "悬浮实时字幕", "懸浮即時字幕"),
+                None,
+                None,
+                cfg.show_subtitles,
+                pal.accent,
+                theme,
+                None,
+                move || {
+                    let mut next = cfg_sub.clone();
+                    next.show_subtitles = !next.show_subtitles;
+                    b_sub.send(BotSpaceCommand::UpdateBotLiveConfig {
+                        bot_id: bid_sub.clone(),
+                        config: next,
+                    });
+                },
+            )
+        })
         .child(inset_divider(false, theme))
         .child(
             view()

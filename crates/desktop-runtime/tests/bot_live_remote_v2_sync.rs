@@ -13,11 +13,11 @@ use vibex_core::{
 };
 use vibex_desktop_runtime::{DesktopRuntime, DesktopRuntimeConfig, DesktopRuntimeFacade};
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_v2_bot_live_actions_execute_and_emit_live_events() {
     let dir = TempDir::new().unwrap();
-    let mut config = DesktopRuntimeConfig::isolated_preview(dir.path());
-    config.install_managed_adapters = false;
+    let mut config = DesktopRuntimeConfig::isolated_test(dir.path());
+    config.event_capacity = 512;
     config.computer_use_enabled = true;
     let runtime = DesktopRuntime::start(config).await.unwrap();
     runtime

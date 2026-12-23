@@ -136,11 +136,13 @@ fn PermissionShell() -> impl IntoElement {
                     id: "approve".to_owned(),
                     label: "Allow".to_owned(),
                     choice: PermissionChoice::Allow,
+                    provider_id: Some("approve".to_owned()),
                 },
                 PermissionOption {
                     id: "deny".to_owned(),
                     label: "Deny".to_owned(),
                     choice: PermissionChoice::Deny,
+                    provider_id: Some("deny".to_owned()),
                 },
             ],
         }),
@@ -535,6 +537,7 @@ fn RuntimeShell() -> impl IntoElement {
         text: "Hold this".to_owned(),
         attachment_count: 1,
         scheduled_at_ms: None,
+        pending: false,
     }]);
     let runtime_open = signal(false);
     let close = runtime_open;
@@ -1412,7 +1415,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
             ))
         });
     });
-    let on_permission = Rc::new(move |_: &str, _: PermissionChoice| {
+    let on_permission = Rc::new(move |_: &str, _: &PermissionOption| {
         pending.set(None);
     });
     let on_question = Rc::new(move |_: &str, _| {
@@ -1787,6 +1790,9 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_delete_sessions: Rc::new(|_| {}),
         on_delete_session,
         new_session_open,
+        new_creation_mode: signal(vibex_mobile_ui::screens::new_session::NewSessionMode::Session),
+        new_bot: None,
+        new_bot_room: None,
         new_workspaces,
         new_workspace,
         new_filing_choices,
@@ -5181,18 +5187,26 @@ fn BotShell() -> impl IntoElement {
         unread_count: 0,
         pending_attention_count: 1,
         preview: None,
+        updated_at_ms: 0,
     }];
     bot.sidebar_bots.set(vec![
         BotSidebarRowView {
             bot_id: "bot-nova".to_owned(),
             name: "Nova".to_owned(),
             avatar_svg: None,
+            accent_hex: Some(0x6366F1),
+            tag: None,
             expression_label: "Working".to_owned(),
+            second_line: "Running 1 background task".to_owned(),
+            second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Accent,
+            activity_ts_ms: 0,
             active_workers: 1,
+            managed_session_count: 1,
             needs_you_count: 1,
             unread_count: 0,
             is_running: true,
             is_paused: false,
+            is_quota_limited: false,
             active: true,
             topics_supported: true,
             topics: nova_topics.clone(),
@@ -5201,12 +5215,19 @@ fn BotShell() -> impl IntoElement {
             bot_id: "bot-echo".to_owned(),
             name: "Echo".to_owned(),
             avatar_svg: None,
+            accent_hex: Some(0x0EA5E9),
+            tag: None,
             expression_label: "Idle".to_owned(),
+            second_line: "Persistent engineering Bot".to_owned(),
+            second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
+            activity_ts_ms: 0,
             active_workers: 0,
+            managed_session_count: 0,
             needs_you_count: 0,
             unread_count: 3,
             is_running: false,
             is_paused: false,
+            is_quota_limited: false,
             active: false,
             topics_supported: true,
             topics: Vec::new(),
@@ -5216,13 +5237,17 @@ fn BotShell() -> impl IntoElement {
     bot.chat.banner.set(Some(BotChatBannerView {
         bot_id: "bot-nova".to_owned(),
         bot_name: "Nova".to_owned(),
+        bot_description: "Autonomous engineering partner".to_owned(),
         expression_label: "Working".to_owned(),
         is_paused: false,
         authority_host_label: "mac-mini".to_owned(),
         is_headless_server: true,
         avatar_svg: None,
         active_worker_count: 1,
+        managed_session_count: 1,
+        managed_controlled_count: 1,
         needs_you_count: 1,
+        needs_you_preview_title: Some("Approve release push".to_owned()),
         first_look_summary: Some("First Look checklist · 2/3".to_owned()),
         quota_resume_caption: None,
         offers: vec![BotOfferCardView {
@@ -5439,7 +5464,7 @@ fn bot_sidebar_chat_banner_activity_and_needs_you_wire_end_to_end() {
     app.wait_for("Remember mobile conventions").unwrap();
     app.wait_for("Stay concise and verify tests.").unwrap();
     app.press("id:bot-detail-tab-computer").unwrap();
-    app.wait_for("Host & home workspace").unwrap();
+    app.wait_for("Host environment").unwrap();
     app.wait_for("Release branch triage").unwrap();
     app.wait_for("Fix mobile Bot banner").unwrap();
 
@@ -5520,6 +5545,7 @@ fn BotTopicsShell() -> impl IntoElement {
             unread_count: 0,
             pending_attention_count: 0,
             preview: None,
+            updated_at_ms: 0,
         },
         BotDirectTopicView {
             bot_id: "bot-nova".to_owned(),
@@ -5532,6 +5558,7 @@ fn BotTopicsShell() -> impl IntoElement {
             unread_count: 0,
             pending_attention_count: 0,
             preview: Some("Checking CI status".to_owned()),
+            updated_at_ms: 0,
         },
         BotDirectTopicView {
             bot_id: "bot-nova".to_owned(),
@@ -5544,6 +5571,7 @@ fn BotTopicsShell() -> impl IntoElement {
             unread_count: 0,
             pending_attention_count: 0,
             preview: None,
+            updated_at_ms: 0,
         },
     ];
 
@@ -5567,12 +5595,19 @@ fn BotTopicsShell() -> impl IntoElement {
                 bot_id: "bot-nova".to_owned(),
                 name: "Nova".to_owned(),
                 avatar_svg: None,
+                accent_hex: None,
+                tag: None,
                 expression_label: "Working".to_owned(),
+                second_line: "Checking CI status".to_owned(),
+                second_line_tone: vibex_mobile_ui::screens::bot_chat::BotSecondLineTone::Muted,
+                activity_ts_ms: 0,
                 active_workers: 0,
+                managed_session_count: 0,
                 needs_you_count: 0,
                 unread_count: 0,
                 is_running: true,
                 is_paused: false,
+                is_quota_limited: false,
                 active: true,
                 topics_supported: true,
                 topics: topics.clone(),
@@ -5580,13 +5615,17 @@ fn BotTopicsShell() -> impl IntoElement {
             banner_sig.set(Some(BotChatBannerView {
                 bot_id: "bot-nova".to_owned(),
                 bot_name: "Nova".to_owned(),
+                bot_description: String::new(),
                 expression_label: "Working".to_owned(),
                 is_paused: false,
                 authority_host_label: "mac-mini".to_owned(),
                 is_headless_server: false,
                 avatar_svg: None,
                 active_worker_count: 0,
+                managed_session_count: 0,
+                managed_controlled_count: 0,
                 needs_you_count: 0,
+                needs_you_preview_title: None,
                 first_look_summary: None,
                 quota_resume_caption: None,
                 offers: Vec::new(),
@@ -5651,6 +5690,7 @@ fn BotTopicsShell() -> impl IntoElement {
                 unread_count: 0,
                 pending_attention_count: 0,
                 preview: None,
+                updated_at_ms: 0,
             });
             sync(next, new_sid);
         })
@@ -5706,6 +5746,32 @@ fn BotTopicsShell() -> impl IntoElement {
             sync(next, active_sid);
         })
     };
+    bot.chat.on_delete_topic = {
+        let sync = sync_topics.clone();
+        Rc::new(move |_, sid| {
+            let Some(current) = banner_sig.get_untracked() else {
+                return;
+            };
+            let active_sid = if current.active_session_id.as_deref() == Some(sid) {
+                "sess-home".to_owned()
+            } else {
+                current
+                    .active_session_id
+                    .clone()
+                    .unwrap_or_else(|| "sess-home".to_owned())
+            };
+            let next: Vec<BotDirectTopicView> = current
+                .topics
+                .into_iter()
+                .filter(|t| t.session_id != sid)
+                .map(|mut t| {
+                    t.is_active = t.session_id == active_sid;
+                    t
+                })
+                .collect();
+            sync(next, active_sid);
+        })
+    };
 
     on_back_press(session::handle_back);
     host.bot = bot;
@@ -5718,10 +5784,11 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1200.0));
     let mut app = Headless::start(config).unwrap();
 
-    // 1. In-chat topic bar displays the active side topic and opens the Topics sheet.
-    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
-    app.wait_for("Release triage").unwrap();
-    app.press("id:mobile-bot-chat-topic-pill").unwrap();
+    // 1. In-chat topic bar is omitted to preserve reading area; Topics sheet opens
+    //    from the top-left header Topics button.
+    app.wait_for("id:mobile-bot-chat-topics-button").unwrap();
+    assert!(!app.screen().shows("id:mobile-bot-chat-topic-bar"));
+    app.press("id:mobile-bot-chat-topics-button").unwrap();
     app.wait_for("id:mobile-bot-topics-sheet").unwrap();
     app.wait_for("id:mobile-bot-topic-sheet-row-sess-home")
         .unwrap();
@@ -5735,13 +5802,38 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     app.press("role:button[Save]").unwrap();
     app.wait_for_gone("Rename topic", std::time::Duration::from_secs(3))
         .unwrap();
-    app.wait_for("Release triage v2").unwrap();
 
-    // 3. Archive the active side topic from the Topics sheet -> falls back to Main chat.
+    // 3. Archive the active side topic from the Topics sheet -> falls back to Main chat,
+    //    then expand Archived and confirm permanent deletion via the native alert dialog.
+    app.answer_dialogs_myself();
     app.press("id:mobile-bot-chat-topics-button").unwrap();
     app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+    app.wait_for("Release triage v2").unwrap();
     app.press("id:mobile-bot-topic-archive-sess-side").unwrap();
     app.wait_for("Main chat").unwrap();
+    app.press("id:mobile-bot-topics-archived-toggle").unwrap();
+    app.wait_for("id:mobile-bot-topic-delete-sess-side")
+        .unwrap();
+    app.press("id:mobile-bot-topic-delete-sess-side").unwrap();
+    let delete_dialog = app
+        .pending_dialog()
+        .expect("deleting an archived topic asks first")
+        .clone();
+    assert_eq!(delete_dialog.title.as_deref(), Some("Delete this topic?"));
+    assert!(
+        delete_dialog
+            .buttons
+            .iter()
+            .any(|button| button.style == nsh_core::DialogButtonStyle::Destructive),
+        "delete alert must expose a destructive action"
+    );
+    app.answer_dialog(nsh_testing::DialogAnswer::Press("Delete".into()))
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-topic-sheet-row-sess-side",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
     app.back().unwrap();
     app.wait_for_gone(
         "id:mobile-bot-topics-sheet",
@@ -5749,26 +5841,39 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     )
     .unwrap();
 
-    // 4. Back on single-topic Main chat, the compact topic bar stays tucked away while
-    //    the header Topics button opens the Topics sheet to create a new side topic.
-    app.press("id:mobile-bot-chat-topics-button").unwrap();
-    app.wait_for("id:mobile-bot-topics-sheet").unwrap();
-    app.press("id:mobile-bot-topics-sheet-new").unwrap();
-    app.wait_for_gone(
-        "id:mobile-bot-topics-sheet",
-        std::time::Duration::from_secs(3),
-    )
-    .unwrap();
-    app.wait_for("id:mobile-bot-chat-topic-bar").unwrap();
-    app.wait_for("Side topic 1").unwrap();
+    // 4. Creating side topics from the Topics sheet keeps the top transcript area free
+    //    of any redundant in-chat topic bar.
+    for _ in 0..2 {
+        app.press("id:mobile-bot-chat-topics-button").unwrap();
+        app.wait_for("id:mobile-bot-topics-sheet").unwrap();
+        app.press("id:mobile-bot-topics-sheet-new").unwrap();
+        app.wait_for_gone(
+            "id:mobile-bot-topics-sheet",
+            std::time::Duration::from_secs(3),
+        )
+        .unwrap();
+        assert!(!app.screen().shows("id:mobile-bot-chat-topic-bar"));
+    }
 
-    // Creating another topic directly from the in-chat topic bar's '+' button switches straight into it.
-    app.press("id:mobile-bot-chat-new-topic-button").unwrap();
-    app.wait_for("Side topic 2").unwrap();
-
-    // 5. Opening the Sessions drawer renders the Bot's unarchived direct topics and switches on tap.
+    // 5. Split mode keeps only the compact horizontal Bot strip above Projects
+    //    (no Bot topic sub-list squeezing Projects); collapsing Projects morphs
+    //    into Full Bot Mode where all unarchived direct topics switch on tap.
     app.press("role:button[Sessions]").unwrap();
-    app.wait_for("id:mobile-sidebar-bot-topics").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-bot-topics"),
+        "split mode must not render per-Bot topic sub-lists under the horizontal Bot strip"
+    );
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    // Every Bot starts collapsed by default in Full Bot Mode; tapping its fold
+    // chevron expands its direct topics.
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-bot-topic-sess-home"),
+        "Bots in Full Bot Mode must start collapsed by default"
+    );
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
     app.wait_for("id:mobile-sidebar-bot-topic-sess-home")
         .unwrap();
     app.wait_for("id:mobile-sidebar-bot-topic-sess-new-1")
@@ -5776,7 +5881,11 @@ fn bot_direct_topics_sidebar_topic_bar_and_sheet_flow() {
     app.wait_for("id:mobile-sidebar-bot-topic-sess-new-2")
         .unwrap();
     app.press("id:mobile-sidebar-bot-topic-sess-home").unwrap();
-    app.wait_for("Main chat").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-topic-sess-home",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
 }
 
 #[component]
@@ -5789,13 +5898,17 @@ fn EmptyBotShell() -> impl IntoElement {
     bot.chat.banner.set(Some(BotChatBannerView {
         bot_id: "bot-nova".to_owned(),
         bot_name: "Nova".to_owned(),
+        bot_description: "Persistent engineering Bot".to_owned(),
         expression_label: "Idle".to_owned(),
         is_paused: false,
         authority_host_label: "mac-mini".to_owned(),
         is_headless_server: false,
         avatar_svg: None,
         active_worker_count: 0,
+        managed_session_count: 0,
+        managed_controlled_count: 0,
         needs_you_count: 0,
+        needs_you_preview_title: None,
         first_look_summary: None,
         quota_resume_caption: None,
         offers: Vec::new(),
@@ -6082,6 +6195,7 @@ fn QueuedEditScheduleShell() -> impl IntoElement {
         text: "Hold this".to_owned(),
         attachment_count: 0,
         scheduled_at_ms: None,
+        pending: false,
     }]);
     let sent = signal(Vec::<String>::new());
     host.queued = queued;
@@ -6400,7 +6514,11 @@ fn selecting_message_text_pauses_pager_horizontal_swipe_until_cleared() {
         "pager must pause horizontal swipe while a plain user message is selected"
     );
 
-    // The outside pointer-down above cleared the selection, restoring pager pan.
+    // Since nsh 0.11 (#7486), pressing a button preserves active text selection
+    // so toolbar actions can act on it; tapping blank space in the transcript
+    // clears the selection and immediately restores horizontal pager panning.
+    app.drag("id:transcript", travel(0.0), DragOptions::default())
+        .unwrap();
     app.drag(
         "role:button[Sessions]",
         travel(130.0),
@@ -6886,4 +7004,1689 @@ fn usage_heatmap_renders_non_zero_canvas_in_recent_and_full_year_modes() {
         full_bounds.size.width.0 > 600.0 && full_bounds.size.height.0 >= 120.0,
         "full-year heatmap canvas must preserve full width & height inside horizontal scroll: {full_bounds:?}"
     );
+}
+
+fn tall_markdown_transcript(session: &str, count: usize, revision: &str) -> Vec<TimelineEntry> {
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let is_last = index + 1 == count;
+        let id = format!("{session}:{revision}:row:{index}");
+        if index % 3 == 0 && !is_last {
+            entries.push(entry(
+                &id,
+                EntryKind::User,
+                "",
+                &format!("User prompt {index} in {session} ({revision})"),
+            ));
+        } else {
+            let body = if is_last {
+                format!(
+                    "### Final Answer for {session} ({revision})\n\n\
+                     First detailed paragraph explaining the architecture, scroll measurement, and bottom alignment invariants so the row spans many wrapped lines on a phone screen.\n\n\
+                     - Item one with enough text to wrap onto multiple lines inside a 390pt viewport.\n\
+                     - Item two confirming the full Markdown block is significantly taller than the 72pt estimate.\n\
+                     - Item three verifying the final line reaches the bottom edge cleanly.\n\n\
+                     TAIL_MARKER_{session}_{revision}"
+                )
+            } else {
+                format!(
+                    "Detailed agent response {index} in {session} ({revision}).\n\n\
+                     This paragraph intentionally wraps across several lines on a 390pt mobile viewport so that intrinsic row measurements substantially exceed the 72pt estimated item size.\n\n\
+                     Second paragraph for row {index} adding realistic vertical height to reproduce variable-height transcript measurements."
+                )
+            };
+            let mut answer = entry(&id, EntryKind::Agent, "Claude", &body);
+            answer.conclusion = is_last;
+            entries.push(answer);
+        }
+    }
+    entries
+}
+
+#[component]
+fn SessionSwitchBottomShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let session_list = vec![
+        SessionSummary {
+            id: "s1".to_owned(),
+            title: "Session One".to_owned(),
+            agent: "Claude".to_owned(),
+            meta: "1m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+        SessionSummary {
+            id: "s2".to_owned(),
+            title: "Session Two".to_owned(),
+            agent: "Codex".to_owned(),
+            meta: "2m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+        SessionSummary {
+            id: "s3".to_owned(),
+            title: "Session Three".to_owned(),
+            agent: "Gemini".to_owned(),
+            meta: "3m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+        SessionSummary {
+            id: "s4".to_owned(),
+            title: "Session Four".to_owned(),
+            agent: "Claude".to_owned(),
+            meta: "4m".to_owned(),
+            state: SessionState::Idle,
+            terminal: false,
+            project_id: "p1".to_owned(),
+            project_name: "vibex".to_owned(),
+            workspace_id: "w1".to_owned(),
+            workspace_label: "main".to_owned(),
+        },
+    ];
+    host.sessions.set(session_list);
+    let active = host.active;
+    let timeline = host.timeline;
+    let conversation = host.conversation;
+    let has_older = host.has_older;
+    let plan = host.plan;
+    let predicted_input = host.predicted_input;
+    active.set(Some("s1".to_owned()));
+    has_older.set(true);
+    timeline.set(tall_markdown_transcript("s1", 24, "v1"));
+    host.on_select = Rc::new(move |id: &str| {
+        // Mirrors `open_session_marking`: clears chrome, then either restores
+        // cached history synchronously (`s1..s3`) or enters `Loading` (`s4`).
+        active.set(Some(id.to_owned()));
+        plan.set(None);
+        predicted_input.set(None);
+        timeline.set(Vec::new());
+        if id == "s4" {
+            has_older.set(false);
+            conversation.set(ConversationState::Loading);
+            return;
+        }
+        let rows = match id {
+            "s1" => tall_markdown_transcript("s1", 24, "v1"),
+            "s2" => tall_markdown_transcript("s2", 18, "v1"),
+            _ => tall_markdown_transcript("s3", 22, "v1"),
+        };
+        has_older.set(true);
+        conversation.set(ConversationState::Ready);
+        timeline.set(rows);
+    });
+    let reloaded = signal(0u32);
+    view()
+        .relative()
+        .size_full()
+        .child(session::session(host))
+        .child(
+            view()
+                .test_id("trigger-full-reload")
+                .absolute()
+                .bottom(px(8.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    let rev = reloaded.get_untracked() + 1;
+                    reloaded.set(rev);
+                    let id = active.get_untracked().unwrap_or_else(|| "s3".to_owned());
+                    // Disjoint full-window replacement (fewer rows than cached)
+                    // as returned by `reload()` after a stale cache restore.
+                    timeline.set(tall_markdown_transcript(&id, 15, &format!("reload{rev}")));
+                })
+                .child(text(move || format!("reloaded={}", reloaded.get()))),
+        )
+        .child(
+            view()
+                .test_id("trigger-partial-reload")
+                .absolute()
+                .bottom(px(28.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    let id = active.get_untracked().unwrap_or_else(|| "s3".to_owned());
+                    // Keeps the first two existing rows (partial overlap) while
+                    // replacing the remaining tail with unmeasured tall rows.
+                    let prefix: Vec<TimelineEntry> =
+                        timeline.with_untracked(|rows| rows.iter().take(2).cloned().collect());
+                    let mut next = prefix;
+                    next.extend(tall_markdown_transcript(&id, 10, "partial"));
+                    timeline.set(next);
+                })
+                .child(text("partial-reload")),
+        )
+        .child(
+            view()
+                .test_id("trigger-async-chrome")
+                .absolute()
+                .bottom(px(48.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    // Simulates plan + predicted prompt arriving asynchronously
+                    // right after opening a session, shrinking the list viewport.
+                    plan.set(Some(PlanView {
+                        title: "Verify mobile scroll".to_owned(),
+                        completed: 1,
+                        current: 1,
+                        steps: vec![PlanStepView {
+                            title: "Verify scroll bottom anchor".to_owned(),
+                            state: PlanStepState::Running,
+                        }],
+                    }));
+                    predicted_input.set(Some(
+                        vibex_mobile_ui::screens::session::PredictedInputView {
+                            item_id: SharedString::from("pred-1"),
+                            text: SharedString::from(
+                                "Run clippy and verify the mobile transcript lands at the bottom",
+                            ),
+                        },
+                    ));
+                })
+                .child(text("async-chrome")),
+        )
+        .child(
+            view()
+                .test_id("finish-s4-load")
+                .absolute()
+                .bottom(px(68.0))
+                .left(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    has_older.set(true);
+                    conversation.set(ConversationState::Ready);
+                    timeline.set(tall_markdown_transcript("s4", 20, "v1"));
+                })
+                .child(text("finish-s4")),
+        )
+        .child(
+            view()
+                .test_id("append-live-row")
+                .absolute()
+                .bottom(px(8.0))
+                .right(px(8.0))
+                .z_index(10)
+                .on_press(move || {
+                    let id = active.get_untracked().unwrap_or_else(|| "s3".to_owned());
+                    timeline.update(|rows| {
+                        let mut live = entry(
+                            &format!("{id}:live:{}", rows.len()),
+                            EntryKind::Agent,
+                            "Claude",
+                            "LIVE_APPENDED_ROW with extra text after user scrolled up.",
+                        );
+                        live.conclusion = true;
+                        rows.push(live);
+                    });
+                })
+                .child(text("append-live")),
+        )
+}
+
+#[test]
+fn entering_sessions_with_tall_rows_always_lands_at_exact_bottom() {
+    let assert_at_bottom = |app: &mut Headless, label: &str, marker: &str| {
+        app.wait_for(marker).unwrap();
+        let probe = app.scroll("id:transcript", px(400.0));
+        assert!(
+            probe.is_err(),
+            "{label}: expected transcript to land at the exact bottom, but scrolling down succeeded (was not at bottom)"
+        );
+        assert!(
+            !app.screen().shows("Jump to latest"),
+            "{label}: Jump to latest button should not show when at bottom"
+        );
+    };
+
+    let mut config = EngineConfig::new(Root::of::<SessionSwitchBottomShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Cold open with tall multi-paragraph Markdown rows.
+    assert_at_bottom(&mut app, "cold open s1", "TAIL_MARKER_s1_v1");
+
+    // 2. Switch from measured longer s1 -> cached shorter s2 via the Sessions drawer.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("Session Two").unwrap();
+    app.press("Session Two").unwrap();
+    assert_at_bottom(&mut app, "cached switch s1 -> s2", "TAIL_MARKER_s2_v1");
+
+    // 3. Scroll up in s2, then switch to cached longer s3.
+    app.scroll("id:transcript", px(-600.0)).unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("Session Three").unwrap();
+    app.press("Session Three").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "cached switch from scrolled-up s2 -> s3",
+        "TAIL_MARKER_s3_v1",
+    );
+
+    // 4. Post-cache disjoint full reload arrives while user has not scrolled s3.
+    app.press("id:trigger-full-reload").unwrap();
+    app.wait_for("reloaded=1").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "post-cache disjoint full reload on s3",
+        "TAIL_MARKER_s3_reload1",
+    );
+
+    // 5. Post-cache partial-overlap reload arrives while user has not scrolled s3.
+    app.press("id:trigger-partial-reload").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "post-cache partial-overlap reload on s3",
+        "TAIL_MARKER_s3_partial",
+    );
+
+    // 6. Async bottom chrome (plan + predicted prompt) shrinks the list viewport
+    //    right after open: list must remain flush at the bottom.
+    app.press("id:trigger-async-chrome").unwrap();
+    assert_at_bottom(
+        &mut app,
+        "async composer chrome arrival on s3",
+        "TAIL_MARKER_s3_partial",
+    );
+
+    // 7. Uncached session switch (`Loading` -> populated) lands at the exact bottom.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("Session Four").unwrap();
+    app.press("Session Four").unwrap();
+    app.wait_for("Loading conversation…").unwrap();
+    app.press("id:finish-s4-load").unwrap();
+    assert_at_bottom(&mut app, "uncached load s4", "TAIL_MARKER_s4_v1");
+
+    // 8. Once the user scrolls up manually, subsequent live rows must NOT snap
+    //    the viewport back down to the bottom.
+    app.scroll("id:transcript", px(-700.0)).unwrap();
+    app.press("id:append-live-row").unwrap();
+    assert!(
+        app.scroll("id:transcript", px(100.0)).is_ok(),
+        "manual scroll-up must remain away from the bottom after a live update"
+    );
+}
+
+#[component]
+fn PendingQueuedMessageShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let queued = signal(vec![QueuedMessageView {
+        id: 99,
+        text: "Queued optimistically".to_owned(),
+        attachment_count: 0,
+        scheduled_at_ms: None,
+        pending: true,
+    }]);
+    host.queued = queued;
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            nsh_base::button()
+                .test_id("settle-queued")
+                .on_press(move || {
+                    queued.update(|items| {
+                        for item in items.iter_mut() {
+                            item.pending = false;
+                        }
+                    });
+                })
+                .child(text("Settle")),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn pending_queued_message_renders_syncing_badge_and_disables_row_actions() {
+    let mut app =
+        Headless::start(EngineConfig::new(Root::of::<PendingQueuedMessageShell>())).unwrap();
+    app.wait_for("Queued optimistically").unwrap();
+    app.wait_for("Syncing…").unwrap();
+    app.wait_for("id:queued-syncing-badge-99").unwrap();
+
+    // Pressing Edit on a pending optimistic item must be ignored while syncing.
+    let _ = app.press("id:queued-edit-99");
+    assert!(!app.screen().shows("Editing queued message"));
+
+    // Once the desktop authority acknowledges, Syncing disappears and Edit works.
+    app.press("id:settle-queued").unwrap();
+    app.wait_for_gone(
+        "id:queued-syncing-badge-99",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:queued-edit-99").unwrap();
+    app.wait_for("Editing queued message").unwrap();
+}
+
+#[component]
+fn LoadingSkeletonShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    host.timeline = signal(Vec::new());
+    host.conversation = signal(ConversationState::Loading);
+    session::session(host)
+}
+
+#[test]
+fn loading_conversation_renders_native_skeleton_with_status_text() {
+    let mut app = Headless::start(EngineConfig::new(Root::of::<LoadingSkeletonShell>())).unwrap();
+    app.wait_for("id:conversation-loading-skeleton").unwrap();
+    app.wait_for("Loading conversation…").unwrap();
+}
+
+#[test]
+fn collapsing_projects_docks_projects_to_bottom_and_expands_desktop_style_bot_sidebar() {
+    let mut config = EngineConfig::new(Root::of::<BotShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(900.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Desktop-synced in-chat Bot notices render live work + needs-you previews.
+    app.wait_for("id:mobile-bot-chat-needs-you-notice").unwrap();
+    app.wait_for("Needs you · Approve release push").unwrap();
+    app.wait_for("id:mobile-bot-chat-live-work-notice").unwrap();
+    app.wait_for("Running 1 task(s) · 1 managed session(s)")
+        .unwrap();
+
+    // 2. Open the left screen (Sessions drawer): starts in split mode with both Bots and Projects.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-projects-toggle").unwrap();
+
+    // Collapse Bots first, then collapse Projects -> Bots auto-expands into Full Bot Mode,
+    // and Projects docks cleanly to the bottom of the left screen.
+    app.press("id:mobile-sidebar-bots-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-mini-bot-nova").unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-projects-dock").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-nova").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-echo").unwrap();
+    app.wait_for("Running 1 background task").unwrap();
+    app.wait_for("Persistent engineering Bot").unwrap();
+
+    // 3. Every Bot starts collapsed by default in Full Bot Mode; every Bot row
+    //    exposes the fold chevron, while `+` new-topic appears only on the selected Bot.
+    app.wait_for("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-new-topic-bot-nova")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topics-toggle-bot-echo")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .shows("id:mobile-sidebar-bot-new-topic-bot-echo")
+    );
+    assert!(
+        !app.screen()
+            .shows("id:mobile-sidebar-bot-topic-sess-nova-home"),
+        "Full Bot Mode must start every Bot collapsed by default"
+    );
+
+    // Expanding an unselected Bot still keeps its `+` button hidden until selected.
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-echo")
+        .unwrap();
+    assert!(
+        !app.screen()
+            .shows("id:mobile-sidebar-bot-new-topic-bot-echo")
+    );
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-echo")
+        .unwrap();
+
+    // Expanding Nova persists across leaving and re-entering Full Bot Mode.
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
+        .unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-projects-dock",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-topic-sess-nova-home")
+        .unwrap();
+
+    // Toggling Nova back collapses its topic sub-list cleanly.
+    app.press("id:mobile-sidebar-bot-topics-toggle-bot-nova")
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-topic-sess-nova-home",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 4. Filter button opens the native Filter & sort sheet instead of blindly
+    //    toggling into an empty state; picking Running keeps Nova and hides Echo,
+    //    then resetting restores both Bots.
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-filter-sheet").unwrap();
+    app.press("id:mobile-bot-filter-status-running").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-nova").unwrap();
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-full-bot-bot-echo"),
+        "Running filter must hide idle Bot Echo"
+    );
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-filter-sheet").unwrap();
+    app.press("id:mobile-bot-filter-reset").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-echo").unwrap();
+
+    // 5. Expanding from the bottom-docked Projects bar restores the normal split mode.
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-projects-dock",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-bot-nova").unwrap();
+    app.wait_for("Projects").unwrap();
+}
+
+#[component]
+fn UserImageThumbnailShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::bot_chat::BotChatBannerView;
+    const SAMPLE_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+    let mut host = host_with(None, None);
+    let preview = host.attachment_preview;
+    host.on_open_attachment = Rc::new(move |item: &AttachmentItem| {
+        preview.set(Some(item.clone()));
+    });
+    host.on_close_attachment = Rc::new(move || preview.set(None));
+    host.bot.chat.banner.set(Some(BotChatBannerView {
+        bot_id: "bot-capsule".to_owned(),
+        bot_name: "Capsule".to_owned(),
+        bot_description: "Design companion".to_owned(),
+        expression_label: "Online".to_owned(),
+        is_paused: false,
+        authority_host_label: "local".to_owned(),
+        is_headless_server: false,
+        avatar_svg: None,
+        active_worker_count: 0,
+        managed_session_count: 0,
+        managed_controlled_count: 0,
+        needs_you_count: 0,
+        needs_you_preview_title: None,
+        first_look_summary: None,
+        quota_resume_caption: None,
+        offers: Vec::new(),
+        active_session_id: Some("one".to_owned()),
+        active_topic_title: "Main chat".to_owned(),
+        active_topic_is_home: true,
+        active_topic_is_archived: false,
+        topic_count: 1,
+        topics_supported: true,
+        topics: Vec::new(),
+    }));
+    let mut user = entry(
+        "bot-user:1",
+        EntryKind::User,
+        "",
+        "Make an avatar based on this picture",
+    );
+    user.last_sequence = 1;
+    user.reaction = Some("😎".into());
+    user.attachments = vec![
+        AttachmentItem {
+            id: "bot-user:1:0".to_owned(),
+            label: "pasted-image.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: SAMPLE_PNG.to_owned(),
+        },
+        AttachmentItem {
+            id: "bot-user:1:1".to_owned(),
+            label: "hydrating-image.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: "vibex-inline-attachment://1".to_owned(),
+        },
+    ];
+    host.timeline = signal(vec![user]);
+    session::session(host)
+}
+
+#[test]
+fn user_message_renders_image_thumbnails_above_bubble_and_opens_preview() {
+    let mut config = EngineConfig::new(Root::of::<UserImageThumbnailShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("id:user-message-image-thumbnails").unwrap();
+    app.wait_for("id:user-message-image-tile:bot-user:1:0")
+        .unwrap();
+    app.wait_for("id:user-message-image-tile:bot-user:1:1")
+        .unwrap();
+    app.wait_for("Make an avatar based on this picture")
+        .unwrap();
+
+    // Thumbnail strip sits cleanly ABOVE the user message bubble text, matching Desktop.
+    let strip_rect = app
+        .screen()
+        .layout("id:user-message-image-thumbnails")
+        .unwrap()
+        .expect("thumbnail strip layout");
+    let bubble_rect = app
+        .screen()
+        .layout("Make an avatar based on this picture")
+        .unwrap()
+        .expect("user bubble text layout");
+    assert!(
+        strip_rect.bounds.origin.y + strip_rect.bounds.size.height <= bubble_rect.bounds.origin.y,
+        "thumbnail strip ({strip_rect:?}) must appear above the user message bubble ({bubble_rect:?})"
+    );
+
+    // Image attachments shown in the top thumbnail strip omit redundant filename pills below.
+    assert!(
+        !app.screen().shows("pasted-image.png"),
+        "ready image thumbnail must hide redundant green filename chip below bubble"
+    );
+    assert!(
+        !app.screen().shows("hydrating-image.png"),
+        "hydrating image thumbnail must hide redundant green filename chip below bubble"
+    );
+
+    // Tapping the thumbnail opens the Attachment preview sheet showing the filename & image.
+    app.press("id:user-message-image-tile:bot-user:1:0")
+        .unwrap();
+    app.wait_for("Attachment").unwrap();
+    app.wait_for("pasted-image.png").unwrap();
+}
+
+#[component]
+fn SidebarBadgesAndCreationShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotDirectTopicView, BotSecondLineTone, BotSidebarRowView},
+        new_session::{
+            NewBotAutonomy, NewBotColorChoice, NewBotHost, NewBotPresetView, NewBotReplyStyle,
+        },
+        session::{BotSessionHost, SidebarBotBadge, SidebarRowKind, SidebarSideChatBadgeState},
+    };
+
+    let mut host = host_with(None, None);
+    let bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+    bot.sidebar_bots.set(vec![BotSidebarRowView {
+        bot_id: "bot-nova".to_owned(),
+        name: "Nova".to_owned(),
+        avatar_svg: None,
+        accent_hex: None,
+        tag: None,
+        expression_label: "Online".to_owned(),
+        second_line: "Release coordinator".to_owned(),
+        second_line_tone: BotSecondLineTone::Muted,
+        activity_ts_ms: 0,
+        active_workers: 0,
+        managed_session_count: 1,
+        needs_you_count: 0,
+        unread_count: 0,
+        is_running: false,
+        is_paused: false,
+        is_quota_limited: false,
+        active: false,
+        topics_supported: true,
+        topics: vec![
+            BotDirectTopicView {
+                bot_id: "bot-nova".to_owned(),
+                session_id: "sess-nova-home".to_owned(),
+                title: "Main chat".to_owned(),
+                is_home: true,
+                is_archived: false,
+                is_active: false,
+                is_running: false,
+                unread_count: 0,
+                pending_attention_count: 0,
+                preview: None,
+                updated_at_ms: 0,
+            },
+            BotDirectTopicView {
+                bot_id: "bot-nova".to_owned(),
+                session_id: "sess-nova-release".to_owned(),
+                title: "Canary rollout plan".to_owned(),
+                is_home: false,
+                is_archived: false,
+                is_active: false,
+                is_running: false,
+                unread_count: 0,
+                pending_attention_count: 0,
+                preview: None,
+                updated_at_ms: 0,
+            },
+        ],
+    }]);
+    host.bot = bot;
+
+    // Provide a project session carrying all 5 desktop-parity badges.
+    let base_rows = host.sidebar.rows.clone();
+    host.sidebar.rows = Rc::new(move |query: &str| {
+        let mut rows = base_rows(query);
+        for row in &mut rows {
+            if row.kind == SidebarRowKind::Session && row.id == "s1" {
+                row.bot_badge = Some(SidebarBotBadge {
+                    bot_id: "bot-nova".to_owned(),
+                    bot_name: "Nova".to_owned(),
+                    avatar_svg: None,
+                    paused_by_human: false,
+                });
+                row.side_chat_badge = Some(SidebarSideChatBadgeState::Running);
+                row.browser_control = true;
+                row.computer_control = true;
+                row.phone_control = true;
+            }
+        }
+        rows
+    });
+    host.new_runtime.summary.set(Some(
+        vibex_mobile_ui::screens::session::RuntimeSummaryView {
+            agent_id: "claude".to_owned(),
+            agent: "Claude".to_owned(),
+            model_id: "claude-sonnet-4".to_owned(),
+            model: "Sonnet 4".to_owned(),
+            reasoning: String::new(),
+            mode: String::new(),
+            reasoning_set: false,
+            mode_set: false,
+            options_set: false,
+            available: true,
+        },
+    ));
+
+    let created_bots = signal(0usize);
+    let new_bot_name = signal(String::new());
+    let new_session_open = host.new_session_open;
+    host.new_bot = Some(NewBotHost {
+        enabled: signal(true),
+        presets: vec![NewBotPresetView {
+            id: "preset-orb".to_owned(),
+            name: "Orb".to_owned(),
+            traits: "Warm and steady".to_owned(),
+            default_color_id: "coral".to_owned(),
+            preview_svg: String::new(),
+        }],
+        colors: vec![NewBotColorChoice {
+            id: "coral".to_owned(),
+            label: "Coral".to_owned(),
+            hex: 0xF97316,
+        }],
+        selected_preset_id: signal("preset-orb".to_owned()),
+        selected_color_id: signal("coral".to_owned()),
+        render_preview_svg: Rc::new(|_, _| String::new()),
+        name: new_bot_name,
+        description: signal(String::new()),
+        reply_style: signal(NewBotReplyStyle::WarmDetailed),
+        autonomy: signal(NewBotAutonomy::StandardEngineering),
+        allowed_project_ids: signal(Vec::new()),
+        busy: signal(false),
+        error: signal(None),
+        on_create: Rc::new(move || {
+            created_bots.update(|n| *n += 1);
+            new_session_open.set(false);
+        }),
+    });
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            text(move || format!("created_bots={}", created_bots.get()))
+                .test_id("created-bots-counter"),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn sidebar_row_badges_unified_search_and_dual_mode_creation_work() {
+    let mut config = EngineConfig::new(Root::of::<SidebarBadgesAndCreationShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Open left drawer: verify all 5 desktop-parity project session row badges render.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:sidebar-session-bot-badge-s1").unwrap();
+    app.wait_for("id:sidebar-session-side-chat-s1").unwrap();
+    app.wait_for("id:sidebar-session-control-browser-s1")
+        .unwrap();
+    app.wait_for("id:sidebar-session-control-computer-s1")
+        .unwrap();
+    app.wait_for("id:sidebar-session-control-phone-s1").unwrap();
+
+    // 2. Unified search in Split Mode matches Bot direct topics inline.
+    app.type_text("text:Search sessions", "Canary").unwrap();
+    app.wait_for("id:mobile-sidebar-search-bot-topic-sess-nova-release")
+        .unwrap();
+    app.press("role:button[Clear search]").unwrap();
+
+    // 3. Top `+` with Projects expanded defaults to New Session mode, and switcher
+    //    allows jumping into New Bot mode freely.
+    app.press("id:mobile-sidebar-new-creation").unwrap();
+    app.wait_for("id:new-creation-mode-switcher").unwrap();
+    assert!(
+        !app.screen().shows("id:new-bot-form"),
+        "Projects expanded must default `+` to New session mode"
+    );
+    app.press("id:new-creation-mode-bot").unwrap();
+    app.wait_for("id:new-bot-form").unwrap();
+    app.press("id:new-creation-mode-session").unwrap();
+    app.wait_for_gone("id:new-bot-form", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 4. Collapse Projects -> Full Bot Mode: unified search finds Project sessions too,
+    //    and top `+` now defaults straight into New Bot mode.
+    app.press("role:button[Sessions]").unwrap();
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.type_text("text:Search sessions", "Fix the tests")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-search-projects")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-search-project-session-s2")
+        .unwrap();
+    app.press("role:button[Clear search]").unwrap();
+
+    app.press("id:mobile-sidebar-new-creation").unwrap();
+    app.wait_for("id:new-bot-form").unwrap();
+    app.type_text("id:new-bot-name-input", "Spark").unwrap();
+    app.press("id:new-bot-submit").unwrap();
+    app.wait_for("created_bots=1").unwrap();
+}
+
+#[component]
+fn BotRoomShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotSecondLineTone, BotSidebarRowView},
+        bot_room::{
+            BotRoomActiveView, BotRoomMemberView, BotRoomMessageView, BotRoomReplyModeView,
+            BotRoomSenderKindView, BotRoomSidebarRowView, BotRoomStreamingReplyView,
+        },
+        new_session::NewBotRoomHost,
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let mut bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+
+    let nova_member = BotRoomMemberView {
+        bot_id: "bot-nova".to_owned(),
+        name: "Nova".to_owned(),
+        avatar_svg: None,
+        expression_label: "Idle".to_owned(),
+        is_lead: true,
+        is_running: false,
+        is_paused: false,
+        is_remote: false,
+        instance_label: None,
+    };
+    let echo_member = BotRoomMemberView {
+        bot_id: "bot-echo".to_owned(),
+        name: "Echo".to_owned(),
+        avatar_svg: None,
+        expression_label: "Working".to_owned(),
+        is_lead: false,
+        is_running: true,
+        is_paused: false,
+        is_remote: false,
+        instance_label: None,
+    };
+    let spark_member = BotRoomMemberView {
+        bot_id: "bot-spark".to_owned(),
+        name: "Spark".to_owned(),
+        avatar_svg: None,
+        expression_label: "Idle".to_owned(),
+        is_lead: false,
+        is_running: false,
+        is_paused: false,
+        is_remote: false,
+        instance_label: None,
+    };
+
+    bot.sidebar_bots.set(vec![
+        BotSidebarRowView {
+            bot_id: "bot-nova".to_owned(),
+            name: "Nova".to_owned(),
+            avatar_svg: None,
+            accent_hex: None,
+            tag: None,
+            expression_label: "Idle".to_owned(),
+            second_line: "Release coordinator".to_owned(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: 0,
+            active_workers: 0,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: 0,
+            is_running: false,
+            is_paused: false,
+            is_quota_limited: false,
+            active: false,
+            topics_supported: true,
+            topics: Vec::new(),
+        },
+        BotSidebarRowView {
+            bot_id: "bot-echo".to_owned(),
+            name: "Echo".to_owned(),
+            avatar_svg: None,
+            accent_hex: None,
+            tag: None,
+            expression_label: "Working".to_owned(),
+            second_line: "Backend specialist".to_owned(),
+            second_line_tone: BotSecondLineTone::Accent,
+            activity_ts_ms: 0,
+            active_workers: 1,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: 0,
+            is_running: true,
+            is_paused: false,
+            is_quota_limited: false,
+            active: false,
+            topics_supported: true,
+            topics: Vec::new(),
+        },
+    ]);
+
+    let initial_room_row = BotRoomSidebarRowView {
+        room_id: "room-1".to_owned(),
+        title: "Release Crew".to_owned(),
+        members: vec![nova_member.clone(), echo_member.clone()],
+        lead_bot_id: "bot-nova".to_owned(),
+        reply_mode: BotRoomReplyModeView::DefaultBot,
+        preview: "Echo: Build looks green".to_owned(),
+        streaming_label: None,
+        updated_at_ms: 1_000,
+        unread_count: 2,
+        is_running: false,
+        needs_you_count: 0,
+        active: false,
+    };
+    let sidebar_rooms = bot.sidebar_rooms;
+    sidebar_rooms.set(vec![initial_room_row]);
+
+    let active_room = bot.room.active_room;
+    let room_messages = bot.room.messages;
+    let room_streaming = bot.room.streaming;
+    let last_sent = signal(String::new());
+    let created_rooms = signal(0usize);
+
+    let nova_for_open = nova_member.clone();
+    let echo_for_open = echo_member.clone();
+    let spark_for_open = spark_member.clone();
+    bot.on_select_room = Rc::new(move |rid: &str| {
+        if rid == "room-1" {
+            sidebar_rooms.update(|list| {
+                for r in list.iter_mut() {
+                    r.active = r.room_id == rid;
+                    if r.active {
+                        r.unread_count = 0;
+                    }
+                }
+            });
+            active_room.set(Some(BotRoomActiveView {
+                room_id: "room-1".to_owned(),
+                title: "Release Crew".to_owned(),
+                lead_bot_id: "bot-nova".to_owned(),
+                last_addressed_bot_id: None,
+                reply_mode: BotRoomReplyModeView::DefaultBot,
+                members: vec![nova_for_open.clone(), echo_for_open.clone()],
+                available_to_add: vec![spark_for_open.clone()],
+                unreachable_labels: Vec::new(),
+            }));
+            room_messages.set(vec![
+                BotRoomMessageView {
+                    id: "m1".to_owned(),
+                    sender_kind: BotRoomSenderKindView::User,
+                    sender_bot_id: None,
+                    sender_label: "You".to_owned(),
+                    sender_avatar_svg: None,
+                    text: "@Nova status check".to_owned(),
+                    routed_bot_names: vec!["Nova".to_owned()],
+                    created_at_ms: 0,
+                    pending: false,
+                },
+                BotRoomMessageView {
+                    id: "m2".to_owned(),
+                    sender_kind: BotRoomSenderKindView::Bot,
+                    sender_bot_id: Some("bot-nova".to_owned()),
+                    sender_label: "Nova".to_owned(),
+                    sender_avatar_svg: None,
+                    text: "All **checks** passed cleanly.".to_owned(),
+                    routed_bot_names: Vec::new(),
+                    created_at_ms: 0,
+                    pending: false,
+                },
+            ]);
+            room_streaming.set(vec![BotRoomStreamingReplyView {
+                room_id: "room-1".to_owned(),
+                bot_id: "bot-echo".to_owned(),
+                sender_label: "Echo".to_owned(),
+                avatar_svg: None,
+                text: "Drafting release summary…".to_owned(),
+            }]);
+        }
+    });
+
+    bot.room.on_send = Rc::new(move |_rid: &str, text: &str| {
+        last_sent.set(text.to_owned());
+        room_messages.update(|msgs| {
+            msgs.push(BotRoomMessageView {
+                id: "m3".to_owned(),
+                sender_kind: BotRoomSenderKindView::User,
+                sender_bot_id: None,
+                sender_label: "You".to_owned(),
+                sender_avatar_svg: None,
+                text: text.to_owned(),
+                routed_bot_names: Vec::new(),
+                created_at_ms: 0,
+                pending: false,
+            });
+        });
+    });
+    bot.room.on_stop = Rc::new(move |_rid: &str| {
+        room_streaming.set(Vec::new());
+    });
+    bot.room.on_rename = Rc::new(move |_rid: &str, next_title: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut() {
+                room.title = next_title.to_owned();
+            }
+        });
+        sidebar_rooms.update(|list| {
+            for r in list.iter_mut() {
+                r.title = next_title.to_owned();
+            }
+        });
+    });
+    bot.room.on_set_reply_mode = Rc::new(move |_rid: &str, mode: BotRoomReplyModeView| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut() {
+                room.reply_mode = mode;
+            }
+        });
+    });
+    bot.room.on_set_lead = Rc::new(move |_rid: &str, bid: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut() {
+                room.lead_bot_id = bid.to_owned();
+                for m in &mut room.members {
+                    m.is_lead = m.bot_id == bid;
+                }
+            }
+        });
+    });
+    bot.room.on_add_member = Rc::new(move |_rid: &str, bid: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut()
+                && let Some(pos) = room.available_to_add.iter().position(|m| m.bot_id == bid)
+            {
+                let added = room.available_to_add.remove(pos);
+                room.members.push(added);
+            }
+        });
+    });
+    bot.room.on_remove_member = Rc::new(move |_rid: &str, bid: &str| {
+        active_room.update(|r| {
+            if let Some(room) = r.as_mut()
+                && room.members.len() > 1
+                && let Some(pos) = room.members.iter().position(|m| m.bot_id == bid)
+            {
+                let removed = room.members.remove(pos);
+                room.available_to_add.push(removed);
+            }
+        });
+    });
+    bot.room.on_delete = Rc::new(move |rid: &str| {
+        sidebar_rooms.update(|list| list.retain(|r| r.room_id != rid));
+        active_room.set(None);
+    });
+    bot.room.on_close = Rc::new(move || {
+        active_room.set(None);
+    });
+    host.bot = bot;
+
+    let new_session_open = host.new_session_open;
+    let create_room_title = signal(String::new());
+    let create_room_selected = signal(Vec::<String>::new());
+    let create_room_lead = signal(None::<String>);
+    host.new_bot_room = Some(NewBotRoomHost {
+        enabled: signal(true),
+        available_bots: signal(vec![nova_member, echo_member, spark_member]),
+        title: create_room_title,
+        selected_bot_ids: create_room_selected,
+        lead_bot_id: create_room_lead,
+        reply_mode: signal(BotRoomReplyModeView::DefaultBot),
+        busy: signal(false),
+        error: signal(None),
+        render_avatar: None,
+        on_create: Rc::new(move || {
+            created_rooms.update(|n| *n += 1);
+            new_session_open.set(false);
+        }),
+    });
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            text(move || {
+                format!(
+                    "sent={}|created_rooms={}",
+                    last_sent.get(),
+                    created_rooms.get()
+                )
+            })
+            .test_id("bot-room-test-telemetry"),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_group_rooms_sidebar_chat_mentions_settings_and_creation_work() {
+    let mut config = EngineConfig::new(Root::of::<BotRoomShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Open left drawer: verify Group Room shows in Split Mode strip and Full Bot Mode list.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-room-room-1").unwrap();
+    app.wait_for("id:mobile-sidebar-room-unread-room-1")
+        .unwrap();
+
+    // Collapse Projects -> Full Bot Mode shows Group chats section above Direct Bots.
+    app.press("id:mobile-sidebar-projects-toggle").unwrap();
+    app.wait_for("id:mobile-sidebar-rooms-full-section")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-room-room-1").unwrap();
+
+    // Filter sheet narrows cleanly to Group chats only, then resets.
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-bot-filter-scope-rooms").unwrap();
+    app.press("id:mobile-bot-filter-scope-rooms").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    assert!(
+        !app.screen().shows("id:mobile-sidebar-full-bot-bot-nova"),
+        "Group chats only filter must hide direct Bots"
+    );
+    app.wait_for("id:mobile-sidebar-full-room-room-1").unwrap();
+    app.press("id:mobile-sidebar-bots-filter").unwrap();
+    app.wait_for("id:mobile-bot-filter-reset").unwrap();
+    app.press("id:mobile-bot-filter-reset").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bots-filter-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 2. Open the Group Room chat: verify persisted messages + live streaming reply render.
+    app.press("id:mobile-sidebar-full-room-room-1").unwrap();
+    app.wait_for("id:mobile-bot-room-page").unwrap();
+    app.wait_for("id:mobile-bot-room-msg-m1").unwrap();
+    app.wait_for("id:mobile-bot-room-msg-m2").unwrap();
+    app.wait_for("id:mobile-bot-room-streaming-bot-echo")
+        .unwrap();
+
+    // Stop active streaming so Send button appears, then use @Nova chip + send message.
+    app.press("id:mobile-bot-room-stop").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-room-streaming-bot-echo",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.press("id:mobile-bot-room-chip-bot-nova").unwrap();
+    app.wait_for("Will wake: Nova").unwrap();
+    app.type_text("id:mobile-bot-room-composer-input", "ship it")
+        .unwrap();
+    app.press("id:mobile-bot-room-send").unwrap();
+    app.wait_for("sent=@Nova ship it|created_rooms=0").unwrap();
+
+    // 3. Open Group Settings sheet: switch reply mode, set lead, add & remove member, delete room.
+    app.press("id:mobile-bot-room-header-title").unwrap();
+    app.wait_for("id:mobile-bot-room-settings-sheet").unwrap();
+    app.press("id:mobile-bot-room-mode-all").unwrap();
+    app.press("id:mobile-bot-room-set-lead-bot-echo").unwrap();
+    app.press("id:mobile-bot-room-add-member-bot-spark")
+        .unwrap();
+    app.wait_for("id:mobile-bot-room-remove-member-bot-spark")
+        .unwrap();
+    app.press("id:mobile-bot-room-remove-member-bot-spark")
+        .unwrap();
+
+    // Delete room asks for destructive confirmation first.
+    app.answer_dialogs_myself();
+    app.press("id:mobile-bot-room-delete").unwrap();
+    let dlg = app
+        .pending_dialog()
+        .expect("deleting group chat must confirm first")
+        .clone();
+    assert_eq!(dlg.title.as_deref(), Some("Delete this group chat?"));
+    app.answer_dialog(nsh_testing::DialogAnswer::Press("Delete".into()))
+        .unwrap();
+    app.wait_for_gone("id:mobile-bot-room-page", std::time::Duration::from_secs(3))
+        .unwrap();
+
+    // 4. Create a new Bot Group Chat from the Full Bot sidebar's quick New Group button.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-new-room").unwrap();
+    app.press("id:mobile-sidebar-new-room").unwrap();
+    app.wait_for("id:new-bot-room-form").unwrap();
+    app.press("id:new-bot-room-member-bot-nova").unwrap();
+    app.press("id:new-bot-room-member-bot-echo").unwrap();
+    app.type_text("id:new-bot-room-title-input", "Launch Squad")
+        .unwrap();
+    app.press("id:new-bot-room-submit").unwrap();
+    app.wait_for("sent=@Nova ship it|created_rooms=1").unwrap();
+}
+
+#[component]
+fn BotFavoritesShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotSecondLineTone, BotSidebarRowView},
+        bot_room::{BotRoomMemberView, BotRoomReplyModeView, BotRoomSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let mut bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+    bot.projects_collapsed.set(true);
+
+    let make_bot =
+        |id: &str, name: &str, hex: Option<u32>, active: bool, unread: usize| BotSidebarRowView {
+            bot_id: id.to_owned(),
+            name: name.to_owned(),
+            avatar_svg: None,
+            accent_hex: hex,
+            tag: None,
+            expression_label: "Idle".to_owned(),
+            second_line: "Ready".to_owned(),
+            second_line_tone: BotSecondLineTone::Muted,
+            activity_ts_ms: 1_000,
+            active_workers: 0,
+            managed_session_count: 0,
+            needs_you_count: 0,
+            unread_count: unread,
+            is_running: false,
+            is_paused: false,
+            is_quota_limited: false,
+            active,
+            topics_supported: true,
+            topics: Vec::new(),
+        };
+
+    bot.sidebar_bots.set(vec![
+        make_bot("bot-capsule", "Capsule", Some(0xF59E0B), false, 0),
+        make_bot("bot-cloud", "Cloud", Some(0x0EA5E9), true, 0),
+        make_bot("bot-star", "Star", Some(0xF97316), false, 2),
+        make_bot("bot-cat", "Cat", None, false, 0),
+    ]);
+    bot.sidebar_rooms.set(vec![BotRoomSidebarRowView {
+        room_id: "room-team".to_owned(),
+        title: "Team Squad".to_owned(),
+        members: vec![BotRoomMemberView {
+            bot_id: "bot-capsule".to_owned(),
+            name: "Capsule".to_owned(),
+            avatar_svg: None,
+            expression_label: "Idle".to_owned(),
+            is_lead: true,
+            is_running: false,
+            is_paused: false,
+            is_remote: false,
+            instance_label: None,
+        }],
+        lead_bot_id: "bot-capsule".to_owned(),
+        reply_mode: BotRoomReplyModeView::DefaultBot,
+        preview: "Capsule: Ready".to_owned(),
+        streaming_label: None,
+        updated_at_ms: 2_000,
+        unread_count: 1,
+        is_running: false,
+        needs_you_count: 0,
+        active: false,
+    }]);
+
+    // Pre-populate pinned favorites (mirrors Desktop's ui_state.bot_sidebar.pinned_keys).
+    bot.pinned_keys.set(vec![
+        "bot:bot-capsule".to_owned(),
+        "bot:bot-cloud".to_owned(),
+        "room:room-team".to_owned(),
+    ]);
+
+    let selected_log: Signal<String> = signal(String::new());
+    bot.on_select_bot = Rc::new(move |id: &str| {
+        selected_log.set(format!("bot:{id}"));
+    });
+    bot.on_select_room = Rc::new(move |id: &str| {
+        selected_log.set(format!("room:{id}"));
+    });
+    let pinned_keys_sig = bot.pinned_keys;
+    host.bot = bot;
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    text(move || format!("selected={}", selected_log.get()))
+                        .text_size(px(10.0))
+                        .test_id("bot-favorites-telemetry"),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("bot-favorites-set-one")
+                        .on_press(move || {
+                            pinned_keys_sig.set(vec!["bot:bot-cloud".to_owned()]);
+                        })
+                        .child(text("set1").text_size(px(10.0))),
+                )
+                .child(
+                    nsh_base::button()
+                        .test_id("bot-favorites-set-five")
+                        .on_press(move || {
+                            pinned_keys_sig.set(vec![
+                                "bot:bot-capsule".to_owned(),
+                                "bot:bot-cloud".to_owned(),
+                                "bot:bot-star".to_owned(),
+                                "bot:bot-cat".to_owned(),
+                                "room:room-team".to_owned(),
+                            ]);
+                        })
+                        .child(text("set5").text_size(px(10.0))),
+                ),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_favorites_showcase_renders_at_top_of_full_bot_mode_and_supports_pin_unpin() {
+    let mut config = EngineConfig::new(Root::of::<BotFavoritesShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // Open left drawer into Full Bot Mode.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-bot-favorites").unwrap();
+
+    // 1. All 3 pinned favorites (2 Bots + 1 Room) render in the top Favorites Showcase.
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
+
+    // 2. Tapping a favorite Bot selects it and closes the drawer; tapping a favorite Room selects the Room.
+    app.press("id:mobile-sidebar-favorite-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("selected=bot:bot-cloud").unwrap();
+
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
+    app.press("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
+    app.wait_for("selected=room:room-team").unwrap();
+
+    // 3. Long-pressing a pinned favorite tile offers "Unpin from top" and removes it live.
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-capsule")
+        .unwrap();
+    app.long_press("id:mobile-sidebar-favorite-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("Unpin from top").unwrap();
+    app.press("Unpin from top").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-favorite-bot-bot-capsule",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 4. Long-pressing an unpinned Bot row offers "Pin to top" and adds it to Favorites Showcase.
+    app.wait_for("id:mobile-sidebar-full-bot-bot-star").unwrap();
+    app.long_press("id:mobile-sidebar-full-bot-bot-star")
+        .unwrap();
+    app.wait_for("Pin to top").unwrap();
+    app.press("Pin to top").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-star")
+        .unwrap();
+
+    // 5. Verify 1-item hero layout and 4+-item compact strip layout both render cleanly.
+    app.press("id:bot-favorites-set-one").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-cloud")
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-favorite-bot-bot-star",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    app.press("id:bot-favorites-set-five").unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-bot-cat")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-room-room-team")
+        .unwrap();
+}
+
+#[component]
+fn BotCustomGroupsShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotCustomGroupView, BotSecondLineTone, BotSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let bot = BotSessionHost::inert();
+    bot.feature_enabled.set(true);
+    bot.projects_collapsed.set(true);
+
+    let make_bot = |id: &str, name: &str, unread: usize| BotSidebarRowView {
+        bot_id: id.to_owned(),
+        name: name.to_owned(),
+        avatar_svg: None,
+        accent_hex: None,
+        tag: None,
+        expression_label: "Idle".to_owned(),
+        second_line: "Ready".to_owned(),
+        second_line_tone: BotSecondLineTone::Muted,
+        activity_ts_ms: 1_000,
+        active_workers: 0,
+        managed_session_count: 0,
+        needs_you_count: 0,
+        unread_count: unread,
+        is_running: false,
+        is_paused: false,
+        is_quota_limited: false,
+        active: false,
+        topics_supported: true,
+        topics: Vec::new(),
+    };
+
+    bot.sidebar_bots.set(vec![
+        make_bot("bot-cat", "Cat", 2),
+        make_bot("bot-capsule", "Capsule", 0),
+    ]);
+    bot.custom_groups.set(vec![BotCustomGroupView {
+        id: "grp-test".to_owned(),
+        name: "test".to_owned(),
+        collapsed: false,
+    }]);
+    let mut assignments = std::collections::BTreeMap::new();
+    assignments.insert("bot-cat".to_owned(), "grp-test".to_owned());
+    bot.bot_group_assignments.set(assignments);
+    host.bot = bot;
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_custom_groups_render_collapse_manage_and_assign_in_full_bot_mode() {
+    let mut config = EngineConfig::new(Root::of::<BotCustomGroupsShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // Open left drawer into Full Bot Mode.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+
+    // 1. Custom group "test" renders with "Cat" inside and "Other Bots" renders "Capsule" below.
+    app.wait_for("id:mobile-sidebar-bot-group-grp-test")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-cat").unwrap();
+    app.wait_for("id:mobile-sidebar-other-bots-header").unwrap();
+    app.wait_for("Other Bots").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+
+    // 2. Tapping group header collapses it (hiding "Cat" and showing count), tapping again expands.
+    app.press("id:mobile-sidebar-bot-group-grp-test").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-full-bot-bot-cat",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("test · 1").unwrap();
+    app.press("id:mobile-sidebar-bot-group-grp-test").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-cat").unwrap();
+
+    // 3. Create a new group via header `folder-plus` button.
+    app.press("id:mobile-sidebar-new-bot-group").unwrap();
+    app.wait_for("id:mobile-bot-group-create-sheet").unwrap();
+    app.type_text("id:mobile-bot-group-create-input", "Work")
+        .unwrap();
+    app.press("id:mobile-bot-group-create-submit").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-group-create-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("Work").unwrap();
+
+    // 4. Long-press ungrouped Bot ("Capsule") -> Move to group -> pick "test".
+    app.long_press("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("Move to group").unwrap();
+    app.press("Move to group").unwrap();
+    app.wait_for("id:mobile-bot-assign-group-sheet").unwrap();
+    app.press("id:mobile-bot-assign-group-option-grp-test")
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-assign-group-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    // Both Bots are now grouped, so "Other Bots" header disappears.
+    app.wait_for_gone(
+        "id:mobile-sidebar-other-bots-header",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+
+    // 5. Open group menu -> Rename "test" (pre-filled with current name) -> saves updated name.
+    app.press("id:mobile-sidebar-bot-group-menu-grp-test")
+        .unwrap();
+    app.wait_for("Rename group").unwrap();
+    app.press("Rename group").unwrap();
+    app.wait_for("id:mobile-bot-group-rename-sheet").unwrap();
+    app.type_text("id:mobile-bot-group-rename-input", " Core")
+        .unwrap();
+    app.press("id:mobile-bot-group-rename-submit").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-group-rename-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("test Core").unwrap();
+
+    // 6. Open group menu -> Manage Bots sheet -> untick Capsule so it returns under Other Bots.
+    app.press("id:mobile-sidebar-bot-group-menu-grp-test")
+        .unwrap();
+    app.wait_for("Manage Bots").unwrap();
+    app.press("Manage Bots").unwrap();
+    app.wait_for("id:mobile-bot-group-members-sheet").unwrap();
+    app.press("id:mobile-bot-group-member-toggle-bot-capsule")
+        .unwrap();
+    app.press("role:button[Close]").unwrap();
+    app.wait_for_gone(
+        "id:mobile-bot-group-members-sheet",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    app.wait_for("id:mobile-sidebar-other-bots-header").unwrap();
+
+    // 7. Delete group "test Core" -> confirms first, dissolves group, Bots stay intact.
+    app.answer_dialogs_myself();
+    app.press("id:mobile-sidebar-bot-group-menu-grp-test")
+        .unwrap();
+    app.wait_for("Delete group").unwrap();
+    app.press("Delete group").unwrap();
+    let dlg = app
+        .pending_dialog()
+        .expect("deleting custom Bot group must confirm first")
+        .clone();
+    assert_eq!(
+        dlg.message.as_deref(),
+        Some("Only dissolves the group; Bots stay intact.")
+    );
+    app.answer_dialog(nsh_testing::DialogAnswer::Press("Delete".into()))
+        .unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-group-grp-test",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
+    // Bots stay intact under "Other Bots" (since "Work" group still exists).
+    app.wait_for("id:mobile-sidebar-other-bots-header").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-cat").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+}
+
+#[component]
+fn BotTagsAndColdStartShell() -> impl IntoElement {
+    use vibex_mobile_ui::screens::{
+        bot_chat::{BotSecondLineTone, BotSidebarRowView},
+        session::BotSessionHost,
+    };
+
+    let mut host = host_with(None, None);
+    let bot = BotSessionHost::inert();
+    // Simulate cold start where user left in Full Bot Mode (`projects_collapsed = true`,
+    // `feature_enabled = true`) while Bot statuses are still loading and Project sessions
+    // are already present from cache.
+    bot.feature_enabled.set(true);
+    bot.projects_collapsed.set(true);
+    bot.overview_loading.set(true);
+    bot.pinned_keys.set(vec!["bot:bot-capsule".to_owned()]);
+
+    let sidebar_bots = bot.sidebar_bots;
+    let overview_loading = bot.overview_loading;
+    host.bot = bot;
+
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            nsh_base::button()
+                .test_id("bot-cold-start-finish-load")
+                .on_press(move || {
+                    let make_bot = |id: &str, name: &str, tag: Option<&str>| BotSidebarRowView {
+                        bot_id: id.to_owned(),
+                        name: name.to_owned(),
+                        avatar_svg: None,
+                        accent_hex: Some(0x0EA5E9),
+                        tag: tag.map(str::to_owned),
+                        expression_label: "Idle".to_owned(),
+                        second_line: "Ready".to_owned(),
+                        second_line_tone: BotSecondLineTone::Muted,
+                        activity_ts_ms: 1_000,
+                        active_workers: 0,
+                        managed_session_count: 0,
+                        needs_you_count: 0,
+                        unread_count: 0,
+                        is_running: false,
+                        is_paused: false,
+                        is_quota_limited: false,
+                        active: false,
+                        topics_supported: true,
+                        topics: Vec::new(),
+                    };
+                    sidebar_bots.set(vec![
+                        make_bot("bot-capsule", "Capsule", Some("Release")),
+                        make_bot("bot-cloud", "Cloud", None),
+                    ]);
+                    overview_loading.set(false);
+                })
+                .child(text("finish-bot-load").text_size(px(10.0))),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn bot_tags_and_full_bot_mode_cold_start_avoid_project_flash() {
+    let mut config = EngineConfig::new(Root::of::<BotTagsAndColdStartShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(1000.0));
+    let mut app = Headless::start(config).unwrap();
+
+    // 1. Cold start: opening left screen IMMEDIATELY shows Full Bot Mode (with Projects docked
+    // at bottom and loading state), never flashing the expanded Projects tree.
+    app.wait_for("Good morning").unwrap();
+    app.press("role:button[Sessions]").unwrap();
+    app.wait_for("id:mobile-sidebar-bots-full").unwrap();
+    app.wait_for("id:mobile-sidebar-projects-dock").unwrap();
+    app.wait_for("Loading Bots…").unwrap();
+    assert!(
+        !app.screen().shows("Fix the tests"),
+        "Projects sessions must not flash on cold start when Full Bot Mode was active"
+    );
+
+    // 2. Once Bots finish loading, tags render inline on Bot rows AND on Favorites Showcase tiles.
+    app.press("id:bot-cold-start-finish-load").unwrap();
+    app.wait_for("id:mobile-sidebar-full-bot-bot-capsule")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-tag-bot-capsule")
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-favorite-bot-tag-bot-capsule")
+        .unwrap();
+    app.wait_for("Release").unwrap();
+
+    // 3. Long-pressing an untagged Bot lets the user set a short tag, then clear it.
+    app.long_press("id:mobile-sidebar-full-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("Set tag").unwrap();
+    app.press("Set tag").unwrap();
+    app.wait_for("id:mobile-bot-tag-sheet").unwrap();
+    app.type_text("id:mobile-bot-tag-input", "Ops").unwrap();
+    app.press("id:mobile-bot-tag-submit").unwrap();
+    app.wait_for_gone("id:mobile-bot-tag-sheet", std::time::Duration::from_secs(3))
+        .unwrap();
+    app.wait_for("id:mobile-sidebar-bot-tag-bot-cloud").unwrap();
+    app.wait_for("Ops").unwrap();
+
+    app.long_press("id:mobile-sidebar-full-bot-bot-cloud")
+        .unwrap();
+    app.wait_for("Edit tag").unwrap();
+    app.press("Edit tag").unwrap();
+    app.wait_for("id:mobile-bot-tag-clear").unwrap();
+    app.press("id:mobile-bot-tag-clear").unwrap();
+    app.wait_for_gone(
+        "id:mobile-sidebar-bot-tag-bot-cloud",
+        std::time::Duration::from_secs(3),
+    )
+    .unwrap();
 }

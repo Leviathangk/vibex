@@ -879,6 +879,17 @@ impl RemoteGateway {
         )
     }
 
+    /// Tells connected clients a session's runtime selection changed outside
+    /// a request they made, such as an Agent switching its own mode, so they
+    /// refetch the runtime and its selection.
+    pub fn publish_runtime_invalidation(&self) -> VibexResult<()> {
+        self.inner.domain_events.publish(
+            "runtime",
+            self.inner.session_epoch.load(Ordering::Acquire),
+            None,
+        )
+    }
+
     /// Publishes an updated Agent subscription quota snapshot to connected
     /// remote clients so they reflect fresh quotas without polling.
     pub fn publish_agent_quota_updated(
@@ -1946,13 +1957,13 @@ impl RemoteGateway {
                         .map(|subscriptions| subscriptions.chunked_responses)
                         .unwrap_or(false);
                     rpcs.spawn(async move {
-                        let response = run_rpc_isolated(
+                        let response = Box::pin(run_rpc_isolated(
                             state,
                             proof,
                             device_role,
                             request,
                             Some(connection_auth),
-                        )
+                        ))
                         .await;
                         // The slot covers execution only: a session whose
                         // outbound queue is full must not keep refusing new
@@ -1974,13 +1985,13 @@ impl RemoteGateway {
                     Ok(Vec::new())
                 } else {
                     Ok(vec![RemoteJsonMessageV2::RpcResponse(
-                        run_rpc_isolated(
+                        Box::pin(run_rpc_isolated(
                             state.clone(),
                             proof.clone(),
                             ticket.auth.device_role,
                             request,
                             None,
-                        )
+                        ))
                         .await,
                     )])
                 }
@@ -5445,8 +5456,14 @@ async fn handle_active_text(
                 .map(|subscriptions| subscriptions.chunked_responses)
                 .unwrap_or(false);
             rpcs.spawn(async move {
-                let response =
-                    run_rpc_isolated(state, proof, device_role, request, connection_auth).await;
+                let response = Box::pin(run_rpc_isolated(
+                    state,
+                    proof,
+                    device_role,
+                    request,
+                    connection_auth,
+                ))
+                .await;
                 // The slot covers execution only. Waiting for room in a full
                 // outbound queue while holding it would let one slow reader
                 // turn every new RPC into `remote_rpc_concurrency_limit`. The
@@ -6525,13 +6542,15 @@ fn spawn_domain_events(
                     let active = subscriptions
                         .lock()
                         .map(|subscriptions| {
-                            ["file", "git", "sidebar", "provider", "device", "bot"]
-                                .into_iter()
-                                .filter(|topic| {
-                                    subscriptions.wants_domain_event(topic)
-                                        && domain_event_permitted(permission_level, topic)
-                                })
-                                .collect::<Vec<_>>()
+                            [
+                                "file", "git", "sidebar", "provider", "device", "bot", "runtime",
+                            ]
+                            .into_iter()
+                            .filter(|topic| {
+                                subscriptions.wants_domain_event(topic)
+                                    && domain_event_permitted(permission_level, topic)
+                            })
+                            .collect::<Vec<_>>()
                         })
                         .unwrap_or_default();
                     for domain in active {
@@ -6585,7 +6604,7 @@ fn subscription_topic_permitted(
 fn domain_event_permitted(permission_level: RemoteDevicePermissionLevel, channel: &str) -> bool {
     let action = match channel {
         "file" | "git" => RemoteActionClass::ReadProject,
-        "sidebar" | "bot" => RemoteActionClass::ReadAgentSession,
+        "sidebar" | "bot" | "runtime" => RemoteActionClass::ReadAgentSession,
         "provider" | "scheduled" | "automation" => RemoteActionClass::ReadProviderSettings,
         "device" => RemoteActionClass::ReadDeviceManagement,
         _ => return false,
@@ -7081,12 +7100,14 @@ async fn run_rpc_isolated(
                 read_only,
                 async move {
                     if !cancellable {
-                        return Some(process_rpc(&state, &proof, device_role, request).await);
+                        return Some(
+                            Box::pin(process_rpc(&state, &proof, device_role, request)).await,
+                        );
                     }
                     tokio::select! {
                         biased;
                         _ = cancelled => None,
-                        response = process_rpc(&state, &proof, device_role, request) => Some(response),
+                        response = Box::pin(process_rpc(&state, &proof, device_role, request)) => Some(response),
                     }
                 },
             ))
@@ -7111,7 +7132,7 @@ async fn run_rpc_isolated(
             connection_auth::run_scoped(
                 connection_auth,
                 read_only,
-                process_rpc(&state, &proof, device_role, request),
+                Box::pin(process_rpc(&state, &proof, device_role, request)),
             ),
         )
         .await
@@ -7128,10 +7149,12 @@ async fn run_rpc_isolated(
 ///
 /// Decided on the server from the operation itself: only a request the
 /// authority classifies as read-only (`is_read_only`, an exhaustive match per
-/// request type) is cancellable. A mutation contract on the request can only
+/// request type, delegating Bot and Forge passthroughs to their inner action's
+/// `is_read_only`) is cancellable. A mutation contract on the request can only
 /// make this stricter, so a mutating operation is never cancelled even when an
 /// older client leaves `mutation` out. A payload that does not decode, an
-/// unknown operation, and the Bot and Forge passthroughs are not cancellable.
+/// unknown operation, and mutating or sensitive Bot/Forge actions are not
+/// cancellable.
 /// The classification lives in `vibex-core`
 /// ([`RemoteRpcRequestV2::is_read_only`]), so a client decides with the same
 /// rule what it may compress; it runs after the connection's proof was
@@ -7275,7 +7298,7 @@ async fn process_rpc_inner(
         payload: request.payload,
     };
     // `run_rpc_isolated` bounds the whole RPC by its timeout class.
-    let legacy_response = state.dispatcher.dispatch(legacy).await;
+    let legacy_response = Box::pin(state.dispatcher.dispatch(legacy)).await;
     let response = response_from_legacy(legacy_response);
     if let Some(cache_key) = cache_key {
         store_cached_rpc_response(state, cache_key, response.clone())?;
@@ -15107,11 +15130,35 @@ mod tests {
             )
         };
 
-        // Catalogue and timeline reads: the bulk of the bytes.
+        // Catalogue, timeline, and read-only Bot/Forge queries: the bulk of the bytes.
         let sidebar = agent(vibex_core::RemoteAgentRequest::GetSidebarOrganization(
             vibex_core::RemoteSidebarOrganizationRequest { auth: auth.clone() },
         ));
         assert!(rpc_response_compressible(&sidebar));
+        let bot_statuses = agent(vibex_core::RemoteAgentRequest::BotRpc(
+            vibex_core::RemoteBotRpcRequest {
+                auth: auth.clone(),
+                request: vibex_core::RemoteBotAction::ListBotStatuses,
+            },
+        ));
+        assert!(rpc_is_cancellable(&bot_statuses));
+        assert!(rpc_response_compressible(&bot_statuses));
+        let bot_peers = agent(vibex_core::RemoteAgentRequest::BotRpc(
+            vibex_core::RemoteBotRpcRequest {
+                auth: auth.clone(),
+                request: vibex_core::RemoteBotAction::ListPeerInstances,
+            },
+        ));
+        assert!(!rpc_is_cancellable(&bot_peers));
+        assert!(!rpc_response_compressible(&bot_peers));
+        let forge_read = agent(vibex_core::RemoteAgentRequest::ForgeRpc(
+            vibex_core::RemoteForgeRpcRequest {
+                auth: auth.clone(),
+                request: vibex_core::RemoteForgeAction::ListPendingCleanupOffers,
+            },
+        ));
+        assert!(rpc_is_cancellable(&forge_read));
+        assert!(rpc_response_compressible(&forge_read));
         let prompts = provider(vibex_core::RemoteProviderRequest::PromptList(
             vibex_core::RemoteProviderPromptListRequest { auth: auth.clone() },
         ));
@@ -15397,6 +15444,33 @@ mod tests {
         assert!(new_frames < EVENTS, "batched into {new_frames} frames");
         assert_eq!(old_sequences, new_sequences);
         assert!(old_sequences.windows(2).all(|pair| pair[0] < pair[1]));
+        gateway.stop().await.unwrap();
+    }
+
+    /// A runtime selection that changed outside any client request, such as
+    /// an Agent switching its own mode, reaches a client subscribed to the
+    /// `runtime` topic as an invalidation it refetches on.
+    #[tokio::test]
+    async fn a_runtime_invalidation_reaches_runtime_subscribers() {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = test_gateway(
+            &directory,
+            RemoteGatewayConfig::loopback_enabled("127.0.0.1:0"),
+        );
+        let database_path = directory.path().join("gateway.db");
+        let address = gateway.start().await.unwrap().unwrap();
+        let mut client =
+            topic_subscriber(&gateway, &database_path, address, Vec::new(), "runtime").await;
+        gateway.publish_runtime_invalidation().unwrap();
+        let event = loop {
+            match next_json_message(&mut client).await {
+                RemoteJsonMessageV2::Event(event) => break event,
+                RemoteJsonMessageV2::EventBatch(mut batch) => break batch.events.remove(0),
+                _ => continue,
+            }
+        };
+        assert_eq!(event.channel, "runtime");
+        assert!(event.payload.is_none());
         gateway.stop().await.unwrap();
     }
 

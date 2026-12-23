@@ -22,9 +22,10 @@ use vibex_bot_ui::{
     BotLiveDockEdge, BotLivePillBridge, BotLivePillCommand, BotLivePillRoot, BotLivePillSnapshot,
     BotSpaceAppearance, BotSpaceLocale, BotSpaceThemePalette, PILL_COLLAPSED_HEIGHT_PX,
     PILL_COLLAPSED_WIDTH_PX, PILL_DRAG_THRESHOLD_PX, PILL_EDGE_SNAP_THRESHOLD_PX,
-    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX,
-    PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX, compute_mascot_drag_rect,
-    compute_pill_active_region, is_in_pill_drag_zone, resolve_dock_edge_snap,
+    PILL_EXPANDED_HEIGHT_PX, PILL_EXPANDED_WIDTH_PX, PILL_HOVER_HEIGHT_PX, PILL_HOVER_WIDTH_PX,
+    PILL_MASCOT_DRAG_WIDTH_PX, PILL_MASCOT_TOP_PAD_PX, PILL_SUBTITLE_COLLAPSED_HEIGHT_PX,
+    PILL_SUBTITLE_HOVER_HEIGHT_PX, compute_mascot_drag_rect, compute_pill_active_region,
+    is_in_pill_drag_zone, recent_floating_subtitles, resolve_dock_edge_snap,
 };
 use vibex_core::{
     BotAvatar, BotId, BotLiveCoPilotEvent, BotLiveCoPilotEventKind, BotLiveCoPilotPhase,
@@ -304,6 +305,19 @@ struct PillDragState {
     started_from_edge: BotLiveDockEdge,
 }
 
+/// Deduplication key for OS-level active input/clip region updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PillRegionKey {
+    origin_x: i32,
+    origin_y: i32,
+    stage: u8,
+    dock_tag: u8,
+    dragging: bool,
+    in_flight: bool,
+    subtitles_visible: bool,
+    scale_bits: u32,
+}
+
 /// GPUI floating window view hosting the embedded NSH [`BotLivePillRoot`].
 pub struct BotLivePillSurface {
     backend: BackendFacade,
@@ -323,12 +337,14 @@ pub struct BotLivePillSurface {
     canvas_overlay_mode: bool,
     canvas_origin: Option<(f32, f32)>,
     drag_state: Option<PillDragState>,
-    applied_region_key: Option<(i32, i32, u8, u8, bool, bool, u32)>,
+    applied_region_key: Option<PillRegionKey>,
+    applied_window_size: Option<(u32, u32)>,
     pending_takeoff_anchor: Option<BotLiveFlightAnchor>,
     flight: Option<BotLiveFlightState>,
     return_fallback_task: Option<Task<()>>,
     close_requested: bool,
     return_finished_emitted: bool,
+    stt_download_error_active: bool,
     hover_leave_task: Option<Task<()>>,
     _command_task: Task<()>,
     _event_task: Task<()>,
@@ -355,6 +371,7 @@ impl BotLivePillSurface {
         initial_error: Option<String>,
         theme_palette: BotSpaceThemePalette,
         appearance: BotSpaceAppearance,
+        initial_show_subtitles: bool,
         fixed_region_mode: bool,
         canvas_overlay_mode: bool,
         initial_takeoff_anchor: Option<BotLiveFlightAnchor>,
@@ -382,6 +399,7 @@ impl BotLivePillSurface {
             transcript: Vec::new(),
             hovered: false,
             expanded: initial_error.is_some(),
+            show_subtitles: initial_show_subtitles,
             docked_edge: BotLiveDockEdge::None,
             dragging: false,
             status_error: initial_error,
@@ -421,21 +439,44 @@ impl BotLivePillSurface {
         let event_backend = backend.clone();
         let event_tokio = tokio.clone();
         let event_task = cx.spawn(async move |this, cx| {
-            let (tx, mut rx) = futures_channel::mpsc::unbounded::<BotLiveCoPilotEvent>();
+            enum PillLiveStreamItem {
+                Snapshot(Box<BotLiveCoPilotSnapshot>),
+                Event(Box<BotLiveCoPilotEvent>),
+            }
+
+            let (tx, mut rx) = futures_channel::mpsc::unbounded::<PillLiveStreamItem>();
             let pump_handle = event_tokio.spawn(async move {
                 let Ok(mut sub) = event_backend.bot().subscribe_bot_live_events() else {
                     return;
                 };
+                // Reconcile the authoritative snapshot right after subscribing so
+                // any fast transition (such as STT download finishing during window
+                // creation) is never missed.
+                if let Ok(Some(fresh)) = event_backend.bot().get_bot_live_snapshot().await
+                    && tx
+                        .unbounded_send(PillLiveStreamItem::Snapshot(Box::new(fresh)))
+                        .is_err()
+                {
+                    return;
+                }
                 while let Ok(Some(ev)) = sub.next().await {
-                    if tx.unbounded_send(ev).is_err() {
+                    if tx
+                        .unbounded_send(PillLiveStreamItem::Event(Box::new(ev)))
+                        .is_err()
+                    {
                         break;
                     }
                 }
             });
 
-            while let Some(ev) = rx.next().await {
-                let updated = this.update(cx, |this, cx| {
-                    this.apply_live_event(ev, cx);
+            while let Some(item) = rx.next().await {
+                let updated = this.update(cx, |this, cx| match item {
+                    PillLiveStreamItem::Snapshot(fresh) => {
+                        this.reconcile_live_snapshot(*fresh, cx);
+                    }
+                    PillLiveStreamItem::Event(ev) => {
+                        this.apply_live_event(*ev, cx);
+                    }
                 });
                 if updated.is_err() {
                     break;
@@ -460,11 +501,13 @@ impl BotLivePillSurface {
             canvas_origin: None,
             drag_state: None,
             applied_region_key: None,
+            applied_window_size: None,
             pending_takeoff_anchor,
             flight: None,
             return_fallback_task: None,
             close_requested: false,
             return_finished_emitted: false,
+            stt_download_error_active: false,
             hover_leave_task: None,
             _command_task: command_task,
             _event_task: event_task,
@@ -472,6 +515,37 @@ impl BotLivePillSurface {
         };
         surface.sync_window_size(window);
         surface
+    }
+
+    pub fn bot_id(&self) -> &BotId {
+        &self.snapshot.bot_id
+    }
+
+    /// Toggles floating subtitles beneath the collapsed Bot mascot (used both
+    /// for temporary per-session toggles on the pill and live syncing when the
+    /// owner updates persistent Bot SayGo settings).
+    pub fn set_show_subtitles(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.show_subtitles == show {
+            return;
+        }
+        self.snapshot.show_subtitles = show;
+        self.sync_window_size(window);
+        self.push_snapshot(cx);
+    }
+
+    fn has_visible_subtitles(&self) -> bool {
+        let show_quick_bar = (self.snapshot.hovered || self.snapshot.expanded)
+            && !self.snapshot.dragging
+            && !self.is_in_flight();
+        let is_tucked = self.snapshot.docked_edge != BotLiveDockEdge::None
+            && !show_quick_bar
+            && !self.snapshot.dragging
+            && !self.is_in_flight();
+        self.snapshot.show_subtitles
+            && !self.snapshot.expanded
+            && !self.is_in_flight()
+            && !is_tucked
+            && !recent_floating_subtitles(&self.snapshot.transcript).is_empty()
     }
 
     fn is_in_flight(&self) -> bool {
@@ -856,8 +930,9 @@ impl BotLivePillSurface {
             return (raw_x, raw_y);
         }
 
-        // When expanded near the bottom or edges of the display, keep the More
-        // drawer comfortably inside the visible viewport.
+        // When expanded or showing floating subtitles near the bottom or edges
+        // of the display, keep the companion content comfortably inside the viewport.
+        let subtitles_visible = self.has_visible_subtitles();
         let eff_x = if self.snapshot.expanded {
             raw_x.clamp(0.0, (vp_w - PILL_EXPANDED_WIDTH_PX).max(0.0))
         } else {
@@ -865,15 +940,28 @@ impl BotLivePillSurface {
         };
         let eff_y = if self.snapshot.expanded {
             raw_y.clamp(0.0, (vp_h - PILL_EXPANDED_HEIGHT_PX).max(0.0))
-        } else if self.snapshot.hovered {
-            raw_y.clamp(0.0, (vp_h - PILL_HOVER_HEIGHT_PX).max(0.0))
-        } else {
+        } else if self.snapshot.dragging {
             raw_y.clamp(0.0, (vp_h - PILL_COLLAPSED_HEIGHT_PX).max(0.0))
+        } else if self.snapshot.hovered {
+            let min_h = if subtitles_visible {
+                PILL_SUBTITLE_HOVER_HEIGHT_PX
+            } else {
+                PILL_HOVER_HEIGHT_PX
+            };
+            raw_y.clamp(0.0, (vp_h - min_h).max(0.0))
+        } else {
+            let min_h = if subtitles_visible {
+                PILL_SUBTITLE_COLLAPSED_HEIGHT_PX
+            } else {
+                PILL_COLLAPSED_HEIGHT_PX
+            };
+            raw_y.clamp(0.0, (vp_h - min_h).max(0.0))
         };
         (eff_x, eff_y)
     }
 
     fn sync_window_size(&mut self, window: &mut Window) {
+        let subtitles_visible = self.has_visible_subtitles();
         if self.fixed_region_mode {
             // Keep the surface fixed (full-screen LayerShell canvas on Linux
             // Wayland, `352 × 486` popup on Windows) and shape only its active
@@ -899,17 +987,27 @@ impl BotLivePillSurface {
                 (0.0, 0.0)
             };
             let key = if self.canvas_overlay_mode && in_flight {
-                (0, 0, 0, 0, false, true, window.scale_factor().to_bits())
+                PillRegionKey {
+                    origin_x: 0,
+                    origin_y: 0,
+                    stage: 0,
+                    dock_tag: 0,
+                    dragging: false,
+                    in_flight: true,
+                    subtitles_visible: false,
+                    scale_bits: window.scale_factor().to_bits(),
+                }
             } else {
-                (
-                    ox.round() as i32,
-                    oy.round() as i32,
+                PillRegionKey {
+                    origin_x: ox.round() as i32,
+                    origin_y: oy.round() as i32,
                     stage,
                     dock_tag,
-                    self.snapshot.dragging,
+                    dragging: self.snapshot.dragging,
                     in_flight,
-                    window.scale_factor().to_bits(),
-                )
+                    subtitles_visible,
+                    scale_bits: window.scale_factor().to_bits(),
+                }
             };
             if self.applied_region_key == Some(key) {
                 return;
@@ -933,6 +1031,10 @@ impl BotLivePillSurface {
                     self.snapshot.dragging,
                 );
                 if self.canvas_overlay_mode {
+                    // On Wayland, `wl_surface::set_input_region` only gates
+                    // pointer input (never painting), so keeping the active
+                    // region tightly fitted to the mascot/quick-bar leaves the
+                    // floating subtitles fully visible and click-through.
                     let (lx, ly, lw, lh) = local.unwrap_or((
                         0.0,
                         0.0,
@@ -940,6 +1042,16 @@ impl BotLivePillSurface {
                         PILL_EXPANDED_HEIGHT_PX,
                     ));
                     Some((ox + lx, oy + ly, lw, lh))
+                } else if subtitles_visible && !self.snapshot.expanded && !in_flight {
+                    // On Windows, `SetWindowRgn` clips painting as well as
+                    // input, so expand the region to keep floating subtitles
+                    // completely visible beneath the Bot companion.
+                    let sub_h = if self.snapshot.hovered && !self.snapshot.dragging {
+                        PILL_SUBTITLE_HOVER_HEIGHT_PX
+                    } else {
+                        PILL_SUBTITLE_COLLAPSED_HEIGHT_PX
+                    };
+                    Some((0.0, 0.0, PILL_EXPANDED_WIDTH_PX, sub_h))
                 } else {
                     local
                 }
@@ -951,10 +1063,21 @@ impl BotLivePillSurface {
         let (target_w, target_h) = if self.snapshot.expanded {
             (PILL_EXPANDED_WIDTH_PX, PILL_EXPANDED_HEIGHT_PX)
         } else if self.snapshot.hovered {
-            (PILL_COLLAPSED_WIDTH_PX, PILL_HOVER_HEIGHT_PX)
+            if subtitles_visible {
+                (PILL_EXPANDED_WIDTH_PX, PILL_SUBTITLE_HOVER_HEIGHT_PX)
+            } else {
+                (PILL_HOVER_WIDTH_PX, PILL_HOVER_HEIGHT_PX)
+            }
+        } else if subtitles_visible {
+            (PILL_EXPANDED_WIDTH_PX, PILL_SUBTITLE_COLLAPSED_HEIGHT_PX)
         } else {
             (PILL_COLLAPSED_WIDTH_PX, PILL_COLLAPSED_HEIGHT_PX)
         };
+        let size_key = (target_w.round() as u32, target_h.round() as u32);
+        if self.applied_window_size == Some(size_key) {
+            return;
+        }
+        self.applied_window_size = Some(size_key);
         window.resize(size(px(target_w), px(target_h)));
     }
 
@@ -1346,6 +1469,29 @@ impl BotLivePillSurface {
         self.push_snapshot(cx);
     }
 
+    fn reconcile_live_snapshot(&mut self, fresh: BotLiveCoPilotSnapshot, cx: &mut Context<Self>) {
+        if fresh.bot_id != self.snapshot.bot_id {
+            return;
+        }
+        let is_newer = self
+            .snapshot
+            .live
+            .as_ref()
+            .is_none_or(|cur| cur.session_id != fresh.session_id || fresh.seq >= cur.seq);
+        if !is_newer {
+            return;
+        }
+        if !fresh.stt_model_downloading && self.stt_download_error_active {
+            self.snapshot.status_error = None;
+            self.stt_download_error_active = false;
+        }
+        self.snapshot.live = Some(fresh.clone());
+        cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+            fresh,
+        ))));
+        self.push_snapshot(cx);
+    }
+
     fn apply_live_event(&mut self, event: BotLiveCoPilotEvent, cx: &mut Context<Self>) {
         if event.bot_id != self.snapshot.bot_id {
             return;
@@ -1444,6 +1590,9 @@ impl BotLivePillSurface {
                 if let Some(live) = self.snapshot.live.as_mut() {
                     live.seq = event.seq;
                     live.capture_scope = capture_scope;
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live.clone(),
+                    ))));
                 }
             }
             BotLiveCoPilotEventKind::DemoRecordingUpdated { recording } => {
@@ -1452,6 +1601,44 @@ impl BotLivePillSurface {
                     live.demo_recording = recording;
                     cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
                         live.clone(),
+                    ))));
+                }
+            }
+            BotLiveCoPilotEventKind::SttModelDownloadStateChanged {
+                downloading,
+                percent,
+                error,
+            } => {
+                if let Some(live) = self.snapshot.live.as_ref()
+                    && event.seq < live.seq
+                {
+                    return;
+                }
+                let mut emit_snap = None;
+                if let Some(live) = self.snapshot.live.as_mut() {
+                    let toggled = live.stt_model_downloading != downloading;
+                    live.seq = event.seq;
+                    live.stt_model_downloading = downloading;
+                    live.stt_download_percent = percent;
+                    if toggled {
+                        emit_snap = Some(live.clone());
+                    }
+                }
+                if downloading {
+                    if self.stt_download_error_active {
+                        self.snapshot.status_error = None;
+                        self.stt_download_error_active = false;
+                    }
+                } else if let Some(err) = error {
+                    self.snapshot.status_error = Some(err);
+                    self.stt_download_error_active = true;
+                } else if self.stt_download_error_active {
+                    self.snapshot.status_error = None;
+                    self.stt_download_error_active = false;
+                }
+                if let Some(live) = emit_snap {
+                    cx.emit(BotLivePillSurfaceEvent::SnapshotUpdated(Some(Box::new(
+                        live,
                     ))));
                 }
             }
@@ -1479,6 +1666,11 @@ impl BotLivePillSurface {
             BotLivePillCommand::SetExpanded(expanded) => {
                 if !self.is_in_flight() {
                     self.set_expanded(expanded, window, cx);
+                }
+            }
+            BotLivePillCommand::ToggleSubtitles(show) => {
+                if !self.is_in_flight() {
+                    self.set_show_subtitles(show, window, cx);
                 }
             }
             BotLivePillCommand::SetHovered(hovered) => {
@@ -1691,6 +1883,7 @@ impl BotLivePillSurface {
         if primary_mod && event.keystroke.modifiers.shift {
             if event.keystroke.key.eq_ignore_ascii_case("m")
                 && let Some(live) = self.snapshot.live.as_ref()
+                && !live.stt_model_downloading
             {
                 let next_muted = !live.muted;
                 self.handle_pill_command(BotLivePillCommand::ToggleMute(next_muted), window, cx);
@@ -1704,9 +1897,7 @@ impl BotLivePillSurface {
 impl Render for BotLivePillSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_flight = self.step_flight(window, cx);
-        if self.fixed_region_mode {
-            self.sync_window_size(window);
-        }
+        self.sync_window_size(window);
 
         let reduced_motion = crate::motion::reduced_motion(cx);
         if self.nsh_env.sync(&self.nsh_view, reduced_motion, cx) {

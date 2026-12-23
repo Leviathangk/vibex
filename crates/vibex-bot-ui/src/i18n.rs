@@ -4689,6 +4689,196 @@ const ROWS: &[TranslationRow] = &[
         "{run} em execução · {members} membros",
         "В работе: {run} · Участников: {members}"
     ),
+    row!(
+        "Automation & Watches",
+        "自動化とウォッチ",
+        "자동화 및 모니터링",
+        "Automation & Überwachung",
+        "Automatisation et suivis",
+        "Automatización y seguimientos",
+        "Automação e acompanhamentos",
+        "Автоматизация и отслеживание"
+    ),
+    row!(
+        "Cancel watch",
+        "ウォッチを解除",
+        "모니터링 취소",
+        "Überwachung abbrechen",
+        "Annuler le suivi",
+        "Cancelar seguimiento",
+        "Cancelar acompanhamento",
+        "Отменить отслеживание"
+    ),
+    row!(
+        "Confirm delete routine",
+        "ルーチン削除を確定",
+        "루틴 삭제 확인",
+        "Routine löschen bestätigen",
+        "Confirmer la suppression",
+        "Confirmar eliminación",
+        "Confirmar exclusão",
+        "Подтвердить удаление задачи"
+    ),
+    row!(
+        "Delete routine",
+        "ルーチンを削除",
+        "루틴 삭제",
+        "Routine löschen",
+        "Supprimer la routine",
+        "Eliminar rutina",
+        "Excluir rotina",
+        "Удалить регулярную задачу"
+    ),
+    row!(
+        "Failed",
+        "失敗",
+        "실패",
+        "Fehlgeschlagen",
+        "Échec",
+        "Error",
+        "Falhou",
+        "Ошибка"
+    ),
+    row!(
+        "Help me set up a recurring task: ",
+        "定期タスクを設定してください：",
+        "반복 작업을 설정해 주세요: ",
+        "Hilf mir, eine wiederkehrende Aufgabe einzurichten: ",
+        "Aide-moi à configurer une tâche récurrente : ",
+        "Ayúdame a configurar una tarea recurrente: ",
+        "Ajude-me a configurar uma tarefa recorrente: ",
+        "Помоги настроить регулярную задачу: "
+    ),
+    row!(
+        "Quick add form",
+        "クイック追加フォーム",
+        "빠른 추가 양식",
+        "Schnellformular",
+        "Formulaire rapide",
+        "Formulario rápido",
+        "Formulário rápido",
+        "Быстрая форма"
+    ),
+    row!(
+        "Run now",
+        "今すぐ実行",
+        "지금 실행",
+        "Jetzt ausführen",
+        "Exécuter maintenant",
+        "Ejecutar ahora",
+        "Executar agora",
+        "Запустить сейчас"
+    ),
+    row!(
+        "Schedule in chat",
+        "チャットで予定を作成",
+        "채팅에서 예약",
+        "Im Chat planen",
+        "Planifier dans le chat",
+        "Programar en el chat",
+        "Agendar no chat",
+        "Настроить в чате"
+    ),
+    row!(
+        "Show all watches ({count})",
+        "すべてのウォッチを表示（{count}）",
+        "모든 모니터링 표시 ({count})",
+        "Alle Überwachungen anzeigen ({count})",
+        "Afficher tous les suivis ({count})",
+        "Mostrar todos los seguimientos ({count})",
+        "Mostrar todos os acompanhamentos ({count})",
+        "Показать все отслеживания ({count})"
+    ),
+    row!(
+        "{failed} failed · {active} active",
+        "{failed} 件失敗 · {active} 件有効",
+        "실패 {failed}건 · 활성 {active}건",
+        "{failed} fehlgeschlagen · {active} aktiv",
+        "{failed} en échec · {active} actifs",
+        "{failed} con error · {active} activos",
+        "{failed} com falha · {active} ativos",
+        "Ошибок: {failed} · Активных: {active}"
+    ),
+    row!(
+        "Back to Details",
+        "詳細に戻る",
+        "상세로 돌아가기",
+        "Zurück zu Details",
+        "Retour aux détails",
+        "Volver a Detalles",
+        "Voltar para Detalhes",
+        "Назад к деталям"
+    ),
+    row!(
+        "Delete this routine?",
+        "この定期タスクを削除しますか？",
+        "이 정기 작업을 삭제하시겠습니까?",
+        "Diese Routine löschen?",
+        "Supprimer cette routine ?",
+        "¿Eliminar esta rutina?",
+        "Excluir esta rotina?",
+        "Удалить эту рутину?"
+    ),
+    row!(
+        "No routines yet. Add one here or ask this Bot in chat.",
+        "定期タスクはまだありません。ここで追加するか、チャットで Bot に依頼してください。",
+        "정기 작업이 아직 없습니다. 여기서 추가하거나 채팅에서 Bot에게 요청하세요.",
+        "Noch keine Routinen. Hier hinzufügen oder den Bot im Chat bitten.",
+        "Aucune routine pour le moment. Ajoutez-en une ici ou demandez au Bot dans le chat.",
+        "Aún no hay rutinas. Agrega una aquí o pídeselo al Bot en el chat.",
+        "Nenhuma rotina ainda. Adicione aqui ou peça ao Bot no chat.",
+        "Рутин пока нет. Добавьте здесь или попросите Bot в чате."
+    ),
+    row!(
+        "Team Activity",
+        "チーム活動",
+        "팀 활동",
+        "Teamaktivität",
+        "Activité d'équipe",
+        "Actividad del equipo",
+        "Atividade da equipe",
+        "Активность команды"
+    ),
+    row!(
+        "Sessions",
+        "セッション履歴",
+        "세션 기록",
+        "Sitzungen",
+        "Sessions",
+        "Sesiones",
+        "Sessões",
+        "Сессии"
+    ),
+    row!(
+        "New session",
+        "新規セッション",
+        "새 세션",
+        "Neue Sitzung",
+        "Nouvelle session",
+        "Nueva sesión",
+        "Nova sessão",
+        "Новая сессия"
+    ),
+    row!(
+        "No sessions yet.",
+        "セッションはまだありません。",
+        "아직 세션이 없습니다.",
+        "Noch keine Sitzungen.",
+        "Aucune session pour le moment.",
+        "Aún no hay sesiones.",
+        "Nenhuma sessão ainda.",
+        "Сессий пока нет."
+    ),
+    row!(
+        "Please schedule a recurring routine for me: ",
+        "定期タスクをスケジュールしてください：",
+        "정기 작업을 예약해 주세요: ",
+        "Bitte plane eine wiederkehrende Routine für mich: ",
+        "Merci de planifier une routine récurrente pour moi : ",
+        "Por favor programa una rutina recurrente para mí: ",
+        "Por favor agende uma rotina recorrente para mim: ",
+        "Пожалуйста, запланируй для меня регулярную задачу: "
+    ),
 ];
 
 pub fn lookup(locale: BotSpaceLocale, en: &str) -> Option<&'static str> {

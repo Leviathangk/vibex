@@ -58,11 +58,11 @@ use vibex_db::{
 };
 
 use crate::adapter::{
-    AgentProvider, AgentUsageTelemetryEvent, ProviderElicitationResolution, ProviderEvent,
-    ProviderPermissionResolution, ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport,
-    ProviderRuntimeResources, ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle,
-    ProviderSteerOutcome, ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest,
-    ProviderTurnResult,
+    AgentProvider, AgentUsageTelemetryEvent, LIVE_SESSION_COMMAND_CATALOG_SOURCE,
+    ProviderElicitationResolution, ProviderEvent, ProviderPermissionResolution,
+    ProviderRuntimeMcpServer, ProviderRuntimeMcpTransport, ProviderRuntimeResources,
+    ProviderRuntimeSkill, ProviderSessionEvent, ProviderSessionHandle, ProviderSteerOutcome,
+    ProviderSteerRequest, ProviderTurnExecutionIdentity, ProviderTurnRequest, ProviderTurnResult,
 };
 use crate::context_bridge::{ContextBridgeService, PreparedContextBridge};
 use crate::delegation::AGENT_DELEGATION_MCP_SERVER_ID;
@@ -294,6 +294,9 @@ pub struct AgentManager {
         Arc<StdMutex<HashMap<String, mpsc::WeakUnboundedSender<ProviderSessionEvent>>>>,
     /// Turns the Agent started on its own that are still open, by session.
     agent_initiated_turns: agent_initiated_turns::AgentInitiatedTurns,
+    /// Sessions whose background-task rows from before this host started
+    /// have been ended. See [`Self::settle_stale_background_tasks`].
+    background_tasks_settled: StdMutex<HashSet<String>>,
     /// Sessions with a provider turn currently in flight.
     ///
     /// Session state cannot answer "is a turn active?" on its own: a mid-turn
@@ -813,6 +816,7 @@ impl AgentManager {
             context_bridge,
             session_event_pumps: Arc::new(StdMutex::new(HashMap::new())),
             agent_initiated_turns: Arc::new(StdMutex::new(HashMap::new())),
+            background_tasks_settled: StdMutex::new(HashSet::new()),
             active_turn_sessions: Arc::new(StdMutex::new(HashSet::new())),
             active_turn_notify: Arc::new(tokio::sync::Notify::new()),
             session_interrupt_epochs: Arc::new(StdMutex::new(HashMap::new())),
@@ -2747,7 +2751,9 @@ impl AgentManager {
         self: &Arc<Self>,
         request: CreateAgentDelegationRequest,
     ) -> VibexResult<AgentDelegation> {
-        Ok(self.create_task_delegation(request).await?.delegation)
+        Ok(Box::pin(self.create_task_delegation(request))
+            .await?
+            .delegation)
     }
 
     /// Rebuilds the durable identity of a task whose child already exists.
@@ -2880,7 +2886,7 @@ impl AgentManager {
             {
                 let manager = self.clone();
                 tokio::spawn(async move {
-                    let _ = manager.create_task_delegation(request).await;
+                    let _ = Box::pin(manager.create_task_delegation(request)).await;
                 });
             }
         }
@@ -3303,7 +3309,60 @@ impl AgentManager {
     }
 
     pub async fn fetch_timeline(&self, request: FetchTimelineRequest) -> VibexResult<TimelinePage> {
+        self.settle_stale_background_tasks(&request.session_id);
         self.fetch_timeline_window(&request)
+    }
+
+    /// Ends the background-task rows a previous host left running.
+    ///
+    /// The task list is fed by the Agent process this host runs, and a detach
+    /// or crash ends the rows it still shows. A host that exits takes the
+    /// process along without either, and nothing would ever end those rows.
+    /// This runs once per session per host, before anything this host runs can
+    /// report a task of its own: when the session's history is first read, and
+    /// before its first turn hands a provider the session's event sink.
+    fn settle_stale_background_tasks(&self, session_id: &VibexSessionId) {
+        let first = self
+            .background_tasks_settled
+            .lock()
+            .map(|mut settled| settled.insert(session_id.as_str().to_string()))
+            .unwrap_or(false);
+        if !first {
+            return;
+        }
+        let settled = self.open_migrated().and_then(|mut conn| {
+            let items = TimelineRepository::fetch_collaborations(
+                &conn,
+                session_id,
+                vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION,
+            )?;
+            for (source, payload, provider_correlation_id) in stale_background_task_ends(&items) {
+                let item = TimelineRepository::append_with_attribution(
+                    &mut conn,
+                    session_id,
+                    source,
+                    payload,
+                    None,
+                    provider_correlation_id.as_deref(),
+                    TimelineRedactionState::None,
+                    None,
+                )?;
+                self.publish_timeline_item(item)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = settled {
+            // The next read or turn tries again.
+            if let Ok(mut settled) = self.background_tasks_settled.lock() {
+                settled.remove(session_id.as_str());
+            }
+            tracing::warn!(
+                target: "vibex_agent",
+                session_id = %session_id,
+                error_code = %error.code,
+                "stale background task rows could not be ended"
+            );
+        }
     }
 
     /// Reads a timeline page for a paired client.
@@ -3336,14 +3395,12 @@ impl AgentManager {
         Ok(page)
     }
 
-    /// Reads one item back at full payload depth.
-    ///
-    /// Pages and live events ship summary payloads, so this is how a reader
-    /// that opens a tool activity gets the output and file snapshots behind it.
-    pub async fn fetch_timeline_item(
+    /// Reads one item, and the stored text of its full detail when asked,
+    /// on the shared timeline reader.
+    fn read_timeline_item_and_detail(
         &self,
-        request: FetchTimelineItemRequest,
-    ) -> VibexResult<TimelineItem> {
+        request: &FetchTimelineItemRequest,
+    ) -> VibexResult<(TimelineItem, Option<String>)> {
         let mut reader = self
             .timeline_reader
             .lock()
@@ -3354,16 +3411,25 @@ impl AgentManager {
         let conn = reader
             .as_ref()
             .expect("the timeline reader was opened just above");
-        let item = TimelineRepository::fetch_item(conn, &request.session_id, request.sequence);
-        match item {
-            Ok(Some(item)) => Ok(item),
-            Ok(None) => {
-                drop(reader);
-                Err(VibexError::validation(
-                    "timeline_item_not_found",
-                    "the requested timeline item no longer exists",
-                ))
-            }
+        let read = TimelineRepository::fetch_item(conn, &request.session_id, request.sequence)
+            .and_then(|item| {
+                let Some(item) = item else {
+                    return Ok(None);
+                };
+                let detail_json =
+                    if request.include_full_detail && item.payload.withholds_full_detail() {
+                        vibex_db::TimelineDetailRepository::fetch_json(conn, &item.id)?
+                    } else {
+                        None
+                    };
+                Ok(Some((item, detail_json)))
+            });
+        match read {
+            Ok(Some(read)) => Ok(read),
+            Ok(None) => Err(VibexError::validation(
+                "timeline_item_not_found",
+                "the requested timeline item no longer exists",
+            )),
             Err(error) => {
                 // A connection that cannot serve this read is not worth
                 // keeping; the next call starts from a fresh one.
@@ -3371,6 +3437,38 @@ impl AgentManager {
                 Err(error)
             }
         }
+    }
+
+    /// Reads one item back at full payload depth.
+    ///
+    /// Pages and live events ship summary payloads, so this is how a reader
+    /// that opens a tool activity gets the output and file snapshots behind it.
+    pub async fn fetch_timeline_item(
+        &self,
+        request: FetchTimelineItemRequest,
+    ) -> VibexResult<TimelineItem> {
+        let (item, detail_json) = self.read_timeline_item_and_detail(&request)?;
+        if !request.include_full_detail {
+            return Ok(item);
+        }
+        // The detail runs to megabytes: it is decoded after the shared reader
+        // is given back, and off the async worker.
+        let detail = match detail_json {
+            Some(json) => Some(
+                tokio::task::spawn_blocking(move || {
+                    vibex_db::TimelineDetailRepository::decode(json)
+                })
+                .await
+                .map_err(|error| {
+                    VibexError::storage(
+                        "timeline_detail_decode_failed",
+                        format!("decoding the tool call's full detail did not finish: {error}"),
+                    )
+                })??,
+            ),
+            None => None,
+        };
+        Ok(attach_full_tool_detail(item, detail))
     }
 
     /// Reads one page of a session's user-turn index.
@@ -4357,6 +4455,11 @@ impl AgentManager {
         request: SendAgentMessageRequest,
     ) -> VibexResult<Vec<TimelineItem>> {
         let required_runtime = Some(request.desired_runtime.clone());
+        if let Some(command_name) = self.typed_provider_command(&request).await {
+            return self
+                .dispatch_typed_provider_command(submission_id, request, command_name)
+                .await;
+        }
         let mut turn_request: AgentTurnRequest = request.into();
         turn_request.required_runtime = required_runtime;
         self.run_agent_turn(
@@ -4366,6 +4469,128 @@ impl AgentManager {
             submission_id,
             |provider, handle, turn_request| async move {
                 provider.send_turn(handle, turn_request).await
+            },
+        )
+        .await
+    }
+
+    /// Names the provider slash command a typed message invokes, if any.
+    ///
+    /// A person who types `/compact` or `/review 123` means the command, the
+    /// same as picking it from the menu. The provider recognises a command only
+    /// when the prompt starts with it, so the turn has to skip the authority
+    /// instructions that would otherwise open the text. Only a name the
+    /// session's live catalog advertises counts: any other leading slash (a
+    /// path, a typo, a smiley) stays ordinary chat. A steer joins a turn that is
+    /// already running and is never a command.
+    ///
+    /// A command turn carries nothing but what was typed, so a message that
+    /// brings more stays an ordinary prompt rather than lose it: caller
+    /// context (a side chat's parent conversation, the route notes and
+    /// digests of `@`-mentioned sessions) or mentions.
+    ///
+    /// Bot sessions never take this path: every owner turn carries the Bot's
+    /// persona, memory and seed context, which a command turn would drop, and
+    /// the clients do not offer provider commands there either.
+    async fn typed_provider_command(&self, request: &SendAgentMessageRequest) -> Option<String> {
+        if request.provenance != vibex_core::MessageProvenance::HumanInput
+            || request.delivery == UserMessageDelivery::Steer
+            || !request.mentions.is_empty()
+            || request
+                .prompt_context
+                .as_deref()
+                .is_some_and(|context| !context.trim().is_empty())
+        {
+            return None;
+        }
+        let command_name = typed_slash_command_name(&request.text)?;
+        let (route_key, discover_request) = {
+            let conn = self.open_migrated().ok()?;
+            // An unreadable answer counts as a Bot: the ordinary prompt is
+            // the safe side.
+            if vibex_db::BotSessionRepository::is_bot_session(&conn, &request.session_id)
+                .unwrap_or(true)
+            {
+                return None;
+            }
+            let session = SessionRepository::get(&conn, &request.session_id).ok()??;
+            let (selection, _binding, _identity, route_key) =
+                self.durable_session_execution(&conn, &session).ok()?;
+            let discover_request = AgentCommandDiscoverRequest {
+                agent_id: Some(selection.agent_id.clone()),
+                provider_profile_id: selection.provider_profile_id().cloned(),
+                session_id: Some(session.id.clone()),
+                workspace_id: Some(session.workspace_id.clone()),
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            };
+            (route_key, discover_request)
+        };
+        let provider = self.runtime(&route_key).ok()?;
+        let available = provider.discover_commands(discover_request).await.ok()?;
+        advertised_provider_command(&available.entries, command_name).map(str::to_string)
+    }
+
+    /// Runs a typed slash command as a provider command turn.
+    ///
+    /// This is the menu's path ([`Self::execute_provider_command`]) reached from
+    /// the message queue, so the message keeps its place in the queue and its
+    /// submission id while the provider receives exactly what was typed. The
+    /// one exception is the command name, which goes out spelled as the
+    /// catalog spells it (`/COMPACT` runs `/compact`); the transcript keeps
+    /// what was typed.
+    async fn dispatch_typed_provider_command(
+        &self,
+        submission_id: Option<MessageSubmissionId>,
+        request: SendAgentMessageRequest,
+        command_name: String,
+    ) -> VibexResult<Vec<TimelineItem>> {
+        let command_request = AgentCommandExecuteRequest {
+            session_id: request.session_id.clone(),
+            command_id: None,
+            trigger: AgentCommandTrigger::Slash,
+            source_kind: AgentCommandSourceKind::Provider,
+            command_text: with_canonical_command_name(&request.text, &command_name),
+            command_name: Some(command_name.clone()),
+            arguments: None,
+            prompt_id: None,
+            attachments: request.attachments.clone(),
+            reasoning_effort: request.reasoning_effort.clone(),
+            correlation_id: request.correlation_id.clone(),
+        };
+        let turn_request = AgentTurnRequest {
+            session_id: request.session_id,
+            required_runtime: Some(request.desired_runtime),
+            text: request.text,
+            attachments: request.attachments,
+            // Empty: a message with mentions stays an ordinary prompt.
+            mentions: request.mentions,
+            reasoning_effort: request.reasoning_effort,
+            correlation_id: request.correlation_id,
+            delivery: request.delivery,
+            // Empty too: a message with caller context stays an ordinary
+            // prompt, because context here would open the prompt and hide
+            // the command.
+            prompt_context: None,
+            provenance: request.provenance,
+            provider_command: true,
+        };
+        self.run_agent_turn(
+            turn_request,
+            AgentTurnDisplayPolicy::USER_AUTHORED,
+            // A pending bridge would open the prompt too; it waits for the
+            // next ordinary message, as it does for a command from the menu.
+            ContextBridgeTurnBehavior::PreservePending,
+            submission_id,
+            move |provider, handle, mut turn_request| {
+                let command_request = command_request.clone();
+                turn_request.text = with_canonical_command_name(&turn_request.text, &command_name);
+                async move {
+                    provider
+                        .execute_command(handle, command_request, turn_request)
+                        .await
+                }
             },
         )
         .await
@@ -4615,6 +4840,7 @@ impl AgentManager {
         provider: &Arc<dyn AgentProvider>,
         binding: &ProviderBinding,
     ) {
+        self.settle_stale_background_tasks(&binding.session_id);
         let session_key = binding.session_id.as_str().to_string();
         let sender = {
             let Ok(mut pumps) = self.session_event_pumps.lock() else {
@@ -5088,6 +5314,7 @@ impl AgentManager {
                 self.execute_provider_command(
                     request,
                     AgentTurnDisplayPolicy::USER_AUTHORED,
+                    ProviderCommandCatalog::Advertised,
                     on_turn_dispatched,
                 )
                 .await
@@ -5113,6 +5340,7 @@ impl AgentManager {
         &self,
         request: AgentCommandExecuteRequest,
         display: AgentTurnDisplayPolicy,
+        catalog: ProviderCommandCatalog,
         on_turn_dispatched: Option<tokio::sync::oneshot::Sender<AgentCommandExecuteResult>>,
     ) -> VibexResult<AgentCommandExecuteResult> {
         if request.trigger != AgentCommandTrigger::Slash {
@@ -5163,19 +5391,25 @@ impl AgentManager {
         drop(conn);
 
         let available = provider.discover_commands(discover_request).await?;
-        if !available.entries.iter().any(|entry| {
-            entry.source_kind == AgentCommandSourceKind::Provider
-                && entry.trigger == AgentCommandTrigger::Slash
-                && entry
-                    .command_name
-                    .as_deref()
-                    .is_some_and(|available| available.eq_ignore_ascii_case(command_name))
-        }) {
+        if catalog == ProviderCommandCatalog::Live
+            && !available.diagnostics.iter().any(|diagnostic| {
+                diagnostic.key == "catalogSource"
+                    && diagnostic.value == LIVE_SESSION_COMMAND_CATALOG_SOURCE
+            })
+        {
+            return Err(VibexError::capability(
+                "provider_command_catalog_not_live",
+                "the session has no live command catalog of its own",
+            ));
+        }
+        let Some(command_name) =
+            advertised_provider_command(&available.entries, command_name).map(str::to_string)
+        else {
             return Err(VibexError::capability(
                 "acp_slash_command_not_available",
                 "the current ACP session did not advertise this slash command",
             ));
-        }
+        };
 
         let send_request = AgentTurnRequest {
             mentions: Vec::new(),
@@ -5193,7 +5427,13 @@ impl AgentManager {
             // the reaction guideline must not open it.
             provider_command: true,
         };
-        let command_request = request.clone();
+        // The provider gets the name as the catalog spells it; the transcript
+        // keeps what was typed.
+        let command_request = AgentCommandExecuteRequest {
+            command_text: with_canonical_command_name(&request.command_text, &command_name),
+            command_name: Some(command_name.clone()),
+            ..request.clone()
+        };
         let on_dispatched = on_turn_dispatched.map(|tx| {
             Box::new(move |items| {
                 let _ = tx.send(AgentCommandExecuteResult {
@@ -5212,8 +5452,10 @@ impl AgentManager {
                 None,
                 start_interrupt_epoch,
                 on_dispatched,
-                move |provider, handle, turn_request| {
+                move |provider, handle, mut turn_request| {
                     let command_request = command_request.clone();
+                    turn_request.text =
+                        with_canonical_command_name(&turn_request.text, &command_name);
                     async move {
                         provider
                             .execute_command(handle, command_request, turn_request)
@@ -5430,8 +5672,11 @@ impl AgentManager {
         // A task the user delegated from this session lives in a child session,
         // so the parent Agent never saw the tool response that created it. Put
         // the active children in front of its next prompt; this is context, not
-        // a new turn, and it is bounded by the formatter below.
-        let team_context = team_awareness_context(&conn, &session.id);
+        // a new turn, and it is bounded by the formatter below. A provider
+        // command turn sends no context, so it skips the queries.
+        let team_context = (!request.provider_command)
+            .then(|| team_awareness_context(&conn, &session.id))
+            .flatten();
         let runtime_state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &session.id)?
             .ok_or_else(|| {
             VibexError::conflict(
@@ -5759,14 +6004,21 @@ impl AgentManager {
         let intelligent_ui_context = is_human_turn
             .then(|| intelligent_ui_prompt_for_mode(self.intelligent_ui_mode()))
             .flatten();
-        let prompt_context = compose_prompt_context(
-            reaction_context,
-            session_title_context,
-            predicted_input_context,
-            intelligent_ui_context,
-            team_context.as_deref(),
-            request.prompt_context.as_deref(),
-        );
+        // A provider command is read from the start of the prompt, so nothing
+        // may open it: not the guidelines above, not team awareness, not the
+        // caller's context. Team awareness is recomputed for the next turn.
+        let prompt_context = (!request.provider_command)
+            .then(|| {
+                compose_prompt_context(
+                    reaction_context,
+                    session_title_context,
+                    predicted_input_context,
+                    intelligent_ui_context,
+                    team_context.as_deref(),
+                    request.prompt_context.as_deref(),
+                )
+            })
+            .flatten();
         let provider_turn_text = match prompt_context.as_deref() {
             Some(context) if !context.trim().is_empty() => {
                 format!("{context}\n\n{provider_turn_text}")
@@ -5818,6 +6070,21 @@ impl AgentManager {
         // The turn has an attachment now; whatever the Agent does after it
         // ends reaches the session through this sink.
         self.ensure_session_event_pump(&pump_provider, &pump_binding)
+            .await;
+        // The Agent announces its commands once the session is live, usually
+        // during this first turn. Remembering them now gives the next new
+        // session of this Agent and Workspace a catalog, even if nobody opened
+        // the command menu here.
+        pump_provider
+            .remember_live_command_catalog(&AgentCommandDiscoverRequest {
+                agent_id: Some(required_runtime.agent_id.clone()),
+                provider_profile_id: required_runtime.provider_profile_id().cloned(),
+                session_id: Some(session.id.clone()),
+                workspace_id: Some(session.workspace_id.clone()),
+                trigger: Some(AgentCommandTrigger::Slash),
+                query: None,
+                limit: None,
+            })
             .await;
         let (turn_result, mut needs_input, execution_attribution) = match attempt {
             ProviderTurnAttemptOutcome::Success(success) => {
@@ -6515,6 +6782,13 @@ impl AgentManager {
                 "permission_response_option_invalid",
                 "the selected permission response option is not available for this request",
             ));
+        }
+        let mut request = request;
+        if request.resolution.provider_resolution_id.is_none() {
+            request.resolution.provider_resolution_id = default_permission_option(
+                &existing_permission.response_options,
+                request.resolution.response,
+            )?;
         }
         match PermissionRepository::resolve(&conn, &request.resolution) {
             Ok(()) => {}
@@ -7524,9 +7798,13 @@ impl AgentManager {
     }
 
     /// Forwards a local session rename to the provider as a `/rename`
-    /// internal turn. Only sessions whose provider advertises the `rename`
-    /// slash command accept it; everything else returns an error that the
-    /// caller treats as a no-op.
+    /// internal turn. Only a session whose own live catalog advertises the
+    /// `rename` slash command accepts it; everything else returns an error
+    /// that the caller treats as a no-op.
+    ///
+    /// A cached or static catalog is not enough: a rename must never start or
+    /// resume a dormant session, and a turn would also supersede the
+    /// permission or question a waiting session is showing.
     async fn forward_provider_session_rename(
         self: &Arc<Self>,
         session_id: &VibexSessionId,
@@ -7553,8 +7831,13 @@ impl AgentManager {
             reasoning_effort: None,
             correlation_id: None,
         };
-        self.execute_provider_command(request, AgentTurnDisplayPolicy::INTERNAL, None)
-            .await?;
+        self.execute_provider_command(
+            request,
+            AgentTurnDisplayPolicy::INTERNAL,
+            ProviderCommandCatalog::Live,
+            None,
+        )
+        .await?;
         Ok(())
     }
 
@@ -9440,12 +9723,15 @@ fn resolve_fork_through_sequence(
 ///
 /// Only a segment the provider identified carries a correlation id, so an
 /// Agent whose chunks are anonymous yields `None` and the fork keeps the
-/// fresh-session path.
+/// fresh-session path. A Claude subagent's text and thinking carry a
+/// correlation id Vibex made to attribute them, which names no message of the
+/// main conversation the provider could cut at, so they are passed over.
 fn fork_cut_point(items: &[TimelineItem], through_sequence: i64) -> Option<(i64, String)> {
     items
         .iter()
         .rev()
         .filter(|item| item.sequence <= through_sequence)
+        .filter(|item| item.subagent_parent_ref().is_none())
         .find_map(|item| {
             let assistant_segment = matches!(
                 &item.payload,
@@ -9457,6 +9743,60 @@ fn fork_cut_point(items: &[TimelineItem], through_sequence: i64) -> Option<(i64,
                 .filter(|message_id| !message_id.trim().is_empty())
                 .map(|message_id| (item.sequence, message_id))
         })
+}
+
+/// The rows that end every background task `items` still shows running, as
+/// `(source, payload, provider correlation id)`.
+///
+/// `items` are a session's background-task rows in order; each task's rows
+/// share a correlation id and the newest says where it stands. A running task
+/// ends as stopped, under the same id, so the task list reads it as over.
+fn stale_background_task_ends(
+    items: &[TimelineItem],
+) -> Vec<(TimelineSource, TimelinePayload, Option<String>)> {
+    let mut newest = std::collections::BTreeMap::<String, &TimelineItem>::new();
+    for item in items {
+        let TimelinePayload::Collaboration(collaboration) = &item.payload else {
+            continue;
+        };
+        let identity = item.provider_correlation_id.clone().unwrap_or_else(|| {
+            format!(
+                "{}:{}",
+                collaboration.action,
+                collaboration.agent_label.as_deref().unwrap_or_default()
+            )
+        });
+        newest.insert(identity, item);
+    }
+    let mut running = newest
+        .into_values()
+        .filter_map(|item| match &item.payload {
+            TimelinePayload::Collaboration(collaboration)
+                if matches!(
+                    collaboration.status,
+                    vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
+                ) =>
+            {
+                Some((item, collaboration))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    running.sort_by_key(|(item, _)| item.sequence);
+    running
+        .into_iter()
+        .map(|(item, collaboration)| {
+            let mut ended = collaboration.clone();
+            ended.status = vibex_core::ToolCallStatus::Failed;
+            ended.summary = format!("{} · stopped", collaboration.summary);
+            ended.raw_extension = None;
+            (
+                item.source,
+                TimelinePayload::Collaboration(ended),
+                item.provider_correlation_id.clone(),
+            )
+        })
+        .collect()
 }
 
 fn fork_timeline_appends(items: &[TimelineItem]) -> Vec<TimelineAppend> {
@@ -9479,10 +9819,25 @@ fn fork_timeline_appends(items: &[TimelineItem]) -> Vec<TimelineAppend> {
             timestamp_ms: Some(item.timestamp_ms),
             correlation_id: None,
             // Provider ids name rows in the source provider session; a fork's
-            // own turns publish their own, so the copy carries none.
-            provider_correlation_id: None,
+            // own turns publish their own, so the copy carries none. A Claude
+            // subagent's text keeps the part that says whose it is, so it
+            // stays under its card rather than read as the main conversation.
+            // A tool row says so in its metadata, which the payload keeps.
+            provider_correlation_id: matches!(
+                &item.payload,
+                TimelinePayload::AgentMessageDelta(_)
+                    | TimelinePayload::AgentMessage(_)
+                    | TimelinePayload::Reasoning(_)
+            )
+            .then(|| item.subagent_parent_ref())
+            .flatten()
+            .map(|subagent_ref| {
+                vibex_core::claude_subagent_message_correlation_id(subagent_ref, None)
+            }),
             redaction_state: item.redaction_state,
             execution_attribution: None,
+            // The copy reads like its source, full detail included.
+            full_detail_from: Some(item.id.clone()),
         })
         .collect()
 }
@@ -10302,6 +10657,69 @@ fn command_trigger_matches(
     requested.is_none_or(|trigger| trigger == candidate)
 }
 
+/// The command name a typed message opens with, when it is shaped like one.
+///
+/// The provider reads a command only from the very start of the prompt, so a
+/// message that begins with whitespace or a newline is prose, not a command.
+fn typed_slash_command_name(text: &str) -> Option<&str> {
+    if !text.starts_with('/') {
+        return None;
+    }
+    slash_command_name(text)
+}
+
+/// Which catalog a provider command must be advertised in before it runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderCommandCatalog {
+    /// Any catalog discovery answers with, cached or static included. A
+    /// person asked for the command, so it may start the session.
+    Advertised,
+    /// Only the catalog the session's own live runtime announced. For turns
+    /// nobody asked for, which must never wake a dormant session.
+    Live,
+}
+
+/// The catalog's own spelling of `name`, when the catalog advertises it as a
+/// provider slash command.
+///
+/// A name matches whatever its ASCII case, because people type `/Compact` and
+/// mean `/compact`. The caller sends the returned spelling, never the typed
+/// one: an adapter that compares names exactly would read `/COMPACT` as
+/// plain chat. An exact match wins over a case-insensitive one.
+fn advertised_provider_command<'a>(
+    entries: &'a [AgentCommandEntry],
+    name: &str,
+) -> Option<&'a str> {
+    let advertised = || {
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.source_kind == AgentCommandSourceKind::Provider
+                    && entry.trigger == AgentCommandTrigger::Slash
+            })
+            .filter_map(|entry| entry.command_name.as_deref())
+    };
+    advertised()
+        .find(|available| *available == name)
+        .or_else(|| advertised().find(|available| available.eq_ignore_ascii_case(name)))
+}
+
+/// `text` with its leading `/name` spelled `canonical`; the rest, arguments
+/// and leading whitespace included, stays exactly as it was. Text that does
+/// not open with that name (ignoring ASCII case) is returned unchanged.
+fn with_canonical_command_name(text: &str, canonical: &str) -> String {
+    let leading = text.len() - text.trim_start().len();
+    let (indent, rest) = text.split_at(leading);
+    let Some(command) = rest.strip_prefix('/') else {
+        return text.to_string();
+    };
+    let name_end = command.find(char::is_whitespace).unwrap_or(command.len());
+    if !command[..name_end].eq_ignore_ascii_case(canonical) {
+        return text.to_string();
+    }
+    format!("{indent}/{canonical}{}", &command[name_end..])
+}
+
 fn slash_command_name(text: &str) -> Option<&str> {
     let command = text.trim().strip_prefix('/')?;
     let name_end = command.find(char::is_whitespace).unwrap_or(command.len());
@@ -10383,6 +10801,151 @@ fn filter_and_limit_command_entries(
     if let Some(limit) = limit {
         entries.truncate(limit as usize);
     }
+}
+
+/// The provider option a kind-only answer stands for, when it is unambiguous.
+///
+/// Surfaces that answer by kind (a bot's Approve, an older client, an internal
+/// drain) send no option id. With exactly one option of that kind, that option
+/// is meant, and naming it here keeps the runtime from guessing. With several
+/// allow options of one kind the kind cannot say which was meant: plan
+/// approval offers "auto" and "bypass permissions" as two always-allow
+/// options, and picking the first could grant bypass to someone who chose
+/// auto. That is refused. Several deny options are all refusals, so the
+/// runtime's narrowest-first choice stands.
+fn default_permission_option(
+    options: &[vibex_core::PermissionResponseOption],
+    response: vibex_core::PermissionResponseKind,
+) -> VibexResult<Option<String>> {
+    let mut matching = options.iter().filter(|option| option.response == response);
+    let Some(first) = matching.next() else {
+        // No provider options at all: the provider answers by kind. A deny
+        // with no deny option still closes the card (as a cancel). An allow
+        // the request does not offer must not become some other allow.
+        if options.is_empty() || response == vibex_core::PermissionResponseKind::Deny {
+            return Ok(None);
+        }
+        return Err(VibexError::validation(
+            "permission_response_option_invalid",
+            "the selected permission response is not available for this request",
+        ));
+    };
+    if matching.next().is_none() {
+        return Ok(Some(first.option_id.clone()));
+    }
+    if response == vibex_core::PermissionResponseKind::Deny {
+        return Ok(None);
+    }
+    Err(VibexError::validation(
+        "permission_response_option_ambiguous",
+        "this request offers more than one option of that kind; choose the exact option",
+    )
+    .with_recovery_hint("Answer with the option's id (provider_resolution_id)"))
+}
+
+#[cfg(test)]
+mod default_permission_option_tests {
+    use super::default_permission_option;
+    use vibex_core::{PermissionResponseKind, PermissionResponseOption};
+
+    fn option(id: &str, response: PermissionResponseKind) -> PermissionResponseOption {
+        PermissionResponseOption {
+            option_id: id.to_string(),
+            label: id.to_string(),
+            response,
+        }
+    }
+
+    /// Claude's plan approval, with the option ids `claude-agent-acp` sends:
+    /// two always-allow modes, one manual approve, one refusal.
+    fn plan_options() -> Vec<PermissionResponseOption> {
+        vec![
+            option(
+                "exit-plan-bypass",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option(
+                "exit-plan-auto",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option("exit-plan-default", PermissionResponseKind::Approve),
+            option("reject", PermissionResponseKind::Deny),
+        ]
+    }
+
+    #[test]
+    fn a_single_option_of_the_kind_is_named() {
+        assert_eq!(
+            default_permission_option(&plan_options(), PermissionResponseKind::Approve).unwrap(),
+            Some("exit-plan-default".to_string())
+        );
+        assert_eq!(
+            default_permission_option(&plan_options(), PermissionResponseKind::Deny).unwrap(),
+            Some("reject".to_string())
+        );
+    }
+
+    #[test]
+    fn two_always_allow_options_are_refused_rather_than_guessed() {
+        let error = default_permission_option(
+            &plan_options(),
+            PermissionResponseKind::AlwaysAllowForSession,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "permission_response_option_ambiguous");
+    }
+
+    #[test]
+    fn an_allow_the_request_does_not_offer_is_refused() {
+        let options = vec![
+            option("always", PermissionResponseKind::AlwaysAllowForSession),
+            option("no", PermissionResponseKind::Deny),
+        ];
+        let error =
+            default_permission_option(&options, PermissionResponseKind::Approve).unwrap_err();
+        assert_eq!(error.code, "permission_response_option_invalid");
+    }
+
+    #[test]
+    fn denies_and_kind_only_providers_keep_the_runtime_default() {
+        let denies = vec![
+            option("never", PermissionResponseKind::Deny),
+            option("not-now", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            default_permission_option(&denies, PermissionResponseKind::Deny).unwrap(),
+            None
+        );
+        assert_eq!(
+            default_permission_option(&[], PermissionResponseKind::Approve).unwrap(),
+            None
+        );
+        let only_allow = vec![option("yes", PermissionResponseKind::Approve)];
+        assert_eq!(
+            default_permission_option(&only_allow, PermissionResponseKind::Deny).unwrap(),
+            None
+        );
+    }
+}
+
+/// Puts the stored full detail of a tool row back on it, for a reader that
+/// opened the activity.
+///
+/// The answer is the item at full depth either way: a row whose detail is
+/// gone (a session cloned without it) says so by dropping the marker, so no
+/// reader keeps asking for it.
+fn attach_full_tool_detail(
+    mut item: TimelineItem,
+    detail: Option<vibex_core::AgentEventFullDetail>,
+) -> TimelineItem {
+    if let Some(extension) = item.payload.raw_extension_mut()
+        && extension.withholds_full_detail()
+    {
+        extension.has_full_detail = detail.is_some();
+        extension.full_detail = detail.map(Box::new);
+    }
+    item.payload_depth = vibex_core::TimelinePayloadDepth::Detail;
+    item
 }
 
 #[cfg(test)]
@@ -10631,7 +11194,8 @@ mod tests {
     use super::*;
     use crate::CONTEXT_BRIDGE_VERSION;
     use crate::adapter::{
-        ProviderCreateRequest, ProviderSessionHandle, ProviderTurnRequest, ProviderTurnResult,
+        CACHED_SESSION_COMMAND_CATALOG_SOURCE, ProviderCreateRequest, ProviderSessionHandle,
+        ProviderTurnRequest, ProviderTurnResult,
     };
     use crate::runtime_lifecycle::{
         RuntimeBackendSnapshot, RuntimeLeaseTarget, RuntimeLifecycleBackend,
@@ -10949,6 +11513,145 @@ mod tests {
         }
     }
 
+    fn full_detail_tool_event(
+        status: vibex_core::ToolCallStatus,
+        detail: Option<vibex_core::AgentEventFullDetail>,
+    ) -> ProviderEvent {
+        let extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some(r#"{"command":"cargo build"}"#.to_string()),
+            Some(
+                vibex_core::AgentEventRawOutput::new(
+                    vibex_core::AgentEventRawOutputMode::Snapshot,
+                    "x".repeat(8_000),
+                )
+                .0,
+            ),
+            Vec::new(),
+            Default::default(),
+            false,
+        )
+        .with_full_detail(detail);
+        ProviderEvent {
+            source: TimelineSource::Provider,
+            payload: TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+                tool_call_id: "bash-1".to_string(),
+                tool_name: "execute".to_string(),
+                status,
+                summary: "cargo build".to_string(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(extension),
+            }),
+            provider_correlation_id: Some("bash-1".to_string()),
+            redaction_state: TimelineRedactionState::None,
+            session_title: None,
+        }
+    }
+
+    /// A tool call that settles while the session is open is a summary to
+    /// every reader, so opening it reads the full output it settled with.
+    #[tokio::test]
+    async fn a_call_settled_live_reads_back_with_its_full_detail() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = AgentManager::new(directory.path().join("full-detail.db")).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, directory.path(), WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let session_id = VibexSessionId::new();
+        SessionRepository::insert(
+            &conn,
+            &AgentSession {
+                id: session_id.clone(),
+                title: "full detail".to_string(),
+                project_id: project.id.clone(),
+                workspace_id: workspace.id.clone(),
+                workspace_root: workspace.root_path.clone(),
+                workspace_mode: workspace.mode,
+                agent_id: AgentId::parse("claude").unwrap(),
+                state: AgentSessionState::Running,
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                last_message_at_ms: 1,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: vibex_core::SessionToolSettings::default(),
+                transport: vibex_core::SessionTransport::Acp,
+                terminal: None,
+            },
+        )
+        .unwrap();
+        let mut live = manager.subscribe();
+
+        let whole = "line\n".repeat(20_000);
+        let started = manager
+            .append_provider_event(
+                &mut conn,
+                &session_id,
+                full_detail_tool_event(vibex_core::ToolCallStatus::Started, None),
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(started.has_complete_payload(), "nothing is kept aside yet");
+        let settled = manager
+            .append_provider_event(
+                &mut conn,
+                &session_id,
+                full_detail_tool_event(
+                    vibex_core::ToolCallStatus::Completed,
+                    Some(vibex_core::AgentEventFullDetail::new(
+                        None,
+                        Some(whole.clone()),
+                        None,
+                        Vec::new(),
+                        false,
+                    )),
+                ),
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(settled.sequence, started.sequence);
+
+        // The live event says there is more behind the row.
+        let mut last = None;
+        while let Ok(event) = live.try_recv() {
+            last = Some(event);
+        }
+        let event = last.expect("the settlement is published");
+        assert_eq!(event.item.sequence, settled.sequence);
+        assert!(!event.item.has_complete_payload());
+        assert!(event.item.payload.withholds_full_detail());
+
+        // So does a plain read of the row.
+        let plain = manager
+            .fetch_timeline_item(FetchTimelineItemRequest {
+                session_id: session_id.clone(),
+                sequence: settled.sequence,
+                include_full_detail: false,
+            })
+            .await
+            .unwrap();
+        assert!(!plain.has_complete_payload());
+
+        // Opening it reads the whole output back, at full depth.
+        let opened = manager
+            .fetch_timeline_item(FetchTimelineItemRequest {
+                session_id: session_id.clone(),
+                sequence: settled.sequence,
+                include_full_detail: true,
+            })
+            .await
+            .unwrap();
+        assert!(opened.has_complete_payload());
+        let extension = opened.payload.raw_extension().unwrap();
+        assert_eq!(extension.reader_output(), Some(whole.as_str()));
+        assert!(!opened.payload.withholds_full_detail());
+    }
+
     #[test]
     fn bot_direct_topic_auto_title_seeds_placeholder_and_rejects_placeholder_echoes() {
         let dir = std::env::temp_dir().join(format!(
@@ -11159,7 +11862,14 @@ mod tests {
     struct CommandProvider {
         identity: ProviderTurnExecutionIdentity,
         discoveries: Mutex<Vec<AgentCommandDiscoverRequest>>,
+        /// Provider text of every turn that ran as a slash command.
         executed_turns: Mutex<Vec<String>>,
+        /// Provider text of every ordinary chat turn.
+        sent_turns: Mutex<Vec<String>>,
+        /// `catalogSource` discovery reports; `None` reports none.
+        catalog_source: Mutex<Option<&'static str>>,
+        /// Every request the manager asked to remember a live catalog for.
+        remembered_catalogs: Mutex<Vec<AgentCommandDiscoverRequest>>,
     }
 
     /// A provider whose turn stays in flight until the test releases it, so a
@@ -11463,9 +12173,15 @@ mod tests {
         async fn send_turn(
             &self,
             _handle: ProviderSessionHandle,
-            _request: ProviderTurnRequest,
+            request: ProviderTurnRequest,
         ) -> VibexResult<ProviderTurnResult> {
-            unreachable!("provider slash commands use execute_command")
+            self.sent_turns.lock().unwrap().push(request.text);
+            Ok(ProviderTurnResult {
+                stop_reason: None,
+                events: Vec::new(),
+                binding_update: None,
+                completed: true,
+            })
         }
 
         async fn discover_commands(
@@ -11473,26 +12189,46 @@ mod tests {
             request: AgentCommandDiscoverRequest,
         ) -> VibexResult<AgentCommandDiscoverResponse> {
             self.discoveries.lock().unwrap().push(request);
+            let entry = |name: &str, description: &str| AgentCommandEntry {
+                id: format!("provider:test:{name}"),
+                trigger: AgentCommandTrigger::Slash,
+                source_kind: AgentCommandSourceKind::Provider,
+                label: format!("/{name}"),
+                description: Some(description.to_string()),
+                insertion_text: format!("/{name} "),
+                command_name: Some(name.to_string()),
+                provider_kind: Some(ProviderKind::Acp),
+                prompt_id: None,
+                skill_id: None,
+                reference_path: None,
+                selection_behavior: AgentCommandSelectionBehavior::Insert,
+                execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
+                destructive: false,
+                metadata: Vec::new(),
+            };
             Ok(AgentCommandDiscoverResponse {
-                entries: vec![AgentCommandEntry {
-                    id: "provider:test:review".to_string(),
-                    trigger: AgentCommandTrigger::Slash,
-                    source_kind: AgentCommandSourceKind::Provider,
-                    label: "/review".to_string(),
-                    description: Some("Review the current changes".to_string()),
-                    insertion_text: "/review ".to_string(),
-                    command_name: Some("review".to_string()),
-                    provider_kind: Some(ProviderKind::Acp),
-                    prompt_id: None,
-                    skill_id: None,
-                    reference_path: None,
-                    selection_behavior: AgentCommandSelectionBehavior::Insert,
-                    execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
-                    destructive: false,
-                    metadata: Vec::new(),
-                }],
-                diagnostics: Vec::new(),
+                entries: vec![
+                    entry("review", "Review the current changes"),
+                    entry("rename", "Rename the session"),
+                ],
+                diagnostics: self
+                    .catalog_source
+                    .lock()
+                    .unwrap()
+                    .map(|source| ProviderBindingMetadata {
+                        key: "catalogSource".to_string(),
+                        value: source.to_string(),
+                    })
+                    .into_iter()
+                    .collect(),
             })
+        }
+
+        async fn remember_live_command_catalog(&self, request: &AgentCommandDiscoverRequest) {
+            self.remembered_catalogs
+                .lock()
+                .unwrap()
+                .push(request.clone());
         }
 
         async fn execute_command(
@@ -11683,6 +12419,9 @@ mod tests {
             },
             discoveries: Mutex::new(Vec::new()),
             executed_turns: Mutex::new(Vec::new()),
+            sent_turns: Mutex::new(Vec::new()),
+            catalog_source: Mutex::new(None),
+            remembered_catalogs: Mutex::new(Vec::new()),
         });
         manager
             .register_runtime(
@@ -11778,6 +12517,827 @@ mod tests {
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A seeded Idle session whose live catalog advertises `/review`.
+    fn typed_command_fixture(
+        name: &str,
+    ) -> (
+        AgentManager,
+        Arc<CommandProvider>,
+        AgentSession,
+        SessionRuntimeSelection,
+        PathBuf,
+        PathBuf,
+    ) {
+        let db_path = temp_db_path(name);
+        let workspace_root = temp_workspace_path(name);
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("command-test-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("command-test-acp").unwrap();
+        let session = insert_session(
+            &conn,
+            "typed commands",
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        let auth_context = AgentAuthContextRepository::ensure_default(&conn, &agent_id).unwrap();
+        let selection =
+            SessionRuntimeSelection::agent_default(agent_id.clone(), auth_context.id.clone());
+        let mut runtime_config = SessionRuntimeConfigState::default();
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "command-test-acp@1".to_string(),
+            native_session_id: Some("native-typed-command-test".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "command-test".to_string(),
+            session_runtime_config_state: runtime_config,
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn, &binding, &selection,
+        )
+        .unwrap();
+        drop(conn);
+        let provider = Arc::new(CommandProvider {
+            identity: ProviderTurnExecutionIdentity {
+                binding_id: binding.binding_id,
+                activation_generation: binding.activation_generation,
+                model_id: None,
+            },
+            discoveries: Mutex::new(Vec::new()),
+            executed_turns: Mutex::new(Vec::new()),
+            sent_turns: Mutex::new(Vec::new()),
+            catalog_source: Mutex::new(None),
+            remembered_catalogs: Mutex::new(Vec::new()),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+        (
+            manager,
+            provider,
+            session,
+            selection,
+            db_path,
+            workspace_root,
+        )
+    }
+
+    fn typed_message(
+        session: &AgentSession,
+        selection: &SessionRuntimeSelection,
+        text: &str,
+    ) -> SendAgentMessageRequest {
+        SendAgentMessageRequest {
+            session_id: session.id.clone(),
+            message_idempotency_key: format!("typed-{text}"),
+            desired_runtime: selection.clone(),
+            text: text.to_string(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+            reasoning_effort: None,
+            correlation_id: None,
+            delivery: UserMessageDelivery::Prompt,
+            prompt_context: None,
+            provenance: vibex_core::MessageProvenance::HumanInput,
+        }
+    }
+
+    /// A typed `/name` that the session advertises runs as that command: the
+    /// provider gets exactly what was typed, arguments included, with none of
+    /// the authority instructions that open an ordinary human prompt. The
+    /// transcript keeps the message as typed.
+    #[tokio::test]
+    async fn a_typed_advertised_slash_command_runs_as_the_command_without_a_prefix() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-advertised-command");
+
+        let items = manager
+            .dispatch_message_direct(
+                None,
+                typed_message(&session, &selection, "/review focus on correctness"),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/review focus on correctness"]
+        );
+        assert!(provider.sent_turns.lock().unwrap().is_empty());
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::UserMessage(message)
+                if message.text == "/review focus on correctness"
+        )));
+
+        // A name matches whatever its case, and goes out as the catalog
+        // spells it; the transcript keeps what was typed.
+        let items = manager
+            .dispatch_message_direct(
+                None,
+                typed_message(&session, &selection, "/REVIEW  the API notes"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().last().unwrap(),
+            "/review  the API notes"
+        );
+        assert!(items.iter().any(|item| matches!(
+            &item.payload,
+            TimelinePayload::UserMessage(message) if message.text == "/REVIEW  the API notes"
+        )));
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Anything else that starts with a slash is still a message: a name the
+    /// session does not advertise, a path, or a command preceded by
+    /// whitespace. Those keep the ordinary prompt, instructions included.
+    #[tokio::test]
+    async fn an_unadvertised_or_indented_slash_stays_an_ordinary_prompt() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-unadvertised-command");
+
+        for text in [
+            "/unknown please",
+            "/usr/bin/env is missing",
+            "  /review",
+            "please /review",
+        ] {
+            manager
+                .dispatch_message_direct(None, typed_message(&session, &selection, text))
+                .await
+                .unwrap();
+        }
+
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 4);
+        for (provider_text, typed) in sent.iter().zip([
+            "/unknown please",
+            "/usr/bin/env is missing",
+            "  /review",
+            "please /review",
+        ]) {
+            assert!(
+                provider_text.ends_with(typed),
+                "the typed text closes the prompt: {provider_text:?}"
+            );
+            assert!(
+                provider_text.starts_with(VIBEX_USE_REACTION_PROMPT),
+                "an ordinary human prompt keeps its instructions: {provider_text:?}"
+            );
+        }
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A Bot owner turn carries the Bot's persona, memory and seed context.
+    /// A command turn would drop all of it, so a Bot session keeps typed
+    /// `/name` text an ordinary prompt even when the catalog advertises it.
+    #[tokio::test]
+    async fn a_typed_slash_command_in_a_bot_session_stays_an_ordinary_prompt() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-command-bot-session");
+        let conn = manager.open_migrated().unwrap();
+        vibex_db::BotRepository::insert(
+            &conn,
+            &vibex_core::BotRecord {
+                id: vibex_core::BotId::new(),
+                slug: "typed-command-bot".to_string(),
+                name: "Typed Command Bot".to_string(),
+                description: String::new(),
+                template_id: None,
+                avatar: vibex_core::BotAvatar::default(),
+                reply_style: vibex_core::BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: false,
+                default_runtime: None,
+                autonomy_preset: vibex_core::BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: vibex_core::SessionToolSettings::default(),
+                execution_policy: vibex_core::BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: session.workspace_id.clone(),
+                home_session_id: Some(session.id.clone()),
+                memory_config: vibex_core::BotMemoryConfig::default(),
+                look_around: vibex_core::BotLookAroundConfig::default(),
+                accepted_offers: Vec::new(),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                archived_at_ms: None,
+            },
+        )
+        .unwrap();
+        assert!(vibex_db::BotSessionRepository::is_bot_session(&conn, &session.id).unwrap());
+        drop(conn);
+
+        manager
+            .dispatch_message_direct(
+                None,
+                typed_message(&session, &selection, "/review the latest change"),
+            )
+            .await
+            .unwrap();
+
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].ends_with("/review the latest change"));
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A seeded session whose committed runtime switch left a pending
+    /// context bridge, with a provider whose catalog advertises `/review`.
+    fn typed_command_fixture_with_pending_bridge(
+        name: &str,
+    ) -> (
+        AgentManager,
+        Arc<CommandProvider>,
+        AgentSession,
+        SessionRuntimeSelection,
+        PathBuf,
+        PathBuf,
+    ) {
+        let db_path = temp_db_path(name);
+        let workspace_root = temp_workspace_path(name);
+        fs::create_dir_all(&workspace_root).unwrap();
+        let mut manager = AgentManager::new(&db_path).unwrap();
+        let mut conn = manager.open_migrated().unwrap();
+        ProviderProfileRepository::ensure_local_defaults(&conn).unwrap();
+        let (project, workspace) =
+            WorkspaceRepository::ensure(&conn, &workspace_root, WorkspaceMode::CurrentCheckout)
+                .unwrap();
+        let agent_id = AgentId::parse("typed-bridge-test-agent").unwrap();
+        let adapter_id = AcpAdapterId::parse("typed-bridge-test-acp").unwrap();
+        let provider_profile_id =
+            ProviderProfileId::parse(ProviderKind::Acp.local_default_profile_id().to_string())
+                .unwrap();
+        let default_title = format!("{agent_id} session");
+        let session = insert_session(
+            &conn,
+            &default_title,
+            &project.id,
+            &workspace.id,
+            &workspace.root_path,
+            agent_id.clone(),
+            AgentSessionState::Idle,
+        );
+        // Prior conversation content so the prepared bridge window has turns.
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::User,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "earlier user context".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            TimelineSource::Agent,
+            TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                text: "earlier assistant context".into(),
+                is_final: true,
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+
+        let source_selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id.clone(),
+            "typed-bridge-test-model",
+        );
+        let mut runtime_config = SessionRuntimeConfigState {
+            preferred_model: source_selection.model_id().map(str::to_string),
+            effective_model: source_selection.model_id().map(str::to_string),
+            ..SessionRuntimeConfigState::default()
+        };
+        runtime_config.mark_generation_if_converged(0);
+        let now = unix_timestamp_ms();
+        let source_binding = RuntimeBinding {
+            binding_id: RuntimeBindingId::new(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: source_selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "typed-bridge-test-acp@1".to_string(),
+            native_session_id: Some("native-typed-bridge-source".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "typed-bridge-test-source".to_string(),
+            session_runtime_config_state: runtime_config.clone(),
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: 0,
+            activation_generation: 0,
+            binding_state: BindingState::Current,
+            created_by_switch_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        AgentSessionRuntimeRepository::initialize_runtime_selection(
+            &mut conn,
+            &source_binding,
+            &source_selection,
+        )
+        .unwrap();
+
+        // Enqueue and commit a runtime switch whose target binding carries a
+        // pending context bridge, exactly like a completed agent switch.
+        let target_selection = SessionRuntimeSelection::provider(
+            agent_id.clone(),
+            provider_profile_id.clone(),
+            "typed-bridge-test-model-2",
+        );
+        let target_binding_id = RuntimeBindingId::new();
+        let switch_id = RuntimeSwitchId::new();
+        let DesiredRuntimeSwitchEnqueueResult::Enqueued(switch_record) =
+            AgentSessionRuntimeRepository::enqueue_desired_switch(
+                &mut conn,
+                switch_id.clone(),
+                &DesiredRuntimeSwitchEnqueueRequest {
+                    session_id: session.id.clone(),
+                    idempotency_key: "typed-bridge-switch".to_string(),
+                    expected_revision: 0,
+                    expected_selection_revision: 0,
+                    target_binding_id: target_binding_id.clone(),
+                    target_adapter_id: adapter_id.clone(),
+                    target_auth_source_revision: 1,
+                    desired: target_selection.clone(),
+                    requested_policy: RuntimeSwitchPolicy::Automatic,
+                    active_work_policy: RuntimeSwitchActiveWorkPolicy::default(),
+                    requested_session_config: RuntimeSwitchCoordinator::encode_requested_config(
+                        &target_selection,
+                        None,
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("changed desired selection must enqueue a switch");
+        };
+        assert_eq!(
+            RuntimeSwitchRepository::claim_requested(&mut conn, &switch_id).unwrap(),
+            RequestedSwitchClaimOutcome::Claimed
+        );
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id,
+            RuntimeSwitchStatus::Reserved,
+            RuntimeSwitchStatus::Preparing,
+        )
+        .unwrap();
+        let mut target_binding = RuntimeBinding {
+            binding_id: target_binding_id.clone(),
+            session_id: session.id.clone(),
+            agent_id: agent_id.clone(),
+            transport_kind: TransportKind::Acp,
+            auth_source: target_selection.auth_source.clone(),
+            auth_source_revision: 1,
+            adapter_id: adapter_id.clone(),
+            adapter_version: "1.0.0".to_string(),
+            adapter_compatibility_identity: "typed-bridge-test-acp@1".to_string(),
+            native_session_id: Some("native-typed-bridge-target".to_string()),
+            native_state_home_id: NativeStateHomeId::new(),
+            provider_resume_identity: None,
+            process_spawn_fingerprint: "typed-bridge-test-target".to_string(),
+            session_runtime_config_state: {
+                let mut config = SessionRuntimeConfigState {
+                    preferred_model: target_selection.model_id().map(str::to_string),
+                    effective_model: target_selection.model_id().map(str::to_string),
+                    ..SessionRuntimeConfigState::default()
+                };
+                config.mark_generation_if_converged(0);
+                config
+            },
+            capability_snapshot: None,
+            restore_compatibility_key: None,
+            last_context_sequence: 0,
+            last_summary_sequence: 0,
+            context_bridge_version: CONTEXT_BRIDGE_VERSION,
+            activation_generation: 1,
+            binding_state: BindingState::Preparing,
+            created_by_switch_id: Some(switch_id.clone()),
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        RuntimeBindingRepository::insert(&conn, &target_binding).unwrap();
+        let built = manager
+            .context_bridge
+            .build_window(&conn, &session.id, 0, 0, 2)
+            .unwrap();
+        ContextBridgeRepository::prepare(
+            &conn,
+            &ContextBridgePrepareRequest {
+                switch_id: switch_id.clone(),
+                session_id: session.id.clone(),
+                target_binding_id: target_binding_id.clone(),
+                from_context_sequence: 0,
+                from_summary_sequence: 0,
+                prepare_sequence: 2,
+                summary_sequence: built.summary_sequence,
+                bridge_version: CONTEXT_BRIDGE_VERSION,
+                content_fingerprint: built.fingerprint,
+            },
+        )
+        .unwrap();
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id,
+            RuntimeSwitchStatus::Preparing,
+            RuntimeSwitchStatus::Prepared,
+        )
+        .unwrap();
+        RuntimeSwitchRepository::advance_status(
+            &conn,
+            &switch_id,
+            RuntimeSwitchStatus::Prepared,
+            RuntimeSwitchStatus::Committing,
+        )
+        .unwrap();
+        RuntimeSwitchRepository::commit(
+            &mut conn,
+            &RuntimeSwitchCommitRequest {
+                switch_id: switch_id.clone(),
+                session_id: session.id.clone(),
+                source_revision: switch_record.source_revision,
+                desired_selection_revision: switch_record.desired_selection_revision,
+                source_binding_id: Some(source_binding.binding_id.clone()),
+                target_binding_id: target_binding_id.clone(),
+                target_agent_id: agent_id.clone(),
+                effective_selection: target_selection.clone(),
+            },
+        )
+        .unwrap();
+        target_binding.binding_state = BindingState::Current;
+        drop(conn);
+        let provider = Arc::new(CommandProvider {
+            identity: ProviderTurnExecutionIdentity {
+                binding_id: target_binding_id,
+                activation_generation: target_binding.activation_generation,
+                model_id: target_selection.model_id().map(str::to_string),
+            },
+            discoveries: Mutex::new(Vec::new()),
+            executed_turns: Mutex::new(Vec::new()),
+            sent_turns: Mutex::new(Vec::new()),
+            catalog_source: Mutex::new(None),
+            remembered_catalogs: Mutex::new(Vec::new()),
+        });
+        manager
+            .register_runtime(
+                AgentRuntimeRouteKey {
+                    agent_id,
+                    transport_kind: TransportKind::Acp,
+                    adapter_id,
+                },
+                provider.clone(),
+            )
+            .unwrap();
+        (
+            manager,
+            provider,
+            session,
+            target_selection,
+            db_path,
+            workspace_root,
+        )
+    }
+
+    /// A pending context bridge would open the prompt and hide a typed
+    /// command, so the command turn leaves it pending, as a menu command
+    /// does. The next ordinary message carries it.
+    #[tokio::test]
+    async fn a_typed_slash_command_leaves_the_pending_context_bridge_for_the_next_message() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture_with_pending_bridge("typed-command-pending-bridge");
+        let pending = |manager: &AgentManager| {
+            let identity = provider.identity.clone();
+            manager
+                .context_bridge
+                .pending_for_turn(
+                    &session.id,
+                    &identity.binding_id,
+                    identity.activation_generation,
+                )
+                .unwrap()
+        };
+        assert!(pending(&manager).is_some());
+
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "/review"))
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/review"]
+        );
+        assert!(pending(&manager).is_some(), "the command left the bridge");
+
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "and now"))
+            .await
+            .unwrap();
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("VIBEX_CONTEXT_BRIDGE_BEGIN"));
+        assert!(sent[0].contains("VIBEX_CURRENT_USER_MESSAGE_BEGIN\nand now\n"));
+        assert!(pending(&manager).is_none(), "the next message carried it");
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Only a person's own prompt can be a typed command. A steer joins a
+    /// turn that is already running, and a message the person did not write
+    /// (a continuation, a delegated task) is never read as one. Neither even
+    /// asks the provider for its catalog.
+    #[tokio::test]
+    async fn a_steer_or_a_message_nobody_typed_is_never_a_typed_command() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-command-steer-provenance");
+
+        let mut steer = typed_message(&session, &selection, "/review");
+        steer.delivery = UserMessageDelivery::Steer;
+        assert_eq!(manager.typed_provider_command(&steer).await, None);
+
+        let mut continuation = typed_message(&session, &selection, "/review");
+        continuation.provenance = vibex_core::MessageProvenance::SystemContinuation {
+            policy_id: "auto-continue".to_string(),
+            trigger_event_id: "event-1".to_string(),
+        };
+        assert_eq!(manager.typed_provider_command(&continuation).await, None);
+        assert!(provider.discoveries.lock().unwrap().is_empty());
+
+        manager
+            .dispatch_message_direct(None, continuation)
+            .await
+            .unwrap();
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        assert_eq!(provider.sent_turns.lock().unwrap().len(), 1);
+        assert!(provider.sent_turns.lock().unwrap()[0].ends_with("/review"));
+
+        // The same text from the person is the command.
+        assert_eq!(
+            manager
+                .typed_provider_command(&typed_message(&session, &selection, "/review"))
+                .await
+                .as_deref(),
+            Some("review")
+        );
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Every turn hands the provider the session's Agent, Profile and
+    /// Workspace, so a catalog the Agent announced during the turn is
+    /// remembered for the next new session, even when nobody opened the
+    /// command menu.
+    #[tokio::test]
+    async fn every_turn_offers_the_provider_the_sessions_live_catalog() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("turn-remembers-command-catalog");
+
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "hello"))
+            .await
+            .unwrap();
+        manager
+            .dispatch_message_direct(None, typed_message(&session, &selection, "/review"))
+            .await
+            .unwrap();
+
+        let remembered = provider.remembered_catalogs.lock().unwrap().clone();
+        assert_eq!(remembered.len(), 2);
+        for request in remembered {
+            assert_eq!(request.session_id.as_ref(), Some(&session.id));
+            assert_eq!(request.workspace_id.as_ref(), Some(&session.workspace_id));
+            assert_eq!(request.agent_id.as_ref(), Some(&selection.agent_id));
+            assert_eq!(
+                request.provider_profile_id.as_ref(),
+                selection.provider_profile_id()
+            );
+        }
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// Renaming forwards `/rename` only to a session whose own live catalog
+    /// advertises it. A cached list from another session of the same Agent
+    /// and Workspace, or no catalog source at all, must not start or resume a
+    /// dormant session just to rename it.
+    #[tokio::test]
+    async fn rename_forwarding_needs_the_sessions_own_live_catalog() {
+        let (manager, provider, session, _selection, db_path, workspace_root) =
+            typed_command_fixture("rename-forwarding-live-catalog");
+        let manager = Arc::new(manager);
+
+        for source in [Some(CACHED_SESSION_COMMAND_CATALOG_SOURCE), None] {
+            *provider.catalog_source.lock().unwrap() = source;
+            let error = manager
+                .forward_provider_session_rename(&session.id, "/rename Dormant".to_string())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "provider_command_catalog_not_live");
+        }
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        assert!(provider.sent_turns.lock().unwrap().is_empty());
+
+        *provider.catalog_source.lock().unwrap() = Some(LIVE_SESSION_COMMAND_CATALOG_SOURCE);
+        manager
+            .forward_provider_session_rename(&session.id, "/rename Live".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/rename Live"]
+        );
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A command turn carries only what was typed. A message that brings
+    /// caller context (a side chat's parent, the route note and digests of an
+    /// `@`-mentioned session) or mentions stays an ordinary prompt, so none of
+    /// that is lost.
+    #[tokio::test]
+    async fn a_typed_slash_command_with_context_or_mentions_stays_an_ordinary_prompt() {
+        let (manager, provider, session, selection, db_path, workspace_root) =
+            typed_command_fixture("typed-command-with-context");
+
+        let mut with_context = typed_message(&session, &selection, "/review the side chat");
+        with_context.prompt_context = Some("side chat parent context".to_string());
+        manager
+            .dispatch_message_direct(None, with_context)
+            .await
+            .unwrap();
+
+        let mut with_mention = typed_message(&session, &selection, "/review @other session");
+        with_mention.mentions = vec![vibex_core::VibexUseMention::session(
+            &VibexSessionId::new(),
+            Some("other session"),
+        )];
+        manager
+            .dispatch_message_direct(None, with_mention)
+            .await
+            .unwrap();
+
+        assert!(provider.executed_turns.lock().unwrap().is_empty());
+        let sent = provider.sent_turns.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].contains("side chat parent context"));
+        assert!(sent[0].ends_with("/review the side chat"));
+        assert!(sent[1].ends_with("/review @other session"));
+
+        // Blank context adds nothing, so the command still runs.
+        let mut blank_context = typed_message(&session, &selection, "/review");
+        blank_context.prompt_context = Some("  ".to_string());
+        manager
+            .dispatch_message_direct(None, blank_context)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.executed_turns.lock().unwrap().as_slice(),
+            &["/review"]
+        );
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn a_command_name_goes_out_as_the_catalog_spells_it() {
+        assert_eq!(
+            with_canonical_command_name("/COMPACT keep The Notes", "compact"),
+            "/compact keep The Notes"
+        );
+        assert_eq!(
+            with_canonical_command_name(" /Review\n123", "review"),
+            " /review\n123"
+        );
+        assert_eq!(with_canonical_command_name("/review", "review"), "/review");
+        // Anything that does not open with that name is left alone.
+        assert_eq!(
+            with_canonical_command_name("/reviewer x", "review"),
+            "/reviewer x"
+        );
+        assert_eq!(
+            with_canonical_command_name("please /REVIEW", "review"),
+            "please /REVIEW"
+        );
+
+        let entry = |name: &str| AgentCommandEntry {
+            id: format!("provider:test:{name}"),
+            trigger: AgentCommandTrigger::Slash,
+            source_kind: AgentCommandSourceKind::Provider,
+            label: format!("/{name}"),
+            description: None,
+            insertion_text: format!("/{name} "),
+            command_name: Some(name.to_string()),
+            provider_kind: Some(ProviderKind::Acp),
+            prompt_id: None,
+            skill_id: None,
+            reference_path: None,
+            selection_behavior: AgentCommandSelectionBehavior::Insert,
+            execution_behavior: AgentCommandExecutionBehavior::ProviderCommand,
+            destructive: false,
+            metadata: Vec::new(),
+        };
+        let entries = vec![entry("Deploy"), entry("deploy"), entry("compact")];
+        assert_eq!(
+            advertised_provider_command(&entries, "COMPACT"),
+            Some("compact")
+        );
+        assert_eq!(
+            advertised_provider_command(&entries, "deploy"),
+            Some("deploy")
+        );
+        assert_eq!(
+            advertised_provider_command(&entries, "Deploy"),
+            Some("Deploy")
+        );
+        assert_eq!(
+            advertised_provider_command(&entries, "DEPLOY"),
+            Some("Deploy")
+        );
+        assert_eq!(advertised_provider_command(&entries, "review"), None);
+    }
+
+    #[test]
+    fn typed_slash_command_name_needs_the_slash_first() {
+        assert_eq!(typed_slash_command_name("/compact"), Some("compact"));
+        assert_eq!(
+            typed_slash_command_name("/compact keep the API notes"),
+            Some("compact")
+        );
+        assert_eq!(typed_slash_command_name("/review\n123"), Some("review"));
+        assert_eq!(typed_slash_command_name(" /compact"), None);
+        assert_eq!(typed_slash_command_name("\n/compact"), None);
+        assert_eq!(typed_slash_command_name("/usr/bin"), None);
+        assert_eq!(typed_slash_command_name("/"), None);
+        assert_eq!(typed_slash_command_name("compact"), None);
     }
 
     #[tokio::test]
@@ -14800,6 +16360,9 @@ mod tests {
         assert!(projected.iter().all(|item| item.correlation_id.is_none()
             && item.provider_correlation_id.is_none()
             && item.execution_attribution.is_none()));
+        // Each copy names its source, so a stored full detail goes with it.
+        assert_eq!(projected[0].full_detail_from.as_ref(), Some(&items[1].id));
+        assert_eq!(projected[1].full_detail_from.as_ref(), Some(&items[4].id));
     }
 
     /// A mid-timeline fork anchors its copy — and any native cut request — to
@@ -14860,6 +16423,27 @@ mod tests {
         assert_eq!(fork_cut_point(&anonymous, 1), None);
         let empty: Vec<TimelineItem> = Vec::new();
         assert_eq!(fork_cut_point(&empty, 4), None);
+
+        // A Claude subagent's text names no message of the main conversation:
+        // the cut stays at the main conversation's own last message, and the
+        // copy keeps whose text it was.
+        let subagent_message =
+            vibex_core::claude_subagent_message_correlation_id("ref_a", Some("msg_sub"));
+        let with_subagent = vec![
+            segment(1, delta("one"), Some("1:1")),
+            segment(2, delta("sub"), Some(subagent_message.as_str())),
+        ];
+        assert_eq!(
+            fork_cut_point(&with_subagent, 2),
+            Some((1, "1:1".to_string()))
+        );
+        let copied = fork_timeline_appends(&with_subagent);
+        assert_eq!(copied[0].provider_correlation_id, None);
+        assert_eq!(
+            copied[1].provider_correlation_id.as_deref(),
+            Some(vibex_core::claude_subagent_message_correlation_id("ref_a", None).as_str()),
+            "the copy keeps the subagent, not the provider's message id"
+        );
     }
 
     #[test]
@@ -15775,6 +17359,228 @@ mod tests {
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    /// A background task's end reaches the timeline even while a prompt owns
+    /// the session, and a task a previous host left running ends the first
+    /// time a new host reads the session, so the task list never shows work
+    /// that nothing will end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_task_rows_end_during_a_prompt_and_after_a_restart() {
+        let db_path = temp_db_path("background-task-ends");
+        let workspace_root = temp_workspace_path("background-task-ends");
+        fs::create_dir_all(&workspace_root).unwrap();
+        let provider = Arc::new(SessionSinkProvider::default());
+        let manager = crate::test_support::TestRuntimeHarness::new(
+            &db_path,
+            AgentId::parse("codex").unwrap(),
+            provider.clone(),
+        );
+        let selection = manager
+            .resolve_initial_runtime_selection(None, ProviderKind::Codex, None, None)
+            .unwrap();
+        let session = manager
+            .create_session(CreateAgentSessionRequest {
+                session_id: None,
+                defer_runtime_materialization: false,
+                runtime: selection.clone(),
+                workspace_root: workspace_root.to_string_lossy().to_string(),
+                workspace_mode: WorkspaceMode::CurrentCheckout,
+                title: Some("Background task ends".to_string()),
+                safety: Some(AgentSessionSafety::workspace_write_ask_on_risk()),
+                tools: Default::default(),
+                side_chat_parent_session_id: None,
+            })
+            .await
+            .unwrap();
+        manager
+            .send_message(SendAgentMessageRequest {
+                mentions: Vec::new(),
+                session_id: session.id.clone(),
+                message_idempotency_key: "background-task-ends-1".to_string(),
+                desired_runtime: selection.clone(),
+                text: "run it in the background".to_string(),
+                attachments: Vec::new(),
+                reasoning_effort: selection.reasoning_effort.clone(),
+                correlation_id: None,
+                delivery: UserMessageDelivery::Prompt,
+                prompt_context: None,
+                provenance: vibex_core::MessageProvenance::HumanInput,
+            })
+            .await
+            .unwrap();
+        wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        let mut sink = None;
+        for _ in 0..250 {
+            sink = provider.sink.lock().unwrap().clone();
+            if sink.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        let sink = sink.expect("the turn hands its session sink to the provider");
+        let task_row =
+            |task: &str, status: vibex_core::ToolCallStatus, summary: &str| ProviderEvent {
+                source: TimelineSource::Provider,
+                payload: TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                    action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_string(),
+                    status,
+                    summary: summary.to_string(),
+                    agent_label: Some("Background command".to_string()),
+                    delegation_id: None,
+                    child_session_id: None,
+                    raw_extension: None,
+                }),
+                provider_correlation_id: Some(format!("claude-task:{task}")),
+                redaction_state: TimelineRedactionState::None,
+                session_title: None,
+            };
+        let task_rows = |manager: &AgentManager| {
+            let conn = manager.open_migrated().unwrap();
+            TimelineRepository::fetch_collaborations(
+                &conn,
+                &session.id,
+                vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION,
+            )
+            .unwrap()
+        };
+
+        // A prompt is in flight when the attachment goes away: the stopped
+        // row is recorded, while late turn output still is not.
+        manager
+            .active_turn_sessions
+            .lock()
+            .unwrap()
+            .insert(session.id.as_str().to_string());
+        sink.send(ProviderSessionEvent::Event(ProviderEvent::agent(
+            TimelinePayload::AgentMessageDelta(vibex_core::AgentMessageDeltaPayload {
+                text_delta: "late output".to_string(),
+                chunk_index: 0,
+                phase: None,
+            }),
+        )))
+        .unwrap();
+        sink.send(ProviderSessionEvent::Event(task_row(
+            "dev",
+            vibex_core::ToolCallStatus::Failed,
+            "npm run dev · stopped",
+        )))
+        .unwrap();
+        let mut recorded = Vec::new();
+        for _ in 0..250 {
+            recorded = task_rows(&manager);
+            if !recorded.is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(recorded.len(), 1, "the task's end is recorded");
+        manager
+            .active_turn_sessions
+            .lock()
+            .unwrap()
+            .remove(session.id.as_str());
+        let conn = manager.open_migrated().unwrap();
+        assert!(
+            !TimelineRepository::fetch_after(&conn, &session.id, None, 500)
+                .unwrap()
+                .items
+                .iter()
+                .any(|item| matches!(
+                    &item.payload,
+                    TimelinePayload::AgentMessageDelta(delta) if delta.text_delta == "late output"
+                )),
+            "late turn output is still held back"
+        );
+
+        // A task the host was running when it exited stays open on disk.
+        let mut conn = conn;
+        let left_running = task_row("watch", vibex_core::ToolCallStatus::Started, "watch logs");
+        TimelineRepository::append(
+            &mut conn,
+            &session.id,
+            left_running.source,
+            left_running.payload,
+            None,
+            left_running.provider_correlation_id.as_deref(),
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        drop(conn);
+        drop(sink);
+        drop(manager);
+
+        let restarted = crate::test_support::TestRuntimeHarness::new(
+            &db_path,
+            AgentId::parse("codex").unwrap(),
+            Arc::new(SessionSinkProvider::default()),
+        );
+        let read = || FetchTimelineRequest {
+            session_id: session.id.clone(),
+            after_sequence: None,
+            before_sequence: None,
+            limit: 100,
+            max_turns: None,
+            max_bytes: None,
+        };
+        let page = restarted.fetch_timeline(read()).await.unwrap();
+        assert!(
+            page.items.iter().any(|item| matches!(
+                &item.payload,
+                TimelinePayload::Collaboration(task)
+                    if task.status == vibex_core::ToolCallStatus::Failed
+                        && task.summary == "watch logs · stopped"
+                        && item.provider_correlation_id.as_deref() == Some("claude-task:watch")
+            )),
+            "the first read ends the task the old host left running"
+        );
+        let before = task_rows(&restarted).len();
+        restarted.fetch_timeline(read()).await.unwrap();
+        assert_eq!(task_rows(&restarted).len(), before, "only once per host");
+
+        cleanup_db(&db_path);
+        let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn only_running_background_tasks_are_ended() {
+        let session_id = VibexSessionId::new();
+        let row = |sequence: i64, task: &str, status: vibex_core::ToolCallStatus| TimelineItem {
+            id: vibex_core::TimelineItemId::parse(format!("timeline_task_{sequence}")).unwrap(),
+            session_id: session_id.clone(),
+            sequence,
+            timestamp_ms: sequence,
+            source: TimelineSource::Provider,
+            kind: vibex_core::TimelineItemKind::Collaboration,
+            correlation_id: None,
+            provider_correlation_id: Some(format!("claude-task:{task}")),
+            redaction_state: TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_string(),
+                status,
+                summary: task.to_string(),
+                agent_label: Some("Background command".to_string()),
+                delegation_id: None,
+                child_session_id: None,
+                raw_extension: None,
+            }),
+        };
+        let items = vec![
+            row(1, "done", vibex_core::ToolCallStatus::Started),
+            row(2, "running", vibex_core::ToolCallStatus::Started),
+            row(3, "done", vibex_core::ToolCallStatus::Completed),
+            row(4, "running", vibex_core::ToolCallStatus::Progress),
+        ];
+        let ends = stale_background_task_ends(&items);
+        assert_eq!(ends.len(), 1);
+        let (_, TimelinePayload::Collaboration(task), correlation) = &ends[0] else {
+            panic!("a collaboration row");
+        };
+        assert_eq!(task.status, vibex_core::ToolCallStatus::Failed);
+        assert_eq!(task.summary, "running · stopped");
+        assert_eq!(correlation.as_deref(), Some("claude-task:running"));
     }
 
     /// A prompt sent while the Agent's own turn still streams takes the

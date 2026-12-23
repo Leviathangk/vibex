@@ -21,8 +21,8 @@ use crate::{
 use super::{
     BotInspectorRoute, BotInspectorSignals, BotSettingsPage,
     primitives::{
-        expand_list_toggle_btn, flat_section_box, flat_section_header, flat_section_static_header,
-        section_hairline, shorten_display_path,
+        card_box, card_section_header, card_section_static_header, expand_list_toggle_btn,
+        shorten_display_path,
     },
 };
 
@@ -83,11 +83,8 @@ pub(crate) fn render_bot_access_tab(
         );
     }
 
-    let mut col = view().w_full().px(px(12.0)).py(px(12.0)).gap(px(12.0));
-    for (idx, sec) in sections.into_iter().enumerate() {
-        if idx > 0 {
-            col = col.child(section_hairline(theme));
-        }
+    let mut col = view().w_full().p(px(14.0)).gap(px(12.0));
+    for sec in sections {
         col = col.child(sec);
     }
     col
@@ -201,8 +198,8 @@ fn render_device_stage_section(
     let b_toggle = bridge;
 
     Some(
-        flat_section_box()
-            .child(flat_section_static_header(
+        card_box(theme)
+            .child(card_section_static_header(
                 locale.tr("Browser & Devices", "浏览器与设备", "瀏覽器與裝置"),
                 Some(locale.tr("Active", "运行中", "執行中").to_string()),
                 None,
@@ -316,8 +313,8 @@ fn render_saygo_quick_section(
         ));
     }
 
-    flat_section_box()
-        .child(flat_section_static_header(
+    card_box(theme)
+        .child(card_section_static_header(
             locale.tr("Bot SayGo", "Bot SayGo", "Bot SayGo"),
             is_live.then(|| locale.tr("Active", "运行中", "執行中").to_string()),
             Some(
@@ -429,7 +426,7 @@ fn render_project_access_section(
     let collapsed = sig.section_collapsed.get().contains("access_projects");
     let open = !collapsed;
 
-    let mut section = flat_section_box().child(flat_section_header(
+    let mut section = card_box(theme).child(card_section_header(
         locale.tr("Project Access", "可访问的项目", "可存取的專案"),
         summary,
         open,
@@ -552,7 +549,7 @@ fn render_remote_devices_summary_section(
     sig: BotInspectorSignals,
 ) -> impl IntoElement {
     let locale = snap.locale;
-    let mut section = flat_section_box().child(flat_section_static_header(
+    let mut section = card_box(theme).child(card_section_static_header(
         locale.tr("Remote Devices", "远程设备权限", "遠端裝置權限"),
         Some(snap.peer_instances.len().to_string()),
         Some(
@@ -682,7 +679,7 @@ fn render_handover_section(
 ) -> impl IntoElement {
     let locale = snap.locale;
     let handover_expanded = sig.handover_expanded.get();
-    let mut section = flat_section_box().child(flat_section_header(
+    let mut section = card_box(theme).child(card_section_header(
         locale.tr("Hand Over Workspace", "移交工作区", "移交工作區"),
         Some(snap.workspaces.len().to_string()),
         handover_expanded,
@@ -790,7 +787,7 @@ fn render_peer_collab_section(
         .collect::<Vec<_>>()
         .join(" · ");
 
-    let mut section = flat_section_box().child(flat_section_header(
+    let mut section = card_box(theme).child(card_section_header(
         locale.tr("Ask Peer Bot", "协同其他 Bot", "協同其他 Bot"),
         (!collab_open).then_some(peer_preview),
         collab_open,
@@ -931,7 +928,7 @@ fn render_collab_traces_section(
     let locale = snap.locale;
     let collapsed = sig.section_collapsed.get().contains("access_traces");
     let open = !collapsed;
-    let mut section = flat_section_box().child(flat_section_header(
+    let mut section = card_box(theme).child(card_section_header(
         locale.tr("Collaboration Traces", "跨设备协作记录", "跨裝置協作記錄"),
         Some(traces.len().to_string()),
         open,

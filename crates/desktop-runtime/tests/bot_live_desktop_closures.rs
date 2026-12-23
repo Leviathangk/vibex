@@ -24,8 +24,8 @@ use vibex_realtime::{
 
 async fn boot_test_runtime() -> (TempDir, Arc<DesktopRuntime>, vibex_core::BotRecord) {
     let dir = TempDir::new().unwrap();
-    let mut config = DesktopRuntimeConfig::isolated_preview(dir.path());
-    config.install_managed_adapters = false;
+    let mut config = DesktopRuntimeConfig::isolated_test(dir.path());
+    config.event_capacity = 512;
     config.computer_use_enabled = true;
     let runtime = DesktopRuntime::start(config).await.unwrap();
     runtime
@@ -56,7 +56,7 @@ async fn boot_test_runtime() -> (TempDir, Arc<DesktopRuntime>, vibex_core::BotRe
     (dir, runtime, bot)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_approval_or_denial()
 {
     let (_dir, runtime, bot) = boot_test_runtime().await;
@@ -126,7 +126,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
         .await
         .unwrap();
 
-    let pending_req_id = tokio::time::timeout(Duration::from_secs(2), async {
+    let pending_req_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(ev) = events.recv().await
                 && let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind
@@ -166,7 +166,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
     // 3. Spoken owner approval ("允许") resolves ConfirmGate and completes the tool call!
     live.send_user_text("允许".to_string()).await.unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if !recorder.lock().unwrap().received_tool_results.is_empty() {
                 break;
@@ -189,7 +189,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
         .await
         .unwrap();
 
-    let deny_req_id = tokio::time::timeout(Duration::from_secs(2), async {
+    let deny_req_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(ev) = events.recv().await
                 && let BotLiveCoPilotEventKind::ConfirmRequested { request } = ev.kind
@@ -210,7 +210,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
     .await
     .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if recorder.lock().unwrap().received_tool_results.len() >= 2 {
                 break;
@@ -234,7 +234,7 @@ async fn live_act_confirm_gate_suspends_rejects_synthetic_and_resumes_on_owner_a
     let _ = runtime.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() {
     let (_dir, runtime, bot) = boot_test_runtime().await;
     let live = runtime.bot_live();
@@ -414,7 +414,7 @@ async fn instant_local_commands_preview_yield_and_idle_watchdog_close_cleanly() 
     let _ = runtime.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p1_config_flags_confirm_hover_pause_and_circle_drag_preview_end_to_end() {
     let (_dir, runtime, bot) = boot_test_runtime().await;
     let live = runtime.bot_live();

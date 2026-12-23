@@ -4,7 +4,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     rc::Rc,
     sync::Arc,
 };
@@ -19,14 +19,17 @@ use vibex_backend::{
     AgentBackend, BackendError, BackendErrorKind, BotBackend, MutationRequest, WorkspaceSummary,
 };
 use vibex_core::{
-    AgentSession, AgentSessionState, ApprovalResponder, BotAutonomyPreset, BotAvatar, BotEvent,
-    BotExecutionPolicy, BotExpressionState, BotHomeSessionSummary, BotId, BotInboxMarkState,
-    BotItemId, BotItemStatus, BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope,
-    BotMemorySnapshot, BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomRecord,
-    BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion, BotWait,
-    BotWaitId, FirstLookStepStatus, ForgetBotMemoryRequest, PermissionResolution,
-    PermissionResponseKind, ProjectId, RequestId, ResolvePermissionRequest, ScheduledTask,
-    ScheduledTaskSchedule, ScheduledTaskStatus, SendBotMessageRequest, UpdateBotRequest,
+    AgentSession, AgentSessionState, ApprovalResponder, BotAutonomyPreset, BotAvatar,
+    BotAvatarColor, BotAvatarKind, BotEvent, BotExecutionPolicy, BotExpressionState,
+    BotHomeSessionSummary, BotId, BotInboxMarkState, BotItemId, BotItemStatus,
+    BotManagedSessionState, BotManagedSessionSummary, BotMemoryScope, BotMemorySnapshot,
+    BotNeedsYouEntry, BotRecord, BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode,
+    BotRoomSenderKind, BotStatusSnapshot, BotSuggestionStatus, BotTodayDigest, BotUpNextSuggestion,
+    BotWait, BotWaitId, CreateBotRequest, CreateBotRoomRequest, FirstLookStepStatus,
+    ForgetBotMemoryRequest, PermissionResolution, PermissionResponseKind, ProjectId,
+    QualifiedBotRef, RemoteBotSidebarGroup, RemoteSidebarOrganizationMutation, RequestId,
+    ResolvePermissionRequest, ScheduledTask, ScheduledTaskSchedule, ScheduledTaskStatus,
+    SendBotMessageRequest, SessionRuntimeSelection, UpdateBotRequest, UpdateBotRoomRequest,
     VibexSessionId,
 };
 
@@ -41,11 +44,20 @@ use vibex_mobile_ui::{
             BotUpNextRowView, BotWaitRowView, BotWorkerRowView,
         },
         bot_chat::{
-            BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotDirectTopicView,
-            BotSidebarRowView,
+            BotAvatarRenderer, BotChatBannerHost, BotChatBannerView, BotCustomGroupView,
+            BotDirectTopicView, BotSecondLineTone, BotSidebarRowView,
+        },
+        bot_room::{
+            BotRoomActiveView, BotRoomHost, BotRoomMemberView, BotRoomMessageView,
+            BotRoomReplyModeView, BotRoomSenderKindView, BotRoomSidebarRowView,
+            BotRoomStreamingReplyView,
         },
         needs_you_inbox::{NeedsYouCardView, NeedsYouInboxHost, SnoozePresetView},
-        session::BotSessionHost,
+        new_session::{
+            NewBotAutonomy, NewBotColorChoice, NewBotHost, NewBotPresetView, NewBotReplyStyle,
+            NewBotRoomHost,
+        },
+        session::{BotSessionHost, SidebarBotBadge},
     },
 };
 use vibex_ui::{
@@ -55,10 +67,26 @@ use vibex_ui::{
 
 /// Default snooze window (1 hour) when a user taps the generic `Snooze` button.
 const DEFAULT_SNOOZE_MS: i64 = 60 * 60 * 1000;
-/// Persistent storage key for user-defined horizontal ordering in the mobile Bots strip.
-const BOT_ORDER_KEY: &str = "vibex.mobile.bot_order.v1";
-/// Persistent storage key for whether the mobile sidebar Bots strip is collapsed.
-const BOT_SIDEBAR_COLLAPSED_KEY: &str = "vibex.mobile.bot_sidebar_collapsed.v1";
+/// Per-host storage prefix for user-defined horizontal ordering in the mobile Bots strip.
+const BOT_ORDER_PREFIX: &str = "vibex.mobile.bot_order.v2:";
+/// Per-host storage prefix for whether the mobile sidebar Bots strip is collapsed.
+const BOT_SIDEBAR_COLLAPSED_PREFIX: &str = "vibex.mobile.bot_sidebar_collapsed.v2:";
+/// Per-host storage prefix for whether the mobile sidebar Projects section is
+/// collapsed to the bottom dock so Bots expand to full height.
+const PROJECTS_SIDEBAR_COLLAPSED_PREFIX: &str = "vibex.mobile.projects_sidebar_collapsed.v2:";
+/// Per-host storage prefix for Bot IDs whose topic sub-trees are expanded in
+/// Full Bot Mode (defaults to empty so every Bot starts collapsed).
+const BOT_SIDEBAR_EXPANDED_BOTS_PREFIX: &str = "vibex.mobile.bot_sidebar_expanded_bots.v2:";
+/// Per-host storage prefix for pinned Bot & Group Room favorites (`"bot:{id}"` / `"room:{id}"`).
+const BOT_PINNED_KEYS_PREFIX: &str = "vibex.mobile.bot_pinned_keys.v2:";
+/// Per-host storage prefix for user-defined collapsible Bot sidebar groups.
+const BOT_CUSTOM_GROUPS_PREFIX: &str = "vibex.mobile.bot_custom_groups.v2:";
+/// Per-host storage prefix for per-Bot custom group assignments.
+const BOT_GROUP_ASSIGNMENTS_PREFIX: &str = "vibex.mobile.bot_group_assignments.v2:";
+/// Per-host storage prefix for per-Bot short display tags.
+const BOT_TAGS_PREFIX: &str = "vibex.mobile.bot_tags.v2:";
+/// Per-host storage prefix remembering whether Vibex Bot was enabled on last run.
+const BOT_FEATURE_ENABLED_PREFIX: &str = "vibex.mobile.bot_feature_enabled.v1:";
 
 /// Set of Bot-owned workspace and session ids excluded from the regular
 /// Projects/Sessions sidebar tree so Bot internals never leak into Projects.
@@ -74,10 +102,14 @@ impl BotExcludedIds {
             || vibex_core::is_bot_home_root_path(&space.workspace.root_path, None)
     }
 
+    pub(crate) fn is_bot_home_workspace_session(&self, session: &AgentSession) -> bool {
+        self.workspace_ids.contains(session.workspace_id.as_str())
+            || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+    }
+
     pub(crate) fn is_bot_session(&self, session: &AgentSession) -> bool {
         self.session_ids.contains(session.id.as_str())
-            || self.workspace_ids.contains(session.workspace_id.as_str())
-            || vibex_core::is_bot_home_root_path(&session.workspace_root, None)
+            || self.is_bot_home_workspace_session(session)
     }
 }
 
@@ -93,12 +125,39 @@ pub(crate) struct BotNavigationCallbacks {
     pub on_reload_sessions: Rc<dyn Fn()>,
     /// Reloads the session list from the host and then opens `session_id`.
     pub on_reload_and_open_session: Rc<dyn Fn(String)>,
+    /// Syncs a Bot/Room favorite pin toggle (`"bot:{id}"` or `"room:{id}"`) to the host.
+    pub on_set_bot_pinned: Rc<dyn Fn(String, bool)>,
+    /// Syncs a custom Bot sidebar group mutation to the host.
+    pub on_submit_bot_group_mutation: Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    /// Syncs a Bot short-tag mutation (`SetBotTag`) to the host.
+    pub on_submit_bot_tag_mutation: Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    /// Remembers a newly opened Bot group room for cold-start session restoration.
+    pub on_remember_room: Rc<dyn Fn(&str)>,
 }
 
 struct BotCache {
     statuses: Vec<BotStatusSnapshot>,
     needs_you: Vec<BotNeedsYouEntry>,
     rooms: Vec<BotRoomRecord>,
+    /// Currently opened Bot group room id (None when viewing a direct Bot or Project session).
+    active_room_id: Option<String>,
+    /// Cached persisted room messages per room id for zero-flash room switches.
+    room_messages_cache: BTreeMap<String, Vec<BotRoomMessage>>,
+    /// Optimistic in-flight user messages per room id (shown immediately on send).
+    room_optimistic_messages: BTreeMap<String, Vec<BotRoomMessageView>>,
+    /// Live streaming replies keyed by `(room_id, bot_id) -> (sender_label, text)`.
+    room_streaming: BTreeMap<(String, BotId), (String, String)>,
+    /// Finished streaming replies kept visible while viewing a room until the
+    /// authoritative `list_bot_room_messages` refresh swaps in the persisted row.
+    room_settling: BTreeSet<(String, BotId)>,
+    /// Local unread reply counter per group room (cleared on opening that room).
+    room_unread: BTreeMap<String, usize>,
+    /// Latest message preview per room id for sidebar rows.
+    room_previews: BTreeMap<String, String>,
+    /// Unreachable remote members reported on the most recent send per room id.
+    room_unreachable: BTreeMap<String, Vec<String>>,
+    /// Rooms with an in-flight `route_bot_room_message` RPC.
+    sending_room_ids: BTreeSet<String>,
     /// Direct conversation topics (main chat + side topics) per Bot from `list_home_sessions`.
     topics_by_bot: BTreeMap<BotId, Vec<BotHomeSessionSummary>>,
     /// Most recently selected direct topic `session_id` per Bot (falls back to `home_session_id`).
@@ -117,6 +176,15 @@ impl Default for BotCache {
             statuses: Vec::new(),
             needs_you: Vec::new(),
             rooms: Vec::new(),
+            active_room_id: None,
+            room_messages_cache: BTreeMap::new(),
+            room_optimistic_messages: BTreeMap::new(),
+            room_streaming: BTreeMap::new(),
+            room_settling: BTreeSet::new(),
+            room_unread: BTreeMap::new(),
+            room_previews: BTreeMap::new(),
+            room_unreachable: BTreeMap::new(),
+            sending_room_ids: BTreeSet::new(),
             topics_by_bot: BTreeMap::new(),
             selected_session_by_bot: BTreeMap::new(),
             topics_supported: true,
@@ -129,6 +197,8 @@ impl Default for BotCache {
 /// Reactive state + `BotBackend` RPC controller owned by `SessionService`.
 #[derive(Clone)]
 pub(crate) struct BotController {
+    host_id: Rc<String>,
+    remote_cache: Option<Arc<crate::remote_cache::RemoteCache>>,
     bot_backend: Arc<dyn BotBackend>,
     agent_backend: Arc<dyn AgentBackend>,
     alive: Rc<Cell<bool>>,
@@ -138,10 +208,14 @@ pub(crate) struct BotController {
     /// was asked for meanwhile, and how to cancel the running one.
     overview_in_flight: Rc<Cell<bool>>,
     overview_dirty: Rc<Cell<bool>>,
+    overview_loading: Signal<bool>,
     overview_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     event_refresh_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     bot_events_abort: Rc<RefCell<Option<tokio::task::AbortHandle>>>,
     topics_refresh_seq: Rc<RefCell<BTreeMap<BotId, u64>>>,
+    room_messages_seq: Rc<RefCell<BTreeMap<String, u64>>>,
+    room_send_aborts: Rc<RefCell<BTreeMap<String, tokio::task::AbortHandle>>>,
+    room_optimistic_seq: Rc<Cell<u64>>,
     feature_enabled: Signal<bool>,
     excluded_ids: Signal<BotExcludedIds>,
     workspaces: Signal<Vec<WorkspaceSummary>>,
@@ -157,8 +231,49 @@ pub(crate) struct BotController {
     cache: Rc<RefCell<BotCache>>,
     // Sidebar + header signals
     sidebar_bots: Signal<Vec<BotSidebarRowView>>,
+    sidebar_rooms: Signal<Vec<BotRoomSidebarRowView>>,
+    pinned_keys: Signal<Vec<String>>,
+    pending_pin_overrides: Rc<RefCell<BTreeMap<String, bool>>>,
+    host_bot_pins_unsupported: Rc<Cell<bool>>,
+    custom_groups: Signal<Vec<BotCustomGroupView>>,
+    bot_group_assignments: Signal<BTreeMap<String, String>>,
+    pending_group_ops: Rc<Cell<u32>>,
+    host_bot_groups_unsupported: Rc<Cell<bool>>,
+    local_group_seq: Rc<Cell<u64>>,
+    bot_tags: Signal<BTreeMap<String, String>>,
+    pending_tag_ops: Rc<Cell<u32>>,
+    host_bot_tags_unsupported: Rc<Cell<bool>>,
     sidebar_collapsed: Signal<bool>,
+    projects_collapsed: Signal<bool>,
+    expanded_bot_ids: Signal<BTreeSet<String>>,
+    managed_session_badges: Signal<BTreeMap<String, SidebarBotBadge>>,
     needs_you_count: Signal<usize>,
+    // Active Bot Group Room signals
+    room_active: Signal<Option<BotRoomActiveView>>,
+    room_messages: Signal<Vec<BotRoomMessageView>>,
+    room_streaming: Signal<Vec<BotRoomStreamingReplyView>>,
+    room_loading: Signal<bool>,
+    room_sending: Signal<bool>,
+    room_error: Signal<Option<SharedString>>,
+    room_settings_open: Signal<bool>,
+    // Mobile New Bot creator signals
+    create_preset_id: Signal<String>,
+    create_color_id: Signal<String>,
+    create_name: Signal<String>,
+    create_description: Signal<String>,
+    create_reply_style: Signal<NewBotReplyStyle>,
+    create_autonomy: Signal<NewBotAutonomy>,
+    create_allowed_project_ids: Signal<Vec<String>>,
+    create_busy: Signal<bool>,
+    create_error: Signal<Option<SharedString>>,
+    // Mobile New Bot Room creator signals
+    create_room_available_bots: Signal<Vec<BotRoomMemberView>>,
+    create_room_title: Signal<String>,
+    create_room_member_ids: Signal<Vec<String>>,
+    create_room_lead_bot_id: Signal<Option<String>>,
+    create_room_reply_mode: Signal<BotRoomReplyModeView>,
+    create_room_busy: Signal<bool>,
+    create_room_error: Signal<Option<SharedString>>,
     // Active Bot chat banner signals
     chat_banner: Signal<Option<BotChatBannerView>>,
     chat_busy: Signal<bool>,
@@ -200,7 +315,10 @@ pub(crate) struct BotController {
 }
 
 impl BotController {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        host_id: String,
+        remote_cache: Option<Arc<crate::remote_cache::RemoteCache>>,
         bot_backend: Arc<dyn BotBackend>,
         agent_backend: Arc<dyn AgentBackend>,
         alive: Rc<Cell<bool>>,
@@ -209,7 +327,27 @@ impl BotController {
         unread_sessions: Signal<Vec<String>>,
     ) -> Self {
         let avatar_clock = MobileAvatarClock::new(alive.clone());
+        let initial_feature_enabled = load_bot_feature_enabled(&host_id);
+        let initial_bot_order = load_bot_order(&host_id);
+        let initial_pinned_keys = load_bot_pinned_keys(&host_id);
+        let (initial_custom_groups, initial_group_assignments) = load_bot_custom_groups(&host_id);
+        let initial_bot_tags = load_bot_tags(&host_id);
+        let initial_sidebar_collapsed = load_bot_sidebar_collapsed(&host_id);
+        let initial_projects_collapsed = load_projects_sidebar_collapsed(&host_id);
+        let initial_expanded_bot_ids = load_expanded_bot_ids(&host_id);
+        let presets = vibex_ui::bot_avatar::gallery_presets();
+        let (default_preset_id, default_color_id) = presets
+            .first()
+            .map(|p| {
+                (
+                    p.spec.id.clone(),
+                    bot_avatar_color_id(p.default_color).to_owned(),
+                )
+            })
+            .unwrap_or_else(|| ("preset-orb".to_owned(), "coral".to_owned()));
         Self {
+            host_id: Rc::new(host_id),
+            remote_cache,
             bot_backend,
             agent_backend,
             alive,
@@ -217,11 +355,15 @@ impl BotController {
             event_sub_generation: Rc::new(Cell::new(0)),
             overview_in_flight: Rc::new(Cell::new(false)),
             overview_dirty: Rc::new(Cell::new(false)),
+            overview_loading: signal(false),
             overview_abort: Rc::new(RefCell::new(None)),
             event_refresh_abort: Rc::new(RefCell::new(None)),
             bot_events_abort: Rc::new(RefCell::new(None)),
             topics_refresh_seq: Rc::new(RefCell::new(BTreeMap::new())),
-            feature_enabled: signal(false),
+            room_messages_seq: Rc::new(RefCell::new(BTreeMap::new())),
+            room_send_aborts: Rc::new(RefCell::new(BTreeMap::new())),
+            room_optimistic_seq: Rc::new(Cell::new(0)),
+            feature_enabled: signal(initial_feature_enabled),
             excluded_ids: signal(BotExcludedIds::default()),
             workspaces,
             session_records,
@@ -231,12 +373,50 @@ impl BotController {
             local_unread_sessions: Rc::new(RefCell::new(BTreeMap::new())),
             active_session: Rc::new(RefCell::new(None)),
             activity_bot_id: Rc::new(RefCell::new(None)),
-            bot_order: Rc::new(RefCell::new(load_bot_order())),
+            bot_order: Rc::new(RefCell::new(initial_bot_order)),
             avatar_clock,
             cache: Rc::new(RefCell::new(BotCache::default())),
             sidebar_bots: signal(Vec::new()),
-            sidebar_collapsed: signal(load_bot_sidebar_collapsed()),
+            sidebar_rooms: signal(Vec::new()),
+            pinned_keys: signal(initial_pinned_keys),
+            pending_pin_overrides: Rc::new(RefCell::new(BTreeMap::new())),
+            host_bot_pins_unsupported: Rc::new(Cell::new(false)),
+            custom_groups: signal(initial_custom_groups),
+            bot_group_assignments: signal(initial_group_assignments),
+            pending_group_ops: Rc::new(Cell::new(0)),
+            host_bot_groups_unsupported: Rc::new(Cell::new(false)),
+            local_group_seq: Rc::new(Cell::new(1)),
+            bot_tags: signal(initial_bot_tags),
+            pending_tag_ops: Rc::new(Cell::new(0)),
+            host_bot_tags_unsupported: Rc::new(Cell::new(false)),
+            sidebar_collapsed: signal(initial_sidebar_collapsed),
+            projects_collapsed: signal(initial_projects_collapsed),
+            expanded_bot_ids: signal(initial_expanded_bot_ids),
+            managed_session_badges: signal(BTreeMap::new()),
             needs_you_count: signal(0),
+            room_active: signal(None),
+            room_messages: signal(Vec::new()),
+            room_streaming: signal(Vec::new()),
+            room_loading: signal(false),
+            room_sending: signal(false),
+            room_error: signal(None),
+            room_settings_open: signal(false),
+            create_preset_id: signal(default_preset_id),
+            create_color_id: signal(default_color_id),
+            create_name: signal(String::new()),
+            create_description: signal(String::new()),
+            create_reply_style: signal(NewBotReplyStyle::default()),
+            create_autonomy: signal(NewBotAutonomy::default()),
+            create_allowed_project_ids: signal(Vec::new()),
+            create_busy: signal(false),
+            create_error: signal(None),
+            create_room_available_bots: signal(Vec::new()),
+            create_room_title: signal(String::new()),
+            create_room_member_ids: signal(Vec::new()),
+            create_room_lead_bot_id: signal(None),
+            create_room_reply_mode: signal(BotRoomReplyModeView::default()),
+            create_room_busy: signal(false),
+            create_room_error: signal(None),
             chat_banner: signal(None),
             chat_busy: signal(false),
             topics_error: signal(None),
@@ -285,6 +465,46 @@ impl BotController {
         self.excluded_ids
     }
 
+    /// Reactive map from managed project session id -> owning Bot badge view,
+    /// consumed by the Projects sidebar tree to mirror Desktop's Bot avatar pill.
+    pub(crate) fn managed_session_badges(&self) -> Signal<BTreeMap<String, SidebarBotBadge>> {
+        self.managed_session_badges
+    }
+
+    /// Resets transient input fields on the New Bot & New Group creation forms
+    /// when opening the creation page fresh.
+    pub(crate) fn reset_new_bot_form(&self) {
+        self.create_name.set(String::new());
+        self.create_description.set(String::new());
+        self.create_allowed_project_ids.set(Vec::new());
+        self.create_error.set(None);
+        self.create_room_title.set(String::new());
+        self.create_room_member_ids.set(Vec::new());
+        self.create_room_lead_bot_id.set(None);
+        self.create_room_reply_mode
+            .set(BotRoomReplyModeView::DefaultBot);
+        self.create_room_error.set(None);
+    }
+
+    /// Closes any active Bot Group Chat view (e.g. when switching to a Project
+    /// session or direct Bot chat).
+    pub(crate) fn close_active_room(&self) {
+        let changed = {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_room_id.take().is_some()
+        };
+        if changed || self.room_active.with_untracked(Option::is_some) {
+            self.room_settings_open.set(false);
+            self.room_error.set(None);
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.room_loading.set(false);
+            self.room_sending.set(false);
+            self.reproject_rooms();
+        }
+    }
+
     /// Reactive banner for the currently active Bot chat, if any.
     pub(crate) fn chat_banner(&self) -> Signal<Option<BotChatBannerView>> {
         self.chat_banner
@@ -295,22 +515,533 @@ impl BotController {
         self.feature_enabled.get_untracked()
     }
 
+    /// Returns whether the user last left the sidebar in Full Bot Mode
+    /// (Projects collapsed to the bottom dock).
+    pub(crate) fn is_projects_collapsed(&self) -> bool {
+        self.projects_collapsed.get_untracked()
+    }
+
+    /// Returns true while a multi-Bot group room is currently open on the center surface.
+    pub(crate) fn has_active_room(&self) -> bool {
+        self.room_active.with_untracked(Option::is_some)
+    }
+
+    /// Returns the preferred direct session id of the top-ordered cached Bot, if any.
+    pub(crate) fn first_preferred_bot_session(&self) -> Option<String> {
+        let order = self.bot_order.borrow().clone();
+        let cache = self.cache.borrow();
+        let ordered = apply_bot_order(&cache.statuses, &order);
+        for status in ordered {
+            let topics = cache
+                .topics_by_bot
+                .get(&status.bot.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let current = cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str);
+            if let Some(sid) = resolve_preferred_session_for_bot(&status, topics, current) {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
+    /// Hydrates the cached Bot sidebar overview (statuses, group rooms, direct
+    /// topics, excluded ids) synchronously on cold start before Frame 0 renders.
+    pub(crate) fn restore_persisted_overview(&self) -> bool {
+        let Some(persisted) = self
+            .remote_cache
+            .as_ref()
+            .and_then(|cache| cache.load_bot_overview())
+        else {
+            return false;
+        };
+        let has_entries = !persisted.statuses.is_empty() || !persisted.rooms.is_empty();
+        if has_entries && !self.feature_enabled.get_untracked() {
+            self.feature_enabled.set(true);
+            save_bot_feature_enabled(self.host_id.as_str(), true);
+        }
+        let excluded = {
+            let mut cache = self.cache.borrow_mut();
+            apply_overview_to_cache(
+                &mut cache,
+                persisted.statuses,
+                Vec::new(),
+                persisted.rooms,
+                persisted.topics_by_bot,
+                persisted.topics_supported,
+                persisted.session_to_bot,
+            )
+        };
+        if self.excluded_ids.get_untracked() != excluded {
+            self.excluded_ids.set(excluded);
+        }
+        self.reproject_overview();
+        has_entries
+    }
+
+    fn persist_overview(&self) {
+        let Some(remote_cache) = self.remote_cache.as_ref() else {
+            return;
+        };
+        let overview = {
+            let cache = self.cache.borrow();
+            crate::remote_cache::PersistedBotOverview::new(
+                cache.statuses.clone(),
+                cache.rooms.clone(),
+                cache.topics_by_bot.clone(),
+                cache.topics_supported,
+                cache.session_to_bot.clone(),
+            )
+        };
+        if let Err(error) = remote_cache.save_bot_overview(&overview) {
+            log::warn!("the Bot overview cache could not be kept: {error}");
+        }
+    }
+
+    /// Reopens a cached Bot group room synchronously on cold start without
+    /// firing a premature network RPC before transport connects.
+    pub(crate) fn open_room_from_cache(&self, room_id: &str) -> bool {
+        if !self.feature_enabled.get_untracked() {
+            return false;
+        }
+        let exists = self
+            .cache
+            .borrow()
+            .rooms
+            .iter()
+            .any(|room| room.id == room_id);
+        if !exists {
+            return false;
+        }
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_room_id = Some(room_id.to_owned());
+        }
+        self.room_error.set(None);
+        self.room_loading.set(true);
+        self.reproject_rooms();
+        true
+    }
+
+    /// Reconciles Desktop's authoritative `bot_pinned_keys` from the latest
+    /// sidebar organization snapshot while preserving any in-flight optimistic
+    /// mobile pin toggles (or local pins if connected to an older host).
+    pub(crate) fn sync_pinned_keys_from_host(&self, host_keys: &[String], host_synced: bool) {
+        if host_synced {
+            self.host_bot_pins_unsupported.set(false);
+        } else if self.host_bot_pins_unsupported.get() || host_keys.is_empty() {
+            return;
+        }
+        let pending = self.pending_pin_overrides.borrow().clone();
+        let next = merge_host_and_pending_pinned_keys(host_keys, &pending);
+        if self.pinned_keys.get_untracked() != next {
+            save_bot_pinned_keys(self.host_id.as_str(), &next);
+            self.pinned_keys.set(next);
+        }
+    }
+
+    /// Optimistically toggles a pinned Bot (`"bot:{id}"`) or Room (`"room:{id}"`)
+    /// favorite in mobile storage & UI, then forwards the change to the host.
+    pub(crate) fn toggle_pin_key(&self, key: &str, on_sync: &Rc<dyn Fn(String, bool)>) {
+        let Some(normalized) = normalize_bot_pinned_key(key) else {
+            return;
+        };
+        let mut current = self.pinned_keys.get_untracked();
+        let next_pinned = if let Some(pos) = current.iter().position(|k| k == &normalized) {
+            current.remove(pos);
+            false
+        } else {
+            current.push(normalized.clone());
+            current = normalize_bot_pinned_keys(&current);
+            true
+        };
+        save_bot_pinned_keys(self.host_id.as_str(), &current);
+        self.pinned_keys.set(current);
+        if !self.host_bot_pins_unsupported.get() {
+            self.pending_pin_overrides
+                .borrow_mut()
+                .insert(normalized.clone(), next_pinned);
+            on_sync(normalized, next_pinned);
+        }
+    }
+
+    /// Settles an in-flight `SetBotPinned` host mutation. If the host is an
+    /// older release that doesn't recognize `SetBotPinned`, mobile retains its
+    /// local favorites instead of overwriting them on subsequent polls.
+    pub(crate) fn finish_bot_pin_sync(&self, key: &str, supported: bool) {
+        self.pending_pin_overrides.borrow_mut().remove(key);
+        if !supported {
+            self.host_bot_pins_unsupported.set(true);
+        }
+    }
+
+    /// Reconciles Desktop's authoritative custom Bot sidebar groups and
+    /// assignments while protecting in-flight optimistic edits or local-only
+    /// state on older hosts.
+    pub(crate) fn sync_custom_groups_from_host(
+        &self,
+        host_groups: &[RemoteBotSidebarGroup],
+        host_assignments: &BTreeMap<String, String>,
+        host_synced: bool,
+    ) {
+        if self.pending_group_ops.get() > 0 {
+            return;
+        }
+        if host_synced {
+            self.host_bot_groups_unsupported.set(false);
+        } else if self.host_bot_groups_unsupported.get()
+            || (host_groups.is_empty() && host_assignments.is_empty())
+        {
+            return;
+        }
+        let raw_groups: Vec<BotCustomGroupView> = host_groups
+            .iter()
+            .map(|g| BotCustomGroupView {
+                id: g.id.clone(),
+                name: g.name.clone(),
+                collapsed: g.collapsed,
+            })
+            .collect();
+        let (clean_groups, clean_assignments) =
+            normalize_bot_custom_groups(&raw_groups, host_assignments);
+        let groups_changed = self.custom_groups.get_untracked() != clean_groups;
+        let assignments_changed = self.bot_group_assignments.get_untracked() != clean_assignments;
+        if groups_changed || assignments_changed {
+            save_bot_custom_groups(self.host_id.as_str(), &clean_groups, &clean_assignments);
+            if groups_changed {
+                self.custom_groups.set(clean_groups);
+            }
+            if assignments_changed {
+                self.bot_group_assignments.set(clean_assignments);
+            }
+        }
+    }
+
+    /// Settles an in-flight custom Bot group mutation. If connected to an older
+    /// host that doesn't know Bot group mutations, keeps mobile's local state.
+    pub(crate) fn finish_bot_group_sync(&self, supported: bool) {
+        self.pending_group_ops
+            .set(self.pending_group_ops.get().saturating_sub(1));
+        if !supported {
+            self.host_bot_groups_unsupported.set(true);
+        }
+    }
+
+    fn dispatch_group_mutation(
+        &self,
+        mutation: RemoteSidebarOrganizationMutation,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        if !self.host_bot_groups_unsupported.get() {
+            self.pending_group_ops
+                .set(self.pending_group_ops.get().saturating_add(1));
+            on_sync(mutation);
+        }
+    }
+
+    pub(crate) fn create_bot_group(
+        &self,
+        name: &str,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let trimmed: String = name.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut groups = self.custom_groups.get_untracked();
+        if groups.len() >= 64 {
+            return;
+        }
+        let seq = self.local_group_seq.get();
+        self.local_group_seq.set(seq.wrapping_add(1));
+        groups.push(BotCustomGroupView {
+            id: format!("grp-mobile-{}-{seq}", now_utc_ms()),
+            name: trimmed.clone(),
+            collapsed: false,
+        });
+        let assignments = self.bot_group_assignments.get_untracked();
+        let (clean_groups, clean_assignments) = normalize_bot_custom_groups(&groups, &assignments);
+        save_bot_custom_groups(self.host_id.as_str(), &clean_groups, &clean_assignments);
+        self.custom_groups.set(clean_groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::CreateBotGroup { name: trimmed },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn rename_bot_group(
+        &self,
+        group_id: &str,
+        name: &str,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let trimmed: String = name.trim().chars().take(48).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut groups = self.custom_groups.get_untracked();
+        let Some(group) = groups.iter_mut().find(|g| g.id == group_id) else {
+            return;
+        };
+        if group.name == trimmed {
+            return;
+        }
+        group.name = trimmed.clone();
+        let assignments = self.bot_group_assignments.get_untracked();
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
+        self.custom_groups.set(groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::RenameBotGroup {
+                group_id: group_id.to_owned(),
+                name: trimmed,
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn delete_bot_group(
+        &self,
+        group_id: &str,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let mut groups = self.custom_groups.get_untracked();
+        let before = groups.len();
+        groups.retain(|g| g.id != group_id);
+        if groups.len() == before {
+            return;
+        }
+        let mut assignments = self.bot_group_assignments.get_untracked();
+        assignments.retain(|_, assigned| assigned != group_id);
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
+        self.custom_groups.set(groups);
+        self.bot_group_assignments.set(assignments);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::DeleteBotGroup {
+                group_id: group_id.to_owned(),
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn set_bot_group_collapsed(
+        &self,
+        group_id: &str,
+        collapsed: bool,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let mut groups = self.custom_groups.get_untracked();
+        let Some(group) = groups.iter_mut().find(|g| g.id == group_id) else {
+            return;
+        };
+        if group.collapsed == collapsed {
+            return;
+        }
+        group.collapsed = collapsed;
+        let assignments = self.bot_group_assignments.get_untracked();
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
+        self.custom_groups.set(groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
+                group_id: group_id.to_owned(),
+                collapsed,
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn move_bot_group(
+        &self,
+        group_id: &str,
+        delta: i32,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let mut groups = self.custom_groups.get_untracked();
+        let Some(idx) = groups.iter().position(|g| g.id == group_id) else {
+            return;
+        };
+        let target = if delta < 0 {
+            idx.checked_sub(1)
+        } else if delta > 0 && idx + 1 < groups.len() {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        let Some(next_idx) = target else {
+            return;
+        };
+        groups.swap(idx, next_idx);
+        let assignments = self.bot_group_assignments.get_untracked();
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
+        self.custom_groups.set(groups);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::MoveBotGroup {
+                group_id: group_id.to_owned(),
+                delta,
+            },
+            on_sync,
+        );
+    }
+
+    pub(crate) fn assign_bot_group(
+        &self,
+        bot_id: &str,
+        group_id: Option<&str>,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let bid = bot_id.trim();
+        if bid.is_empty() {
+            return;
+        }
+        let groups = self.custom_groups.get_untracked();
+        let mut assignments = self.bot_group_assignments.get_untracked();
+        let next_gid = group_id
+            .map(str::trim)
+            .filter(|gid| !gid.is_empty() && groups.iter().any(|g| g.id == *gid));
+        let changed = match next_gid {
+            Some(gid) => {
+                if assignments.get(bid).map(String::as_str) == Some(gid) {
+                    false
+                } else {
+                    assignments.insert(bid.to_owned(), gid.to_owned());
+                    true
+                }
+            }
+            None => assignments.remove(bid).is_some(),
+        };
+        if !changed {
+            return;
+        }
+        save_bot_custom_groups(self.host_id.as_str(), &groups, &assignments);
+        self.bot_group_assignments.set(assignments);
+        self.dispatch_group_mutation(
+            RemoteSidebarOrganizationMutation::AssignBotGroup {
+                bot_id: bid.to_owned(),
+                group_id: next_gid.map(str::to_owned),
+            },
+            on_sync,
+        );
+    }
+
+    /// Reconciles Desktop's authoritative per-Bot short display tags while
+    /// preserving in-flight mobile edits or local-only tags on older hosts.
+    pub(crate) fn sync_bot_tags_from_host(
+        &self,
+        host_tags: &BTreeMap<String, String>,
+        host_synced: bool,
+    ) {
+        if self.pending_tag_ops.get() > 0 {
+            return;
+        }
+        if host_synced {
+            self.host_bot_tags_unsupported.set(false);
+        } else if self.host_bot_tags_unsupported.get() || host_tags.is_empty() {
+            return;
+        }
+        let clean = normalize_bot_tags(host_tags);
+        if self.bot_tags.get_untracked() != clean {
+            save_bot_tags(self.host_id.as_str(), &clean);
+            self.bot_tags.set(clean);
+            self.reproject_overview();
+        }
+    }
+
+    pub(crate) fn set_bot_tag(
+        &self,
+        bot_id: &str,
+        tag: Option<&str>,
+        on_sync: &Rc<dyn Fn(RemoteSidebarOrganizationMutation)>,
+    ) {
+        let bid = bot_id.trim();
+        if bid.is_empty() {
+            return;
+        }
+        let clean: Option<String> = tag
+            .map(|t| t.trim().chars().take(24).collect::<String>())
+            .filter(|t| !t.is_empty());
+        let mut tags = self.bot_tags.get_untracked();
+        let changed = match &clean {
+            Some(value) => {
+                if tags.get(bid).map(String::as_str) == Some(value.as_str()) {
+                    false
+                } else {
+                    tags.insert(bid.to_owned(), value.clone());
+                    tags = normalize_bot_tags(&tags);
+                    true
+                }
+            }
+            None => tags.remove(bid).is_some(),
+        };
+        if !changed {
+            return;
+        }
+        save_bot_tags(self.host_id.as_str(), &tags);
+        self.bot_tags.set(tags);
+        self.reproject_overview();
+        if !self.host_bot_tags_unsupported.get() {
+            self.pending_tag_ops
+                .set(self.pending_tag_ops.get().saturating_add(1));
+            on_sync(RemoteSidebarOrganizationMutation::SetBotTag {
+                bot_id: bid.to_owned(),
+                tag: clean,
+            });
+        }
+    }
+
+    pub(crate) fn finish_bot_tag_sync(&self, supported: bool) {
+        self.pending_tag_ops
+            .set(self.pending_tag_ops.get().saturating_sub(1));
+        if !supported {
+            self.host_bot_tags_unsupported.set(true);
+        }
+    }
+
+    /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`)
+    /// during cold-start cache restore without firing premature RPCs.
+    pub(crate) fn set_feature_enabled_from_cache(&self, enabled: bool) {
+        save_bot_feature_enabled(self.host_id.as_str(), enabled);
+        if self.feature_enabled.get_untracked() != enabled {
+            self.feature_enabled.set(enabled);
+            if !enabled {
+                self.reproject_overview();
+            }
+        }
+    }
+
     /// Mirrors the host's Vibex Bot availability (`bot_sidebar.enabled`).
     /// When disabled, all mobile Bot surfaces and actions stay hidden/inactive.
     pub(crate) fn set_feature_enabled(&self, enabled: bool) {
+        save_bot_feature_enabled(self.host_id.as_str(), enabled);
         let was_enabled = self.feature_enabled.get_untracked();
         if was_enabled == enabled {
             return;
         }
         self.feature_enabled.set(enabled);
         if !enabled {
+            self.overview_loading.set(false);
             self.generation.set(self.generation.get().wrapping_add(1));
             self.cancel_overview();
             self.cancel_bot_event_subscription();
             self.topics_refresh_seq.borrow_mut().clear();
+            self.room_messages_seq.borrow_mut().clear();
+            for abort in std::mem::take(&mut *self.room_send_aborts.borrow_mut()).into_values() {
+                abort.abort();
+            }
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
+            self.sidebar_rooms.set(Vec::new());
+            self.managed_session_badges.set(BTreeMap::new());
             self.needs_you_count.set(0);
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.room_loading.set(false);
+            self.room_sending.set(false);
+            self.room_error.set(None);
+            self.room_settings_open.set(false);
+            self.create_room_available_bots.set(Vec::new());
             self.chat_banner.set(None);
             self.chat_busy.set(false);
             self.topics_error.set(None);
@@ -362,6 +1093,9 @@ impl BotController {
     pub(crate) fn on_connected(&self) {
         if self.feature_enabled.get_untracked() && self.alive.get() {
             self.ensure_bot_event_subscription();
+            if let Some(active_room_id) = self.cache.borrow().active_room_id.clone() {
+                self.refresh_room_messages(active_room_id);
+            }
         }
     }
 
@@ -404,10 +1138,28 @@ impl BotController {
         self.local_unread_sessions.borrow_mut().clear();
         *self.active_session.borrow_mut() = None;
         *self.activity_bot_id.borrow_mut() = None;
+        self.room_messages_seq.borrow_mut().clear();
+        for abort in std::mem::take(&mut *self.room_send_aborts.borrow_mut()).into_values() {
+            abort.abort();
+        }
         *self.cache.borrow_mut() = BotCache::default();
         self.avatar_clock.set_active(false);
         self.sidebar_bots.set(Vec::new());
+        self.sidebar_rooms.set(Vec::new());
+        self.managed_session_badges.set(BTreeMap::new());
         self.needs_you_count.set(0);
+        self.room_active.set(None);
+        self.room_messages.set(Vec::new());
+        self.room_streaming.set(Vec::new());
+        self.room_loading.set(false);
+        self.room_sending.set(false);
+        self.room_error.set(None);
+        self.room_settings_open.set(false);
+        self.create_busy.set(false);
+        self.create_error.set(None);
+        self.create_room_available_bots.set(Vec::new());
+        self.create_room_busy.set(false);
+        self.create_room_error.set(None);
         self.chat_banner.set(None);
         self.chat_busy.set(false);
         self.topics_error.set(None);
@@ -553,6 +1305,11 @@ impl BotController {
         }
         self.overview_in_flight.set(true);
         self.overview_dirty.set(false);
+        if self.sidebar_bots.with_untracked(Vec::is_empty)
+            && self.sidebar_rooms.with_untracked(Vec::is_empty)
+        {
+            self.overview_loading.set(true);
+        }
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
         let controller = self.clone();
@@ -567,6 +1324,7 @@ impl BotController {
                 return;
             }
             controller.overview_in_flight.set(false);
+            controller.overview_loading.set(false);
             controller.overview_abort.borrow_mut().take();
             if !controller.alive.get() {
                 return;
@@ -600,6 +1358,7 @@ impl BotController {
                     if controller.excluded_ids.get_untracked() != excluded {
                         controller.excluded_ids.set(excluded);
                     }
+                    controller.persist_overview();
                     controller.sync_sessions_and_unread();
                     if controller.inbox_open.get_untracked() {
                         controller.reproject_inbox();
@@ -654,6 +1413,21 @@ impl BotController {
                 }
             }
         });
+    }
+
+    /// Whether a live `BotEvent` stream from the paired host is currently active.
+    pub(crate) fn has_live_event_subscription(&self) -> bool {
+        self.bot_events_abort.borrow().is_some()
+    }
+
+    /// Returns true when the freshly listed sessions include a Bot home
+    /// workspace session that is not yet tracked in `excluded_ids`.
+    pub(crate) fn has_unrecognized_bot_home_session(&self, sessions: &[AgentSession]) -> bool {
+        let excluded = self.excluded_ids.get_untracked();
+        sessions.iter().any(|session| {
+            excluded.is_bot_home_workspace_session(session)
+                && !excluded.session_ids.contains(session.id.as_str())
+        })
     }
 
     /// Subscribes to live `BotEvent`s from the paired host so Bot metadata and
@@ -728,8 +1502,53 @@ impl BotController {
             BotEvent::BotUpdated { .. }
             | BotEvent::BotCreated { .. }
             | BotEvent::BotDeleted { .. }
+            | BotEvent::ManagedSessionUpdated { .. }
             | BotEvent::NeedsYouUpdated { .. } => {
                 self.schedule_debounced_overview_refresh();
+            }
+            BotEvent::RoomReplyStreaming {
+                room_id,
+                bot_id,
+                sender_label,
+                text,
+            } => {
+                {
+                    let mut cache = self.cache.borrow_mut();
+                    let key = (room_id.clone(), bot_id.clone());
+                    cache.room_settling.remove(&key);
+                    cache
+                        .room_streaming
+                        .insert(key, (sender_label.clone(), text.clone()));
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        cache
+                            .room_previews
+                            .insert(room_id.clone(), format!("{sender_label}: {trimmed}"));
+                    }
+                }
+                self.reproject_rooms();
+            }
+            BotEvent::RoomReplyCompleted { room_id, bot_id } => {
+                let viewing = {
+                    let mut cache = self.cache.borrow_mut();
+                    let key = (room_id.clone(), bot_id.clone());
+                    let viewing = cache.active_room_id.as_deref() == Some(room_id.as_str());
+                    if viewing && cache.room_streaming.contains_key(&key) {
+                        cache.room_settling.insert(key);
+                    } else {
+                        cache.room_streaming.remove(&key);
+                        cache.room_settling.remove(&key);
+                        if !viewing {
+                            *cache.room_unread.entry(room_id.clone()).or_insert(0) += 1;
+                        }
+                    }
+                    viewing
+                };
+                self.reproject_rooms();
+                self.refresh_room_messages(room_id.clone());
+                if viewing {
+                    self.schedule_debounced_overview_refresh();
+                }
             }
             _ => {}
         }
@@ -1050,12 +1869,82 @@ impl BotController {
         });
     }
 
+    /// Permanently deletes an archived parallel side topic for a Bot. When the
+    /// currently viewed side topic is deleted, navigates back to the Bot's main
+    /// chat (`home_session_id`).
+    pub(crate) fn delete_direct_topic(
+        &self,
+        bot_id: &str,
+        session_id: &str,
+        nav: BotNavigationCallbacks,
+    ) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let (Ok(parsed_bot), Ok(parsed_session)) =
+            (BotId::parse(bot_id), VibexSessionId::parse(session_id))
+        else {
+            return;
+        };
+        let req_gen = self.generation.get();
+        let target_sid = session_id.to_owned();
+        self.chat_busy.set(true);
+        self.topics_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let req_bot = parsed_bot.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.delete_direct_topic(req_bot, parsed_session).await })
+                .await;
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+            {
+                return;
+            }
+            controller.chat_busy.set(false);
+            match result {
+                Ok(Ok(_)) => {
+                    controller
+                        .local_unread_sessions
+                        .borrow_mut()
+                        .remove(&target_sid);
+                    let fallback_home = {
+                        let mut cache = controller.cache.borrow_mut();
+                        apply_topic_delete_update(
+                            &mut cache,
+                            &parsed_bot,
+                            &target_sid,
+                            controller.active_session.borrow().as_deref(),
+                        )
+                    };
+                    if let Some(home_id) = fallback_home {
+                        (nav.on_open_session)(&home_id);
+                    } else {
+                        controller.reproject_overview();
+                    }
+                    (nav.on_reload_sessions)();
+                    controller.refresh_topics_for_bot(parsed_bot);
+                }
+                Ok(Err(err)) => controller.topics_error.set(Some(err.message.into())),
+                Err(err) => controller.topics_error.set(Some(err.to_string().into())),
+            }
+        });
+    }
+
     fn reproject_overview(&self) {
         if !self.feature_enabled.get_untracked() {
             self.avatar_clock.set_active(false);
             self.sidebar_bots.set(Vec::new());
+            self.sidebar_rooms.set(Vec::new());
+            self.managed_session_badges.set(BTreeMap::new());
             self.needs_you_count.set(0);
             self.chat_banner.set(None);
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.create_room_available_bots.set(Vec::new());
             return;
         }
         let active_session = self.active_session.borrow().clone();
@@ -1064,6 +1953,7 @@ impl BotController {
         let local_unread = self.local_unread_bots.borrow().clone();
         let local_unread_sessions = self.local_unread_sessions.borrow().clone();
         let order = self.bot_order.borrow().clone();
+        let bot_tags = self.bot_tags.get_untracked();
         let cache = self.cache.borrow();
         let active_bot_id = active_session
             .as_deref()
@@ -1082,6 +1972,7 @@ impl BotController {
             &unread_sessions,
             &local_unread,
             &local_unread_sessions,
+            &bot_tags,
             locale,
         );
         let banner = active_bot_id.as_ref().and_then(|bot_id| {
@@ -1112,17 +2003,750 @@ impl BotController {
                     )
                 })
         });
+        let managed_badges = project_managed_session_badges(&ordered_statuses);
         let total_needs_you = cache.needs_you.len();
         let has_bots = !cache.statuses.is_empty();
         drop(cache);
 
         self.avatar_clock.set_active(has_bots);
         self.sidebar_bots.set(sidebar_rows);
+        if self.managed_session_badges.get_untracked() != managed_badges {
+            self.managed_session_badges.set(managed_badges);
+        }
         self.needs_you_count.set(total_needs_you);
         self.chat_banner.set(banner);
+        self.reproject_rooms();
         if self.activity_open.get_untracked() {
             self.reproject_activity_needs_you();
         }
+    }
+
+    fn reproject_rooms(&self) {
+        if !self.feature_enabled.get_untracked() {
+            self.sidebar_rooms.set(Vec::new());
+            self.room_active.set(None);
+            self.room_messages.set(Vec::new());
+            self.room_streaming.set(Vec::new());
+            self.room_sending.set(false);
+            self.create_room_available_bots.set(Vec::new());
+            return;
+        }
+        let locale = copy::language().locale();
+        let order = self.bot_order.borrow().clone();
+        let cache = self.cache.borrow();
+        let ordered_statuses = apply_bot_order(&cache.statuses, &order);
+        let status_by_id: BTreeMap<&str, &BotStatusSnapshot> = ordered_statuses
+            .iter()
+            .map(|s| (s.bot.id.as_str(), s))
+            .collect();
+
+        let available_bots: Vec<BotRoomMemberView> = ordered_statuses
+            .iter()
+            .map(|status| member_view_from_status(status, false, locale))
+            .collect();
+
+        let active_room_id = cache.active_room_id.clone();
+        let sidebar_rooms: Vec<BotRoomSidebarRowView> = cache
+            .rooms
+            .iter()
+            .map(|room| {
+                let members = project_room_members(room, &status_by_id, locale);
+                let streaming_label = cache
+                    .room_streaming
+                    .iter()
+                    .find(|((rid, _), _)| rid == &room.id)
+                    .map(|(_, (label, _))| label.clone());
+                let is_sending = cache.sending_room_ids.contains(&room.id);
+                let is_running = streaming_label.is_some() || is_sending;
+                let needs_you_count: usize = room
+                    .member_bot_ids
+                    .iter()
+                    .filter_map(|id| status_by_id.get(id.as_str()))
+                    .map(|s| s.needs_you.len())
+                    .sum();
+                let preview = cache
+                    .room_previews
+                    .get(&room.id)
+                    .cloned()
+                    .or_else(|| {
+                        cache
+                            .room_messages_cache
+                            .get(&room.id)
+                            .and_then(|msgs| msgs.last())
+                            .map(format_room_preview)
+                    })
+                    .unwrap_or_default();
+                let unread_count = if active_room_id.as_deref() == Some(room.id.as_str()) {
+                    0
+                } else {
+                    cache.room_unread.get(&room.id).copied().unwrap_or(0)
+                };
+                BotRoomSidebarRowView {
+                    room_id: room.id.clone(),
+                    title: room.title.clone(),
+                    members,
+                    lead_bot_id: room.lead_bot_id.as_str().to_owned(),
+                    reply_mode: room_reply_mode_to_view(room.reply_mode),
+                    preview,
+                    streaming_label,
+                    updated_at_ms: room.updated_at_ms,
+                    unread_count,
+                    is_running,
+                    needs_you_count,
+                    active: active_room_id.as_deref() == Some(room.id.as_str()),
+                }
+            })
+            .collect();
+
+        let (active_view, messages_view, streaming_view, sending_now) = if let Some(ref rid) =
+            active_room_id
+            && let Some(room) = cache.rooms.iter().find(|r| &r.id == rid)
+        {
+            let members = project_room_members(room, &status_by_id, locale);
+            let member_id_set: BTreeSet<&str> =
+                room.member_bot_ids.iter().map(|id| id.as_str()).collect();
+            let available_to_add: Vec<BotRoomMemberView> = ordered_statuses
+                .iter()
+                .filter(|s| !member_id_set.contains(s.bot.id.as_str()))
+                .map(|s| member_view_from_status(s, false, locale))
+                .collect();
+            let unreachable_labels = cache.room_unreachable.get(rid).cloned().unwrap_or_default();
+            let active_view = BotRoomActiveView {
+                room_id: room.id.clone(),
+                title: room.title.clone(),
+                lead_bot_id: room.lead_bot_id.as_str().to_owned(),
+                last_addressed_bot_id: room
+                    .last_addressed_bot_id
+                    .as_ref()
+                    .map(|id| id.as_str().to_owned()),
+                reply_mode: room_reply_mode_to_view(room.reply_mode),
+                members,
+                available_to_add,
+                unreachable_labels,
+            };
+            let mut messages_view: Vec<BotRoomMessageView> = cache
+                .room_messages_cache
+                .get(rid)
+                .map(|msgs| {
+                    msgs.iter()
+                        .map(|msg| project_room_message(msg, &status_by_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(optimistic) = cache.room_optimistic_messages.get(rid) {
+                messages_view.extend(optimistic.iter().cloned());
+            }
+            let streaming_view: Vec<BotRoomStreamingReplyView> = cache
+                .room_streaming
+                .iter()
+                .filter(|((stream_rid, _), _)| stream_rid == rid)
+                .map(|((_, bot_id), (sender_label, text))| {
+                    let avatar_svg = status_by_id
+                        .get(bot_id.as_str())
+                        .map(|s| bot_avatar_svg(&s.bot.avatar, s.expression));
+                    BotRoomStreamingReplyView {
+                        room_id: rid.clone(),
+                        bot_id: bot_id.as_str().to_owned(),
+                        sender_label: sender_label.clone(),
+                        avatar_svg,
+                        text: text.clone(),
+                    }
+                })
+                .collect();
+            let sending_now = cache.sending_room_ids.contains(rid);
+            (
+                Some(active_view),
+                messages_view,
+                streaming_view,
+                sending_now,
+            )
+        } else {
+            (None, Vec::new(), Vec::new(), false)
+        };
+        drop(cache);
+
+        self.create_room_available_bots.set(available_bots);
+        self.sidebar_rooms.set(sidebar_rooms);
+        self.room_active.set(active_view);
+        self.room_messages.set(messages_view);
+        self.room_streaming.set(streaming_view);
+        self.room_sending.set(sending_now);
+    }
+
+    pub(crate) fn open_room(&self, room_id: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let has_cache = {
+            let mut cache = self.cache.borrow_mut();
+            cache.active_room_id = Some(room_id.to_owned());
+            cache.room_unread.remove(room_id);
+            let stale: Vec<(String, BotId)> = cache
+                .room_settling
+                .iter()
+                .filter(|(rid, _)| rid != room_id)
+                .cloned()
+                .collect();
+            for key in stale {
+                cache.room_settling.remove(&key);
+                cache.room_streaming.remove(&key);
+            }
+            cache.room_messages_cache.contains_key(room_id)
+        };
+        self.room_error.set(None);
+        self.room_loading.set(!has_cache);
+        self.reproject_rooms();
+        self.refresh_room_messages(room_id.to_owned());
+    }
+
+    pub(crate) fn refresh_room_messages(&self, room_id: String) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let req_gen = self.generation.get();
+        let seq = {
+            let mut map = self.room_messages_seq.borrow_mut();
+            let entry = map.entry(room_id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let fetch_rid = room_id.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.list_bot_room_messages(fetch_rid, Some(100)).await })
+                .await;
+            if !controller.alive.get()
+                || controller.generation.get() != req_gen
+                || !controller.feature_enabled.get_untracked()
+                || controller.room_messages_seq.borrow().get(&room_id).copied() != Some(seq)
+            {
+                return;
+            }
+            let is_active =
+                controller.cache.borrow().active_room_id.as_deref() == Some(room_id.as_str());
+            if is_active {
+                controller.room_loading.set(false);
+            }
+            if let Ok(Ok(messages)) = result {
+                {
+                    let mut cache = controller.cache.borrow_mut();
+                    if let Some(last) = messages.last() {
+                        cache
+                            .room_previews
+                            .insert(room_id.clone(), format_room_preview(last));
+                    }
+                    let settled: Vec<(String, BotId)> = cache
+                        .room_settling
+                        .iter()
+                        .filter(|(rid, _)| rid == &room_id)
+                        .cloned()
+                        .collect();
+                    for key in settled {
+                        cache.room_settling.remove(&key);
+                        cache.room_streaming.remove(&key);
+                    }
+                    let sending = cache.sending_room_ids.contains(&room_id);
+                    if !sending {
+                        cache.room_optimistic_messages.remove(&room_id);
+                    } else if let Some(opt_list) = cache.room_optimistic_messages.get_mut(&room_id)
+                    {
+                        opt_list.retain(|opt| {
+                            !messages.iter().any(|persisted| {
+                                persisted.sender_kind == BotRoomSenderKind::User
+                                    && persisted.text.trim() == opt.text.trim()
+                            })
+                        });
+                    }
+                    cache.room_messages_cache.insert(room_id.clone(), messages);
+                }
+                controller.reproject_rooms();
+            }
+        });
+    }
+
+    pub(crate) fn send_room_message(&self, room_id: &str, text: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let optimistic_seq = self.room_optimistic_seq.get().wrapping_add(1);
+        self.room_optimistic_seq.set(optimistic_seq);
+        let opt_id = format!("optimistic-room-{optimistic_seq}");
+        let optimistic_msg = BotRoomMessageView {
+            id: opt_id.clone(),
+            sender_kind: BotRoomSenderKindView::User,
+            sender_bot_id: None,
+            sender_label: copy::text("You", "我", "我").to_owned(),
+            sender_avatar_svg: None,
+            text: trimmed.to_owned(),
+            routed_bot_names: Vec::new(),
+            created_at_ms: Utc::now().timestamp_millis(),
+            pending: true,
+        };
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.sending_room_ids.insert(room_id.to_owned());
+            cache.room_unreachable.remove(room_id);
+            cache
+                .room_previews
+                .insert(room_id.to_owned(), trimmed.to_owned());
+            cache
+                .room_optimistic_messages
+                .entry(room_id.to_owned())
+                .or_default()
+                .push(optimistic_msg);
+        }
+        self.room_error.set(None);
+        self.reproject_rooms();
+
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let rid = room_id.to_owned();
+        let send_rid = rid.clone();
+        let outgoing = trimmed.to_owned();
+        let task = crate::runtime::handle().spawn(async move {
+            backend
+                .route_bot_room_message(send_rid, "Owner (Mobile)".to_owned(), outgoing, Vec::new())
+                .await
+        });
+        let abort = task.abort_handle();
+        if let Some(prev) = self
+            .room_send_aborts
+            .borrow_mut()
+            .insert(rid.clone(), abort)
+        {
+            prev.abort();
+        }
+        detach(async move {
+            let result = task.await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.room_send_aborts.borrow_mut().remove(&rid);
+            {
+                let mut cache = controller.cache.borrow_mut();
+                cache.sending_room_ids.remove(&rid);
+                if let Some(opt) = cache.room_optimistic_messages.get_mut(&rid) {
+                    opt.retain(|m| m.id != opt_id);
+                    if opt.is_empty() {
+                        cache.room_optimistic_messages.remove(&rid);
+                    }
+                }
+            }
+            match result {
+                Ok(Ok(outcome)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        if outcome.unreachable_members.is_empty() {
+                            cache.room_unreachable.remove(&rid);
+                        } else {
+                            let labels: Vec<String> = outcome
+                                .unreachable_members
+                                .iter()
+                                .map(|m| {
+                                    if let Some(inst) = &m.instance_id {
+                                        format!("{}@{}", m.bot_id.as_str(), inst.as_str())
+                                    } else {
+                                        m.bot_id.as_str().to_owned()
+                                    }
+                                })
+                                .collect();
+                            cache.room_unreachable.insert(rid.clone(), labels);
+                        }
+                    }
+                    controller.reproject_rooms();
+                    controller.refresh_room_messages(rid);
+                    controller.schedule_debounced_overview_refresh();
+                }
+                Ok(Err(err)) => {
+                    controller.room_error.set(Some(err.message.into()));
+                    controller.reproject_rooms();
+                }
+                Err(err) if err.is_cancelled() => {
+                    controller.reproject_rooms();
+                }
+                Err(err) => {
+                    controller.room_error.set(Some(err.to_string().into()));
+                    controller.reproject_rooms();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn stop_room(&self, room_id: &str) {
+        if let Some(abort) = self.room_send_aborts.borrow_mut().remove(room_id) {
+            abort.abort();
+        }
+        let session_ids: Vec<VibexSessionId> = {
+            let mut cache = self.cache.borrow_mut();
+            cache.sending_room_ids.remove(room_id);
+            cache.room_streaming.retain(|(rid, _), _| rid != room_id);
+            cache.room_settling.retain(|(rid, _)| rid != room_id);
+            cache.room_optimistic_messages.remove(room_id);
+            cache
+                .rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .map(|room| {
+                    room.member_bot_ids
+                        .iter()
+                        .filter_map(|bot_id| {
+                            cache
+                                .statuses
+                                .iter()
+                                .find(|s| &s.bot.id == bot_id)
+                                .and_then(|s| s.bot.home_session_id.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        self.reproject_rooms();
+        if !session_ids.is_empty() {
+            let agent_backend = self.agent_backend.clone();
+            detach(async move {
+                let _ = crate::runtime::handle()
+                    .spawn(async move {
+                        for sid in session_ids {
+                            let _ = agent_backend.interrupt(MutationRequest::new(sid)).await;
+                        }
+                    })
+                    .await;
+            });
+        }
+    }
+
+    fn update_room(&self, request: UpdateBotRoomRequest) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        self.room_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.update_bot_room(request).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            match result {
+                Ok(Ok(updated)) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        if let Some(existing) = cache.rooms.iter_mut().find(|r| r.id == updated.id)
+                        {
+                            *existing = updated;
+                        } else {
+                            cache.rooms.push(updated);
+                        }
+                    }
+                    controller.reproject_rooms();
+                    controller.schedule_debounced_overview_refresh();
+                }
+                Ok(Err(err)) => {
+                    controller.room_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller.room_error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn rename_room(&self, room_id: &str, title: &str) {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: Some(trimmed.to_owned()),
+            member_bot_ids: None,
+            member_refs: None,
+            lead_bot_id: None,
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn set_room_reply_mode(&self, room_id: &str, mode: BotRoomReplyModeView) {
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: None,
+            member_refs: None,
+            lead_bot_id: None,
+            reply_mode: Some(room_reply_mode_from_view(mode)),
+        });
+    }
+
+    pub(crate) fn set_room_lead(&self, room_id: &str, bot_id: &str) {
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: None,
+            member_refs: None,
+            lead_bot_id: Some(parsed),
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn add_room_member(&self, room_id: &str, bot_id: &str) {
+        let Ok(parsed) = BotId::parse(bot_id) else {
+            return;
+        };
+        let Some((mut members, member_refs)) = ({
+            let cache = self.cache.borrow();
+            cache.rooms.iter().find(|r| r.id == room_id).map(|room| {
+                let mut refs = if room.member_refs.is_empty() {
+                    None
+                } else {
+                    Some(room.member_refs.clone())
+                };
+                if let Some(ref mut list) = refs
+                    && !list.iter().any(|r| !r.is_remote() && r.bot_id == parsed)
+                {
+                    list.push(QualifiedBotRef::local(parsed.clone()));
+                }
+                (room.member_bot_ids.clone(), refs)
+            })
+        }) else {
+            return;
+        };
+        if !members.contains(&parsed) {
+            members.push(parsed);
+        }
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: Some(members),
+            member_refs,
+            lead_bot_id: None,
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn remove_room_member(&self, room_id: &str, bot_id: &str) {
+        let Some((next_members, next_refs, next_lead)) = ({
+            let cache = self.cache.borrow();
+            cache
+                .rooms
+                .iter()
+                .find(|r| r.id == room_id)
+                .and_then(|room| {
+                    let effective_len = room.effective_member_refs().len();
+                    if effective_len <= 1 {
+                        return None;
+                    }
+                    let next_members: Vec<BotId> = room
+                        .member_bot_ids
+                        .iter()
+                        .filter(|id| id.as_str() != bot_id)
+                        .cloned()
+                        .collect();
+                    let next_refs = if room.member_refs.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            room.member_refs
+                                .iter()
+                                .filter(|r| r.bot_id.as_str() != bot_id)
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    let next_lead = if room.lead_bot_id.as_str() == bot_id {
+                        next_members.first().cloned()
+                    } else {
+                        None
+                    };
+                    Some((next_members, next_refs, next_lead))
+                })
+        }) else {
+            return;
+        };
+        self.update_room(UpdateBotRoomRequest {
+            room_id: room_id.to_owned(),
+            title: None,
+            member_bot_ids: Some(next_members),
+            member_refs: next_refs,
+            lead_bot_id: next_lead,
+            reply_mode: None,
+        });
+    }
+
+    pub(crate) fn delete_room(&self, room_id: &str) {
+        if !self.feature_enabled.get_untracked() {
+            return;
+        }
+        if let Some(abort) = self.room_send_aborts.borrow_mut().remove(room_id) {
+            abort.abort();
+        }
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        let rid = room_id.to_owned();
+        let del_rid = rid.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.delete_bot_room(del_rid).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            match result {
+                Ok(Ok(())) => {
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.rooms.retain(|r| r.id != rid);
+                        cache.room_messages_cache.remove(&rid);
+                        cache.room_optimistic_messages.remove(&rid);
+                        cache.room_previews.remove(&rid);
+                        cache.room_unread.remove(&rid);
+                        cache.room_unreachable.remove(&rid);
+                        cache.sending_room_ids.remove(&rid);
+                        cache.room_streaming.retain(|(r, _), _| r != &rid);
+                        cache.room_settling.retain(|(r, _)| r != &rid);
+                        if cache.active_room_id.as_deref() == Some(rid.as_str()) {
+                            cache.active_room_id = None;
+                        }
+                    }
+                    controller.room_settings_open.set(false);
+                    controller.reproject_rooms();
+                    controller.schedule_debounced_overview_refresh();
+                }
+                Ok(Err(err)) => {
+                    controller.room_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller.room_error.set(Some(err.to_string().into()));
+                }
+            }
+        });
+    }
+
+    /// Builds the mobile-native `NewBotRoomHost` wired into the unified creation page.
+    pub(crate) fn new_bot_room_host(&self, on_created_room: Rc<dyn Fn(String)>) -> NewBotRoomHost {
+        NewBotRoomHost {
+            enabled: self.feature_enabled,
+            available_bots: self.create_room_available_bots,
+            title: self.create_room_title,
+            selected_bot_ids: self.create_room_member_ids,
+            lead_bot_id: self.create_room_lead_bot_id,
+            reply_mode: self.create_room_reply_mode,
+            busy: self.create_room_busy,
+            error: self.create_room_error,
+            render_avatar: Some(self.avatar_renderer()),
+            on_create: {
+                let controller = self.clone();
+                Rc::new(move || controller.submit_create_room(on_created_room.clone()))
+            },
+        }
+    }
+
+    fn submit_create_room(&self, on_created_room: Rc<dyn Fn(String)>) {
+        if !self.feature_enabled.get_untracked() || self.create_room_busy.get_untracked() {
+            return;
+        }
+        let selected_raw = self.create_room_member_ids.get_untracked();
+        let member_bot_ids: Vec<BotId> = selected_raw
+            .iter()
+            .filter_map(|raw| BotId::parse(raw.as_str()).ok())
+            .collect();
+        if member_bot_ids.is_empty() {
+            self.create_room_error.set(Some(
+                copy::text(
+                    "Select at least one Bot",
+                    "请至少选择一个 Bot",
+                    "請至少選擇一個 Bot",
+                )
+                .into(),
+            ));
+            return;
+        }
+        let raw_title = self.create_room_title.get_untracked().trim().to_owned();
+        let title = if !raw_title.is_empty() {
+            raw_title
+        } else {
+            let names: Vec<String> = {
+                let cache = self.cache.borrow();
+                member_bot_ids
+                    .iter()
+                    .filter_map(|id| {
+                        cache
+                            .statuses
+                            .iter()
+                            .find(|s| &s.bot.id == id)
+                            .map(|s| s.bot.name.clone())
+                    })
+                    .collect()
+            };
+            if names.is_empty() {
+                copy::text("Bot Group", "Bot 群聊", "Bot 群聊").to_owned()
+            } else {
+                names.join("、")
+            }
+        };
+        let lead_bot_id = self
+            .create_room_lead_bot_id
+            .get_untracked()
+            .and_then(|raw| BotId::parse(raw.as_str()).ok())
+            .filter(|id| member_bot_ids.contains(id))
+            .or_else(|| member_bot_ids.first().cloned());
+        let reply_mode = Some(room_reply_mode_from_view(
+            self.create_room_reply_mode.get_untracked(),
+        ));
+
+        let request = CreateBotRoomRequest {
+            title,
+            member_bot_ids,
+            member_refs: None,
+            lead_bot_id,
+            group_id: None,
+            reply_mode,
+        };
+        self.create_room_busy.set(true);
+        self.create_room_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move { backend.create_bot_room(request).await })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.create_room_busy.set(false);
+            match result {
+                Ok(Ok(room)) => {
+                    let room_id = room.id.clone();
+                    {
+                        let mut cache = controller.cache.borrow_mut();
+                        cache.rooms.retain(|r| r.id != room_id);
+                        cache.rooms.insert(0, room);
+                    }
+                    controller.reset_new_bot_form();
+                    controller.open_room(&room_id);
+                    controller.schedule_debounced_overview_refresh();
+                    on_created_room(room_id);
+                }
+                Ok(Err(err)) => {
+                    controller.create_room_error.set(Some(err.message.into()));
+                }
+                Err(err) => {
+                    controller
+                        .create_room_error
+                        .set(Some(err.to_string().into()));
+                }
+            }
+        });
     }
 
     /// Reorders `bot_id` horizontally by `delta` slots in the sidebar Bots strip
@@ -1143,7 +2767,7 @@ impl BotController {
             return;
         };
         *self.bot_order.borrow_mut() = next_order.clone();
-        save_bot_order(&next_order);
+        save_bot_order(self.host_id.as_str(), &next_order);
         self.reproject_overview();
     }
 
@@ -1559,7 +3183,11 @@ impl BotController {
         let Ok(parsed) = BotItemId::parse(item_id) else {
             return;
         };
-        self.activity_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        let removed_id = item_id.to_owned();
+        self.activity_items
+            .update(|items| items.retain(|item| item.id != removed_id));
+        self.activity_error.set(None);
         let controller = self.clone();
         let backend = self.bot_backend.clone();
         detach(async move {
@@ -1569,14 +3197,21 @@ impl BotController {
             if !controller.alive.get() {
                 return;
             }
-            controller.activity_busy.set(false);
             match result {
                 Ok(Ok(_)) => {
                     controller.refresh_activity();
                     controller.refresh_overview(None);
                 }
-                Ok(Err(err)) => controller.activity_error.set(Some(err.message.into())),
-                Err(err) => controller.activity_error.set(Some(err.to_string().into())),
+                Ok(Err(err)) => {
+                    controller.activity_error.set(Some(err.message.into()));
+                    controller.refresh_activity();
+                    controller.refresh_overview(None);
+                }
+                Err(err) => {
+                    controller.activity_error.set(Some(err.to_string().into()));
+                    controller.refresh_activity();
+                    controller.refresh_overview(None);
+                }
             }
         });
     }
@@ -1966,12 +3601,27 @@ impl BotController {
         });
     }
 
+    fn optimistically_hide_needs_you(&self, entry_id: &str) {
+        self.inbox_items
+            .update(|items| items.retain(|item| item.id != entry_id));
+        self.activity_needs_you
+            .update(|items| items.retain(|item| item.id != entry_id));
+        let remaining_count = {
+            let mut cache = self.cache.borrow_mut();
+            cache.needs_you.retain(|entry| entry.id != entry_id);
+            cache.needs_you_by_id.remove(entry_id);
+            cache.needs_you.len()
+        };
+        self.needs_you_count.set(remaining_count);
+    }
+
     fn snooze_needs_you(&self, entry_id: &str, until_ms: Option<i64>) {
         let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
             return;
         };
         let target_ms = until_ms.unwrap_or_else(|| now_utc_ms() + DEFAULT_SNOOZE_MS);
-        self.inbox_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.optimistically_hide_needs_you(entry_id);
         self.inbox_error.set(None);
         let controller = self.clone();
         let bot_backend = self.bot_backend.clone();
@@ -1995,14 +3645,21 @@ impl BotController {
             if !controller.alive.get() {
                 return;
             }
-            controller.inbox_busy.set(false);
             match result {
                 Ok(Ok(())) => {
                     controller.refresh_inbox();
                     controller.refresh_overview(None);
                 }
-                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
-                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+                Ok(Err(err)) => {
+                    controller.inbox_error.set(Some(err.message.into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Err(err) => {
+                    controller.inbox_error.set(Some(err.to_string().into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
             }
         });
     }
@@ -2011,7 +3668,8 @@ impl BotController {
         let Some(entry) = self.cache.borrow().needs_you_by_id.get(entry_id).cloned() else {
             return;
         };
-        self.inbox_busy.set(true);
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.optimistically_hide_needs_you(entry_id);
         self.inbox_error.set(None);
         let controller = self.clone();
         let bot_backend = self.bot_backend.clone();
@@ -2045,14 +3703,207 @@ impl BotController {
             if !controller.alive.get() {
                 return;
             }
-            controller.inbox_busy.set(false);
             match result {
                 Ok(Ok(())) => {
                     controller.refresh_inbox();
                     controller.refresh_overview(None);
                 }
-                Ok(Err(err)) => controller.inbox_error.set(Some(err.message.into())),
-                Err(err) => controller.inbox_error.set(Some(err.to_string().into())),
+                Ok(Err(err)) => {
+                    controller.inbox_error.set(Some(err.message.into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+                Err(err) => {
+                    controller.inbox_error.set(Some(err.to_string().into()));
+                    controller.refresh_inbox();
+                    controller.refresh_overview(None);
+                }
+            }
+        });
+    }
+
+    /// Builds the mobile-native `NewBotHost` wired into the unified creation page.
+    pub(crate) fn new_bot_host(
+        &self,
+        get_runtime: Rc<dyn Fn() -> Option<SessionRuntimeSelection>>,
+        on_created_open_session: Rc<dyn Fn(Option<String>)>,
+    ) -> NewBotHost {
+        let locale = copy::language().locale();
+        let presets: Vec<NewBotPresetView> = vibex_ui::bot_avatar::gallery_presets()
+            .into_iter()
+            .map(|preset| {
+                let color_id = bot_avatar_color_id(preset.default_color).to_owned();
+                let avatar = BotAvatar {
+                    kind: BotAvatarKind::Silhouette {
+                        spec: preset.spec.clone(),
+                    },
+                    tile_color: preset.default_color,
+                    ..BotAvatar::default()
+                };
+                let preview_svg = bot_avatar_svg(&avatar, BotExpressionState::Idle);
+                let name = locale
+                    .text(preset.label_en, preset.label_zh_cn, preset.label_zh_tw)
+                    .to_owned();
+                let traits = locale
+                    .text(preset.trait_en, preset.trait_zh_cn, preset.trait_zh_tw)
+                    .to_owned();
+                NewBotPresetView {
+                    id: preset.spec.id,
+                    name,
+                    traits,
+                    default_color_id: color_id,
+                    preview_svg,
+                }
+            })
+            .collect();
+        let colors: Vec<NewBotColorChoice> = BotAvatarColor::ALL
+            .iter()
+            .copied()
+            .map(|color| {
+                let (r, g, b) = color.rgb();
+                NewBotColorChoice {
+                    id: bot_avatar_color_id(color).to_owned(),
+                    label: bot_avatar_color_label(color, locale).to_owned(),
+                    hex: (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
+                }
+            })
+            .collect();
+        NewBotHost {
+            enabled: self.feature_enabled,
+            presets,
+            colors,
+            selected_preset_id: self.create_preset_id,
+            selected_color_id: self.create_color_id,
+            render_preview_svg: Rc::new(|preset_id: &str, color_id: &str| {
+                let avatar = resolve_bot_avatar(preset_id, color_id);
+                bot_avatar_svg(&avatar, BotExpressionState::Idle)
+            }),
+            name: self.create_name,
+            description: self.create_description,
+            reply_style: self.create_reply_style,
+            autonomy: self.create_autonomy,
+            allowed_project_ids: self.create_allowed_project_ids,
+            busy: self.create_busy,
+            error: self.create_error,
+            on_create: {
+                let controller = self.clone();
+                Rc::new(move || {
+                    controller.submit_create_bot(get_runtime(), on_created_open_session.clone());
+                })
+            },
+        }
+    }
+
+    fn submit_create_bot(
+        &self,
+        default_runtime: Option<SessionRuntimeSelection>,
+        on_created_open_session: Rc<dyn Fn(Option<String>)>,
+    ) {
+        if !self.feature_enabled.get_untracked() || self.create_busy.get_untracked() {
+            return;
+        }
+        let name = self.create_name.get_untracked().trim().to_owned();
+        if name.is_empty() {
+            self.create_error.set(Some(
+                copy::text(
+                    "Please enter a Bot name",
+                    "请输入 Bot 名称",
+                    "請輸入 Bot 名稱",
+                )
+                .into(),
+            ));
+            return;
+        }
+        let description = {
+            let trimmed = self.create_description.get_untracked().trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        let avatar = resolve_bot_avatar(
+            &self.create_preset_id.get_untracked(),
+            &self.create_color_id.get_untracked(),
+        );
+        let reply_style = match self.create_reply_style.get_untracked() {
+            NewBotReplyStyle::Concise => BotReplyStyle::Concise,
+            NewBotReplyStyle::WarmDetailed => BotReplyStyle::WarmDetailed,
+            NewBotReplyStyle::BulletPoints => BotReplyStyle::BulletPoints,
+            NewBotReplyStyle::ChattyBurst => BotReplyStyle::ChattyBurst,
+        };
+        let autonomy_preset = match self.create_autonomy.get_untracked() {
+            NewBotAutonomy::Cautious => BotAutonomyPreset::Cautious,
+            NewBotAutonomy::StandardEngineering => BotAutonomyPreset::StandardEngineering,
+            NewBotAutonomy::HighAutonomy => BotAutonomyPreset::HighAutonomy,
+        };
+        let allowed_project_ids: Vec<ProjectId> = self
+            .create_allowed_project_ids
+            .get_untracked()
+            .into_iter()
+            .filter_map(|raw| ProjectId::parse(raw).ok())
+            .collect();
+        let request = CreateBotRequest {
+            name,
+            description,
+            template_id: None,
+            avatar: Some(avatar),
+            reply_style: Some(reply_style),
+            soul: None,
+            default_runtime,
+            autonomy_preset: Some(autonomy_preset),
+            execution_policy: None,
+            allowed_project_ids,
+            skill_project_ids: Vec::new(),
+            memory_config: None,
+            look_around: None,
+        };
+
+        self.create_busy.set(true);
+        self.create_error.set(None);
+        let controller = self.clone();
+        let backend = self.bot_backend.clone();
+        detach(async move {
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    let bot = backend.create_bot(request).await?;
+                    let home_id = if let Some(sid) = bot.home_session_id.clone() {
+                        Some(sid.as_str().to_owned())
+                    } else {
+                        backend
+                            .start_fresh_home_chat(bot.id.clone())
+                            .await
+                            .ok()
+                            .map(|session| session.id.as_str().to_owned())
+                    };
+                    Ok::<(BotRecord, Option<String>), BackendError>((bot, home_id))
+                })
+                .await;
+            if !controller.alive.get() {
+                return;
+            }
+            controller.create_busy.set(false);
+            match result {
+                Ok(Ok((bot, home_id))) => {
+                    controller.reset_new_bot_form();
+                    if let Some(ref sid) = home_id {
+                        let excluded = {
+                            let mut cache = controller.cache.borrow_mut();
+                            cache.session_to_bot.insert(sid.clone(), bot.id.clone());
+                            cache
+                                .selected_session_by_bot
+                                .insert(bot.id.clone(), sid.clone());
+                            build_excluded_ids(&cache.statuses, &cache.session_to_bot)
+                        };
+                        if controller.excluded_ids.get_untracked() != excluded {
+                            controller.excluded_ids.set(excluded);
+                        }
+                    }
+                    controller.refresh_overview(home_id.clone());
+                    on_created_open_session(home_id);
+                }
+                Ok(Err(err)) => {
+                    controller.create_error.set(Some(err.to_string().into()));
+                }
+                Err(err) => {
+                    controller.create_error.set(Some(err.to_string().into()));
+                }
             }
         });
     }
@@ -2061,15 +3912,104 @@ impl BotController {
     pub(crate) fn host(&self, nav: BotNavigationCallbacks) -> BotSessionHost {
         let avatar_renderer = self.avatar_renderer();
         BotSessionHost {
+            feature_enabled: self.feature_enabled,
+            overview_loading: self.overview_loading,
             sidebar_bots: self.sidebar_bots,
+            sidebar_rooms: self.sidebar_rooms,
+            pinned_keys: self.pinned_keys,
+            on_toggle_pin: {
+                let controller = self.clone();
+                let on_sync = nav.on_set_bot_pinned.clone();
+                Rc::new(move |key: &str| controller.toggle_pin_key(key, &on_sync))
+            },
+            on_set_bot_tag: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_tag_mutation.clone();
+                Rc::new(move |bot_id: &str, tag: Option<&str>| {
+                    controller.set_bot_tag(bot_id, tag, &on_sync)
+                })
+            },
+            custom_groups: self.custom_groups,
+            bot_group_assignments: self.bot_group_assignments,
+            on_create_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |name: &str| controller.create_bot_group(name, &on_sync))
+            },
+            on_rename_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str, name: &str| {
+                    controller.rename_bot_group(gid, name, &on_sync)
+                })
+            },
+            on_delete_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str| controller.delete_bot_group(gid, &on_sync))
+            },
+            on_set_bot_group_collapsed: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str, collapsed: bool| {
+                    controller.set_bot_group_collapsed(gid, collapsed, &on_sync)
+                })
+            },
+            on_move_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |gid: &str, delta: i32| {
+                    controller.move_bot_group(gid, delta, &on_sync)
+                })
+            },
+            on_assign_bot_group: {
+                let controller = self.clone();
+                let on_sync = nav.on_submit_bot_group_mutation.clone();
+                Rc::new(move |bid: &str, gid: Option<&str>| {
+                    controller.assign_bot_group(bid, gid, &on_sync)
+                })
+            },
             needs_you_count: self.needs_you_count,
             sidebar_collapsed: self.sidebar_collapsed,
             on_toggle_sidebar_collapsed: {
                 let collapsed = self.sidebar_collapsed;
+                let host_id = self.host_id.clone();
                 Rc::new(move || {
                     let next = !collapsed.get_untracked();
                     collapsed.set(next);
-                    save_bot_sidebar_collapsed(next);
+                    save_bot_sidebar_collapsed(host_id.as_str(), next);
+                })
+            },
+            projects_collapsed: self.projects_collapsed,
+            on_toggle_projects_collapsed: {
+                let projects_collapsed = self.projects_collapsed;
+                let bot_collapsed = self.sidebar_collapsed;
+                let host_id = self.host_id.clone();
+                Rc::new(move || {
+                    let next = !projects_collapsed.get_untracked();
+                    projects_collapsed.set(next);
+                    save_projects_sidebar_collapsed(host_id.as_str(), next);
+                    if next && bot_collapsed.get_untracked() {
+                        bot_collapsed.set(false);
+                        save_bot_sidebar_collapsed(host_id.as_str(), false);
+                    }
+                })
+            },
+            expanded_bot_ids: self.expanded_bot_ids,
+            on_set_bot_topics_expanded: {
+                let expanded_bot_ids = self.expanded_bot_ids;
+                let host_id = self.host_id.clone();
+                Rc::new(move |bot_id: &str, expanded: bool| {
+                    let mut updated = expanded_bot_ids.get_untracked();
+                    let changed = if expanded {
+                        updated.insert(bot_id.to_owned())
+                    } else {
+                        updated.remove(bot_id)
+                    };
+                    if changed {
+                        save_expanded_bot_ids(host_id.as_str(), &updated);
+                        expanded_bot_ids.set(updated);
+                    }
                 })
             },
             render_avatar: Some(avatar_renderer.clone()),
@@ -2077,11 +4017,20 @@ impl BotController {
                 let controller = self.clone();
                 let nav = nav.clone();
                 Rc::new(move |bot_id: &str| {
+                    controller.close_active_room();
                     if let Some(session_id) = controller.preferred_session_for_bot(bot_id) {
                         controller.select_topic(bot_id, &session_id, &nav);
                     } else {
                         controller.start_fresh(bot_id, nav.clone());
                     }
+                })
+            },
+            on_select_room: {
+                let controller = self.clone();
+                let on_remember_room = nav.on_remember_room.clone();
+                Rc::new(move |room_id: &str| {
+                    on_remember_room(room_id);
+                    controller.open_room(room_id);
                 })
             },
             on_reorder_bot: {
@@ -2124,6 +4073,7 @@ impl BotController {
                     let controller = self.clone();
                     let nav = nav.clone();
                     Rc::new(move |bot_id: &str, session_id: &str| {
+                        controller.close_active_room();
                         controller.select_topic(bot_id, session_id, &nav);
                     })
                 },
@@ -2131,6 +4081,7 @@ impl BotController {
                     let controller = self.clone();
                     let nav = nav.clone();
                     Rc::new(move |bot_id: &str, title: Option<String>| {
+                        controller.close_active_room();
                         controller.create_direct_topic(bot_id, title, nav.clone());
                     })
                 },
@@ -2146,6 +4097,89 @@ impl BotController {
                     Rc::new(move |bot_id: &str, session_id: &str, archived: bool| {
                         controller.archive_direct_topic(bot_id, session_id, archived, nav.clone());
                     })
+                },
+                on_delete_topic: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str, session_id: &str| {
+                        controller.delete_direct_topic(bot_id, session_id, nav.clone());
+                    })
+                },
+            },
+            room: BotRoomHost {
+                active_room: self.room_active,
+                messages: self.room_messages,
+                streaming: self.room_streaming,
+                loading: self.room_loading,
+                sending: self.room_sending,
+                error: self.room_error,
+                settings_open: self.room_settings_open,
+                render_avatar: Some(avatar_renderer.clone()),
+                on_send: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, text: &str| {
+                        controller.send_room_message(room_id, text);
+                    })
+                },
+                on_stop: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| controller.stop_room(room_id))
+                },
+                on_refresh: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| {
+                        controller.refresh_room_messages(room_id.to_owned());
+                    })
+                },
+                on_rename: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, title: &str| {
+                        controller.rename_room(room_id, title);
+                    })
+                },
+                on_set_reply_mode: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, mode: BotRoomReplyModeView| {
+                        controller.set_room_reply_mode(room_id, mode);
+                    })
+                },
+                on_set_lead: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, bot_id: &str| {
+                        controller.set_room_lead(room_id, bot_id);
+                    })
+                },
+                on_add_member: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, bot_id: &str| {
+                        controller.add_room_member(room_id, bot_id);
+                    })
+                },
+                on_remove_member: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str, bot_id: &str| {
+                        controller.remove_room_member(room_id, bot_id);
+                    })
+                },
+                on_delete: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| controller.delete_room(room_id))
+                },
+                on_open_member_bot: {
+                    let controller = self.clone();
+                    let nav = nav.clone();
+                    Rc::new(move |bot_id: &str| {
+                        controller.close_active_room();
+                        if let Some(session_id) = controller.preferred_session_for_bot(bot_id) {
+                            controller.select_topic(bot_id, &session_id, &nav);
+                        } else {
+                            controller.start_fresh(bot_id, nav.clone());
+                        }
+                    })
+                },
+                on_close: {
+                    let controller = self.clone();
+                    Rc::new(move || controller.close_active_room())
                 },
             },
             activity: BotActivityHost {
@@ -2208,6 +4242,13 @@ impl BotController {
                     Rc::new(move |session_id: &str| {
                         controller.activity_open.set(false);
                         on_open_diff(session_id);
+                    })
+                },
+                on_open_room: {
+                    let controller = self.clone();
+                    Rc::new(move |room_id: &str| {
+                        controller.activity_open.set(false);
+                        controller.open_room(room_id);
                     })
                 },
                 on_dismiss_item: {
@@ -2686,6 +4727,56 @@ fn apply_topic_archive_update(
     }
 }
 
+fn apply_topic_delete_update(
+    cache: &mut BotCache,
+    bot_id: &BotId,
+    target_session_id: &str,
+    active_session_id: Option<&str>,
+) -> Option<String> {
+    if let Some(topics) = cache.topics_by_bot.get_mut(bot_id) {
+        topics.retain(|t| t.session_id.as_str() != target_session_id);
+    }
+    cache.session_to_bot.remove(target_session_id);
+
+    let home_session_id = cache
+        .statuses
+        .iter()
+        .find(|status| &status.bot.id == bot_id)
+        .and_then(|status| {
+            status
+                .bot
+                .home_session_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned())
+        })
+        .or_else(|| {
+            cache.topics_by_bot.get(bot_id).and_then(|topics| {
+                topics
+                    .iter()
+                    .find(|topic| topic.is_home)
+                    .map(|topic| topic.session_id.as_str().to_owned())
+            })
+        });
+
+    let was_selected = cache
+        .selected_session_by_bot
+        .get(bot_id)
+        .is_some_and(|sid| sid == target_session_id);
+    if was_selected {
+        if let Some(home) = home_session_id.clone() {
+            cache.selected_session_by_bot.insert(bot_id.clone(), home);
+        } else {
+            cache.selected_session_by_bot.remove(bot_id);
+        }
+    }
+
+    if active_session_id == Some(target_session_id) {
+        home_session_id
+    } else {
+        None
+    }
+}
+
 fn resolve_needs_you_open(cache: &mut BotCache, session_id: &str) -> Option<BotId> {
     let direct_owner = cache.session_to_bot.get(session_id).cloned().or_else(|| {
         cache
@@ -2739,26 +4830,519 @@ fn now_utc_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn load_bot_order() -> Vec<String> {
-    Storage::get_item(BOT_ORDER_KEY)
+fn bot_order_key(host_id: &str) -> String {
+    format!("{BOT_ORDER_PREFIX}{host_id}")
+}
+
+fn load_bot_order(host_id: &str) -> Vec<String> {
+    Storage::get_item(&bot_order_key(host_id))
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .unwrap_or_default()
 }
 
-fn save_bot_order(order: &[String]) {
+fn save_bot_order(host_id: &str, order: &[String]) {
     if let Ok(serialized) = serde_json::to_string(order) {
-        let _ = Storage::set_item(BOT_ORDER_KEY, serialized);
+        let _ = Storage::set_item(bot_order_key(host_id), serialized);
     }
 }
 
-fn load_bot_sidebar_collapsed() -> bool {
-    Storage::get_item(BOT_SIDEBAR_COLLAPSED_KEY)
+fn bot_sidebar_collapsed_key(host_id: &str) -> String {
+    format!("{BOT_SIDEBAR_COLLAPSED_PREFIX}{host_id}")
+}
+
+fn load_bot_sidebar_collapsed(host_id: &str) -> bool {
+    Storage::get_item(&bot_sidebar_collapsed_key(host_id))
         .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false)
 }
 
-fn save_bot_sidebar_collapsed(collapsed: bool) {
-    let _ = Storage::set_item(BOT_SIDEBAR_COLLAPSED_KEY, if collapsed { "1" } else { "0" });
+fn save_bot_sidebar_collapsed(host_id: &str, collapsed: bool) {
+    let _ = Storage::set_item(
+        bot_sidebar_collapsed_key(host_id),
+        if collapsed { "1" } else { "0" },
+    );
+}
+
+fn projects_sidebar_collapsed_key(host_id: &str) -> String {
+    format!("{PROJECTS_SIDEBAR_COLLAPSED_PREFIX}{host_id}")
+}
+
+fn load_projects_sidebar_collapsed(host_id: &str) -> bool {
+    Storage::get_item(&projects_sidebar_collapsed_key(host_id))
+        .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn save_projects_sidebar_collapsed(host_id: &str, collapsed: bool) {
+    let _ = Storage::set_item(
+        projects_sidebar_collapsed_key(host_id),
+        if collapsed { "1" } else { "0" },
+    );
+}
+
+fn expanded_bot_ids_key(host_id: &str) -> String {
+    format!("{BOT_SIDEBAR_EXPANDED_BOTS_PREFIX}{host_id}")
+}
+
+fn load_expanded_bot_ids(host_id: &str) -> BTreeSet<String> {
+    Storage::get_item(&expanded_bot_ids_key(host_id))
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|ids| ids.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_expanded_bot_ids(host_id: &str, ids: &BTreeSet<String>) {
+    let vec: Vec<&String> = ids.iter().collect();
+    if let Ok(serialized) = serde_json::to_string(&vec) {
+        let _ = Storage::set_item(expanded_bot_ids_key(host_id), serialized);
+    }
+}
+
+fn normalize_bot_pinned_key(raw: &str) -> Option<String> {
+    let trimmed: String = raw.trim().chars().take(128).collect();
+    let valid = trimmed
+        .strip_prefix("bot:")
+        .or_else(|| trimmed.strip_prefix("room:"))
+        .is_some_and(|id| !id.trim().is_empty());
+    valid.then_some(trimmed)
+}
+
+fn normalize_bot_pinned_keys(keys: &[String]) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(keys.len().min(64));
+    for raw in keys {
+        let Some(key) = normalize_bot_pinned_key(raw) else {
+            continue;
+        };
+        if seen.insert(key.clone()) {
+            out.push(key);
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn merge_host_and_pending_pinned_keys(
+    host_keys: &[String],
+    pending: &BTreeMap<String, bool>,
+) -> Vec<String> {
+    let mut merged = normalize_bot_pinned_keys(host_keys);
+    for (key, pinned) in pending {
+        if *pinned {
+            if !merged.iter().any(|existing| existing == key) {
+                merged.push(key.clone());
+            }
+        } else {
+            merged.retain(|existing| existing != key);
+        }
+    }
+    normalize_bot_pinned_keys(&merged)
+}
+
+fn bot_pinned_keys_key(host_id: &str) -> String {
+    format!("{BOT_PINNED_KEYS_PREFIX}{host_id}")
+}
+
+fn load_bot_pinned_keys(host_id: &str) -> Vec<String> {
+    Storage::get_item(&bot_pinned_keys_key(host_id))
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .map(|keys| normalize_bot_pinned_keys(&keys))
+        .unwrap_or_default()
+}
+
+fn save_bot_pinned_keys(host_id: &str, keys: &[String]) {
+    if let Ok(serialized) = serde_json::to_string(keys) {
+        let _ = Storage::set_item(bot_pinned_keys_key(host_id), serialized);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedBotCustomGroup {
+    id: String,
+    name: String,
+    #[serde(default)]
+    collapsed: bool,
+}
+
+fn normalize_bot_custom_groups(
+    groups: &[BotCustomGroupView],
+    assignments: &BTreeMap<String, String>,
+) -> (Vec<BotCustomGroupView>, BTreeMap<String, String>) {
+    let mut seen_ids = BTreeSet::new();
+    let mut clean_groups = Vec::with_capacity(groups.len().min(64));
+    for group in groups {
+        let id: String = group.id.trim().chars().take(64).collect();
+        let name: String = group.name.trim().chars().take(48).collect();
+        if id.is_empty() || name.is_empty() || !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        clean_groups.push(BotCustomGroupView {
+            id,
+            name,
+            collapsed: group.collapsed,
+        });
+        if clean_groups.len() >= 64 {
+            break;
+        }
+    }
+    let valid_ids: BTreeSet<&str> = clean_groups.iter().map(|g| g.id.as_str()).collect();
+    let clean_assignments = assignments
+        .iter()
+        .filter_map(|(bot_id, group_id)| {
+            let bid = bot_id.trim();
+            let gid = group_id.trim();
+            if bid.is_empty() || !valid_ids.contains(gid) {
+                None
+            } else {
+                Some((bid.to_owned(), gid.to_owned()))
+            }
+        })
+        .collect();
+    (clean_groups, clean_assignments)
+}
+
+fn bot_custom_groups_key(host_id: &str) -> String {
+    format!("{BOT_CUSTOM_GROUPS_PREFIX}{host_id}")
+}
+
+fn bot_group_assignments_key(host_id: &str) -> String {
+    format!("{BOT_GROUP_ASSIGNMENTS_PREFIX}{host_id}")
+}
+
+fn load_bot_custom_groups(host_id: &str) -> (Vec<BotCustomGroupView>, BTreeMap<String, String>) {
+    let groups = Storage::get_item(&bot_custom_groups_key(host_id))
+        .and_then(|raw| serde_json::from_str::<Vec<PersistedBotCustomGroup>>(&raw).ok())
+        .map(|items| {
+            items
+                .into_iter()
+                .map(|g| BotCustomGroupView {
+                    id: g.id,
+                    name: g.name,
+                    collapsed: g.collapsed,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let assignments = Storage::get_item(&bot_group_assignments_key(host_id))
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .unwrap_or_default();
+    normalize_bot_custom_groups(&groups, &assignments)
+}
+
+fn save_bot_custom_groups(
+    host_id: &str,
+    groups: &[BotCustomGroupView],
+    assignments: &BTreeMap<String, String>,
+) {
+    let payload: Vec<PersistedBotCustomGroup> = groups
+        .iter()
+        .map(|g| PersistedBotCustomGroup {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            collapsed: g.collapsed,
+        })
+        .collect();
+    if let Ok(serialized) = serde_json::to_string(&payload) {
+        let _ = Storage::set_item(bot_custom_groups_key(host_id), serialized);
+    }
+    if let Ok(serialized) = serde_json::to_string(assignments) {
+        let _ = Storage::set_item(bot_group_assignments_key(host_id), serialized);
+    }
+}
+
+fn normalize_bot_tags(tags: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    tags.iter()
+        .filter_map(|(bot_id, tag)| {
+            let bid = bot_id.trim();
+            let clean: String = tag.trim().chars().take(24).collect();
+            if bid.is_empty() || clean.is_empty() {
+                None
+            } else {
+                Some((bid.to_owned(), clean))
+            }
+        })
+        .take(512)
+        .collect()
+}
+
+fn bot_tags_key(host_id: &str) -> String {
+    format!("{BOT_TAGS_PREFIX}{host_id}")
+}
+
+fn load_bot_tags(host_id: &str) -> BTreeMap<String, String> {
+    Storage::get_item(&bot_tags_key(host_id))
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .map(|tags| normalize_bot_tags(&tags))
+        .unwrap_or_default()
+}
+
+fn save_bot_tags(host_id: &str, tags: &BTreeMap<String, String>) {
+    if let Ok(serialized) = serde_json::to_string(tags) {
+        let _ = Storage::set_item(bot_tags_key(host_id), serialized);
+    }
+}
+
+fn bot_feature_enabled_key(host_id: &str) -> String {
+    format!("{BOT_FEATURE_ENABLED_PREFIX}{host_id}")
+}
+
+fn load_bot_feature_enabled(host_id: &str) -> bool {
+    Storage::get_item(&bot_feature_enabled_key(host_id))
+        .map(|raw| raw.trim() == "1" || raw.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn save_bot_feature_enabled(host_id: &str, enabled: bool) {
+    let _ = Storage::set_item(
+        bot_feature_enabled_key(host_id),
+        if enabled { "1" } else { "0" },
+    );
+}
+
+/// Removes every per-host Bot sidebar preference stored for `host_id` when a
+/// paired runtime is forgotten so deleted-host state never lingers.
+pub(crate) fn clear_host_storage(host_id: &str) {
+    for key in [
+        bot_order_key(host_id),
+        bot_sidebar_collapsed_key(host_id),
+        projects_sidebar_collapsed_key(host_id),
+        expanded_bot_ids_key(host_id),
+        bot_pinned_keys_key(host_id),
+        bot_custom_groups_key(host_id),
+        bot_group_assignments_key(host_id),
+        bot_tags_key(host_id),
+        bot_feature_enabled_key(host_id),
+    ] {
+        Storage::remove_item(&key);
+    }
+}
+
+fn bot_avatar_accent_hex(color: BotAvatarColor) -> Option<u32> {
+    match color {
+        BotAvatarColor::Sky => Some(0x0EA5E9),
+        BotAvatarColor::Indigo => Some(0x6366F1),
+        BotAvatarColor::Teal => Some(0x14B8A6),
+        BotAvatarColor::Emerald => Some(0x10B981),
+        BotAvatarColor::Amber => Some(0xF59E0B),
+        BotAvatarColor::Coral => Some(0xF97316),
+        BotAvatarColor::Rose => Some(0xF43F5E),
+        BotAvatarColor::Plum => Some(0xA855F7),
+        BotAvatarColor::Slate => Some(0x64748B),
+        BotAvatarColor::Obsidian | BotAvatarColor::Monochrome => None,
+        BotAvatarColor::Custom { r, g, b } => {
+            Some(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+        }
+    }
+}
+
+fn project_managed_session_badges(
+    statuses: &[BotStatusSnapshot],
+) -> BTreeMap<String, SidebarBotBadge> {
+    let mut badges = BTreeMap::new();
+    for status in statuses {
+        let avatar_svg = Some(bot_avatar_svg(&status.bot.avatar, status.expression));
+        for managed in &status.managed_sessions {
+            if !managed.custody_state.is_active() {
+                continue;
+            }
+            badges
+                .entry(managed.session_id.as_str().to_owned())
+                .or_insert_with(|| SidebarBotBadge {
+                    bot_id: status.bot.id.as_str().to_owned(),
+                    bot_name: status.bot.name.clone(),
+                    avatar_svg: avatar_svg.clone(),
+                    paused_by_human: managed.custody_state == BotManagedSessionState::PausedByHuman,
+                });
+        }
+    }
+    badges
+}
+
+fn bot_avatar_color_id(color: BotAvatarColor) -> &'static str {
+    match color {
+        BotAvatarColor::Slate => "slate",
+        BotAvatarColor::Indigo => "indigo",
+        BotAvatarColor::Sky => "sky",
+        BotAvatarColor::Teal => "teal",
+        BotAvatarColor::Emerald => "emerald",
+        BotAvatarColor::Amber => "amber",
+        BotAvatarColor::Coral => "coral",
+        BotAvatarColor::Rose => "rose",
+        BotAvatarColor::Plum => "plum",
+        BotAvatarColor::Obsidian => "obsidian",
+        BotAvatarColor::Monochrome => "monochrome",
+        BotAvatarColor::Custom { .. } => "indigo",
+    }
+}
+
+fn bot_avatar_color_from_id(id: &str) -> BotAvatarColor {
+    match id {
+        "slate" => BotAvatarColor::Slate,
+        "indigo" => BotAvatarColor::Indigo,
+        "sky" => BotAvatarColor::Sky,
+        "teal" => BotAvatarColor::Teal,
+        "emerald" => BotAvatarColor::Emerald,
+        "amber" => BotAvatarColor::Amber,
+        "coral" => BotAvatarColor::Coral,
+        "rose" => BotAvatarColor::Rose,
+        "plum" => BotAvatarColor::Plum,
+        "obsidian" => BotAvatarColor::Obsidian,
+        "monochrome" => BotAvatarColor::Monochrome,
+        _ => BotAvatarColor::Coral,
+    }
+}
+
+fn bot_avatar_color_label(color: BotAvatarColor, locale: vibex_ui::locale::Locale) -> &'static str {
+    match color {
+        BotAvatarColor::Slate => locale.text("Slate", "石板灰", "石板灰"),
+        BotAvatarColor::Indigo => locale.text("Indigo", "靛蓝", "靛藍"),
+        BotAvatarColor::Sky => locale.text("Sky", "天蓝", "天藍"),
+        BotAvatarColor::Teal => locale.text("Teal", "青碧", "青碧"),
+        BotAvatarColor::Emerald => locale.text("Emerald", "翠绿", "翠綠"),
+        BotAvatarColor::Amber => locale.text("Amber", "琥珀", "琥珀"),
+        BotAvatarColor::Coral => locale.text("Coral", "珊瑚橙", "珊瑚橘"),
+        BotAvatarColor::Rose => locale.text("Rose", "玫瑰红", "玫瑰紅"),
+        BotAvatarColor::Plum => locale.text("Plum", "暮紫", "暮紫"),
+        BotAvatarColor::Obsidian => locale.text("Obsidian", "曜石黑", "曜石黑"),
+        BotAvatarColor::Monochrome => locale.text("Mono", "极简黑白", "極簡黑白"),
+        BotAvatarColor::Custom { .. } => locale.text("Custom", "自定义", "自訂"),
+    }
+}
+
+fn resolve_bot_avatar(preset_id: &str, color_id: &str) -> BotAvatar {
+    let presets = vibex_ui::bot_avatar::gallery_presets();
+    let spec = presets
+        .iter()
+        .find(|p| p.spec.id == preset_id)
+        .or_else(|| presets.first())
+        .map(|p| p.spec.clone())
+        .unwrap_or_default();
+    BotAvatar {
+        kind: BotAvatarKind::Silhouette { spec },
+        tile_color: bot_avatar_color_from_id(color_id),
+        ..BotAvatar::default()
+    }
+}
+
+fn room_reply_mode_to_view(mode: BotRoomReplyMode) -> BotRoomReplyModeView {
+    match mode {
+        BotRoomReplyMode::DefaultBot => BotRoomReplyModeView::DefaultBot,
+        BotRoomReplyMode::All => BotRoomReplyModeView::All,
+        BotRoomReplyMode::MentionsOnly => BotRoomReplyModeView::MentionsOnly,
+    }
+}
+
+fn room_reply_mode_from_view(mode: BotRoomReplyModeView) -> BotRoomReplyMode {
+    match mode {
+        BotRoomReplyModeView::DefaultBot => BotRoomReplyMode::DefaultBot,
+        BotRoomReplyModeView::All => BotRoomReplyMode::All,
+        BotRoomReplyModeView::MentionsOnly => BotRoomReplyMode::MentionsOnly,
+    }
+}
+
+fn member_view_from_status(
+    status: &BotStatusSnapshot,
+    is_lead: bool,
+    locale: vibex_ui::locale::Locale,
+) -> BotRoomMemberView {
+    BotRoomMemberView {
+        bot_id: status.bot.id.as_str().to_owned(),
+        name: status.bot.name.clone(),
+        avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
+        expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
+        is_lead,
+        is_running: matches!(status.expression, BotExpressionState::Working)
+            || !status.active_workers.is_empty(),
+        is_paused: status.bot.paused,
+        is_remote: false,
+        instance_label: None,
+    }
+}
+
+fn project_room_members(
+    room: &BotRoomRecord,
+    status_by_id: &BTreeMap<&str, &BotStatusSnapshot>,
+    locale: vibex_ui::locale::Locale,
+) -> Vec<BotRoomMemberView> {
+    let mut members = Vec::new();
+    for mref in room.effective_member_refs() {
+        let is_lead = !mref.is_remote() && mref.bot_id == room.lead_bot_id;
+        if let Some(status) = (!mref.is_remote())
+            .then(|| status_by_id.get(mref.bot_id.as_str()).copied())
+            .flatten()
+        {
+            members.push(member_view_from_status(status, is_lead, locale));
+        } else {
+            members.push(BotRoomMemberView {
+                bot_id: mref.bot_id.as_str().to_owned(),
+                name: mref.bot_id.as_str().to_owned(),
+                avatar_svg: None,
+                expression_label: if mref.is_remote() {
+                    locale.text("Remote", "远端", "遠端").to_owned()
+                } else {
+                    locale.text("Offline", "离线", "離線").to_owned()
+                },
+                is_lead,
+                is_running: false,
+                is_paused: false,
+                is_remote: mref.is_remote(),
+                instance_label: mref.instance_id.as_ref().map(|i| i.as_str().to_owned()),
+            });
+        }
+    }
+    members
+}
+
+fn project_room_message(
+    msg: &BotRoomMessage,
+    status_by_id: &BTreeMap<&str, &BotStatusSnapshot>,
+) -> BotRoomMessageView {
+    let sender_kind = match msg.sender_kind {
+        BotRoomSenderKind::User => BotRoomSenderKindView::User,
+        BotRoomSenderKind::Bot => BotRoomSenderKindView::Bot,
+        BotRoomSenderKind::System => BotRoomSenderKindView::System,
+    };
+    let sender_avatar_svg = msg
+        .sender_bot_id
+        .as_ref()
+        .and_then(|id| status_by_id.get(id.as_str()))
+        .map(|s| bot_avatar_svg(&s.bot.avatar, s.expression));
+    let routed_bot_names = msg
+        .routed_bot_ids
+        .iter()
+        .map(|id| {
+            status_by_id
+                .get(id.as_str())
+                .map(|s| s.bot.name.clone())
+                .unwrap_or_else(|| id.as_str().to_owned())
+        })
+        .collect();
+    BotRoomMessageView {
+        id: msg.id.clone(),
+        sender_kind,
+        sender_bot_id: msg.sender_bot_id.as_ref().map(|id| id.as_str().to_owned()),
+        sender_label: msg.sender_label.clone(),
+        sender_avatar_svg,
+        text: msg.text.clone(),
+        routed_bot_names,
+        created_at_ms: msg.created_at_ms,
+        pending: false,
+    }
+}
+
+fn format_room_preview(msg: &BotRoomMessage) -> String {
+    let trimmed = msg.text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match msg.sender_kind {
+        BotRoomSenderKind::Bot if !msg.sender_label.trim().is_empty() => {
+            format!("{}: {}", msg.sender_label.trim(), trimmed)
+        }
+        _ => trimmed.to_owned(),
+    }
 }
 
 /// Applies the user's locally persisted horizontal ordering to `statuses`,
@@ -2973,6 +5557,24 @@ fn current_local_snooze_presets(
     build_local_snooze_presets(now_utc_ms, offset_minutes, locale)
 }
 
+fn is_default_bot_topic_title(title: &str, bot_name: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let bot_trimmed = bot_name.trim();
+    if !bot_trimmed.is_empty() {
+        let expected_home = format!("{bot_trimmed} Home");
+        let expected_topic = format!("{bot_trimmed} Topic");
+        if trimmed.eq_ignore_ascii_case(&expected_home)
+            || trimmed.eq_ignore_ascii_case(&expected_topic)
+        {
+            return true;
+        }
+    }
+    trimmed.eq_ignore_ascii_case("home") || trimmed.eq_ignore_ascii_case("topic")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_bot_direct_topics(
     status: &BotStatusSnapshot,
@@ -2990,7 +5592,7 @@ fn project_bot_direct_topics(
         .collect();
     let home_session_id = status.bot.home_session_id.as_ref().map(|id| id.as_str());
     let main_chat_label = locale.text("Main chat", "主对话", "主對話");
-    let untitled_topic_label = locale.text("Topic", "旁聊", "旁聊");
+    let untitled_topic_label = locale.text("New session", "新会话", "新會話");
 
     if topics.is_empty() {
         let Some(home_sid) = home_session_id else {
@@ -3026,6 +5628,7 @@ fn project_bot_direct_topics(
             },
             pending_attention_count: status.needs_you.len(),
             preview: None,
+            updated_at_ms: status.bot.updated_at_ms,
         }];
     }
 
@@ -3072,10 +5675,18 @@ fn project_bot_direct_topics(
             let trimmed = topic.title.trim();
             let title = if is_home {
                 main_chat_label.to_owned()
-            } else if trimmed.is_empty() {
-                untitled_topic_label.to_owned()
-            } else {
+            } else if !is_default_bot_topic_title(trimmed, &status.bot.name)
+                && !vibex_core::is_internal_provenance_envelope_text(trimmed)
+            {
                 trimmed.to_owned()
+            } else if let Some(preview) = topic
+                .preview
+                .as_deref()
+                .and_then(vibex_core::sanitize_bot_preview_text)
+            {
+                preview
+            } else {
+                untitled_topic_label.to_owned()
             };
             BotDirectTopicView {
                 bot_id: status.bot.id.as_str().to_owned(),
@@ -3088,9 +5699,150 @@ fn project_bot_direct_topics(
                 unread_count,
                 pending_attention_count: topic.pending_attention_count as usize,
                 preview: topic.preview.clone(),
+                updated_at_ms: session
+                    .map(|s| s.updated_at_ms)
+                    .unwrap_or(topic.updated_at_ms)
+                    .max(topic.updated_at_ms),
             }
         })
         .collect()
+}
+
+/// Resolves Desktop `vibex-bot-ui`'s exact 5-tier second-line priority summary
+/// for a Bot row:
+/// 1. `Needs you · {title}` (Warning)
+/// 2. Running background workers or active managed project sessions (Accent)
+/// 3. Soonest pending watch (`Waiting · {title}`) (Muted)
+/// 4. Latest sanitized direct-topic preview (Muted)
+/// 5. Bot description or fallback `"Ready to chat"` (Muted)
+fn resolve_bot_second_line_summary(
+    status: &BotStatusSnapshot,
+    topics: &[BotDirectTopicView],
+    locale: vibex_ui::locale::Locale,
+) -> (String, BotSecondLineTone) {
+    if let Some(entry) = status.needs_you.first() {
+        let label = locale.text_filled(
+            "Needs you · {title}",
+            "待确认 · {title}",
+            "待確認 · {title}",
+            &[("title", entry.title.clone())],
+        );
+        return (label, BotSecondLineTone::Warning);
+    }
+
+    let worker_count = status.active_workers.len();
+    if worker_count > 0 {
+        let label = if worker_count == 1 {
+            locale
+                .text(
+                    "Running 1 background task",
+                    "正在运行 1 个后台任务",
+                    "正在執行 1 個背景任務",
+                )
+                .to_owned()
+        } else {
+            locale.text_filled(
+                "Running {count} background tasks",
+                "正在运行 {count} 个后台任务",
+                "正在執行 {count} 個背景任務",
+                &[("count", worker_count.to_string())],
+            )
+        };
+        return (label, BotSecondLineTone::Accent);
+    }
+
+    let active_managed = status
+        .managed_sessions
+        .iter()
+        .filter(|s| {
+            s.custody_state == BotManagedSessionState::Controlled
+                || matches!(
+                    s.session_state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+        })
+        .count();
+    if active_managed > 0 {
+        let label = if active_managed == 1 {
+            locale
+                .text(
+                    "1 managed session active",
+                    "1 个托管会话进行中",
+                    "1 個託管會話進行中",
+                )
+                .to_owned()
+        } else {
+            locale.text_filled(
+                "{count} managed sessions active",
+                "{count} 个托管会话进行中",
+                "{count} 個託管會話進行中",
+                &[("count", active_managed.to_string())],
+            )
+        };
+        return (label, BotSecondLineTone::Accent);
+    }
+
+    if let Some(wait) = status.pending_waits.iter().min_by_key(|w| w.due_at_ms) {
+        let wait_text = vibex_core::sanitize_bot_preview_text(&wait.prompt).unwrap_or_else(|| {
+            match wait.kind {
+                vibex_core::BotWaitKind::WatchPr => locale.text("PR watch", "PR 监听", "PR 監聽"),
+                vibex_core::BotWaitKind::CheckBack => {
+                    locale.text("Check back", "定时回查", "定時回查")
+                }
+                vibex_core::BotWaitKind::QuotaResume => {
+                    locale.text("Quota resume", "额度恢复", "額度恢復")
+                }
+            }
+            .to_owned()
+        });
+        let label = locale.text_filled(
+            "Waiting · {title}",
+            "等待中 · {title}",
+            "等待中 · {title}",
+            &[("title", wait_text)],
+        );
+        return (label, BotSecondLineTone::Muted);
+    }
+
+    let latest_preview = topics
+        .iter()
+        .filter(|t| !t.is_archived)
+        .max_by_key(|t| t.updated_at_ms)
+        .and_then(|t| t.preview.as_deref())
+        .and_then(vibex_core::sanitize_bot_preview_text);
+    let text = latest_preview
+        .or_else(|| {
+            let trimmed = status.bot.description.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .unwrap_or_else(|| {
+            locale
+                .text("Ready to chat", "随时可以对话", "隨時可以對話")
+                .to_owned()
+        });
+    (text, BotSecondLineTone::Muted)
+}
+
+fn bot_activity_timestamp_ms(
+    status: &BotStatusSnapshot,
+    topics: &[BotDirectTopicView],
+    session_to_bot: &BTreeMap<String, BotId>,
+    sessions: &[AgentSession],
+) -> i64 {
+    let mut latest = status.bot.updated_at_ms;
+    for topic in topics {
+        if !topic.is_archived {
+            latest = latest.max(topic.updated_at_ms);
+        }
+    }
+    for session in sessions {
+        if session_to_bot.get(session.id.as_str()) == Some(&status.bot.id)
+            || session.workspace_id == status.bot.home_workspace_id
+        {
+            latest = latest.max(session.updated_at_ms);
+        }
+    }
+    latest
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3105,6 +5857,7 @@ fn project_sidebar_rows(
     unread_sessions: &[String],
     local_unread: &BTreeMap<String, usize>,
     local_unread_sessions: &BTreeMap<String, usize>,
+    bot_tags: &BTreeMap<String, String>,
     locale: vibex_ui::locale::Locale,
 ) -> Vec<BotSidebarRowView> {
     let unread_set: HashSet<&str> = unread_sessions.iter().map(String::as_str).collect();
@@ -3175,17 +5928,35 @@ fn project_sidebar_rows(
                     || !status.active_workers.is_empty()
                     || any_session_running);
 
+            let (second_line, second_line_tone) =
+                resolve_bot_second_line_summary(status, &topics, locale);
+            let activity_ts_ms =
+                bot_activity_timestamp_ms(status, &topics, session_to_bot, sessions);
+            let managed_session_count = status
+                .managed_sessions
+                .iter()
+                .filter(|item| item.custody_state.is_active())
+                .count();
+            let is_quota_limited = status.quota_resume_at_ms.is_some() && !is_running;
+
             BotSidebarRowView {
                 bot_id: bot_id_str.to_owned(),
                 name: status.bot.name.clone(),
                 avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
+                accent_hex: bot_avatar_accent_hex(status.bot.avatar.tile_color),
+                tag: bot_tags.get(bot_id_str).cloned(),
                 expression_label: bot_expression_label_for_locale(status.expression, locale)
                     .to_owned(),
+                second_line,
+                second_line_tone,
+                activity_ts_ms,
                 active_workers: status.active_workers.len(),
+                managed_session_count,
                 needs_you_count: status.needs_you.len(),
                 unread_count,
                 is_running,
                 is_paused: status.bot.paused,
+                is_quota_limited,
                 active,
                 topics_supported,
                 topics,
@@ -3396,16 +6167,36 @@ fn project_chat_banner(
     } else {
         unarchived_topic_count.max(1)
     };
+    let managed_session_count = status
+        .managed_sessions
+        .iter()
+        .filter(|item| item.custody_state.is_active())
+        .count();
+    let managed_controlled_count = status
+        .managed_sessions
+        .iter()
+        .filter(|item| item.custody_state == BotManagedSessionState::Controlled)
+        .count();
+    let needs_you_preview_title = status
+        .needs_you
+        .first()
+        .map(|entry| entry.title.trim().to_owned())
+        .filter(|title| !title.is_empty());
+
     BotChatBannerView {
         bot_id: status.bot.id.as_str().to_owned(),
         bot_name: status.bot.name.clone(),
+        bot_description: status.bot.description.clone(),
         expression_label: bot_expression_label_for_locale(status.expression, locale).to_owned(),
         is_paused: status.bot.paused,
         authority_host_label: status.authority_host_label.clone(),
         is_headless_server: status.is_headless_server,
         avatar_svg: Some(bot_avatar_svg(&status.bot.avatar, status.expression)),
         active_worker_count: status.active_workers.len(),
+        managed_session_count,
+        managed_controlled_count,
         needs_you_count: status.needs_you.len(),
+        needs_you_preview_title,
         first_look_summary,
         quota_resume_caption,
         // Project authorization lives exclusively in Bot Detail -> Computer, never
@@ -3451,20 +6242,10 @@ fn project_suggestions(suggestions: &[BotUpNextSuggestion]) -> Vec<BotUpNextRowV
 }
 
 fn project_memory_summary(memory: &BotMemorySnapshot, bot: &BotRecord) -> BotMemorySummaryView {
-    let excerpt = memory
-        .global_markdown
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(6)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let soul_excerpt = memory
-        .soul
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .take(6)
-        .collect::<Vec<_>>()
-        .join("\n");
+    // Preserve full Markdown structure (headings, blank lines, lists, code fences)
+    // so mobile Bot Detail renders real Markdown and handles expand/collapse locally.
+    let excerpt = memory.global_markdown.trim().to_owned();
+    let soul_excerpt = memory.soul.trim().to_owned();
     let topics = memory
         .topic_files
         .iter()
@@ -3902,6 +6683,8 @@ mod tests {
         local_unread.insert(status.bot.id.as_str().to_owned(), 2);
         let topics_by_bot = BTreeMap::new();
         let local_unread_sessions = BTreeMap::new();
+        let mut bot_tags = BTreeMap::new();
+        bot_tags.insert(status.bot.id.as_str().to_owned(), "Core".to_owned());
 
         let inactive_rows = project_sidebar_rows(
             std::slice::from_ref(&status),
@@ -3914,10 +6697,12 @@ mod tests {
             std::slice::from_ref(&home_sid),
             &local_unread,
             &local_unread_sessions,
+            &bot_tags,
             vibex_ui::locale::Locale::En,
         );
         assert_eq!(inactive_rows.len(), 1);
         assert_eq!(inactive_rows[0].unread_count, 2);
+        assert_eq!(inactive_rows[0].tag.as_deref(), Some("Core"));
         assert!(inactive_rows[0].is_running);
         assert!(inactive_rows[0].topics_supported);
         assert_eq!(inactive_rows[0].topics.len(), 1);
@@ -3933,6 +6718,7 @@ mod tests {
             std::slice::from_ref(&home_sid),
             &local_unread,
             &local_unread_sessions,
+            &bot_tags,
             vibex_ui::locale::Locale::En,
         );
         assert_eq!(active_rows[0].unread_count, 0);
@@ -4128,6 +6914,33 @@ mod tests {
         assert!(!banner.active_topic_is_home);
         assert!(!banner.active_topic_is_archived);
         assert_eq!(banner.topic_count, 3);
+
+        // Backend default "{bot_name} Topic" placeholder displays as localized "New session" / "新会话".
+        let fresh_side = VibexSessionId::new();
+        let fresh_topics = vec![
+            sample_topic_summary(&status.bot.id, &home_sid, true, "Nova Home", 100, None),
+            sample_topic_summary(&status.bot.id, &fresh_side, false, "Nova Topic", 500, None),
+        ];
+        let fresh_en = project_bot_direct_topics(
+            &status,
+            &fresh_topics,
+            Some(fresh_side.as_str()),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            vibex_ui::locale::Locale::En,
+        );
+        assert_eq!(fresh_en[1].title, "New session");
+        let fresh_zh = project_bot_direct_topics(
+            &status,
+            &fresh_topics,
+            Some(fresh_side.as_str()),
+            &[],
+            &[],
+            &BTreeMap::new(),
+            vibex_ui::locale::Locale::ZhCn,
+        );
+        assert_eq!(fresh_zh[1].title, "新会话");
     }
 
     #[test]
@@ -4204,6 +7017,31 @@ mod tests {
                 .iter()
                 .find(|t| t.session_id == side_sid)
                 .is_some_and(|t| t.archived_at_ms.is_none())
+        );
+
+        // Deleting an active archived topic removes it from cache and falls back to home_session_id.
+        cache
+            .selected_session_by_bot
+            .insert(status.bot.id.clone(), side_sid.as_str().to_owned());
+        let delete_fallback = apply_topic_delete_update(
+            &mut cache,
+            &status.bot.id,
+            side_sid.as_str(),
+            Some(side_sid.as_str()),
+        );
+        assert_eq!(delete_fallback.as_deref(), Some(home_sid.as_str()));
+        assert!(
+            cache.topics_by_bot[&status.bot.id]
+                .iter()
+                .all(|t| t.session_id != side_sid)
+        );
+        assert!(!cache.session_to_bot.contains_key(side_sid.as_str()));
+        assert_eq!(
+            cache
+                .selected_session_by_bot
+                .get(&status.bot.id)
+                .map(String::as_str),
+            Some(home_sid.as_str())
         );
     }
 
@@ -4314,5 +7152,134 @@ mod tests {
             Some(new_home),
             "empty topics list must fall back to updated home_session_id rather than stale selection"
         );
+    }
+
+    #[test]
+    fn project_memory_summary_preserves_full_markdown_structure() {
+        let status = sample_status("bot_01J000000000000000000000A", "Nova");
+        let long_memory = "\n# Working Memory\n\n- Line 1 with `clippy`\n- Line 2\n- Line 3\n- Line 4\n- Line 5\n- Line 6\n- Line 7\n- Line 8\n\n```rust\nfn keep_me() {}\n```\n";
+        let soul =
+            "# Soul\n\n- Stay **concise** and verify tests.\n\n## Tone\n\nDirect and calm.\n";
+        let snapshot = BotMemorySnapshot {
+            bot_id: status.bot.id.clone(),
+            home_dir: "/home/dev/.vibex/bots/nova/home".to_owned(),
+            soul: soul.to_owned(),
+            soul_drift: None,
+            global_markdown: long_memory.to_owned(),
+            global_lines: 14,
+            global_bytes: long_memory.len(),
+            global_max_lines: 200,
+            global_max_bytes: 64 * 1024,
+            thread_session_id: None,
+            thread_markdown: None,
+            thread_lines: 0,
+            thread_bytes: 0,
+            topic_files: Vec::new(),
+            recent_journal: Vec::new(),
+        };
+
+        let projected = project_memory_summary(&snapshot, &status.bot);
+        assert_eq!(projected.excerpt, long_memory.trim());
+        assert_eq!(projected.soul_excerpt, soul.trim());
+        assert!(projected.excerpt.contains("\n\n"));
+        assert!(projected.excerpt.contains("fn keep_me() {}"));
+    }
+
+    #[component]
+    fn BotHostStorageIsolationProbe() -> impl IntoElement {
+        let host_a = "test-bot-isolation-host-a";
+        let host_b = "test-bot-isolation-host-b";
+        clear_host_storage(host_a);
+        clear_host_storage(host_b);
+
+        save_bot_order(host_a, &["bot-a1".to_owned(), "bot-a2".to_owned()]);
+        save_bot_sidebar_collapsed(host_a, true);
+        save_projects_sidebar_collapsed(host_a, true);
+        save_expanded_bot_ids(host_a, &BTreeSet::from(["bot-a1".to_owned()]));
+        save_bot_pinned_keys(host_a, &["bot:bot-a1".to_owned()]);
+        save_bot_custom_groups(
+            host_a,
+            &[BotCustomGroupView {
+                id: "grp-a".to_owned(),
+                name: "Host A Group".to_owned(),
+                collapsed: false,
+            }],
+            &BTreeMap::from([("bot-a1".to_owned(), "grp-a".to_owned())]),
+        );
+        save_bot_tags(
+            host_a,
+            &BTreeMap::from([("bot-a1".to_owned(), "Ops".to_owned())]),
+        );
+        save_bot_feature_enabled(host_a, true);
+
+        // Host B starts completely clean — nothing from Host A bleeds over.
+        assert!(load_bot_order(host_b).is_empty());
+        assert!(!load_bot_sidebar_collapsed(host_b));
+        assert!(!load_projects_sidebar_collapsed(host_b));
+        assert!(load_expanded_bot_ids(host_b).is_empty());
+        assert!(load_bot_pinned_keys(host_b).is_empty());
+        assert_eq!(
+            load_bot_custom_groups(host_b),
+            (Vec::new(), BTreeMap::new())
+        );
+        assert!(load_bot_tags(host_b).is_empty());
+        assert!(!load_bot_feature_enabled(host_b));
+
+        // Mutating Host B leaves Host A completely intact.
+        save_bot_custom_groups(
+            host_b,
+            &[BotCustomGroupView {
+                id: "grp-b".to_owned(),
+                name: "Host B Group".to_owned(),
+                collapsed: true,
+            }],
+            &BTreeMap::from([("bot-b1".to_owned(), "grp-b".to_owned())]),
+        );
+        save_bot_pinned_keys(host_b, &["bot:bot-b1".to_owned()]);
+        save_bot_tags(
+            host_b,
+            &BTreeMap::from([("bot-b1".to_owned(), "QA".to_owned())]),
+        );
+
+        let (groups_a, assign_a) = load_bot_custom_groups(host_a);
+        assert_eq!(groups_a.len(), 1);
+        assert_eq!(groups_a[0].id, "grp-a");
+        assert_eq!(assign_a.get("bot-a1").map(String::as_str), Some("grp-a"));
+        assert_eq!(load_bot_pinned_keys(host_a), vec!["bot:bot-a1".to_owned()]);
+        assert_eq!(
+            load_bot_tags(host_a).get("bot-a1").map(String::as_str),
+            Some("Ops")
+        );
+
+        // Deleting/unpairing Host A clears only Host A and keeps Host B intact.
+        clear_host_storage(host_a);
+        assert!(load_bot_order(host_a).is_empty());
+        assert!(!load_projects_sidebar_collapsed(host_a));
+        assert_eq!(
+            load_bot_custom_groups(host_a),
+            (Vec::new(), BTreeMap::new())
+        );
+        assert!(load_bot_tags(host_a).is_empty());
+
+        let (groups_b, assign_b) = load_bot_custom_groups(host_b);
+        assert_eq!(groups_b.len(), 1);
+        assert_eq!(groups_b[0].id, "grp-b");
+        assert_eq!(assign_b.get("bot-b1").map(String::as_str), Some("grp-b"));
+        assert_eq!(load_bot_pinned_keys(host_b), vec!["bot:bot-b1".to_owned()]);
+        assert_eq!(
+            load_bot_tags(host_b).get("bot-b1").map(String::as_str),
+            Some("QA")
+        );
+
+        clear_host_storage(host_b);
+        text("bot-host-storage-isolation-ok")
+    }
+
+    #[test]
+    fn bot_host_storage_isolation_keeps_instances_independent_and_clears_only_target() {
+        let config =
+            nsh_engine::EngineConfig::new(nsh_engine::Root::of::<BotHostStorageIsolationProbe>());
+        let mut app = nsh_testing::Headless::start(config).unwrap();
+        app.wait_for("bot-host-storage-isolation-ok").unwrap();
     }
 }

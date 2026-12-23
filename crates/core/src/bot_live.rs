@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bot::BotAutonomyPreset;
 use crate::computer::{ComputerPlatform, ComputerRect, ComputerRiskClass};
-use crate::ids::{BotId, BotItemId, BotLiveSessionId, VibexSessionId};
+use crate::ids::{BotId, BotItemId, BotLiveSessionId, ComputerSessionId, VibexSessionId};
 
 /// Maximum UTF-8 character count preserved in a redacted pointer selection excerpt.
 pub const BOT_LIVE_MAX_SELECTION_EXCERPT_CHARS: usize = 512;
@@ -28,9 +28,25 @@ pub const BOT_LIVE_MAX_OVERLAY_SHAPES: usize = 24;
 pub const BOT_LIVE_MAX_DEMO_STEPS: usize = 32;
 /// Attribution header value sent to Model Gateway by Live Co-Pilot composed turns.
 pub const BOT_LIVE_GATEWAY_AGENT: &str = "vibex-bot-live";
+/// Default model ID for OpenAI-compatible Native Realtime WebSocket sessions.
+pub const DEFAULT_OPENAI_REALTIME_MODEL: &str = "gpt-realtime";
+/// Default model ID for Gemini Live (`BidiGenerateContent`) WebSocket sessions.
+pub const DEFAULT_GEMINI_LIVE_MODEL: &str = "gemini-4-live";
+/// Default model ID for Qwen-Omni DashScope Realtime WebSocket sessions.
+pub const DEFAULT_QWEN_OMNI_MODEL: &str = "qwen-omni-turbo-realtime";
 /// Correlation ID prefix used when archiving a redacted Live Co-Pilot summary
 /// into the owning Bot's home session timeline.
 pub const BOT_LIVE_SUMMARY_CORRELATION_PREFIX: &str = "bot_live_summary:";
+
+/// Returns the default native realtime model ID for a protocol identifier.
+/// Used strictly for default selection/placeholders without mutating saved configs.
+pub fn default_native_realtime_model(protocol: &str) -> &'static str {
+    match protocol.trim().to_ascii_lowercase().as_str() {
+        "gemini_live" | "gemini" => DEFAULT_GEMINI_LIVE_MODEL,
+        "qwen_omni_dashscope" | "qwen_omni" | "dashscope" => DEFAULT_QWEN_OMNI_MODEL,
+        _ => DEFAULT_OPENAI_REALTIME_MODEL,
+    }
+}
 
 /// Stable typed error codes surfaced by Bot Live Co-Pilot.
 pub mod bot_live_codes {
@@ -299,6 +315,10 @@ pub struct BotLiveCoPilotConfig {
     pub speak_replies: bool,
     #[serde(default = "default_true")]
     pub pointer_copilot_enabled: bool,
+    /// Whether recent User & Bot messages appear as translucent floating
+    /// subtitles beneath the collapsed SayGo companion pill. Default `true`.
+    #[serde(default = "default_true")]
+    pub show_subtitles: bool,
     #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u32,
     #[serde(default = "default_hotkey_toggle")]
@@ -347,6 +367,7 @@ impl BotLiveCoPilotConfig {
             default_capture_scope: BotLiveCaptureScope::ActiveWindow,
             speak_replies: false,
             pointer_copilot_enabled: true,
+            show_subtitles: true,
             idle_timeout_secs: BOT_LIVE_DEFAULT_IDLE_TIMEOUT_SECS,
             hotkey_toggle: default_hotkey_toggle(),
             hotkey_mute: default_hotkey_mute(),
@@ -609,6 +630,13 @@ pub struct BotLiveCoPilotSnapshot {
     pub speaking: bool,
     pub muted: bool,
     pub speak_replies: bool,
+    /// True while the session's built-in offline speech recognition model is still
+    /// downloading and installing before microphone recording begins.
+    #[serde(default)]
+    pub stt_model_downloading: bool,
+    /// Optional download progress percentage (`0..=100`) while `stt_model_downloading` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_download_percent: Option<u8>,
     pub scene_generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_pointer: Option<DeicticPointerContext>,
@@ -620,6 +648,12 @@ pub struct BotLiveCoPilotSnapshot {
     pub demo_recording: Option<BotLiveDemoRecording>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_worker_sessions: Vec<VibexSessionId>,
+    /// Desktop computer-use session ID owned by this live co-pilot session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_session_id: Option<ComputerSessionId>,
+    /// Ephemeral ACP agent session ID backing `BotDefault` live turns, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_agent_session_id: Option<VibexSessionId>,
     pub capabilities: BotLivePlatformCapabilities,
     pub started_at_ms: i64,
     pub last_activity_at_ms: i64,
@@ -690,6 +724,13 @@ pub enum BotLiveCoPilotEventKind {
     },
     DemoRecordingUpdated {
         recording: Option<BotLiveDemoRecording>,
+    },
+    SttModelDownloadStateChanged {
+        downloading: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     SessionEnded {
         summary: BotLiveSummary,

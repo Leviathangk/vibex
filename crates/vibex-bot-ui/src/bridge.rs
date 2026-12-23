@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 
@@ -383,6 +383,10 @@ pub struct BotRuntimeSectionSnapshot {
     pub room_previews: HashMap<String, String>,
     pub room_unread_counts: HashMap<String, usize>,
     pub selected_session_by_bot: HashMap<BotId, VibexSessionId>,
+    pub pinned_keys: Vec<String>,
+    pub custom_groups: Vec<BotSidebarGroup>,
+    pub bot_group_assignments: HashMap<BotId, String>,
+    pub bot_tags: HashMap<BotId, String>,
 }
 
 /// Embedded brand SVG logo supplied by the desktop host for an Agent, Provider, or Model.
@@ -680,11 +684,15 @@ pub struct BotSpaceSnapshot {
     pub target: BotSpaceViewTarget,
 
     pub direct_timeline: Vec<TimelineItem>,
+    /// True while switching to an uncached Direct Bot session whose initial
+    /// timeline history is still loading so the empty hero does not flash.
+    pub direct_timeline_loading: bool,
     pub direct_home_sessions: Vec<BotHomeSessionSummary>,
     pub direct_undo_previous_home_session_id: Option<VibexSessionId>,
     pub direct_offers: Vec<BotOfferCard>,
     pub direct_memory: Option<BotMemorySnapshot>,
     pub direct_routines: Vec<ScheduledTask>,
+    pub direct_routine_runs: HashMap<ScheduledTaskId, vibex_core::ScheduledTaskRun>,
     pub direct_dream_report: Option<BotDreamReport>,
     pub direct_suggestions: Vec<BotUpNextSuggestion>,
     pub direct_today_digest: Option<BotTodayDigest>,
@@ -697,6 +705,8 @@ pub struct BotSpaceSnapshot {
     pub file_preview: Option<BotFilePreviewSnapshot>,
 
     pub room_messages: Vec<BotRoomMessage>,
+    /// Room ID whose initial (uncached) message history is currently loading.
+    pub room_messages_loading_id: Option<String>,
     pub room_streaming_replies: Vec<BotRoomStreamingReply>,
 
     pub projects: Vec<BotProjectChoice>,
@@ -714,6 +724,16 @@ pub struct BotSpaceSnapshot {
     pub runtime_model_icons: HashMap<String, BotBrandIcon>,
     pub runtime_source_icons: HashMap<String, BotBrandIcon>,
     pub favorite_runtime_models: Vec<BotFavoriteRuntimeModel>,
+    /// Shared per-triple usage counts (`agent\x1fsource\x1fmodel` -> count)
+    /// from desktop `ComposerUiState` so frequently used providers, routes,
+    /// and models rise to the top identically to Project sessions.
+    pub runtime_selection_usage: BTreeMap<String, u64>,
+    /// Shared Agent display order matching the Project session runtime picker's
+    /// frequency / user-drag order (`runtime_agent_choices()`).
+    pub runtime_agent_order: Vec<AgentId>,
+    /// Shared ModelRoute drag order (`"{agent_id}:{model_route_id}"` -> rank)
+    /// from desktop `ComposerUiState`.
+    pub runtime_route_group_order: BTreeMap<String, i64>,
 
     /// Project sessions (excluding Bot home/thread sessions) available for `@`
     /// mentions and inline token resolution.
@@ -1069,6 +1089,7 @@ impl BotSpaceSnapshot {
             direct_home_sessions: self.direct_home_sessions.clone(),
             direct_memory: self.direct_memory.clone(),
             direct_routines: self.direct_routines.clone(),
+            direct_routine_runs: self.direct_routine_runs.clone(),
             direct_dream_report: self.direct_dream_report.clone(),
             direct_suggestions: self.direct_suggestions.clone(),
             direct_today_digest: self.direct_today_digest.clone(),
@@ -1088,6 +1109,9 @@ impl BotSpaceSnapshot {
             runtime_model_icons: self.runtime_model_icons.clone(),
             runtime_source_icons: self.runtime_source_icons.clone(),
             favorite_runtime_models: self.favorite_runtime_models.clone(),
+            runtime_selection_usage: self.runtime_selection_usage.clone(),
+            runtime_agent_order: self.runtime_agent_order.clone(),
+            runtime_route_group_order: self.runtime_route_group_order.clone(),
             peer_instances: self.peer_instances.clone(),
             remote_grants: self.remote_grants.clone(),
             remote_delegations: self.remote_delegations.clone(),
@@ -1183,6 +1207,10 @@ pub enum BotSpaceCommand {
         bot_id: BotId,
         session_id: VibexSessionId,
         archived: bool,
+    },
+    DeleteDirectTopic {
+        bot_id: BotId,
+        session_id: VibexSessionId,
     },
     ForkBtwToTopic {
         bot_id: BotId,
@@ -1552,6 +1580,10 @@ pub enum BotSpaceCommand {
         task_id: ScheduledTaskId,
         paused: bool,
     },
+    RunRoutineNow {
+        bot_id: BotId,
+        task_id: ScheduledTaskId,
+    },
     DeleteRoutine {
         bot_id: BotId,
         task_id: ScheduledTaskId,
@@ -1697,6 +1729,14 @@ pub struct RevealInspectorRequest {
     pub target: RevealInspectorTarget,
 }
 
+/// Request instructing `BotMainRoot` to prefill (and focus) the Direct Chat
+/// composer with a starter prompt (e.g. "Schedule in chat").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefillComposerRequest {
+    pub bot_id: BotId,
+    pub draft: String,
+}
+
 /// Shared handle placed into `nsh_engine::EngineContext` so [`crate::BotSidebarRoot`]
 /// and [`crate::BotMainRoot`] can both stream live snapshots from the GPUI host
 /// and dispatch typed commands back.
@@ -1706,11 +1746,14 @@ pub struct BotSpaceBridge {
     dismiss_subs: Mutex<Vec<UnboundedSender<OverlayDismissScope>>>,
     sidebar_hover_subs: Mutex<Vec<UnboundedSender<Option<SidebarHoverPreview>>>>,
     reveal_inspector_subs: Mutex<Vec<UnboundedSender<RevealInspectorRequest>>>,
+    prefill_composer_subs: Mutex<Vec<UnboundedSender<PrefillComposerRequest>>>,
     animation_pause_subs: Mutex<Vec<UnboundedSender<bool>>>,
     active_bubble_selection: Mutex<Option<(String, String)>>,
     command_tx: UnboundedSender<BotSpaceCommand>,
     animations_paused: AtomicBool,
     reduced_motion: AtomicBool,
+    sidebar_origin_y_bits: AtomicU32,
+    main_origin_y_bits: AtomicU32,
 }
 
 impl BotSpaceBridge {
@@ -1724,11 +1767,14 @@ impl BotSpaceBridge {
             dismiss_subs: Mutex::new(Vec::new()),
             sidebar_hover_subs: Mutex::new(Vec::new()),
             reveal_inspector_subs: Mutex::new(Vec::new()),
+            prefill_composer_subs: Mutex::new(Vec::new()),
             animation_pause_subs: Mutex::new(Vec::new()),
             active_bubble_selection: Mutex::new(None),
             command_tx,
             animations_paused: AtomicBool::new(false),
             reduced_motion: AtomicBool::new(initial_reduced_motion),
+            sidebar_origin_y_bits: AtomicU32::new(0.0_f32.to_bits()),
+            main_origin_y_bits: AtomicU32::new(0.0_f32.to_bits()),
         });
         (bridge, command_rx)
     }
@@ -1866,6 +1912,31 @@ impl BotSpaceBridge {
         rx
     }
 
+    /// Records the desktop window-space top Y coordinate of `BotSidebarRoot` so
+    /// cross-root overlays in `BotMainRoot` align vertically with sidebar rows.
+    pub fn set_sidebar_origin_y_px(&self, y_px: f32) {
+        if y_px.is_finite() {
+            self.sidebar_origin_y_bits
+                .store(y_px.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Records the desktop window-space top Y coordinate of `BotMainRoot`.
+    pub fn set_main_origin_y_px(&self, y_px: f32) {
+        if y_px.is_finite() {
+            self.main_origin_y_bits
+                .store(y_px.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `sidebar_top_y - main_top_y` in logical pixels so a Y coordinate
+    /// inside `BotSidebarRoot` translates directly into `BotMainRoot`'s frame.
+    pub fn sidebar_to_main_y_offset_px(&self) -> f32 {
+        let sidebar_y = f32::from_bits(self.sidebar_origin_y_bits.load(Ordering::Relaxed));
+        let main_y = f32::from_bits(self.main_origin_y_bits.load(Ordering::Relaxed));
+        sidebar_y - main_y
+    }
+
     /// Publishes or clears the active Sidebar Hover Summary Card preview across
     /// NSH roots (`BotSidebarRoot` -> `BotMainRoot`) without full snapshot churn.
     pub fn set_sidebar_hover_preview(&self, preview: Option<SidebarHoverPreview>) {
@@ -1897,6 +1968,22 @@ impl BotSpaceBridge {
     pub fn subscribe_reveal_inspector(&self) -> UnboundedReceiver<RevealInspectorRequest> {
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut subs) = self.reveal_inspector_subs.lock() {
+            subs.push(tx);
+        }
+        rx
+    }
+
+    /// Requests `BotMainRoot` to prefill the active Direct Chat composer draft.
+    pub fn prefill_composer(&self, req: PrefillComposerRequest) {
+        if let Ok(mut subs) = self.prefill_composer_subs.lock() {
+            subs.retain(|tx| tx.unbounded_send(req.clone()).is_ok());
+        }
+    }
+
+    /// Subscribes `BotMainRoot` to composer draft prefill requests.
+    pub fn subscribe_prefill_composer(&self) -> UnboundedReceiver<PrefillComposerRequest> {
+        let (tx, rx) = mpsc::unbounded();
+        if let Ok(mut subs) = self.prefill_composer_subs.lock() {
             subs.push(tx);
         }
         rx

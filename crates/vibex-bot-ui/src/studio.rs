@@ -27,7 +27,10 @@ use crate::{
     },
     carousel::{AvatarCarouselSignals, bot_adoption_stage, preset_label},
     color_picker::{ColorPickerSignals, rainbow_color_trigger, render_color_picker_panel},
-    controls::{badge_pill, format_bytes, gradient_button, icon_btn, pill_button, toggle_switch},
+    controls::{
+        badge_pill, format_bytes, gradient_button, icon_btn, pill_button, preset_bot_bio,
+        toggle_switch,
+    },
     icons,
     inspector::styled_input,
     runtime_picker::{
@@ -558,6 +561,7 @@ pub fn render_create_bot_studio(
                 },
             ));
 
+        let preset_default_bio = preset_bot_bio(&active_preset, locale);
         // Centered quiet single-line description input with matching focus-aware placeholder
         let mut desc_input_wrap = view()
             .relative()
@@ -585,13 +589,10 @@ pub fn render_create_bot_studio(
                     .justify_center()
                     .pointer_events(PointerEvents::None)
                     .child(
-                        text(locale.tr(
-                            "One line on what it helps you with (optional)",
-                            "一句话描述它擅长或负责什么（可选）",
-                            "一句話描述它擅長或負責什麼（可選）",
-                        ))
-                        .text_size(px(13.0))
-                        .text_color(with_alpha(theme.fg_muted, 0.65)),
+                        text(preset_default_bio)
+                            .text_size(px(13.0))
+                            .text_color(with_alpha(theme.fg_muted, 0.72))
+                            .truncate(),
                     ),
             );
         }
@@ -682,6 +683,7 @@ pub fn render_create_bot_studio(
         let rt_rest_bg = theme.surface_subtle;
         let rt_hover_bg = theme.surface_hover;
         let rt_active_bg = with_alpha(theme.fg, if theme.dark { 0.12 } else { 0.07 });
+        let resolved_for_open = resolved_runtime.clone();
         let mut runtime_trigger = button()
             .on_press(move || {
                 let next = if sig
@@ -690,6 +692,8 @@ pub fn render_create_bot_studio(
                 {
                     None
                 } else {
+                    sig.runtime_picker
+                        .prepare_open("create-bot-studio", resolved_for_open.as_ref());
                     Some(AdoptionTray::Runtime)
                 };
                 sig.open_tray.set(next);
@@ -1276,7 +1280,14 @@ pub fn render_create_bot_studio(
             &[("name", display_adopt_name.clone())],
         );
         let submit_name = display_adopt_name;
-        let submit_desc = cur_desc.trim().to_string();
+        let submit_desc = {
+            let trimmed = cur_desc.trim();
+            if trimmed.is_empty() {
+                preset_default_bio.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
         let submit_custom = cur_custom.or_else(|| Some(active_preset.spec.clone()));
         let submit_projects = cur_projects;
         let submit_remote_grants = cur_remote_grants;
@@ -1543,6 +1554,9 @@ pub fn render_create_bot_studio(
                     &snap.runtime_model_icons,
                     &snap.runtime_source_icons,
                     &snap.favorite_runtime_models,
+                    &snap.runtime_selection_usage,
+                    &snap.runtime_agent_order,
+                    &snap.runtime_route_group_order,
                     "create-bot-studio",
                     locale,
                     theme,

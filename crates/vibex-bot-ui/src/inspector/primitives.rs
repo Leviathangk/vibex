@@ -1,5 +1,6 @@
-//! Shared flat work-mode sections, single-layer settings inset groups,
-//! breadcrumb navigation, and helper formatters for the Bot Right Inspector.
+//! Shared classic Contact-Sheet card primitives (`card_box`, `contact_action_tile`,
+//! warm card-styled `inset_group`), collapsible card headers, breadcrumb
+//! navigation, and helper formatters for the Bot Right Inspector.
 
 use nsh_base::{button, input};
 use nsh_core::{element::ImageSrc, prelude::*};
@@ -11,10 +12,94 @@ use crate::{
     theme::{SpaceTheme, with_alpha},
 };
 
-/// Borderless, flat collapsible section used in Work-mode tabs (`Activity`,
-/// `Library`, `Access`). Avoids card-inside-card nesting by relying on hairline
-/// headers, clean vertical rhythm, and subtle hover fills.
-pub(crate) fn flat_section_header(
+/// Signature classic Vibex single-layer warm card container used across
+/// `Activity`, `Library`, `Access`, `ItemDetail`, and `Room` inspector tabs.
+pub(crate) fn card_box(theme: SpaceTheme) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(13.0))
+        .rounded(px(14.0))
+        .bg(theme.surface_card)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .gap(px(9.0))
+}
+
+/// Classic Apple-Contacts / Telegram-Companion rounded quick action tile
+/// rendered in a 4-column row beneath the Bot identity header.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn contact_action_tile(
+    icon: ImageSrc,
+    label: &str,
+    fg: Hsla,
+    bg_override: Option<Hsla>,
+    badge_dot: Option<Hsla>,
+    theme: SpaceTheme,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let rest_bg = bg_override.unwrap_or(theme.surface_subtle);
+    let hover_bg = if bg_override.is_some() {
+        with_alpha(fg, 0.20)
+    } else {
+        theme.surface_hover
+    };
+    let label_fg = if bg_override.is_some() {
+        fg
+    } else {
+        theme.fg_secondary
+    };
+    let mut tile = button()
+        .on_press(on_press)
+        .relative()
+        .flex_1()
+        .min_w(px(0.0))
+        .py(px(8.0))
+        .px(px(6.0))
+        .rounded(px(12.0))
+        .bg(rest_bg)
+        .border_1()
+        .border_color(if bg_override.is_some() {
+            with_alpha(fg, 0.26)
+        } else {
+            theme.border_subtle
+        })
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .transition_all()
+        .duration(130.0)
+        .ease_out()
+        .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.scale(0.95))
+        .child(svg(icon).size(px(15.0)).text_color(fg))
+        .child(
+            text(label.to_string())
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(label_fg)
+                .truncate(),
+        );
+
+    if let Some(dot) = badge_dot {
+        tile = tile.child(
+            view()
+                .absolute()
+                .top(px(6.0))
+                .right(px(8.0))
+                .size(px(6.0))
+                .rounded_full()
+                .bg(dot),
+        );
+    }
+
+    tile
+}
+
+/// Collapsible section header used inside classic warm `card_box` containers
+/// across Work-mode tabs (`Activity`, `Library`, `Access`).
+pub(crate) fn card_section_header(
     title: &str,
     summary: Option<String>,
     expanded: bool,
@@ -26,8 +111,8 @@ pub(crate) fn flat_section_header(
         .on_press(on_toggle)
         .flex_1()
         .min_w(px(0.0))
-        .h(px(26.0))
-        .px(px(4.0))
+        .h(px(24.0))
+        .px(px(3.0))
         .rounded(px(6.0))
         .flex_row()
         .items_center()
@@ -74,8 +159,8 @@ pub(crate) fn flat_section_header(
     row
 }
 
-/// Non-collapsible flat section header for always-open Work-mode regions.
-pub(crate) fn flat_section_static_header(
+/// Non-collapsible header for always-open `card_box` regions.
+pub(crate) fn card_section_static_header(
     title: &str,
     summary: Option<String>,
     trailing: Option<AnyElement>,
@@ -84,8 +169,7 @@ pub(crate) fn flat_section_static_header(
     let mut left = view()
         .flex_1()
         .min_w(px(0.0))
-        .h(px(24.0))
-        .px(px(4.0))
+        .min_h(px(22.0))
         .flex_row()
         .items_center()
         .gap(px(6.0))
@@ -116,18 +200,8 @@ pub(crate) fn flat_section_static_header(
     row
 }
 
-/// Outer container for a flat Work-mode section (vertical spacing only; no border box).
-pub(crate) fn flat_section_box() -> View {
-    view().w_full().min_w(px(0.0)).gap(px(4.0))
-}
-
-/// Quiet horizontal hairline divider separating major flat work sections.
-pub(crate) fn section_hairline(theme: SpaceTheme) -> impl IntoElement {
-    view().w_full().h(px(1.0)).bg(theme.border_subtle)
-}
-
-/// Single-layer macOS/Apple-style inset group for Settings screens.
-/// Rows inside are separated only by 1px inset hairlines (no nested cards).
+/// Single-layer warm `card_box`-styled inset group for Settings screens.
+/// Matches the exact `14px` radius & `theme.surface_card` depth of classic cards.
 pub(crate) fn inset_group(
     title: Option<&str>,
     foot: Option<&str>,
@@ -137,7 +211,7 @@ pub(crate) fn inset_group(
     let mut wrapper = view().w_full().min_w(px(0.0)).gap(px(6.0));
     if let Some(t) = title {
         wrapper = wrapper.child(
-            view().w_full().px(px(10.0)).child(
+            view().w_full().px(px(6.0)).child(
                 text(t.to_string())
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -150,8 +224,8 @@ pub(crate) fn inset_group(
         rows_body
             .w_full()
             .min_w(px(0.0))
-            .rounded(px(11.0))
-            .bg(theme.surface_subtle)
+            .rounded(px(14.0))
+            .bg(theme.surface_card)
             .border_1()
             .border_color(theme.border_subtle)
             .overflow_hidden(),
@@ -159,7 +233,7 @@ pub(crate) fn inset_group(
 
     if let Some(f) = foot {
         wrapper = wrapper.child(
-            view().w_full().px(px(10.0)).child(
+            view().w_full().px(px(6.0)).child(
                 text(f.to_string())
                     .text_size(px(11.0))
                     .text_color(theme.fg_muted),
@@ -193,9 +267,9 @@ pub(crate) fn inset_nav_row(
         .on_press(on_press)
         .w_full()
         .min_w(px(0.0))
-        .min_h(px(38.0))
-        .px(px(12.0))
-        .py(px(8.0))
+        .min_h(px(40.0))
+        .px(px(13.0))
+        .py(px(8.5))
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -337,10 +411,10 @@ pub(crate) fn inset_toggle_row(
             .on_press(open_fn)
             .flex_1()
             .min_w(px(0.0))
-            .min_h(px(38.0))
-            .pl(px(12.0))
+            .min_h(px(40.0))
+            .pl(px(13.0))
             .pr(px(6.0))
-            .py(px(8.0))
+            .py(px(8.5))
             .flex_row()
             .items_center()
             .cursor_pointer()
@@ -353,10 +427,10 @@ pub(crate) fn inset_toggle_row(
         view()
             .flex_1()
             .min_w(px(0.0))
-            .min_h(px(38.0))
-            .pl(px(12.0))
+            .min_h(px(40.0))
+            .pl(px(13.0))
             .pr(px(6.0))
-            .py(px(8.0))
+            .py(px(8.5))
             .flex_row()
             .items_center()
             .child(left_inner)
@@ -368,7 +442,7 @@ pub(crate) fn inset_toggle_row(
         .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .pr(px(12.0))
+        .pr(px(13.0))
         .child(left_slot)
         .child(toggle_switch(checked, accent, theme, on_toggle))
 }
@@ -385,9 +459,9 @@ pub(crate) fn inset_action_row(
         .on_press(on_press)
         .w_full()
         .min_w(px(0.0))
-        .min_h(px(38.0))
-        .px(px(12.0))
-        .py(px(8.0))
+        .min_h(px(40.0))
+        .px(px(13.0))
+        .py(px(8.5))
         .flex_row()
         .items_center()
         .gap(px(10.0))
@@ -415,7 +489,7 @@ pub(crate) fn inset_action_row(
         )
 }
 
-/// Top 44px sticky breadcrumb navigation bar for Settings root & drill-down subpages.
+/// Top 46px sticky breadcrumb navigation bar for Settings root & drill-down subpages.
 /// Reserves `pr(40px)` on the trailing edge to align cleanly with the persistent
 /// inspector close button mounted by `lib.rs` at `top: 10px, right: 10px`.
 pub(crate) fn breadcrumb_bar(
@@ -520,6 +594,7 @@ pub(crate) fn breadcrumb_bar(
     nav
 }
 
+/// Full-width subtle expand/collapse button used at the bottom of capped lists.
 pub(crate) fn expand_list_toggle_btn(
     label: String,
     theme: SpaceTheme,
@@ -528,20 +603,20 @@ pub(crate) fn expand_list_toggle_btn(
     button()
         .on_press(on_press)
         .w_full()
-        .h(px(26.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
+        .h(px(28.0))
+        .rounded(px(9.0))
         .items_center()
         .justify_center()
+        .bg(theme.surface_subtle)
         .cursor_pointer()
         .transition_colors()
         .duration(120.0)
         .hover(move |s| s.bg(theme.surface_hover))
         .child(
             text(label)
-                .text_size(px(11.5))
+                .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.fg_muted),
+                .text_color(theme.fg_secondary),
         )
 }
 
@@ -563,7 +638,7 @@ pub(crate) fn humanize_memory_journal_action(
         ),
         "readd_guard_divert" | "archive" | "divert" => (
             locale.tr("Archived", "已归档跳过", "已封存略過"),
-            theme.surface_subtle,
+            theme.surface_card,
             theme.fg_muted,
         ),
         "tidy" | "compact" | "dream" | "consolidate" => (
@@ -573,12 +648,12 @@ pub(crate) fn humanize_memory_journal_action(
         ),
         "undo" => (
             locale.tr("Undone", "已撤销", "已復原"),
-            theme.surface_subtle,
+            theme.surface_card,
             theme.fg_muted,
         ),
         _ => (
             locale.tr("Updated", "已更新", "已更新"),
-            theme.surface_subtle,
+            theme.surface_card,
             theme.fg_secondary,
         ),
     }

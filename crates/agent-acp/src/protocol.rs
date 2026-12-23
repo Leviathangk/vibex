@@ -388,6 +388,67 @@ pub(crate) enum AcpRpcFailureDataKind {
     ResourceNotFound,
 }
 
+/// The JSON-RPC error code ACP uses for "Quota exceeded".
+pub(crate) const ACP_QUOTA_EXCEEDED_RPC_CODE: &str = "-32003";
+
+/// A turn refused because an account usage limit was hit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AcpUsageLimitFailure {
+    /// When the limit resets, as the Agent spelled it (RFC 3339).
+    pub(crate) resets_at: Option<String>,
+}
+
+impl AcpUsageLimitFailure {
+    /// `-32003` is a refused quota; the same error kind on another code is a
+    /// transient rate limit.
+    pub(crate) fn access_failure_kind(
+        &self,
+        rpc_code: &str,
+    ) -> crate::runtime::ProviderAccessFailureKind {
+        if rpc_code == ACP_QUOTA_EXCEEDED_RPC_CODE {
+            crate::runtime::ProviderAccessFailureKind::QuotaExceeded
+        } else {
+            crate::runtime::ProviderAccessFailureKind::RateLimit
+        }
+    }
+}
+
+/// The first epoch second (2286-11-20) that `rateLimit.resetsAt` cannot be:
+/// any later value is a timestamp in milliseconds.
+const USAGE_LIMIT_RESET_MAX_EPOCH_SECONDS: i64 = 10_000_000_000;
+
+/// Reads the structured usage-limit failure `claude-agent-acp` attaches to a
+/// refused turn: `data.errorKind == "rate_limit"`, with the reset time in
+/// `data.resetsAt` (or, from older adapters, `data.rateLimit.resetsAt` in
+/// epoch seconds). `None` for any other error.
+pub(crate) fn classify_usage_limit_failure(data: Option<&Value>) -> Option<AcpUsageLimitFailure> {
+    let data = data?;
+    if data.get("errorKind").and_then(Value::as_str) != Some("rate_limit") {
+        return None;
+    }
+    let resets_at = data
+        .get("resetsAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 64
+                && chrono::DateTime::parse_from_rfc3339(value).is_ok()
+        })
+        .map(str::to_string)
+        .or_else(|| {
+            // Epoch seconds. Zero, a negative value or one in the millisecond
+            // range (past the year 2286 read as seconds) is not a reset time.
+            let seconds = data
+                .pointer("/rateLimit/resetsAt")?
+                .as_i64()
+                .filter(|seconds| (1..USAGE_LIMIT_RESET_MAX_EPOCH_SECONDS).contains(seconds))?;
+            chrono::DateTime::from_timestamp(seconds, 0)
+                .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        });
+    Some(AcpUsageLimitFailure { resets_at })
+}
+
 pub(crate) fn classify_rpc_failure_data(data: Option<&Value>) -> AcpRpcFailureDataKind {
     if data.is_some_and(|data| rpc_failure_data_contains_missing_resource(data, 0)) {
         AcpRpcFailureDataKind::ResourceNotFound
@@ -762,6 +823,14 @@ pub struct ClientV1CapabilitiesPolicy {
     pub session_compaction: bool,
     pub session_token_usage: bool,
     pub url_elicitation: bool,
+    /// Ask for a running command's output as it comes: advertise
+    /// `_meta.terminal_output` and `_meta.terminal_output_delta` without the
+    /// ACP `terminal` capability.
+    ///
+    /// For an Agent that runs commands itself and only shows the host their
+    /// output (`claude-agent-acp`). Off by default: an Agent that runs
+    /// commands through the host's terminal declares it with `terminal_tools`.
+    pub streamed_terminal_output: bool,
 }
 
 impl ClientV1CapabilitiesPolicy {
@@ -771,6 +840,7 @@ impl ClientV1CapabilitiesPolicy {
             session_compaction: true,
             session_token_usage: true,
             url_elicitation: true,
+            streamed_terminal_output: false,
         }
     }
 
@@ -780,7 +850,14 @@ impl ClientV1CapabilitiesPolicy {
             session_compaction: false,
             session_token_usage: false,
             url_elicitation: false,
+            streamed_terminal_output: false,
         }
+    }
+
+    /// This policy, also asking for streamed command output.
+    pub const fn with_streamed_terminal_output(mut self) -> Self {
+        self.streamed_terminal_output = true;
+        self
     }
 }
 
@@ -877,10 +954,11 @@ pub(crate) fn build_initialize_params_with_policy(
         .and_then(Value::as_object_mut)
     {
         capabilities.insert("mcpServers".to_string(), Value::Bool(mcp_servers));
+        let terminal_output = terminal_tools || v1_policy.streamed_terminal_output;
         capabilities.insert(
             "meta".to_string(),
             json!({
-                "terminal_output": terminal_tools,
+                "terminal_output": terminal_output,
                 "terminal-auth": terminal_auth,
                 "mcpServers": mcp_servers
             }),
@@ -894,7 +972,13 @@ pub(crate) fn build_initialize_params_with_policy(
         // without it. Advertising only the extension spelling therefore left
         // the feature permanently off rather than merely degraded.
         let mut reserved_meta = serde_json::Map::new();
-        reserved_meta.insert("terminal_output".to_string(), json!(terminal_tools));
+        reserved_meta.insert("terminal_output".to_string(), json!(terminal_output));
+        if v1_policy.streamed_terminal_output {
+            // `claude-agent-acp` polls a running command's output only for a
+            // client that appends chunks; without it the output arrives once,
+            // with the result.
+            reserved_meta.insert("terminal_output_delta".to_string(), json!(true));
+        }
         // `terminal-auth` needs the reserved spelling for the same reason
         // `terminal_output` does, and the two are not interchangeable. OpenCode
         // gates its terminal login method on
@@ -910,7 +994,11 @@ pub(crate) fn build_initialize_params_with_policy(
         // root session, tagging every relayed update with `_meta.dsh.subagent`.
         // Vibex scopes those updates to the child that produced them, so the
         // statement holds for every Agent: one that ignores the key behaves
-        // exactly as before.
+        // exactly as before. Claude Code's adapter reads the same key and then
+        // also forwards a subagent's consolidated text; every subagent chunk
+        // carries `_meta.claudeCode.parentToolUseId`, which the runtime turns
+        // into the subagent's own rows, so that text is nested under its
+        // `Agent` call rather than read as Claude's answer.
         reserved_meta.insert("subagent-transcript".to_string(), json!(true));
         if parameterized_model_picker {
             // Cursor reads the spec's reserved `_meta` (not the plain `meta`
@@ -1777,6 +1865,57 @@ mod tests {
             }
             other => panic!("expected malformed payload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn usage_limit_failures_are_read_from_structured_error_data() {
+        let limit = classify_usage_limit_failure(Some(&json!({
+            "errorKind": "rate_limit",
+            "resetsAt": "2026-12-22T15:00:00Z"
+        })))
+        .expect("a rate-limit error kind");
+        assert_eq!(limit.resets_at.as_deref(), Some("2026-12-22T15:00:00Z"));
+        assert_eq!(
+            limit.access_failure_kind("-32003"),
+            crate::runtime::ProviderAccessFailureKind::QuotaExceeded
+        );
+        assert_eq!(
+            limit.access_failure_kind("-32603"),
+            crate::runtime::ProviderAccessFailureKind::RateLimit
+        );
+
+        let epoch = classify_usage_limit_failure(Some(&json!({
+            "errorKind": "rate_limit",
+            "rateLimit": { "resetsAt": 1_797_588_000 }
+        })))
+        .expect("a rate-limit error kind");
+        assert!(
+            epoch
+                .resets_at
+                .as_deref()
+                .is_some_and(|value| value.ends_with('Z'))
+        );
+
+        for implausible in [json!(0), json!(-60), json!(1_797_588_000_000_i64)] {
+            let limit = classify_usage_limit_failure(Some(&json!({
+                "errorKind": "rate_limit",
+                "rateLimit": { "resetsAt": implausible }
+            })))
+            .expect("a rate-limit error kind");
+            assert_eq!(limit.resets_at, None, "{implausible} is no reset time");
+        }
+
+        let unparseable = classify_usage_limit_failure(Some(&json!({
+            "errorKind": "rate_limit",
+            "resetsAt": "soon"
+        })))
+        .expect("a rate-limit error kind");
+        assert_eq!(unparseable.resets_at, None);
+
+        assert!(
+            classify_usage_limit_failure(Some(&json!({ "errorKind": "server_error" }))).is_none()
+        );
+        assert!(classify_usage_limit_failure(None).is_none());
     }
 
     #[test]

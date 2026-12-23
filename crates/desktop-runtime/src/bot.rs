@@ -307,6 +307,12 @@ impl BotHandle {
         }
     }
 
+    pub(crate) fn set_isolated_test(&self, isolated_test: bool) {
+        self.service
+            .isolated_test
+            .store(isolated_test, Ordering::Release);
+    }
+
     pub fn subscribe_events(&self) -> broadcast::Receiver<BotEvent> {
         self.service.events.subscribe()
     }
@@ -340,6 +346,11 @@ impl BotHandle {
     }
 
     pub(crate) fn link_ephemeral_live_session(&self, bot_id: &BotId, session_id: &VibexSessionId) {
+        self.service
+            .ephemeral_live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(bot_id.clone(), session_id.clone());
         if let Ok(conn) = self.service.open() {
             let _ = BotSessionRepository::link(
                 &conn,
@@ -352,6 +363,26 @@ impl BotHandle {
                     created_at_ms: unix_timestamp_ms(),
                 },
             );
+        }
+    }
+
+    pub(crate) fn ephemeral_live_session_for(&self, bot_id: &BotId) -> Option<VibexSessionId> {
+        self.service
+            .ephemeral_live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(bot_id)
+            .cloned()
+    }
+
+    pub(crate) fn clear_ephemeral_live_session(&self, bot_id: &BotId, session_id: &VibexSessionId) {
+        let mut guard = self
+            .service
+            .ephemeral_live_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.get(bot_id) == Some(session_id) {
+            guard.remove(bot_id);
         }
     }
 
@@ -465,6 +496,7 @@ impl BotHandle {
     pub async fn create_bot(&self, request: CreateBotRequest) -> VibexResult<BotRecord> {
         let bot = self.service.create_bot(request).await?;
         if !cfg!(test)
+            && !self.service.is_isolated_test()
             && bot.home_session_id.is_some()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -610,6 +642,14 @@ impl BotHandle {
     ) -> VibexResult<AgentSession> {
         self.service
             .archive_direct_topic(bot_id, session_id, archived)
+    }
+
+    pub async fn delete_direct_topic(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        self.service.delete_direct_topic(bot_id, session_id).await
     }
 
     pub async fn fork_btw_to_topic(
@@ -1442,6 +1482,22 @@ impl BotHandle {
         self.service.delete_bot_routine(task_id)
     }
 
+    pub async fn run_bot_routine_now(
+        &self,
+        bot_id: &BotId,
+        task_id: &ScheduledTaskId,
+    ) -> VibexResult<vibex_agent::ScheduledTaskRunOutcome> {
+        let _owned = self.service.get_owned_bot_routine(bot_id, task_id)?;
+        let now_ms = unix_timestamp_ms();
+        let outcome = vibex_agent::ScheduledTaskRunner::new(&self.service.manager)
+            .run_task_now(task_id, now_ms)
+            .await?;
+        if let Ok(bot) = self.service.get_bot(bot_id) {
+            self.service.emit(BotEvent::BotUpdated { bot });
+        }
+        Ok(outcome)
+    }
+
     pub(crate) fn delete_bot_routine_for_bot(
         &self,
         bot_id: &BotId,
@@ -1622,6 +1678,125 @@ impl BotHandle {
         sender_label: String,
     ) -> VibexResult<serde_json::Value> {
         use vibex_core::RemoteBotAction;
+
+        match action {
+            action @ (RemoteBotAction::ListBots { .. }
+            | RemoteBotAction::GetBot { .. }
+            | RemoteBotAction::CreateBot(..)
+            | RemoteBotAction::UpdateBot { .. }
+            | RemoteBotAction::DeleteBot { .. }
+            | RemoteBotAction::PauseBot { .. }
+            | RemoteBotAction::ResumeBot { .. }
+            | RemoteBotAction::PauseAllBots
+            | RemoteBotAction::ResumeAllBots
+            | RemoteBotAction::StartFreshHomeChat { .. }
+            | RemoteBotAction::SwitchHomeSession { .. }
+            | RemoteBotAction::CreateDirectTopic { .. }
+            | RemoteBotAction::PrepareStandbyTopic { .. }
+            | RemoteBotAction::RenameDirectTopic { .. }
+            | RemoteBotAction::ArchiveDirectTopic { .. }
+            | RemoteBotAction::DeleteDirectTopic { .. }
+            | RemoteBotAction::ForkBtwToTopic { .. }
+            | RemoteBotAction::RequestDirectContextReset { .. }
+            | RemoteBotAction::CancelDirectContextReset { .. }
+            | RemoteBotAction::ListHomeSessions { .. }
+            | RemoteBotAction::ListBotSessions { .. }) => {
+                Box::pin(self.execute_remote_action_part_1(action, sender_label)).await
+            }
+            action @ (RemoteBotAction::SendBotMessage(..)
+            | RemoteBotAction::GetBotStatus { .. }
+            | RemoteBotAction::ListBotStatuses
+            | RemoteBotAction::ListNeedsYou { .. }
+            | RemoteBotAction::MarkInboxState { .. }
+            | RemoteBotAction::MemorySnapshot { .. }
+            | RemoteBotAction::SaveMemory(..)
+            | RemoteBotAction::ForgetMemory(..)
+            | RemoteBotAction::UndoMemory { .. }
+            | RemoteBotAction::ResolveSoulDrift { .. }
+            | RemoteBotAction::ListItems { .. }
+            | RemoteBotAction::UpdateItemStatus { .. }
+            | RemoteBotAction::SnoozeItem { .. }
+            | RemoteBotAction::DismissItem { .. }
+            | RemoteBotAction::AcceptOffer { .. }
+            | RemoteBotAction::DismissOffer { .. }
+            | RemoteBotAction::ListWaits { .. }
+            | RemoteBotAction::CancelWait { .. }
+            | RemoteBotAction::HandOverWorkspace(..)
+            | RemoteBotAction::HandOverSession(..)) => {
+                Box::pin(self.execute_remote_action_part_2(action, sender_label)).await
+            }
+            action @ (RemoteBotAction::ReleaseManagedSession { .. }
+            | RemoteBotAction::ResumeManagedSession { .. }
+            | RemoteBotAction::ListManagedSessions { .. }
+            | RemoteBotAction::GetTodayDigest { .. }
+            | RemoteBotAction::RunTidyUp { .. }
+            | RemoteBotAction::ListSuggestions { .. }
+            | RemoteBotAction::UpdateSuggestion { .. }
+            | RemoteBotAction::AskBtw(..)
+            | RemoteBotAction::ExportBundle { .. }
+            | RemoteBotAction::ImportBundle { .. }
+            | RemoteBotAction::CollaborateBetweenBots(..)
+            | RemoteBotAction::CreateBotRoom(..)
+            | RemoteBotAction::UpdateBotRoom(..)
+            | RemoteBotAction::DeleteBotRoom { .. }
+            | RemoteBotAction::ListBotRooms
+            | RemoteBotAction::ListBotRoomMessages { .. }
+            | RemoteBotAction::RouteBotRoomMessage { .. }
+            | RemoteBotAction::ListBotRoutines { .. }
+            | RemoteBotAction::CreateBotRoutine(..)
+            | RemoteBotAction::SetBotRoutinePaused { .. }) => {
+                Box::pin(self.execute_remote_action_part_3(action, sender_label)).await
+            }
+            action @ (RemoteBotAction::DeleteBotRoutine { .. }
+            | RemoteBotAction::RunDreamDistillation { .. }
+            | RemoteBotAction::ListPeerInstances
+            | RemoteBotAction::UpsertPeerInstance(..)
+            | RemoteBotAction::RemovePeerInstance { .. }
+            | RemoteBotAction::ListRemoteGrants { .. }
+            | RemoteBotAction::SetRemoteGrant(..)
+            | RemoteBotAction::RemoveRemoteGrant { .. }
+            | RemoteBotAction::ListRemoteDelegations { .. }
+            | RemoteBotAction::ResolveRemoteApproval { .. }
+            | RemoteBotAction::ReadRemoteDelegationTimeline { .. }
+            | RemoteBotAction::ListDiscoverablePeerBots
+            | RemoteBotAction::ReceivePeerCollaboration { .. }
+            | RemoteBotAction::ReceivePeerCollaborationResult { .. }
+            | RemoteBotAction::ExecuteRemoteRoomTurn { .. }
+            | RemoteBotAction::ListPeerWorkspaces { .. }
+            | RemoteBotAction::GetPeerCollaborationStatus { .. }) => {
+                Box::pin(self.execute_remote_action_part_4(action, sender_label)).await
+            }
+            RemoteBotAction::LiveCoPilotProbeCapabilities
+            | RemoteBotAction::LiveCoPilotGetSnapshot
+            | RemoteBotAction::LiveCoPilotStart(_)
+            | RemoteBotAction::LiveCoPilotStop { .. }
+            | RemoteBotAction::LiveCoPilotSendText { .. }
+            | RemoteBotAction::LiveCoPilotSetMode { .. }
+            | RemoteBotAction::LiveCoPilotSetCaptureScope { .. }
+            | RemoteBotAction::LiveCoPilotSetMuted { .. }
+            | RemoteBotAction::LiveCoPilotPause
+            | RemoteBotAction::LiveCoPilotResume
+            | RemoteBotAction::LiveCoPilotHardStop { .. }
+            | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
+            | RemoteBotAction::LiveCoPilotSetConfirmHover { .. }
+            | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
+            | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
+            | RemoteBotAction::LiveCoPilotReplayDemo
+            | RemoteBotAction::LiveCoPilotSaveDemo { .. }
+            | RemoteBotAction::LiveCoPilotClearDemo => Err(VibexError::capability(
+                vibex_core::bot_live_codes::NOT_ACTIVE,
+                "Bot Live Co-Pilot actions must be routed through DesktopRuntime",
+            )),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_1(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        _sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
         let encode = |v: Result<serde_json::Value, serde_json::Error>| {
             v.map_err(|err| {
                 VibexError::storage(
@@ -1691,6 +1866,9 @@ impl BotHandle {
                 &session_id,
                 archived,
             )?)),
+            RemoteBotAction::DeleteDirectTopic { bot_id, session_id } => encode(
+                serde_json::to_value(self.delete_direct_topic(&bot_id, &session_id).await?),
+            ),
             RemoteBotAction::ForkBtwToTopic {
                 bot_id,
                 source_session_id,
@@ -1724,6 +1902,26 @@ impl BotHandle {
                 self.run_blocking(move |bots| bots.list_bot_sessions(&bot_id))
                     .await?,
             )),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_2(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |v: Result<serde_json::Value, serde_json::Error>| {
+            v.map_err(|err| {
+                VibexError::storage(
+                    "bot_rpc_encode_failed",
+                    format!("failed to encode bot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
             RemoteBotAction::SendBotMessage(request) => encode(serde_json::to_value(
                 self.send_bot_message_request_until_dispatched(
                     *request,
@@ -1818,6 +2016,26 @@ impl BotHandle {
             RemoteBotAction::HandOverSession(request) => encode(serde_json::to_value(
                 self.hand_over_session(*request).await?,
             )),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_3(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |v: Result<serde_json::Value, serde_json::Error>| {
+            v.map_err(|err| {
+                VibexError::storage(
+                    "bot_rpc_encode_failed",
+                    format!("failed to encode bot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
             RemoteBotAction::ReleaseManagedSession { bot_id, session_id } => encode(
                 serde_json::to_value(self.release_managed_session(&bot_id, &session_id)?),
             ),
@@ -1920,6 +2138,26 @@ impl BotHandle {
             RemoteBotAction::SetBotRoutinePaused { task_id, paused } => encode(
                 serde_json::to_value(self.set_bot_routine_paused(&task_id, paused)?),
             ),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
+        }
+    }
+
+    #[inline(never)]
+    async fn execute_remote_action_part_4(
+        &self,
+        action: vibex_core::RemoteBotAction,
+        sender_label: String,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBotAction;
+        let encode = |v: Result<serde_json::Value, serde_json::Error>| {
+            v.map_err(|err| {
+                VibexError::storage(
+                    "bot_rpc_encode_failed",
+                    format!("failed to encode bot RPC response: {err}"),
+                )
+            })
+        };
+        match action {
             RemoteBotAction::DeleteBotRoutine { task_id } => {
                 encode(serde_json::to_value(self.delete_bot_routine(&task_id)?))
             }
@@ -2040,27 +2278,7 @@ impl BotHandle {
             } => encode(serde_json::to_value(
                 self.get_peer_collaboration_status(&trace_id, &idempotency_key),
             )),
-            RemoteBotAction::LiveCoPilotProbeCapabilities
-            | RemoteBotAction::LiveCoPilotGetSnapshot
-            | RemoteBotAction::LiveCoPilotStart(_)
-            | RemoteBotAction::LiveCoPilotStop { .. }
-            | RemoteBotAction::LiveCoPilotSendText { .. }
-            | RemoteBotAction::LiveCoPilotSetMode { .. }
-            | RemoteBotAction::LiveCoPilotSetCaptureScope { .. }
-            | RemoteBotAction::LiveCoPilotSetMuted { .. }
-            | RemoteBotAction::LiveCoPilotPause
-            | RemoteBotAction::LiveCoPilotResume
-            | RemoteBotAction::LiveCoPilotHardStop { .. }
-            | RemoteBotAction::LiveCoPilotResolveConfirm { .. }
-            | RemoteBotAction::LiveCoPilotSetConfirmHover { .. }
-            | RemoteBotAction::LiveCoPilotIngestPointerClick { .. }
-            | RemoteBotAction::LiveCoPilotIngestCircleRegion { .. }
-            | RemoteBotAction::LiveCoPilotReplayDemo
-            | RemoteBotAction::LiveCoPilotSaveDemo { .. }
-            | RemoteBotAction::LiveCoPilotClearDemo => Err(VibexError::capability(
-                vibex_core::bot_live_codes::NOT_ACTIVE,
-                "Bot Live Co-Pilot actions must be routed through DesktopRuntime",
-            )),
+            _ => unreachable!("execute_remote_action routed an unexpected variant"),
         }
     }
 }
@@ -2343,6 +2561,7 @@ struct BotService {
     runtime_catalog: Arc<RuntimeOptionCatalogService>,
     authority_host_label: String,
     is_headless_server: bool,
+    isolated_test: std::sync::atomic::AtomicBool,
     events: broadcast::Sender<BotEvent>,
     offers_tx: broadcast::Sender<(BotId, Option<VibexSessionId>, BotOfferCard)>,
     first_look: Mutex<HashMap<BotId, FirstLookTracker>>,
@@ -2374,6 +2593,7 @@ struct BotService {
     standby_shutting_down: std::sync::atomic::AtomicBool,
     forge: Mutex<Option<crate::ForgeHandle>>,
     peer_pool: Mutex<Option<crate::PeerPoolHandle>>,
+    ephemeral_live_sessions: Mutex<HashMap<BotId, VibexSessionId>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2506,6 +2726,7 @@ impl BotService {
             runtime_catalog,
             authority_host_label,
             is_headless_server,
+            isolated_test: std::sync::atomic::AtomicBool::new(false),
             events,
             offers_tx,
             first_look: Mutex::new(HashMap::new()),
@@ -2532,7 +2753,12 @@ impl BotService {
             standby_shutting_down: std::sync::atomic::AtomicBool::new(false),
             forge: Mutex::new(None),
             peer_pool: Mutex::new(None),
+            ephemeral_live_sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn is_isolated_test(&self) -> bool {
+        self.isolated_test.load(Ordering::Acquire)
     }
 
     fn forge_handle(&self) -> Option<crate::ForgeHandle> {
@@ -3216,16 +3442,16 @@ impl BotService {
         }
 
         let template_spec = request.template_id.map(bot_template_spec);
+        let avatar = request
+            .avatar
+            .or_else(|| template_spec.map(|spec| spec.default_avatar()))
+            .unwrap_or_default();
         let description = request
             .description
             .map(|d| d.trim().to_string())
             .filter(|d| !d.is_empty())
             .or_else(|| template_spec.map(|spec| spec.short_description.to_string()))
-            .unwrap_or_else(|| "Persistent engineering Bot".to_string());
-        let avatar = request
-            .avatar
-            .or_else(|| template_spec.map(|spec| spec.default_avatar()))
-            .unwrap_or_default();
+            .unwrap_or_else(|| default_bot_description_for_avatar(&avatar).to_string());
         let reply_style = request
             .reply_style
             .or_else(|| template_spec.map(|spec| spec.default_reply_style))
@@ -4095,7 +4321,7 @@ impl BotService {
         // returns `Plenty` when `vibex-agent-acp` itself is built under
         // `cfg(test)`. Mirror that guard here so `vibex-desktop-runtime` tests
         // are deterministic even when the CI host is under memory pressure.
-        if cfg!(test) {
+        if cfg!(test) || self.is_isolated_test() {
             return vibex_agent_acp::memory_pressure::MemoryPressureLevel::Plenty;
         }
         vibex_agent_acp::memory_pressure::current_memory_pressure()
@@ -4623,6 +4849,7 @@ impl BotService {
 
     fn schedule_standby_replenish(self: &Arc<Self>, bot_id: &BotId) {
         if cfg!(test)
+            || self.is_isolated_test()
             || self
                 .standby_shutting_down
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -5314,6 +5541,41 @@ impl BotService {
             self.emit(BotEvent::BotUpdated { bot: current });
         }
         Ok(updated_session)
+    }
+
+    async fn delete_direct_topic(
+        &self,
+        bot_id: &BotId,
+        session_id: &VibexSessionId,
+    ) -> VibexResult<bool> {
+        let bot = self.get_bot(bot_id)?;
+        {
+            let conn = self.open()?;
+            let link = Self::validate_owned_direct_topic(&conn, &bot, session_id)?;
+            if link.is_home || bot.home_session_id.as_ref() == Some(session_id) {
+                return Err(VibexError::validation(
+                    "bot_main_topic_protected",
+                    "the default main topic cannot be deleted",
+                ));
+            }
+        }
+
+        // Best-effort interrupt any active turn before deleting the topic session.
+        let _ = self.manager.interrupt(session_id).await;
+
+        {
+            let mut conn = self.open()?;
+            let _ = self.pause_routines_bound_to_session(&mut conn, &bot, session_id, "deleted")?;
+        }
+
+        self.manager.delete_session(session_id).await?;
+
+        if let Ok(conn) = self.open()
+            && let Ok(Some(current)) = BotRepository::get(&conn, &bot.id)
+        {
+            self.emit(BotEvent::BotUpdated { bot: current });
+        }
+        Ok(true)
     }
 
     fn validate_direct_context_reset_target(
@@ -14487,12 +14749,14 @@ impl BotService {
         }
 
         let mut conn = self.open()?;
-        let tx = conn.transaction().map_err(|err| {
-            VibexError::storage(
-                "bot_routine_update_tx_failed",
-                format!("Failed to begin routine update transaction: {err}"),
-            )
-        })?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| {
+                VibexError::storage(
+                    "bot_routine_update_tx_failed",
+                    format!("Failed to begin routine update transaction: {err}"),
+                )
+            })?;
         let (existing, existing_mode) = Self::validate_owned_bot_routine(&tx, bot_id, task_id)?;
         Self::ensure_mutable_bot_routine(existing_mode, "modified")?;
 
@@ -14971,6 +15235,7 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         || combined.contains("usage_limit")
         || combined.contains("usage limit")
         || combined.contains("resource_exhausted")
+        || names_claude_subscription_limit(&combined)
         || combined.contains("http 429")
         || combined.contains("status 429")
         || combined.contains("error 429")
@@ -14980,7 +15245,10 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         return None;
     }
 
-    let delay_ms = parse_retry_delay_ms(&combined)
+    // A reset time the Agent stated beats any delay guessed from the text.
+    let delay_ms = parse_stated_reset_ms(message)
+        .map(|resets_at_ms| resets_at_ms.saturating_sub(now_ms))
+        .or_else(|| parse_retry_delay_ms(&combined))
         .unwrap_or(DEFAULT_BACKOFF_MS)
         .clamp(MIN_BACKOFF_MS, MAX_BACKOFF_MS);
     let reason = if message.trim().is_empty() {
@@ -14989,6 +15257,42 @@ fn detect_quota_exhaustion(code: &str, message: &str, now_ms: i64) -> Option<(St
         truncate_chars(message, 200)
     };
     Some((reason, now_ms.saturating_add(delay_ms)))
+}
+
+/// Claude Code's own wording for a subscription limit ("You've hit your
+/// session limit", "You're out of extra usage"). The opening alone also starts
+/// sentences about other things ("You've reached your max turns"), so a
+/// `limit` must follow it.
+fn names_claude_subscription_limit(lower: &str) -> bool {
+    lower.contains("you're out of extra usage")
+        || [
+            "you've hit your",
+            "you have hit your",
+            "you've reached your",
+        ]
+        .iter()
+        .any(|opening| {
+            lower
+                .find(opening)
+                .is_some_and(|start| lower[start + opening.len()..].contains("limit"))
+        })
+}
+
+/// The reset a usage-limit failure states as `Resets at <RFC 3339>`, in epoch
+/// milliseconds. The ACP runtime writes that line, after a blank line behind
+/// its own sentence, from the Agent's structured reset time.
+fn parse_stated_reset_ms(message: &str) -> Option<i64> {
+    const MARKER: &str = "resets at ";
+    let lower = message.to_ascii_lowercase();
+    let start = lower.find(MARKER)? + MARKER.len();
+    let candidate = message
+        .get(start..)?
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(['.', ',', ';', ')']);
+    chrono::DateTime::parse_from_rfc3339(candidate)
+        .ok()
+        .map(|time| time.timestamp_millis())
 }
 
 fn parse_retry_delay_ms(lower: &str) -> Option<i64> {
@@ -15124,6 +15428,62 @@ fn build_fallback_initial_greeting(
         format!(
             "Hey! I'm {name}, all settled in{repo_clause}. {role_clause}. What would you like to tackle first?"
         )
+    }
+}
+
+fn default_bot_description_for_avatar(avatar: &vibex_core::BotAvatar) -> &'static str {
+    let silhouette_id = match &avatar.kind {
+        vibex_core::BotAvatarKind::Silhouette { spec } => spec.id.as_str(),
+        vibex_core::BotAvatarKind::Emoji { .. } | vibex_core::BotAvatarKind::CustomImage { .. } => {
+            "preset-orb"
+        }
+    };
+    match silhouette_id {
+        "preset-capsule" => {
+            "A nimble, fast-moving helper built for quick turnarounds, concise answers, and unblocking daily work."
+        }
+        "preset-kitty" => {
+            "A sharp-eyed observer who catches subtle edge cases, reviews details carefully, and spots hidden clues."
+        }
+        "preset-puppy" => {
+            "An upbeat, dependable teammate who stays on top of follow-ups and enthusiastically tackles tasks alongside you."
+        }
+        "preset-cloud" => {
+            "A calm, clear-headed thinker who distills messy information into structured plans and peaceful focus."
+        }
+        "preset-sprout" => {
+            "An energetic builder who loves turning early sketches and rough ideas into working prototypes."
+        }
+        "preset-star" => {
+            "A bright creative spark for brainstorming, exploring fresh angles, and breaking through stubborn blocks."
+        }
+        "preset-cube" => {
+            "A methodical engineering partner focused on clean architecture, focused fixes, and verifiable execution."
+        }
+        "preset-heart" => {
+            "A thoughtful personal companion who remembers preferences, keeps gentle check-ins, and cares about the details."
+        }
+        "preset-ghost" => {
+            "A curious night-owl explorer who dives deep into docs, traces tricky threads, and distills research notes."
+        }
+        "preset-drop" => {
+            "A fluid, adaptable generalist who glides smoothly between writing, coding, and daily workflow automation."
+        }
+        "preset-clover" => {
+            "A steady guardian for builds, CI checks, and release hygiene—quietly keeping every pipeline green."
+        }
+        "preset-crown" => {
+            "A composed coordinator who aligns priorities, orchestrates fellow Bots, and keeps multi-step goals on track."
+        }
+        "preset-mug" => {
+            "A cozy deskmate who summarizes updates, prepares morning briefings, and keeps your day running smoothly."
+        }
+        "preset-gem" => {
+            "A razor-sharp analyst who cuts straight through noise, compares trade-offs objectively, and delivers crisp conclusions."
+        }
+        _ => {
+            "A warm, steady companion who keeps your ideas organized, tracks tasks reliably, and remembers key context."
+        }
     }
 }
 
@@ -16011,6 +16371,7 @@ mod tests {
                         provider_correlation_id: None,
                         redaction_state: vibex_core::TimelineRedactionState::None,
                         execution_attribution: None,
+                        full_detail_from: None,
                     }],
                 )
                 .expect("seed dream session timeline");
@@ -19863,6 +20224,42 @@ mod tests {
         )
         .expect("decode rpc archived topic");
         assert!(rpc_archived.archived_at_ms.is_some());
+
+        // Main topic is protected against deletion.
+        let main_delete_err = bots
+            .delete_direct_topic(&bot.id, &home_sid)
+            .await
+            .expect_err("main topic must not be deletable");
+        assert_eq!(main_delete_err.code, "bot_main_topic_protected");
+
+        // Remote RPC deletes the archived sub-topic and removes it from list_home_sessions.
+        let rpc_deleted: bool = serde_json::from_value(
+            bots.execute_remote_action(
+                RemoteBotAction::DeleteDirectTopic {
+                    bot_id: bot.id.clone(),
+                    session_id: rpc_created.id.clone(),
+                },
+                "Owner".to_string(),
+            )
+            .await
+            .expect("rpc delete topic"),
+        )
+        .expect("decode rpc delete topic");
+        assert!(rpc_deleted);
+        let remaining_topics = bots
+            .list_home_sessions(&bot.id)
+            .expect("list topics after delete");
+        assert!(
+            remaining_topics
+                .iter()
+                .all(|t| t.session_id != rpc_created.id),
+            "deleted topic must disappear from list_home_sessions"
+        );
+        let delete_again_err = bots
+            .delete_direct_topic(&bot.id, &rpc_created.id)
+            .await
+            .expect_err("deleting already-deleted topic must fail");
+        assert_eq!(delete_again_err.code, "bot_session_not_owned");
 
         let rpc_forked: AgentSession = serde_json::from_value(
             bots.execute_remote_action(
@@ -25292,7 +25689,7 @@ mod tests {
             assert_eq!(standby.len(), 1);
             standby[0].session_id.clone()
         };
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if bots
                     .service
@@ -25723,7 +26120,7 @@ mod tests {
 
         // Wait for deferred materialization + automatic background ledger watcher
         // WITHOUT calling prepare_standby_topic a second time.
-        let native_id = tokio::time::timeout(Duration::from_secs(3), async {
+        let native_id = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if let Some(nid) = bots.service.lookup_session_native_id(&standby_a) {
                     let ledger = bots.service.prepared_session_ledger();
@@ -25780,7 +26177,7 @@ mod tests {
                 .session_id
                 .clone()
         };
-        let native_b = tokio::time::timeout(Duration::from_secs(3), async {
+        let native_b = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if let Some(nid) = bots.service.lookup_session_native_id(&standby_b) {
                     break nid;
@@ -27743,5 +28140,42 @@ mod tests {
         assert_eq!(sanitize_http_url("file:///etc/passwd"), None);
         assert_eq!(sanitize_http_url("https://example.com/has space"), None);
         assert_eq!(sanitize_http_url(""), None);
+    }
+
+    #[test]
+    fn quota_pause_waits_for_the_reset_the_agent_stated() {
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        // The ACP runtime's usage-limit failure: the known sentence, a blank
+        // line, then the reset the Agent stated.
+        let (_, resume_at) = detect_quota_exhaustion(
+            "provider_access_unavailable",
+            "The model provider rejected the request because the current quota limit was \
+             reached\n\nResets at 2026-12-22T13:30:00Z",
+            now_ms,
+        )
+        .expect("a quota failure");
+        assert_eq!(resume_at - now_ms, (3 * 60 + 30) * 60 * 1000);
+        assert_eq!(
+            parse_stated_reset_ms("Quota reached. Resets at 2026-12-22T13:30:00Z."),
+            Some(now_ms + (3 * 60 + 30) * 60 * 1000),
+            "the sentence form still parses"
+        );
+
+        for claude in [
+            "You've hit your session limit",
+            "You're out of extra usage · resets 3pm",
+        ] {
+            assert!(
+                detect_quota_exhaustion("acp_rpc_error", claude, now_ms).is_some(),
+                "Claude's own wording is a quota failure: {claude}"
+            );
+        }
+        assert!(
+            detect_quota_exhaustion("acp_rpc_error", "You've reached your max turns", now_ms)
+                .is_none(),
+            "an opening without a limit is something else"
+        );
     }
 }

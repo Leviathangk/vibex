@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use futures_channel::mpsc;
 use futures_util::StreamExt as _;
 use nsh_base::{button, input};
-use nsh_core::prelude::*;
+use nsh_core::{canvas::LineCap, prelude::*};
 use vibex_core::{
     BotAvatar, BotExpressionState, BotId, BotLiveCaptureScope, BotLiveCoPilotMode,
     BotLiveCoPilotPhase, BotLiveCoPilotSnapshot, BotLiveTranscriptRole, VibexSessionId,
@@ -31,15 +31,20 @@ use vibex_ui::bot_avatar::{AvatarMood, AvatarMotionState, GazeTarget};
 use crate::avatar::{AvatarLiveClock, bot_avatar_live_passive_motion, use_avatar_clock};
 use crate::bridge::{BotSpaceAppearance, BotSpaceLocale, BotSpaceThemePalette};
 use crate::icons;
-use crate::theme::{SpaceTheme, bot_palette, contrast_fg, with_alpha};
+use crate::theme::{SpaceTheme, bot_palette, contrast_fg, mix_hsla, with_alpha};
 
 /// Stage 1 (idle floating Bot mascot + dynamic status nameplate) geometry.
 /// Shares width with Stage 2 so revealing the hover action bar causes zero
 /// horizontal displacement or hover-leave flicker.
 pub const PILL_COLLAPSED_WIDTH_PX: f32 = 248.0;
 pub const PILL_COLLAPSED_HEIGHT_PX: f32 = 122.0;
-/// Stage 2 (mascot + nameplate + hover quick-action bar) height (logical px).
+/// Stage 2 (mascot + nameplate + hover quick-action bar) geometry (logical px).
+pub const PILL_HOVER_WIDTH_PX: f32 = 304.0;
 pub const PILL_HOVER_HEIGHT_PX: f32 = 178.0;
+/// Stage 1 + floating real-time subtitles (up to 3 translucent lines) height (logical px).
+pub const PILL_SUBTITLE_COLLAPSED_HEIGHT_PX: f32 = 312.0;
+/// Stage 2 + floating real-time subtitles height (logical px).
+pub const PILL_SUBTITLE_HOVER_HEIGHT_PX: f32 = 368.0;
 /// Stage 3 (expanded "More" drawer) geometry (logical px).
 pub const PILL_EXPANDED_WIDTH_PX: f32 = 352.0;
 pub const PILL_EXPANDED_HEIGHT_PX: f32 = 486.0;
@@ -59,6 +64,15 @@ pub const PILL_DRAG_THRESHOLD_PX: f32 = 5.0;
 pub const PILL_EDGE_SNAP_THRESHOLD_PX: f32 = 28.0;
 /// Maximum transcript entries kept in the companion drawer buffer.
 pub const PILL_MAX_TRANSCRIPT_LINES: usize = 24;
+/// Maximum conversational messages (User + Bot combined) shown as floating
+/// subtitles beneath the collapsed Bot companion.
+pub const PILL_MAX_FLOATING_SUBTITLES: usize = 3;
+
+const SUBTITLE_ENTER_SECS: f32 = 0.36;
+const SUBTITLE_GLOW_SECS: f32 = 0.78;
+const SUBTITLE_SHIFT_SECS: f32 = 0.28;
+const SUBTITLE_EXIT_SECS: f32 = 0.30;
+const SUBTITLE_MAX_CHARS: usize = 68;
 
 /// Screen edge the floating Bot companion is currently snapped & collapsed against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -100,25 +114,18 @@ pub fn compute_pill_active_region(
             let left = (PILL_EXPANDED_WIDTH_PX - PILL_DOCK_TOP_WIDTH_PX) * 0.5;
             Some((left, 0.0, PILL_DOCK_TOP_WIDTH_PX, PILL_DOCK_TOP_HEIGHT_PX))
         }
-        (BotLiveDockEdge::Left, true) => Some((
+        (BotLiveDockEdge::Left, true) => {
+            Some((0.0, 0.0, PILL_HOVER_WIDTH_PX, PILL_HOVER_HEIGHT_PX))
+        }
+        (BotLiveDockEdge::Right, true) => Some((
+            PILL_EXPANDED_WIDTH_PX - PILL_HOVER_WIDTH_PX,
             0.0,
-            0.0,
-            PILL_COLLAPSED_WIDTH_PX + 20.0,
+            PILL_HOVER_WIDTH_PX,
             PILL_HOVER_HEIGHT_PX,
         )),
-        (BotLiveDockEdge::Right, true) => {
-            let bar_w = PILL_COLLAPSED_WIDTH_PX + 20.0;
-            Some((
-                PILL_EXPANDED_WIDTH_PX - bar_w,
-                0.0,
-                bar_w,
-                PILL_HOVER_HEIGHT_PX,
-            ))
-        }
         (BotLiveDockEdge::None | BotLiveDockEdge::Top, true) => {
-            let bar_w = PILL_COLLAPSED_WIDTH_PX + 12.0;
-            let left = (PILL_EXPANDED_WIDTH_PX - bar_w) * 0.5;
-            Some((left, 0.0, bar_w, PILL_HOVER_HEIGHT_PX))
+            let left = (PILL_EXPANDED_WIDTH_PX - PILL_HOVER_WIDTH_PX) * 0.5;
+            Some((left, 0.0, PILL_HOVER_WIDTH_PX, PILL_HOVER_HEIGHT_PX))
         }
         (BotLiveDockEdge::None, false) => {
             let left = (PILL_EXPANDED_WIDTH_PX - PILL_COLLAPSED_WIDTH_PX) * 0.5;
@@ -156,11 +163,11 @@ pub fn compute_mascot_drag_rect(
         }
     }
 
-    // Side-docked hover unfolds into a 236 px column inset 10 px from the docked edge.
+    // Side-docked hover unfolds into a 284 px column inset 10 px from the docked edge.
     if hovered && !expanded && !dragging {
         match docked_edge {
             BotLiveDockEdge::Left => {
-                let center_x = 10.0 + 236.0 * 0.5;
+                let center_x = 10.0 + 284.0 * 0.5;
                 return (
                     center_x - PILL_MASCOT_DRAG_WIDTH_PX * 0.5,
                     PILL_MASCOT_TOP_PAD_PX,
@@ -169,7 +176,7 @@ pub fn compute_mascot_drag_rect(
                 );
             }
             BotLiveDockEdge::Right => {
-                let center_x = container_w - 10.0 - 236.0 * 0.5;
+                let center_x = container_w - 10.0 - 284.0 * 0.5;
                 return (
                     (center_x - PILL_MASCOT_DRAG_WIDTH_PX * 0.5).max(0.0),
                     PILL_MASCOT_TOP_PAD_PX,
@@ -250,12 +257,63 @@ pub fn resolve_dock_edge_snap(
     }
 }
 
-/// One bounded live transcript line rendered inside the expanded companion drawer.
+/// One bounded live transcript line rendered inside the companion drawer and
+/// floating subtitles beneath the collapsed Bot mascot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotLivePillTranscriptLine {
+    /// Monotonic per-session identifier used to drive subtitle entrance and
+    /// eviction animations smoothly across streaming delta updates.
+    pub id: u64,
     pub role: BotLiveTranscriptRole,
     pub text: String,
     pub is_final: bool,
+}
+
+/// Returns up to the latest [`PILL_MAX_FLOATING_SUBTITLES`] (3) non-empty
+/// conversational messages (`User` + `Bot` combined, oldest to newest) to render
+/// as translucent floating subtitles beneath the collapsed Bot companion.
+pub fn recent_floating_subtitles(
+    transcript: &[BotLivePillTranscriptLine],
+) -> Vec<&BotLivePillTranscriptLine> {
+    let mut recent: Vec<&BotLivePillTranscriptLine> = transcript
+        .iter()
+        .rev()
+        .filter(|line| {
+            matches!(
+                line.role,
+                BotLiveTranscriptRole::User | BotLiveTranscriptRole::Bot
+            ) && !line.text.trim().is_empty()
+        })
+        .take(PILL_MAX_FLOATING_SUBTITLES)
+        .collect();
+    recent.reverse();
+    recent
+}
+
+/// Normalizes whitespace and bounds a floating subtitle excerpt to a concise
+/// multi-line display length without splitting multi-byte Unicode characters.
+/// For streaming (`keep_tail = true`) lines growing past `max_chars`, preserves
+/// the latest trailing speech so live captions stay readable.
+pub fn format_subtitle_excerpt(raw: &str, max_chars: usize, keep_tail: bool) -> String {
+    let normalized: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || normalized.is_empty() {
+        return String::new();
+    }
+    let char_count = normalized.chars().count();
+    if char_count <= max_chars {
+        return normalized;
+    }
+    if keep_tail {
+        let skip = char_count.saturating_sub(max_chars.saturating_sub(1));
+        let tail: String = normalized.chars().skip(skip).collect();
+        format!("…{}", tail.trim_start())
+    } else {
+        let head: String = normalized
+            .chars()
+            .take(max_chars.saturating_sub(1))
+            .collect();
+        format!("{}…", head.trim_end())
+    }
 }
 
 /// Authoritative presentation snapshot pushed from `apps/desktop` to the
@@ -275,6 +333,10 @@ pub struct BotLivePillSnapshot {
     pub hovered: bool,
     /// True while the Stage 3 full "More" control drawer is expanded.
     pub expanded: bool,
+    /// Whether floating real-time subtitles beneath the collapsed Bot mascot are
+    /// enabled (initialized from persistent Bot SayGo settings, toggleable
+    /// temporarily per session without mutating saved preferences).
+    pub show_subtitles: bool,
     /// Screen edge the companion is snapped & collapsed against, if any.
     pub docked_edge: BotLiveDockEdge,
     /// True while the owner is actively dragging the floating Bot mascot.
@@ -309,6 +371,7 @@ impl Default for BotLivePillSnapshot {
             transcript: Vec::new(),
             hovered: false,
             expanded: false,
+            show_subtitles: true,
             docked_edge: BotLiveDockEdge::None,
             dragging: false,
             status_error: None,
@@ -349,7 +412,9 @@ impl BotLivePillSnapshot {
         } else {
             text
         };
+        let next_id = self.transcript.last().map(|l| l.id).unwrap_or(0) + 1;
         self.transcript.push(BotLivePillTranscriptLine {
+            id: next_id,
             role,
             text: stored_text,
             is_final,
@@ -368,6 +433,7 @@ pub enum BotLivePillCommand {
     SetHovered(bool),
     ToggleHoverBar,
     SetExpanded(bool),
+    ToggleSubtitles(bool),
     ToggleMute(bool),
     SetMode(BotLiveCoPilotMode),
     SetCaptureScope(BotLiveCaptureScope),
@@ -544,13 +610,89 @@ fn capture_scope_label(scope: BotLiveCaptureScope, locale: BotSpaceLocale) -> &'
     }
 }
 
+/// Concise localized status label shown inside the floating Bot nameplate while
+/// the built-in offline speech recognition model is downloading before recording.
+pub fn stt_downloading_label(percent: Option<u8>, locale: BotSpaceLocale) -> String {
+    match percent.filter(|&pct| pct > 0) {
+        Some(pct) => locale.tr_fmt(
+            "Downloading speech {pct}%",
+            "语音模型下载中 {pct}%",
+            "語音模型下載中 {pct}%",
+            &[("pct", pct.to_string())],
+        ),
+        None => locale
+            .tr(
+                "Downloading speech model",
+                "语音模型下载中",
+                "語音模型下載中",
+            )
+            .to_string(),
+    }
+}
+
+/// Compact localized downloading copy for ultra-narrow surfaces (e.g. top-docked pill).
+pub fn stt_downloading_compact_label(locale: BotSpaceLocale) -> &'static str {
+    locale.tr("Downloading speech", "语音模型下载中", "語音模型下載中")
+}
+
+/// Renders a crisp circular loading spinner driven by `AvatarLiveClock`
+/// (falling back to a static progress arc when reduced motion is enabled).
+fn render_stt_loading_spinner(
+    size_px: f32,
+    percent: Option<u8>,
+    color: Hsla,
+    dark: bool,
+    clock: AvatarLiveClock,
+) -> AnyElement {
+    canvas(move || {
+        let reduced = crate::effective_reduce_motion();
+        let t = if reduced { 0.0 } else { clock.time_secs() };
+        let center = size_px * 0.5;
+        let radius = (size_px * 0.5 - 2.0).max(2.0);
+        let stroke_w = if size_px >= 13.5 { 1.8 } else { 1.6 };
+        let mut p = Painter::new()
+            .begin_path()
+            .arc(center, center, radius, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .stroke_color(with_alpha(color, if dark { 0.22 } else { 0.16 }))
+            .line_width(stroke_w)
+            .stroke();
+
+        let (arc_start, arc_sweep) = if reduced {
+            let sweep = percent
+                .filter(|&pct| pct > 0)
+                .map(|pct| (f32::from(pct) / 100.0).clamp(0.15, 1.0) * std::f32::consts::TAU)
+                .unwrap_or(std::f32::consts::PI * 1.35);
+            (-std::f32::consts::FRAC_PI_2, sweep)
+        } else {
+            (t * 5.2, 2.55_f32)
+        };
+        p = p
+            .begin_path()
+            .arc(center, center, radius, arc_start, arc_start + arc_sweep)
+            .stroke_color(color)
+            .line_width(stroke_w)
+            .line_cap(LineCap::Round)
+            .stroke();
+        p
+    })
+    .w(px(size_px))
+    .h(px(size_px))
+    .flex_shrink_0()
+    .into_element()
+}
+
 /// Renders an isolated 30 fps live phase effect (soundwave equalizer, speaking
-/// cadence bars, acting scan wave, connecting shimmer, or calm paused dot)
-/// inside the Bot nameplate pill without re-rendering the outer control tree.
+/// cadence bars, acting scan wave, connecting shimmer, STT model download
+/// loading spinner, or calm paused dot) inside the Bot nameplate pill without
+/// re-rendering the outer control tree.
+#[allow(clippy::too_many_arguments)]
 fn render_live_status_effect(
     phase: BotLiveCoPilotPhase,
     speaking: bool,
     muted: bool,
+    stt_downloading: bool,
+    stt_download_percent: Option<u8>,
     has_error: bool,
     accent: Hsla,
     theme: SpaceTheme,
@@ -565,14 +707,6 @@ fn render_live_status_effect(
             .into_element();
     }
 
-    if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted {
-        return svg(icons::mic_off())
-            .size(px(12.0))
-            .text_color(theme.danger)
-            .flex_shrink_0()
-            .into_element();
-    }
-
     if matches!(
         phase,
         BotLiveCoPilotPhase::Paused | BotLiveCoPilotPhase::Stopped
@@ -581,6 +715,24 @@ fn render_live_status_effect(
             .size(px(6.5))
             .rounded_full()
             .bg(theme.fg_muted)
+            .flex_shrink_0()
+            .into_element();
+    }
+
+    if stt_downloading {
+        return render_stt_loading_spinner(
+            14.0,
+            stt_download_percent,
+            theme.primary,
+            theme.dark,
+            clock,
+        );
+    }
+
+    if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted {
+        return svg(icons::mic_off())
+            .size(px(12.0))
+            .text_color(theme.danger)
             .flex_shrink_0()
             .into_element();
     }
@@ -723,6 +875,383 @@ fn render_live_status_effect(
     .into_element()
 }
 
+#[derive(Clone, PartialEq)]
+struct ExitingSubtitle {
+    line: BotLivePillTranscriptLine,
+    exited_at: f32,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct SubtitleAnimTracker {
+    was_visible: bool,
+    visible_lines: Vec<BotLivePillTranscriptLine>,
+    entered_at: Vec<(u64, f32)>,
+    exiting: Vec<ExitingSubtitle>,
+    last_shift_at: Option<f32>,
+}
+
+impl SubtitleAnimTracker {
+    fn sync_from_snapshot(&mut self, snap: &BotLivePillSnapshot, now: f32) {
+        let show_quick_bar = (snap.hovered || snap.expanded) && !snap.dragging && !snap.in_flight;
+        let show_more_drawer = snap.expanded && !snap.dragging && !snap.in_flight;
+        let is_tucked = snap.docked_edge != BotLiveDockEdge::None
+            && !show_quick_bar
+            && !snap.dragging
+            && !snap.in_flight;
+        let now_visible = snap.show_subtitles && !show_more_drawer && !is_tucked && !snap.in_flight;
+
+        let next_lines: Vec<BotLivePillTranscriptLine> =
+            recent_floating_subtitles(&snap.transcript)
+                .into_iter()
+                .cloned()
+                .collect();
+
+        if !now_visible {
+            self.was_visible = false;
+            self.visible_lines = next_lines;
+            self.exiting.clear();
+            self.last_shift_at = None;
+            return;
+        }
+
+        self.exiting
+            .retain(|item| (now - item.exited_at) < SUBTITLE_EXIT_SECS + 0.08);
+
+        if !self.was_visible {
+            self.entered_at = next_lines
+                .iter()
+                .enumerate()
+                .map(|(idx, line)| (line.id, now + (idx as f32) * 0.045))
+                .collect();
+            self.exiting.clear();
+            self.last_shift_at = None;
+            self.visible_lines = next_lines;
+            self.was_visible = true;
+            return;
+        }
+
+        let mut evicted_any = false;
+        for prev in &self.visible_lines {
+            if !next_lines.iter().any(|n| n.id == prev.id) {
+                evicted_any = true;
+                if !self.exiting.iter().any(|e| e.line.id == prev.id) {
+                    self.exiting.push(ExitingSubtitle {
+                        line: prev.clone(),
+                        exited_at: now,
+                    });
+                }
+            }
+        }
+        if self.exiting.len() > 2 {
+            let excess = self.exiting.len() - 2;
+            self.exiting.drain(0..excess);
+        }
+
+        let mut added_any = false;
+        for line in &next_lines {
+            if !self.entered_at.iter().any(|(id, _)| *id == line.id) {
+                self.entered_at.push((line.id, now));
+                added_any = true;
+            }
+        }
+        self.entered_at
+            .retain(|(id, _)| next_lines.iter().any(|n| n.id == *id));
+
+        if evicted_any || (added_any && !self.visible_lines.is_empty()) {
+            self.last_shift_at = Some(now);
+        }
+
+        self.visible_lines = next_lines;
+        self.was_visible = true;
+    }
+
+    fn entered_at_for(&self, id: u64, fallback_now: f32) -> f32 {
+        self.entered_at
+            .iter()
+            .find_map(|(line_id, ts)| (*line_id == id).then_some(*ts))
+            .unwrap_or(fallback_now)
+    }
+
+    fn has_active_animation(&self, now: f32) -> bool {
+        if self.visible_lines.iter().any(|line| !line.is_final) {
+            return true;
+        }
+        if self
+            .entered_at
+            .iter()
+            .any(|(_, ts)| (now - *ts) < SUBTITLE_GLOW_SECS)
+        {
+            return true;
+        }
+        if self
+            .exiting
+            .iter()
+            .any(|item| (now - item.exited_at) < SUBTITLE_EXIT_SECS)
+        {
+            return true;
+        }
+        if let Some(shift_at) = self.last_shift_at
+            && (now - shift_at) < SUBTITLE_SHIFT_SECS
+        {
+            return true;
+        }
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_subtitle_card(
+    line: &BotLivePillTranscriptLine,
+    age: usize,
+    bot_name: &str,
+    locale: BotSpaceLocale,
+    bot_accent: Hsla,
+    theme: SpaceTheme,
+    opacity: f32,
+    slide_y: f32,
+    scale: f32,
+    glow: f32,
+    pulse: f32,
+) -> AnyElement {
+    let is_bot = matches!(line.role, BotLiveTranscriptRole::Bot);
+    let speaker_accent = if is_bot { bot_accent } else { theme.primary };
+    let speaker_name = if is_bot {
+        bot_name
+    } else {
+        locale.tr("You", "你", "你")
+    };
+    let excerpt = format_subtitle_excerpt(&line.text, SUBTITLE_MAX_CHARS, !line.is_final);
+
+    let base_bg_alpha = if theme.dark {
+        match age {
+            0 => 0.78,
+            1 => 0.70,
+            _ => 0.62,
+        }
+    } else {
+        match age {
+            0 => 0.88,
+            1 => 0.80,
+            _ => 0.72,
+        }
+    };
+    let tint_mix = (if is_bot { 0.08 } else { 0.03 }) + 0.14 * glow;
+    let card_bg = mix_hsla(
+        with_alpha(theme.surface_elevated, base_bg_alpha),
+        with_alpha(speaker_accent, base_bg_alpha),
+        tint_mix,
+    );
+    let base_border = if is_bot {
+        with_alpha(bot_accent, if age == 0 { 0.30 } else { 0.16 })
+    } else {
+        with_alpha(theme.border_strong, if age == 0 { 0.86 } else { 0.52 })
+    };
+    let card_border = mix_hsla(base_border, with_alpha(speaker_accent, 0.80), 0.65 * glow);
+    let bar_color = with_alpha(speaker_accent, if age == 0 { 0.92 } else { 0.54 });
+
+    let mut header = view().flex_row().items_center().gap(px(5.0)).child(
+        text(speaker_name.to_string())
+            .text_size(px(10.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if is_bot { bot_accent } else { theme.fg_muted })
+            .truncate(),
+    );
+    if !line.is_final {
+        header = header.child(
+            view()
+                .size(px(5.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(with_alpha(speaker_accent, 0.40 + 0.60 * pulse)),
+        );
+    }
+
+    view()
+        .w_full()
+        .px(px(10.0))
+        .py(px(6.0))
+        .rounded(px(11.0))
+        .bg(card_bg)
+        .border(px(1.0))
+        .border_color(card_border)
+        .shadow_sm()
+        .opacity(opacity.clamp(0.0, 1.0))
+        .scale(scale)
+        .translate_y(px(slide_y))
+        .flex_row()
+        .items_start()
+        .gap(px(7.0))
+        .pointer_events(PointerEvents::None)
+        .child(
+            view()
+                .w(px(2.5))
+                .h(px(15.0))
+                .mt(px(2.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(bar_color),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_col()
+                .gap(px(1.5))
+                .child(header)
+                .child(
+                    text(excerpt)
+                        .text_size(px(11.5))
+                        .line_height(px(15.5))
+                        .font_weight(if age == 0 {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if age == 0 {
+                            theme.fg
+                        } else {
+                            theme.fg_secondary
+                        }),
+                ),
+        )
+        .into_element()
+}
+
+/// Renders up to the latest 3 translucent conversational subtitles directly below
+/// the collapsed Bot mascot or Stage 2 hover bar, with smooth entrance glow,
+/// upward shift choreography, and fade-up eviction when older lines roll off.
+#[allow(clippy::too_many_arguments)]
+fn render_floating_subtitles(
+    tracker: SubtitleAnimTracker,
+    bot_name: String,
+    locale: BotSpaceLocale,
+    bot_accent: Hsla,
+    theme: SpaceTheme,
+    reduced_motion_pref: bool,
+    max_width: f32,
+    clock: AvatarLiveClock,
+) -> Option<AnyElement> {
+    if tracker.visible_lines.is_empty() && tracker.exiting.is_empty() {
+        return None;
+    }
+    Some(
+        dynamic(move || {
+            let reduced = reduce_motion() || reduced_motion_pref;
+            let peek_now = clock.peek_time_secs();
+            let now = if !reduced && tracker.has_active_animation(peek_now) {
+                clock.time_secs()
+            } else {
+                peek_now
+            };
+            let pulse = if reduced {
+                0.75
+            } else {
+                0.5 + 0.5 * (now * 5.2).sin()
+            };
+
+            let mut stack = view()
+                .mt(px(8.0))
+                .w_full()
+                .max_w(px(max_width))
+                .relative()
+                .flex_col()
+                .gap(px(5.0))
+                .pointer_events(PointerEvents::None);
+
+            if !reduced {
+                for item in &tracker.exiting {
+                    let elapsed = (now - item.exited_at).max(0.0);
+                    if elapsed >= SUBTITLE_EXIT_SECS {
+                        continue;
+                    }
+                    let ep = (elapsed / SUBTITLE_EXIT_SECS).clamp(0.0, 1.0);
+                    let ee = ep * ep;
+                    let card = render_subtitle_card(
+                        &item.line,
+                        2,
+                        &bot_name,
+                        locale,
+                        bot_accent,
+                        theme,
+                        (1.0 - ee) * 0.56,
+                        -14.0 * ee,
+                        1.0 - 0.04 * ee,
+                        0.0,
+                        0.0,
+                    );
+                    stack = stack.child(
+                        view()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .pointer_events(PointerEvents::None)
+                            .child(card),
+                    );
+                }
+            }
+
+            let count = tracker.visible_lines.len();
+            for (idx, line) in tracker.visible_lines.iter().enumerate() {
+                let age = count.saturating_sub(1).saturating_sub(idx);
+                let depth_opacity = match age {
+                    0 => 0.96,
+                    1 => 0.78,
+                    _ => 0.56,
+                };
+                let entered_at = tracker.entered_at_for(line.id, now);
+                let elapsed = (now - entered_at).max(0.0);
+
+                let (enter_alpha, slide_y, scale, glow) = if reduced {
+                    (1.0, 0.0, 1.0, 0.0)
+                } else if now < entered_at {
+                    (0.0, 15.0, 0.94, 1.0)
+                } else if elapsed < SUBTITLE_ENTER_SECS {
+                    let p = (elapsed / SUBTITLE_ENTER_SECS).clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - p).powi(3);
+                    let gp = (elapsed / SUBTITLE_GLOW_SECS).clamp(0.0, 1.0);
+                    (
+                        (p / 0.65).clamp(0.0, 1.0),
+                        (1.0 - ease) * 15.0,
+                        0.94 + 0.06 * ease,
+                        (1.0 - gp).powi(2),
+                    )
+                } else {
+                    let gp = (elapsed / SUBTITLE_GLOW_SECS).clamp(0.0, 1.0);
+                    let glow = (1.0 - gp).powi(2);
+                    let shift_y = if let Some(shift_at) = tracker.last_shift_at
+                        && (now - shift_at) < SUBTITLE_SHIFT_SECS
+                    {
+                        let sp = ((now - shift_at).max(0.0) / SUBTITLE_SHIFT_SECS).clamp(0.0, 1.0);
+                        let se = 1.0 - (1.0 - sp).powi(3);
+                        (1.0 - se) * 10.0
+                    } else {
+                        0.0
+                    };
+                    (1.0, shift_y, 1.0, glow)
+                };
+
+                stack = stack.child(render_subtitle_card(
+                    line,
+                    age,
+                    &bot_name,
+                    locale,
+                    bot_accent,
+                    theme,
+                    depth_opacity * enter_alpha,
+                    slide_y,
+                    scale,
+                    glow,
+                    pulse,
+                ));
+            }
+
+            stack.into_element()
+        })
+        .into_element(),
+    )
+}
+
 /// Embedded Native Shell root for the frameless Floating Bot Mascot Live Co-Pilot window.
 #[component]
 pub fn BotLivePillRoot() -> impl IntoElement {
@@ -730,9 +1259,14 @@ pub fn BotLivePillRoot() -> impl IntoElement {
         .map(|ctx| (*ctx).clone())
         .unwrap_or_else(|| BotLivePillBridge::new(BotLivePillSnapshot::default()).0);
 
-    let snapshot = signal(bridge.latest_snapshot());
-    let draft_text = signal(String::new());
+    let initial_snap = bridge.latest_snapshot();
     let avatar_clock = use_avatar_clock();
+    let mut initial_anim = SubtitleAnimTracker::default();
+    initial_anim.sync_from_snapshot(&initial_snap, avatar_clock.peek_time_secs());
+
+    let snapshot = signal(initial_snap);
+    let subtitle_anim = signal(initial_anim);
+    let draft_text = signal(String::new());
 
     let mut rx = bridge.subscribe_snapshots();
     spawn(async move {
@@ -740,6 +1274,8 @@ pub fn BotLivePillRoot() -> impl IntoElement {
             while let Ok(newer) = rx.try_recv() {
                 next = newer;
             }
+            let now = avatar_clock.peek_time_secs();
+            subtitle_anim.update(|tracker| tracker.sync_from_snapshot(&next, now));
             snapshot.set(next);
         }
     });
@@ -762,6 +1298,8 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .unwrap_or(BotLiveCoPilotPhase::Connecting);
             let speaking = live.is_some_and(|l| l.speaking);
             let muted = live.is_some_and(|l| l.muted);
+            let stt_downloading = live.is_some_and(|l| l.stt_model_downloading);
+            let stt_download_percent = live.and_then(|l| l.stt_download_percent);
             let mode = live.map(|l| l.mode).unwrap_or(BotLiveCoPilotMode::CoOp);
             let capture_scope = live
                 .map(|l| l.capture_scope)
@@ -774,13 +1312,27 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .status_error
                 .as_ref()
                 .is_some_and(|e| !e.trim().is_empty());
-            let (expr, motion_state, mood, _status_label) =
-                live_phase_presentation(phase, speaking, locale);
+            let stt_loading_active = stt_downloading && !has_error && !is_paused_or_stopped;
+            let (expr, motion_state, mood, _status_label) = if stt_loading_active {
+                (
+                    BotExpressionState::Waiting,
+                    AvatarMotionState::Thinking,
+                    AvatarMood::Neutral,
+                    stt_downloading_compact_label(locale),
+                )
+            } else {
+                live_phase_presentation(phase, speaking, locale)
+            };
             let nameplate_border = if has_error
                 || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm)
-                || (matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted)
+                || (!stt_loading_active
+                    && matches!(phase, BotLiveCoPilotPhase::Listening)
+                    && !speaking
+                    && muted)
             {
                 with_alpha(theme.danger, 0.36)
+            } else if stt_loading_active {
+                with_alpha(theme.primary, 0.28)
             } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !muted && !speaking {
                 with_alpha(theme.success, 0.30)
             } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
@@ -804,6 +1356,9 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 && !show_quick_bar
                 && !snap.dragging
                 && !snap.in_flight;
+            let show_floating_subtitles =
+                snap.show_subtitles && !show_more_drawer && !is_tucked && !snap.in_flight;
+            let subtitle_tracker = subtitle_anim.with_untracked(|t| t.clone());
 
             // -----------------------------------------------------------------
             // 0. Edge-Docked Collapsed Silhouettes (Left / Right / Top)
@@ -811,9 +1366,14 @@ pub fn BotLivePillRoot() -> impl IntoElement {
             if is_tucked {
                 let accent_bar_color = if has_error
                     || matches!(phase, BotLiveCoPilotPhase::AwaitingConfirm)
-                    || (matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking && muted)
+                    || (!stt_loading_active
+                        && matches!(phase, BotLiveCoPilotPhase::Listening)
+                        && !speaking
+                        && muted)
                 {
                     theme.danger
+                } else if stt_loading_active {
+                    theme.primary
                 } else if matches!(phase, BotLiveCoPilotPhase::Listening) && !speaking {
                     theme.success
                 } else if matches!(phase, BotLiveCoPilotPhase::Acting) || speaking {
@@ -984,13 +1544,19 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                 phase,
                                 speaking,
                                 muted,
+                                stt_downloading,
+                                stt_download_percent,
                                 has_error,
                                 pal.accent,
                                 theme,
                                 avatar_clock,
                             ))
                             .child(
-                                text(snap.bot_name.clone())
+                                text(if stt_loading_active {
+                                    stt_downloading_compact_label(locale).to_string()
+                                } else {
+                                    snap.bot_name.clone()
+                                })
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.fg)
@@ -1104,32 +1670,55 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                     phase,
                     speaking,
                     muted,
+                    stt_downloading,
+                    stt_download_percent,
                     has_error,
                     pal.accent,
                     theme,
                     avatar_clock,
                 ))
                 .child(
-                    text(snap.bot_name.clone())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.fg)
-                        .truncate(),
+                    text(if stt_loading_active {
+                        stt_downloading_label(stt_download_percent, locale)
+                    } else {
+                        snap.bot_name.clone()
+                    })
+                    .text_size(px(if stt_loading_active { 12.0 } else { 12.5 }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg)
+                    .truncate(),
                 );
 
             if !show_quick_bar {
-                return root_col.child(mascot).child(nameplate).into_element();
+                let mut stage1 = root_col.child(mascot).child(nameplate);
+                if show_floating_subtitles
+                    && let Some(subtitles) = render_floating_subtitles(
+                        subtitle_tracker,
+                        snap.bot_name.clone(),
+                        locale,
+                        pal.accent,
+                        theme,
+                        snap.appearance.reduced_motion,
+                        320.0,
+                        avatar_clock,
+                    )
+                {
+                    stage1 = stage1.child(subtitles);
+                }
+                return stage1.into_element();
             }
 
             // -----------------------------------------------------------------
-            // 2. Stage 2: Hover Quick-Action Bar (Listening / Pause / More)
+            // 2. Stage 2: Hover Quick-Action Bar (Listening / Pause / Subtitles / More)
             // -----------------------------------------------------------------
             let bridge_bar_enter = bridge.clone();
             let bridge_bar_leave = bridge.clone();
             let bridge_mute = bridge.clone();
             let bridge_pause = bridge.clone();
+            let bridge_subtitles = bridge.clone();
             let bridge_more = bridge.clone();
             let next_expanded = !snap.expanded;
+            let next_show_subtitles = !snap.show_subtitles;
 
             let quick_bar = view()
                 .mt(px(8.0))
@@ -1151,8 +1740,32 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 .on_mouse_leave(move |_ev: &MouseEvent| {
                     bridge_bar_leave.send(BotLivePillCommand::SetHovered(false));
                 })
-                // 2a. Listening / Mute toggle
-                .child(
+                // 2a. Listening / Mute toggle (shows downloading status until STT model is ready)
+                .child(if stt_loading_active {
+                    view()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .bg(theme.surface_subtle)
+                        .child(render_stt_loading_spinner(
+                            12.0,
+                            stt_download_percent,
+                            theme.primary,
+                            theme.dark,
+                            avatar_clock,
+                        ))
+                        .child(
+                            text(locale.tr("Downloading", "下载中", "下載中"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.fg_secondary),
+                        )
+                        .into_element()
+                } else {
                     button()
                         .on_press(move || {
                             bridge_mute.send(BotLivePillCommand::ToggleMute(!muted));
@@ -1202,8 +1815,9 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                             } else {
                                 theme.success
                             }),
-                        ),
-                )
+                        )
+                        .into_element()
+                })
                 // 2b. Pause / Resume toggle
                 .child(
                     button()
@@ -1255,7 +1869,44 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                             }),
                         ),
                 )
-                // 2c. More / Collapse drawer toggle
+                // 2c. Temporary Floating Subtitles toggle
+                .child(
+                    button()
+                        .on_press(move || {
+                            bridge_subtitles
+                                .send(BotLivePillCommand::ToggleSubtitles(next_show_subtitles));
+                        })
+                        .size(px(28.0))
+                        .rounded_full()
+                        .items_center()
+                        .justify_center()
+                        .bg(if snap.show_subtitles {
+                            pal.soft_tint
+                        } else {
+                            theme.surface_subtle
+                        })
+                        .hover(move |s| {
+                            s.bg(if snap.show_subtitles {
+                                with_alpha(pal.accent, 0.22)
+                            } else {
+                                theme.surface_hover
+                            })
+                        })
+                        .child(
+                            svg(if snap.show_subtitles {
+                                icons::captions()
+                            } else {
+                                icons::captions_off()
+                            })
+                            .size(px(13.5))
+                            .text_color(if snap.show_subtitles {
+                                pal.accent
+                            } else {
+                                theme.fg_muted
+                            }),
+                        ),
+                )
+                // 2d. More / Collapse drawer toggle
                 .child(
                     button()
                         .on_press(move || {
@@ -1307,8 +1958,29 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 if side_hover_only {
                     let b_side_enter = bridge.clone();
                     let b_side_leave = bridge.clone();
+                    let mut side_inner = view()
+                        .w(px(284.0))
+                        .flex_col()
+                        .items_center()
+                        .child(mascot)
+                        .child(nameplate)
+                        .child(quick_bar);
+                    if show_floating_subtitles
+                        && let Some(subtitles) = render_floating_subtitles(
+                            subtitle_tracker,
+                            snap.bot_name.clone(),
+                            locale,
+                            pal.accent,
+                            theme,
+                            snap.appearance.reduced_motion,
+                            284.0,
+                            avatar_clock,
+                        )
+                    {
+                        side_inner = side_inner.child(subtitles);
+                    }
                     let mut side_zone = view()
-                        .w(px(246.0))
+                        .w(px(294.0))
                         .flex_col()
                         .on_mouse_enter(move |_ev: &MouseEvent| {
                             b_side_enter.send(BotLivePillCommand::SetHovered(true));
@@ -1321,22 +1993,14 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                     } else {
                         side_zone.pr(px(10.0)).items_end()
                     };
-                    side_zone = side_zone.child(
-                        view()
-                            .w(px(236.0))
-                            .flex_col()
-                            .items_center()
-                            .child(mascot)
-                            .child(nameplate)
-                            .child(quick_bar),
-                    );
+                    side_zone = side_zone.child(side_inner);
                     return root_col.child(side_zone).into_element();
                 }
                 if snap.docked_edge == BotLiveDockEdge::Top {
                     let b_top_enter = bridge.clone();
                     let b_top_leave = bridge.clone();
                     let top_zone = view()
-                        .w(px(248.0))
+                        .w(px(296.0))
                         .flex_col()
                         .items_center()
                         .on_mouse_enter(move |_ev: &MouseEvent| {
@@ -1348,13 +2012,39 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                         .child(mascot)
                         .child(nameplate)
                         .child(quick_bar);
-                    return root_col.child(top_zone).into_element();
+                    let mut top_root = root_col.child(top_zone);
+                    if show_floating_subtitles
+                        && let Some(subtitles) = render_floating_subtitles(
+                            subtitle_tracker,
+                            snap.bot_name.clone(),
+                            locale,
+                            pal.accent,
+                            theme,
+                            snap.appearance.reduced_motion,
+                            320.0,
+                            avatar_clock,
+                        )
+                    {
+                        top_root = top_root.child(subtitles);
+                    }
+                    return top_root.into_element();
                 }
-                return root_col
-                    .child(mascot)
-                    .child(nameplate)
-                    .child(quick_bar)
-                    .into_element();
+                let mut stage2 = root_col.child(mascot).child(nameplate).child(quick_bar);
+                if show_floating_subtitles
+                    && let Some(subtitles) = render_floating_subtitles(
+                        subtitle_tracker,
+                        snap.bot_name.clone(),
+                        locale,
+                        pal.accent,
+                        theme,
+                        snap.appearance.reduced_motion,
+                        320.0,
+                        avatar_clock,
+                    )
+                {
+                    stage2 = stage2.child(subtitles);
+                }
+                return stage2.into_element();
             }
 
             root_col = root_col.child(mascot).child(nameplate).child(quick_bar);
@@ -1739,11 +2429,19 @@ pub fn BotLivePillRoot() -> impl IntoElement {
             let mut transcript_col = view().w_full().p(px(8.0)).flex_col().gap(px(6.0));
             if snap.transcript.is_empty() {
                 transcript_col = transcript_col.child(
-                    text(locale.tr(
-                        "Speak naturally or type below to work together on screen.",
-                        "直接说话或在下方输入指令，我会看着屏幕和你一起操作。",
-                        "直接說話或在下方輸入指令，我會看著螢幕和你一起操作。",
-                    ))
+                    text(if stt_loading_active {
+                        locale.tr(
+                            "Downloading offline speech model. Voice recording will start automatically once finished; you can type below in the meantime.",
+                            "语音模型下载中，下载完成后会自动开始语音录音；期间可先在下方输入文字指令。",
+                            "語音模型下載中，下載完成後會自動開始語音錄音；期間可先在下方輸入文字指令。",
+                        )
+                    } else {
+                        locale.tr(
+                            "Speak naturally or type below to work together on screen.",
+                            "直接说话或在下方输入指令，我会看着屏幕和你一起操作。",
+                            "直接說話或在下方輸入指令，我會看著螢幕和你一起操作。",
+                        )
+                    })
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
                 );
@@ -1907,10 +2605,12 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                 );
             body = body.child(composer);
 
-            // 2g. Footer Band: capture scope toggle + shortcut hint + quiet destructive End co-pilot
+            // 2g. Footer Band: capture scope + temporary subtitles toggle + shortcut hint + End SayGo
             let bridge_end = bridge.clone();
             let bridge_scope = bridge.clone();
+            let bridge_footer_subs = bridge.clone();
             let next_scope = next_capture_scope(capture_scope);
+            let footer_next_subs = !snap.show_subtitles;
             let footer = view()
                 .w_full()
                 .pt(px(2.0))
@@ -1922,7 +2622,7 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(5.0))
                         .child(
                             button()
                                 .on_press(move || {
@@ -1938,6 +2638,54 @@ pub fn BotLivePillRoot() -> impl IntoElement {
                                     text(capture_scope_label(capture_scope, locale))
                                         .text_size(px(10.5))
                                         .text_color(theme.fg_secondary),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .on_press(move || {
+                                    bridge_footer_subs.send(
+                                        BotLivePillCommand::ToggleSubtitles(footer_next_subs),
+                                    );
+                                })
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(3.0))
+                                .bg(if snap.show_subtitles {
+                                    pal.soft_tint
+                                } else {
+                                    theme.surface_subtle
+                                })
+                                .hover(move |s| {
+                                    s.bg(if snap.show_subtitles {
+                                        with_alpha(pal.accent, 0.22)
+                                    } else {
+                                        theme.surface_hover
+                                    })
+                                })
+                                .child(
+                                    svg(if snap.show_subtitles {
+                                        icons::captions()
+                                    } else {
+                                        icons::captions_off()
+                                    })
+                                    .size(px(11.0))
+                                    .text_color(if snap.show_subtitles {
+                                        pal.accent
+                                    } else {
+                                        theme.fg_muted
+                                    }),
+                                )
+                                .child(
+                                    text(locale.tr("CC", "字幕", "字幕"))
+                                        .text_size(px(10.5))
+                                        .text_color(if snap.show_subtitles {
+                                            pal.accent
+                                        } else {
+                                            theme.fg_muted
+                                        }),
                                 ),
                         )
                         .child(
@@ -2309,5 +3057,117 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[test]
+    fn stt_downloading_labels_are_localized_and_have_no_trailing_ellipses() {
+        assert_eq!(
+            stt_downloading_label(None, BotSpaceLocale::ZhCn),
+            "语音模型下载中"
+        );
+        assert_eq!(
+            stt_downloading_label(Some(0), BotSpaceLocale::ZhCn),
+            "语音模型下载中"
+        );
+        assert_eq!(
+            stt_downloading_label(Some(42), BotSpaceLocale::ZhCn),
+            "语音模型下载中 42%"
+        );
+        assert_eq!(
+            stt_downloading_label(None, BotSpaceLocale::En),
+            "Downloading speech model"
+        );
+        assert_eq!(
+            stt_downloading_label(Some(75), BotSpaceLocale::En),
+            "Downloading speech 75%"
+        );
+        for locale in [
+            BotSpaceLocale::En,
+            BotSpaceLocale::ZhCn,
+            BotSpaceLocale::ZhTw,
+        ] {
+            for pct in [None, Some(0), Some(42), Some(100)] {
+                let lbl = stt_downloading_label(pct, locale);
+                assert!(!lbl.is_empty());
+                assert!(!lbl.ends_with('…') && !lbl.ends_with("..."));
+            }
+            let compact = stt_downloading_compact_label(locale);
+            assert!(!compact.is_empty());
+            assert!(!compact.ends_with('…') && !compact.ends_with("..."));
+        }
+    }
+
+    #[test]
+    fn floating_subtitles_keep_latest_three_conversational_messages_and_track_evictions() {
+        let mut snap = BotLivePillSnapshot::default();
+        assert!(snap.show_subtitles);
+
+        snap.push_transcript(BotLiveTranscriptRole::User, "第一句".to_string(), true);
+        snap.push_transcript(
+            BotLiveTranscriptRole::System,
+            "system notice".to_string(),
+            true,
+        );
+        snap.push_transcript(BotLiveTranscriptRole::Bot, "好的，".to_string(), false);
+        let streaming_id = snap.transcript.last().unwrap().id;
+        snap.push_transcript(BotLiveTranscriptRole::Bot, "我来处理".to_string(), false);
+        assert_eq!(snap.transcript.last().unwrap().id, streaming_id);
+        snap.push_transcript(
+            BotLiveTranscriptRole::Bot,
+            "好的，我来处理".to_string(),
+            true,
+        );
+        assert_eq!(snap.transcript.last().unwrap().id, streaming_id);
+        snap.push_transcript(BotLiveTranscriptRole::User, "第二句".to_string(), true);
+
+        let three = recent_floating_subtitles(&snap.transcript);
+        assert_eq!(three.len(), PILL_MAX_FLOATING_SUBTITLES);
+        assert_eq!(three[0].text, "第一句");
+        assert_eq!(three[1].text, "好的，我来处理");
+        assert_eq!(three[2].text, "第二句");
+
+        let mut tracker = SubtitleAnimTracker::default();
+        tracker.sync_from_snapshot(&snap, 1.0);
+        assert!(tracker.was_visible);
+        assert_eq!(tracker.visible_lines.len(), 3);
+        assert!(tracker.exiting.is_empty());
+
+        // 4th conversational message evicts the oldest ("第一句").
+        snap.push_transcript(BotLiveTranscriptRole::Bot, "已经完成了".to_string(), true);
+        tracker.sync_from_snapshot(&snap, 2.0);
+        assert_eq!(tracker.visible_lines.len(), 3);
+        assert_eq!(tracker.visible_lines[0].text, "好的，我来处理");
+        assert_eq!(tracker.visible_lines[2].text, "已经完成了");
+        assert_eq!(tracker.exiting.len(), 1);
+        assert_eq!(tracker.exiting[0].line.text, "第一句");
+
+        // Expanding "More" drawer hides subtitles and clears exiting queue;
+        // collapsing restores them with staggered entrance timestamps.
+        snap.expanded = true;
+        tracker.sync_from_snapshot(&snap, 3.0);
+        assert!(!tracker.was_visible);
+        assert!(tracker.exiting.is_empty());
+
+        snap.expanded = false;
+        tracker.sync_from_snapshot(&snap, 4.0);
+        assert!(tracker.was_visible);
+        assert_eq!(tracker.entered_at.len(), 3);
+        assert!(tracker.entered_at[2].1 > tracker.entered_at[0].1);
+    }
+
+    #[test]
+    fn subtitle_excerpt_normalizes_whitespace_and_truncates_utf8_safely() {
+        assert_eq!(
+            format_subtitle_excerpt("  你好\n  世界  ", 20, false),
+            "你好 世界"
+        );
+        let head = format_subtitle_excerpt("一二三四五六七八九十", 6, false);
+        assert_eq!(head.chars().count(), 6);
+        assert!(head.ends_with('…'));
+
+        let tail = format_subtitle_excerpt("一二三四五六七八九十", 6, true);
+        assert_eq!(tail.chars().count(), 6);
+        assert!(tail.starts_with('…'));
+        assert!(tail.ends_with('十'));
     }
 }

@@ -14,7 +14,8 @@ use futures_util::StreamExt as _;
 use gpui::{
     AnyElement, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity,
     EntityInputHandler as _, ExternalPaths, Image, InteractiveElement as _, IntoElement as _,
-    KeyDownEvent, ParentElement as _, Styled as _, Task, Window, div,
+    KeyDownEvent, MouseButton, ParentElement as _, Styled as _, Task, Window, div,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::button::ButtonVariants as _;
 use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex};
@@ -161,9 +162,7 @@ fn reconcile_room_interrupt_outcome(
         )
     });
     if outcome.first_error.is_none() && !any_updated_running {
-        bot_shell
-            .room_streaming_replies
-            .retain(|(rid, _), _| rid != room_id);
+        bot_shell.clear_room_streaming_for_room(room_id);
     } else if !outcome.updated_sessions.is_empty() {
         let settled_session_ids: HashSet<&VibexSessionId> = outcome
             .updated_sessions
@@ -191,6 +190,9 @@ fn reconcile_room_interrupt_outcome(
                 bot_shell
                     .room_streaming_replies
                     .retain(|(rid, bid), _| rid != room_id || !settled_bot_ids.contains(bid));
+                bot_shell
+                    .settling_room_streaming_replies
+                    .retain(|(rid, bid)| rid != room_id || !settled_bot_ids.contains(bid));
             }
         }
     }
@@ -202,11 +204,31 @@ fn reconcile_room_interrupt_outcome(
 
     let still_busy = any_registered_session_running
         || bot_shell.sending_room_ids.contains(room_id)
-        || bot_shell
-            .room_streaming_replies
-            .keys()
-            .any(|(rid, _)| rid == room_id);
+        || bot_shell.has_active_room_streaming(room_id);
     bot_shell.complete_queue_steer_interrupt(scope_key, still_busy)
+}
+
+fn is_direct_timeline_loading(
+    active_session_id: Option<&VibexSessionId>,
+    view_session_id: Option<&VibexSessionId>,
+    selected_session_id: Option<&VibexSessionId>,
+    has_cached_session_view: bool,
+    agent_loading: bool,
+    direct_timeline_is_empty: bool,
+) -> bool {
+    if !direct_timeline_is_empty {
+        return false;
+    }
+    let Some(active_sid) = active_session_id else {
+        return false;
+    };
+    if view_session_id == Some(active_sid) {
+        agent_loading
+    } else if has_cached_session_view {
+        false
+    } else {
+        selected_session_id == Some(active_sid) || agent_loading
+    }
 }
 
 fn text(en: &'static str, zh_cn: &'static str, zh_tw: &'static str) -> &'static str {
@@ -565,21 +587,33 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_bot_nsh_host(window, cx);
-        let sidebar_view = self
-            .bot_shell
-            .nsh_host
-            .as_ref()
-            .expect("nsh_host initialized")
-            .sidebar_view
-            .clone();
+        let (sidebar_view, sidebar_bridge) = {
+            let host = self
+                .bot_shell
+                .nsh_host
+                .as_ref()
+                .expect("nsh_host initialized");
+            (host.sidebar_view.clone(), host.bridge.clone())
+        };
 
         div()
             .id("bot-nsh-sidebar")
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
             .bg(cx.theme().sidebar)
+            .child(
+                gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        sidebar_bridge.set_sidebar_origin_y_px(f32::from(bounds.origin.y));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(sidebar_view.cached(gpui::StyleRefinement::default().size_full()))
             .into_any_element()
     }
@@ -594,15 +628,18 @@ impl VibexWorkbench {
     ) -> AnyElement {
         self.ensure_bot_nsh_host(window, cx);
         self.ensure_bot_device_event_bridges(window, cx);
-        let main_view = self
-            .bot_shell
-            .nsh_host
-            .as_ref()
-            .expect("nsh_host initialized")
-            .main_view
-            .clone();
-        let side_fullscreen = self.bot_stage_is_fullscreen();
+        let (main_view, main_bridge) = {
+            let host = self
+                .bot_shell
+                .nsh_host
+                .as_ref()
+                .expect("nsh_host initialized");
+            (host.main_view.clone(), host.bridge.clone())
+        };
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let side_fullscreen = self.bot_stage_is_effective_fullscreen(viewport_w);
         let side_canvas = self.render_bot_live_stage(window, cx);
+        let container_width_slot = self.bot_shell.stage_manager.container_width_px.clone();
 
         let stage_geom_slot = self.bot_shell.nsh_main_stage_geometry.clone();
         let main_stage_with_probe = div()
@@ -614,6 +651,7 @@ impl VibexWorkbench {
             .child(
                 gpui::canvas(
                     move |bounds, window, _cx| {
+                        main_bridge.set_main_origin_y_px(f32::from(bounds.origin.y));
                         stage_geom_slot.set(Some((bounds, window.window_bounds().get_bounds())));
                     },
                     |_, _, _, _| {},
@@ -627,6 +665,7 @@ impl VibexWorkbench {
             panel
         } else if let Some(panel) = side_canvas {
             h_flex()
+                .items_stretch()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
@@ -647,11 +686,33 @@ impl VibexWorkbench {
 
         div()
             .id("bot-nsh-main")
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .bg(cx.theme().background)
+            .when(self.bot_shell.stage_manager.resize_drag.is_some(), |el| {
+                el.cursor_col_resize()
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_bot_stage_resize(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_bot_stage_resize(cx)),
+            )
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        container_width_slot.set(f32::from(bounds.size.width));
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
                 let mods = &event.keystroke.modifiers;
                 if this.attachment_image_preview.is_some()
@@ -829,10 +890,12 @@ impl VibexWorkbench {
                 .filter(|b| b.archived_at_ms.is_none())
                 .all(|b| b.paused);
 
-        let pinned_keys = self.ui_state.bot_sidebar.pinned_keys.clone();
-        let custom_groups: Vec<BotSidebarGroup> = self
+        let active_bot_sidebar = self
             .ui_state
             .bot_sidebar
+            .state_for(self.ui_state.sidebar.active_authority());
+        let pinned_keys = active_bot_sidebar.pinned_keys;
+        let custom_groups: Vec<BotSidebarGroup> = active_bot_sidebar
             .groups
             .iter()
             .map(|g| BotSidebarGroup {
@@ -841,16 +904,12 @@ impl VibexWorkbench {
                 collapsed: g.collapsed,
             })
             .collect();
-        let bot_group_assignments: HashMap<BotId, String> = self
-            .ui_state
-            .bot_sidebar
+        let bot_group_assignments: HashMap<BotId, String> = active_bot_sidebar
             .bot_group_assignments
             .iter()
             .filter_map(|(bid, gid)| BotId::parse(bid).ok().map(|id| (id, gid.clone())))
             .collect();
-        let bot_tags: HashMap<BotId, String> = self
-            .ui_state
-            .bot_sidebar
+        let bot_tags: HashMap<BotId, String> = active_bot_sidebar
             .bot_tags
             .iter()
             .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag.clone())))
@@ -880,17 +939,28 @@ impl VibexWorkbench {
         let active_session_id =
             active_bot.and_then(|bot| self.bot_shell.active_session_id_for_bot(&bot.id));
 
-        let direct_timeline = if let Some(active_sid) = active_session_id.as_ref() {
-            if self.view_session_id.as_ref() == Some(active_sid) {
-                self.timeline.items.clone()
-            } else if let Some(view) = self.session_views.get(active_sid.as_str()) {
-                view.timeline.items.clone()
+        let (direct_timeline, direct_timeline_loading) =
+            if let Some(active_sid) = active_session_id.as_ref() {
+                let has_cached_view = self.session_views.contains_key(active_sid.as_str());
+                let items = if self.view_session_id.as_ref() == Some(active_sid) {
+                    self.timeline.items.clone()
+                } else if let Some(view) = self.session_views.get(active_sid.as_str()) {
+                    view.timeline.items.clone()
+                } else {
+                    Vec::new()
+                };
+                let loading = is_direct_timeline_loading(
+                    Some(active_sid),
+                    self.view_session_id.as_ref(),
+                    self.selected_session_id.as_ref(),
+                    has_cached_view,
+                    self.agent_loading,
+                    items.is_empty(),
+                );
+                (items, loading)
             } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
+                (Vec::new(), false)
+            };
 
         let mut ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState> = BTreeMap::new();
         for item in &direct_timeline {
@@ -948,6 +1018,13 @@ impl VibexWorkbench {
                 self.bot_shell.selected_routines.clone()
             } else {
                 Vec::new()
+            };
+
+        let direct_routine_runs =
+            if active_bot_id.is_some() && self.bot_shell.selected_bot_id == active_bot_id {
+                self.bot_shell.selected_routine_runs.clone()
+            } else {
+                HashMap::new()
             };
 
         let direct_dream_report = self
@@ -1052,6 +1129,13 @@ impl VibexWorkbench {
                 })
             })
             .collect();
+        let runtime_selection_usage = self.ui_state.composer.runtime_selection_usage.clone();
+        let runtime_agent_order = self
+            .runtime_agent_choices()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
+        let runtime_route_group_order = self.ui_state.composer.route_group_order.clone();
 
         let mut statuses = self.bot_shell.statuses.clone();
         for status in &mut statuses {
@@ -1317,11 +1401,13 @@ impl VibexWorkbench {
             room_unread_counts: self.bot_shell.unread_room_counts.clone(),
             target,
             direct_timeline,
+            direct_timeline_loading,
             direct_home_sessions,
             direct_undo_previous_home_session_id,
             direct_offers,
             direct_memory,
             direct_routines,
+            direct_routine_runs,
             direct_dream_report,
             direct_suggestions,
             direct_today_digest,
@@ -1332,6 +1418,7 @@ impl VibexWorkbench {
             workspace_files: self.bot_shell.nsh_workspace_files.clone(),
             file_preview: self.bot_shell.nsh_file_preview.clone(),
             room_messages: self.bot_shell.selected_room_messages.clone(),
+            room_messages_loading_id: self.bot_shell.loading_room_messages_id.clone(),
             room_streaming_replies,
             projects,
             workspaces,
@@ -1351,6 +1438,9 @@ impl VibexWorkbench {
             runtime_model_icons,
             runtime_source_icons,
             favorite_runtime_models,
+            runtime_selection_usage,
+            runtime_agent_order,
+            runtime_route_group_order,
             mention_sessions,
             direct_predicted_input,
             composer_attachments: self.bot_shell.composer_attachments.clone(),
@@ -1476,6 +1566,27 @@ impl VibexWorkbench {
                     .cloned()
                     .unwrap_or_default()
             };
+            let sec_authority = self.sidebar_authority_for_runtime(&sec.runtime_id);
+            let sec_bot_sidebar = self.ui_state.bot_sidebar.state_for(&sec_authority);
+            let sec_custom_groups: Vec<BotSidebarGroup> = sec_bot_sidebar
+                .groups
+                .into_iter()
+                .map(|g| BotSidebarGroup {
+                    id: g.id,
+                    name: g.name,
+                    collapsed: g.collapsed,
+                })
+                .collect();
+            let sec_bot_group_assignments: HashMap<BotId, String> = sec_bot_sidebar
+                .bot_group_assignments
+                .into_iter()
+                .filter_map(|(bid, gid)| BotId::parse(bid).ok().map(|id| (id, gid)))
+                .collect();
+            let sec_bot_tags: HashMap<BotId, String> = sec_bot_sidebar
+                .bot_tags
+                .into_iter()
+                .filter_map(|(bid, tag)| BotId::parse(bid).ok().map(|id| (id, tag)))
+                .collect();
             sections.push(BotRuntimeSectionSnapshot {
                 runtime_id: sec.runtime_id,
                 display_name: sec.display_name,
@@ -1496,6 +1607,10 @@ impl VibexWorkbench {
                 room_previews: mirror.room_previews,
                 room_unread_counts: mirror.room_unread_counts,
                 selected_session_by_bot: mirror.selected_session_by_bot,
+                pinned_keys: sec_bot_sidebar.pinned_keys,
+                custom_groups: sec_custom_groups,
+                bot_group_assignments: sec_bot_group_assignments,
+                bot_tags: sec_bot_tags,
             });
         }
 
@@ -1745,6 +1860,9 @@ impl VibexWorkbench {
                 archived,
             } => {
                 self.archive_direct_topic_from_ui(bot_id, session_id, archived, cx);
+            }
+            BotSpaceCommand::DeleteDirectTopic { bot_id, session_id } => {
+                self.delete_direct_topic_from_ui(bot_id, session_id, cx);
             }
             BotSpaceCommand::ForkBtwToTopic {
                 bot_id,
@@ -2017,8 +2135,17 @@ impl VibexWorkbench {
                 self.stop_bot_live_copilot_from_ui(cx);
             }
             BotSpaceCommand::UpdateBotLiveConfig { bot_id, config } => {
+                let show_subtitles = config.show_subtitles;
                 self.ui_state.set_bot_live_config(&bot_id, config);
                 self.queue_ui_state();
+                if let Some(handle) = self.bot_live_pill_window {
+                    let target_bot_id = bot_id.clone();
+                    let _ = handle.update(cx, |surface, window, cx| {
+                        if surface.bot_id() == &target_bot_id {
+                            surface.set_show_subtitles(show_subtitles, window, cx);
+                        }
+                    });
+                }
                 cx.notify();
             }
             BotSpaceCommand::RefreshBotLiveCapabilities => {
@@ -2323,6 +2450,9 @@ impl VibexWorkbench {
                 paused,
             } => {
                 self.set_bot_routine_paused_from_ui(bot_id, task_id, paused, cx);
+            }
+            BotSpaceCommand::RunRoutineNow { bot_id, task_id } => {
+                self.run_bot_routine_now_from_ui(bot_id, task_id, cx);
             }
             BotSpaceCommand::DeleteRoutine { bot_id, task_id } => {
                 self.delete_bot_routine_from_ui(bot_id, task_id, cx);
@@ -3191,9 +3321,7 @@ impl VibexWorkbench {
     ) {
         self.bot_shell.room_send_tasks.remove(&room_id);
         self.bot_shell.sending_room_ids.remove(&room_id);
-        self.bot_shell
-            .room_streaming_replies
-            .retain(|(rid, _), _| rid != &room_id);
+        self.bot_shell.clear_room_streaming_for_room(&room_id);
         let scope_key = BotSpaceSnapshot::room_scope_key(&room_id);
         self.bot_shell.clear_queue_steer_for_scope(&scope_key);
         if pause_queue
@@ -3717,7 +3845,13 @@ impl VibexWorkbench {
             .bot_shell
             .room_streaming_replies
             .keys()
-            .filter(|(rid, _)| rid == &room_id)
+            .filter(|key| {
+                key.0 == room_id
+                    && !self
+                        .bot_shell
+                        .settling_room_streaming_replies
+                        .contains(*key)
+            })
             .map(|(_, bot_id)| bot_id.clone())
             .collect();
         let initial_targets = select_room_interrupt_targets(&candidates, &streaming_bot_ids);
@@ -3900,11 +4034,7 @@ impl VibexWorkbench {
 
     fn is_room_busy_for_queue(&self, room_id: &str) -> bool {
         if self.bot_shell.sending_room_ids.contains(room_id)
-            || self
-                .bot_shell
-                .room_streaming_replies
-                .keys()
-                .any(|(rid, _)| rid == room_id)
+            || self.bot_shell.has_active_room_streaming(room_id)
         {
             return true;
         }
@@ -4423,6 +4553,12 @@ impl VibexWorkbench {
             return;
         };
         let active_session_id = self.bot_shell.active_session_id_for_bot(&bot_id);
+        let prev_runtime = self.resolve_active_bot_runtime(&bot_id);
+        let model_triple_changed = prev_runtime.as_ref().is_none_or(|prev| {
+            prev.agent_id != selection.agent_id
+                || prev.auth_source != selection.auth_source
+                || prev.model != selection.model
+        });
 
         self.bot_shell
             .optimistic_bot_runtimes
@@ -4443,6 +4579,13 @@ impl VibexWorkbench {
         // is never polluted with modes/efforts unsupported by this model, while
         // preserving saved per-agent mode/effort defaults when `selection` leaves them unset.
         self.persist_runtime_selection(&selection);
+        if model_triple_changed {
+            // Feed the shared frequency counter whenever the user switches
+            // Agent/provider/model (not on pure effort/mode tweaks) so Bot
+            // choices rank alongside Project choices on the next open.
+            self.record_runtime_selection_use(&selection);
+            self.queue_ui_state();
+        }
         if let Some((prev_mode, prev_effort)) = prev_agent_defaults
             && let Some(saved_agent) = self
                 .ui_state
@@ -6751,6 +6894,10 @@ impl VibexWorkbench {
         let backdrop = self.backdrop();
         let theme_palette = build_bot_theme_palette(cx);
         let bot_appearance = self.build_bot_space_appearance(cx);
+        let initial_show_subtitles = self
+            .ui_state
+            .bot_live_config_for(&bot.id, bot.autonomy_preset)
+            .show_subtitles;
         let tokio = gpui_tokio::Tokio::handle(cx);
         let workbench = cx.weak_entity();
         let fallback_backend = backend.clone();
@@ -6774,6 +6921,7 @@ impl VibexWorkbench {
                     initial_error,
                     theme_palette,
                     bot_appearance,
+                    initial_show_subtitles,
                     fixed_region_mode,
                     canvas_overlay_mode,
                     takeoff_anchor,
@@ -8241,5 +8389,61 @@ mod tests {
         sync_bot_topic_projection_from_session(&mut topic, &stale_session);
         assert_eq!(topic.title, "Fix retry backoff");
         assert_eq!(topic.updated_at_ms, 240);
+    }
+
+    #[test]
+    fn direct_timeline_loading_distinguishes_in_flight_switch_from_empty_session() {
+        let sid_a = VibexSessionId::new();
+        let sid_b = VibexSessionId::new();
+
+        // Brand-new Bot with no session yet is genuinely empty, not loading.
+        assert!(!super::is_direct_timeline_loading(
+            None, None, None, false, false, true
+        ));
+        // Non-empty timeline is never loading.
+        assert!(!super::is_direct_timeline_loading(
+            Some(&sid_a),
+            Some(&sid_a),
+            Some(&sid_a),
+            true,
+            true,
+            false
+        ));
+        // Active session currently fetching its initial history IS loading.
+        assert!(super::is_direct_timeline_loading(
+            Some(&sid_a),
+            Some(&sid_a),
+            Some(&sid_a),
+            false,
+            true,
+            true
+        ));
+        // Active session that finished fetching 0 items is genuinely empty.
+        assert!(!super::is_direct_timeline_loading(
+            Some(&sid_a),
+            Some(&sid_a),
+            Some(&sid_a),
+            false,
+            false,
+            true
+        ));
+        // Switching to an uncached session whose select_session is in flight IS loading.
+        assert!(super::is_direct_timeline_loading(
+            Some(&sid_b),
+            Some(&sid_a),
+            Some(&sid_b),
+            false,
+            false,
+            true
+        ));
+        // Switching to a cached session with 0 items is genuinely empty (not loading).
+        assert!(!super::is_direct_timeline_loading(
+            Some(&sid_b),
+            Some(&sid_a),
+            Some(&sid_b),
+            true,
+            false,
+            true
+        ));
     }
 }

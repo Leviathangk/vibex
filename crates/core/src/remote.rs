@@ -1914,6 +1914,8 @@ impl RemoteAgentRequest {
             | Self::GetRuntimeEvents(_)
             | Self::GetSidebarOrganization(_)
             | Self::DownloadSessionCloneArtifactChunk(_) => true,
+            Self::BotRpc(request) => request.request.is_read_only(),
+            Self::ForgeRpc(request) => request.request.is_read_only(),
             Self::SendMessageWithMentions(_)
             | Self::SetSessionAccess(_)
             | Self::DelegateSession(_)
@@ -1921,8 +1923,6 @@ impl RemoteAgentRequest {
             | Self::ControlTeamTask(_)
             | Self::PresentTeam(_)
             | Self::AcknowledgeTeamEvents(_)
-            | Self::BotRpc(_)
-            | Self::ForgeRpc(_)
             | Self::CreateSession(_)
             | Self::CreateTerminalSession(_)
             | Self::ForkSession(_)
@@ -6304,6 +6304,44 @@ pub struct RemoteSidebarOrganizationSnapshot {
     /// standalone session.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub side_chat_parents: std::collections::BTreeMap<String, String>,
+    /// Active built-in control tools (embedded browser, computer use, phone
+    /// control) currently being driven by each session on the host.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub active_control_tools: std::collections::BTreeMap<String, Vec<crate::AgentBuiltinTool>>,
+    /// Pinned Bot & Group Room keys (`"bot:{bot_id}"`, `"room:{room_id}"`)
+    /// rendered in the Favorites Showcase at the top of the Bot sidebar, in
+    /// user-pinned order. Mirrors Desktop's `ui_state.bot_sidebar.pinned_keys`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_pinned_keys: Vec<String>,
+    /// User-defined collapsible Bot sidebar groups, in user display order.
+    /// Mirrors Desktop's `ui_state.bot_sidebar.groups`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bot_custom_groups: Vec<RemoteBotSidebarGroup>,
+    /// Assignment from Bot id -> custom Bot sidebar group id.
+    /// Mirrors Desktop's `ui_state.bot_sidebar.bot_group_assignments`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bot_group_assignments: std::collections::BTreeMap<String, String>,
+    /// Short per-Bot display tags (max 24 chars), keyed by Bot id.
+    /// Mirrors Desktop's `ui_state.bot_sidebar.bot_tags`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bot_tags: std::collections::BTreeMap<String, String>,
+    /// True when the publishing host populates authoritative Bot sidebar
+    /// organization fields (`bot_pinned_keys`, `bot_custom_groups`,
+    /// `bot_group_assignments`, `bot_tags`). Older hosts omit this field
+    /// (`false`), allowing clients to distinguish "host genuinely has empty
+    /// Bot organization" from "older host does not publish Bot organization".
+    #[serde(default)]
+    pub bot_sidebar_synced: bool,
+}
+
+/// One user-defined collapsible group in the Bots sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteBotSidebarGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 /// One message in the holder's pre-send queue, as the holder publishes it.
@@ -6457,6 +6495,47 @@ pub enum RemoteSidebarOrganizationMutation {
     SetSessionPinned {
         session_id: String,
         pinned: bool,
+    },
+    /// Pins or unpins a Bot (`"bot:{bot_id}"`) or Group Room (`"room:{room_id}"`)
+    /// in the Bot sidebar's top Favorites Showcase.
+    SetBotPinned {
+        key: String,
+        pinned: bool,
+    },
+    /// Creates a new user-defined collapsible Bot sidebar group.
+    CreateBotGroup {
+        name: String,
+    },
+    /// Renames an existing Bot sidebar group.
+    RenameBotGroup {
+        group_id: String,
+        name: String,
+    },
+    /// Deletes a Bot sidebar group (dissolves the group; member Bots stay intact).
+    DeleteBotGroup {
+        group_id: String,
+    },
+    /// Expands or collapses a Bot sidebar group.
+    SetBotGroupCollapsed {
+        group_id: String,
+        collapsed: bool,
+    },
+    /// Moves a Bot sidebar group up (`delta < 0`) or down (`delta > 0`).
+    MoveBotGroup {
+        group_id: String,
+        delta: i32,
+    },
+    /// Assigns a Bot to a custom group (`Some(group_id)`) or removes it (`None`).
+    AssignBotGroup {
+        bot_id: String,
+        #[serde(default)]
+        group_id: Option<String>,
+    },
+    /// Sets (`Some(tag)`) or clears (`None`) a short custom display tag on a Bot.
+    SetBotTag {
+        bot_id: String,
+        #[serde(default)]
+        tag: Option<String>,
     },
     SetSessionAutoContinue {
         session_id: String,

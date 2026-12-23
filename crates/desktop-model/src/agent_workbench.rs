@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use vibex_core::{
-    AgentDelegationId, AgentMessagePhase, AgentSession, AgentSessionState,
-    ElicitationRequestStatus, GoalAction, GoalChangeKind, GoalSnapshot, PermissionRequestStatus,
-    PlanStepPayload, PlanStepStatus, RetryPhase, TimelineItem, TimelineItemKind, TimelinePayload,
-    TimelineTurnStart, ToolCallPayload, ToolCallStatus, UiSurfaceStatus, VibexSessionId,
-    unix_timestamp_ms,
+    AgentDelegationId, AgentEventRawExtension, AgentMessagePhase, AgentSession, AgentSessionState,
+    CommandPayload, ElicitationRequestStatus, GoalAction, GoalChangeKind, GoalSnapshot,
+    PermissionRequestStatus, PlanStepPayload, PlanStepStatus, RetryPhase, TimelineItem,
+    TimelineItemKind, TimelinePayload, TimelineTurnStart, ToolCallPayload, ToolCallStatus,
+    UiSurfaceStatus, VibexSessionId, unix_timestamp_ms,
 };
 
 use crate::{ReasoningDisplayMode, SidebarState};
@@ -215,6 +215,15 @@ pub struct TimelineRow {
     pub runtime_attribution: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// The subagent this row's work belongs to, as an opaque reference: it
+    /// equals the [`Self::subagent_ref`] of the row that launched it. `None`
+    /// for the main conversation and for Agents that do not report subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_parent_ref: Option<String>,
+    /// Set on a row that launched a subagent (Claude Code's `Agent`/`Task`):
+    /// the reference that subagent's own rows carry as their parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +286,77 @@ pub struct TimelineConversationTurn {
     pub item_count: usize,
     pub started_at_ms: i64,
     pub ended_at_ms: Option<i64>,
+    /// The rows of each subagent this turn launched, keyed by the launching
+    /// row's [`TimelineRow::subagent_ref`] and in timeline order.
+    ///
+    /// Empty unless a surface asked for nesting ([`nest_subagent_rows`]): a
+    /// surface that does not draw subagent cards keeps every row in
+    /// `process_rows`, where it always was.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subagent_rows: BTreeMap<String, Vec<TimelineRow>>,
+}
+
+impl TimelineConversationTurn {
+    /// Every row of the turn: the user's, the process rows, the rows nested
+    /// under subagent cards, and the conclusion.
+    pub fn rows(&self) -> impl Iterator<Item = &TimelineRow> {
+        self.user_row
+            .iter()
+            .chain(self.process_rows.iter())
+            .chain(self.subagent_rows.values().flatten())
+            .chain(self.conclusion_row.iter())
+    }
+
+    /// The rows drawn inside the card `launch` opens, its subagents' cards
+    /// included, or none when `launch` launched no subagent.
+    pub fn subagent_descendants(&self, launch: &TimelineRow) -> Vec<&TimelineRow> {
+        let mut descendants = Vec::new();
+        let mut pending = launch
+            .subagent_ref
+            .as_deref()
+            .map(|subagent_ref| (subagent_ref, 1))
+            .into_iter()
+            .collect::<Vec<_>>();
+        while let Some((subagent_ref, depth)) = pending.pop() {
+            for row in self.subagent_rows.get(subagent_ref).into_iter().flatten() {
+                descendants.push(row);
+                if depth < SUBAGENT_NESTING_LIMIT
+                    && let Some(child) = row.subagent_ref.as_deref()
+                {
+                    pending.push((child, depth + 1));
+                }
+            }
+        }
+        descendants
+    }
+
+    /// The references of the subagent cards a nested row sits inside, the
+    /// innermost first; empty for a row the turn draws on its own.
+    pub fn enclosing_subagent_cards(&self, row: &TimelineRow) -> Vec<String> {
+        let mut cards = Vec::new();
+        let mut inner_id = row.id.as_str();
+        let mut parent = row.subagent_parent_ref.as_deref();
+        while let Some(subagent_ref) = parent {
+            let holds_inner = self
+                .subagent_rows
+                .get(subagent_ref)
+                .is_some_and(|rows| rows.iter().any(|nested| nested.id == inner_id));
+            if !holds_inner || cards.len() >= SUBAGENT_NESTING_LIMIT {
+                break;
+            }
+            cards.push(subagent_ref.to_string());
+            // The card's own launch sits inside another card when one holds it.
+            let Some(launch) = self
+                .rows()
+                .find(|launch| launch.subagent_ref.as_deref() == Some(subagent_ref))
+            else {
+                break;
+            };
+            inner_id = launch.id.as_str();
+            parent = launch.subagent_parent_ref.as_deref();
+        }
+        cards
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +384,10 @@ pub struct ActiveCollaborationProjection {
     pub status: vibex_core::ToolCallStatus,
     pub summary: String,
     pub agent_label: Option<String>,
+    /// When the work's first row was written, in Unix milliseconds, so a
+    /// list can say how long it has been running.
+    #[serde(default)]
+    pub started_at_ms: i64,
 }
 
 /// Provider-neutral metadata for a product-managed child Agent card. The
@@ -513,6 +597,9 @@ pub fn active_collaborations(items: &[TimelineItem]) -> Vec<ActiveCollaborationP
                 collaboration.agent_label.as_deref().unwrap_or_default()
             )
         });
+        let started_at_ms = latest_by_identity
+            .get(&identity)
+            .map_or(item.timestamp_ms, |previous| previous.started_at_ms);
         latest_by_identity.insert(
             identity,
             ActiveCollaborationProjection {
@@ -521,6 +608,7 @@ pub fn active_collaborations(items: &[TimelineItem]) -> Vec<ActiveCollaborationP
                 status: collaboration.status,
                 summary: collaboration.summary.clone(),
                 agent_label: collaboration.agent_label.clone(),
+                started_at_ms,
             },
         );
     }
@@ -549,6 +637,11 @@ pub fn active_collaborations(items: &[TimelineItem]) -> Vec<ActiveCollaborationP
 fn accumulated_streaming_reasoning(items: &[&TimelineItem]) -> Option<String> {
     let mut chunks: Vec<&str> = Vec::new();
     for item in items.iter().rev() {
+        // A subagent's thinking is its own; it is drawn under its subagent,
+        // never as what the turn itself is thinking.
+        if item.subagent_parent_ref().is_some() {
+            continue;
+        }
         match &item.payload {
             TimelinePayload::Reasoning(reasoning) if !reasoning.is_final => {
                 chunks.push(&reasoning.text);
@@ -740,10 +833,13 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
                     }
                 }
             }
+            // A subagent's thinking never reaches the turn's live status, so
+            // its rows stay, under its card, whatever the display mode.
             turn_rows.retain(|row| {
                 !(reasoning_display_mode == ReasoningDisplayMode::LatestAtBottom
                     && row.kind == TimelineRowKind::Reasoning
-                    && row.streaming)
+                    && row.streaming
+                    && row.subagent_parent_ref.is_none())
                     && row.kind != TimelineRowKind::PermissionResolution
                     && row.kind != TimelineRowKind::ElicitationResolution
                     && row.kind != TimelineRowKind::UiSurfaceAction
@@ -759,6 +855,13 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
             if settled_for_turn {
                 for row in &mut turn_rows {
                     if row.kind == TimelineRowKind::AgentMessage {
+                        row.streaming = false;
+                    }
+                }
+            }
+            if complete || superseded {
+                for row in &mut turn_rows {
+                    if row.kind == TimelineRowKind::Reasoning && row.subagent_parent_ref.is_some() {
                         row.streaming = false;
                     }
                 }
@@ -782,6 +885,7 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
                         && previous.conclusion == row.conclusion
                         && previous.last_sequence == row.first_sequence
                         && previous.runtime_attribution == row.runtime_attribution
+                        && previous.subagent_parent_ref == row.subagent_parent_ref
                 });
                 if merges && let Some(previous) = coalesced.last_mut() {
                     previous.body.push_str(&row.body);
@@ -845,6 +949,7 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
                 item_count: usize::from(turn.user_item.is_some()) + turn.response_items.len(),
                 started_at_ms,
                 ended_at_ms,
+                subagent_rows: BTreeMap::new(),
             }
         })
         .collect::<Vec<_>>();
@@ -893,9 +998,492 @@ pub fn timeline_conversation_turns_with_leading_turn_start(
             // start from until its first response arrives.
             started_at_ms: turn_started_at_ms(last_item.map(|item| item.timestamp_ms)),
             ended_at_ms: None,
+            subagent_rows: BTreeMap::new(),
         });
     }
     turns
+}
+
+/// How deep subagent cards nest: a subagent's subagent is one level more. A
+/// row whose chain of launches runs deeper stays among the turn's own rows.
+pub const SUBAGENT_NESTING_LIMIT: usize = 8;
+
+/// Moves each subagent's rows under the row that launched it.
+///
+/// A row whose [`TimelineRow::subagent_parent_ref`] names a launching row of
+/// the same turn leaves `process_rows` for [`TimelineConversationTurn::subagent_rows`],
+/// and the activity groups are recomputed over what stays. A subagent's own
+/// subagents nest the same way, one level per launch. A row whose launcher is
+/// not in the turn (a resumed subagent, a window cut above the launch) stays
+/// where it is, so nothing the timeline holds is ever hidden. The same holds
+/// for a launch that names itself or its own descendant as its parent: such a
+/// chain never reaches a card the turn draws, so its rows stay in place.
+pub fn nest_subagent_rows(turn: &mut TimelineConversationTurn) {
+    // Each launch's reference and the subagent that launched it, if any.
+    let mut launchers = BTreeMap::<String, Option<String>>::new();
+    for row in turn
+        .process_rows
+        .iter()
+        .chain(turn.conclusion_row.iter())
+        .chain(turn.subagent_rows.values().flatten())
+    {
+        if let Some(subagent_ref) = row.subagent_ref.as_ref() {
+            launchers
+                .entry(subagent_ref.clone())
+                .or_insert_with(|| row.subagent_parent_ref.clone());
+        }
+    }
+    // A launch is drawn when its chain of parents ends at the main
+    // conversation without a loop and within the nesting the desktop draws.
+    let drawn = |subagent_ref: &str| {
+        let mut current = subagent_ref;
+        let mut seen = BTreeSet::new();
+        loop {
+            if !seen.insert(current) || seen.len() > SUBAGENT_NESTING_LIMIT {
+                return false;
+            }
+            match launchers.get(current) {
+                Some(Some(parent)) if launchers.contains_key(parent) => current = parent,
+                Some(_) => return true,
+                None => return false,
+            }
+        }
+    };
+    let nests_under = |row: &TimelineRow| {
+        row.subagent_parent_ref
+            .as_deref()
+            .filter(|parent| drawn(parent))
+            .map(str::to_string)
+    };
+    if launchers.is_empty()
+        || !turn
+            .process_rows
+            .iter()
+            .any(|row| nests_under(row).is_some())
+    {
+        return;
+    }
+    let rows = std::mem::take(&mut turn.process_rows);
+    for row in rows {
+        match nests_under(&row) {
+            Some(parent) => {
+                turn.subagent_rows.entry(parent).or_default().push(row);
+            }
+            _ => turn.process_rows.push(row),
+        }
+    }
+    turn.process_activity_groups = timeline_process_activity_groups(&turn.process_rows);
+    turn.process_activity_groups_with_commands =
+        timeline_process_activity_groups_with_commands(&turn.process_rows);
+    turn.process_activity_groups_with_file_operations =
+        timeline_process_activity_groups_with_file_operations(&turn.process_rows);
+    turn.process_activity_groups_with_commands_and_file_operations =
+        timeline_process_activity_groups_with_commands_and_file_operations(&turn.process_rows);
+}
+
+/// The newest timeline item behind `row`, found by sequence in `items`, which
+/// is in sequence order like every timeline window.
+fn timeline_row_newest_item<'a>(
+    row: &TimelineRow,
+    items: &'a [TimelineItem],
+) -> Option<&'a TimelineItem> {
+    let end = items.partition_point(|item| item.sequence <= row.last_sequence);
+    items[..end]
+        .iter()
+        .rev()
+        .take_while(|item| item.sequence >= row.first_sequence)
+        .find(|item| {
+            row.item_ids
+                .iter()
+                .any(|id| id.as_str() == item.id.as_str())
+        })
+}
+
+const COMMAND_DESCRIPTION_INPUT_KEYS: &[&str] = &[
+    "description",
+    "Description",
+    "toolSummary",
+    "tool_summary",
+    "toolAction",
+    "tool_action",
+];
+
+const COMMAND_DESCRIPTION_META_KEYS: &[&str] =
+    &["description", "tool_summary", "tool_action", "prompt"];
+
+/// Human-readable intent description carried alongside an invocation, if any.
+///
+/// Agents attach a short intent summary either inside `raw_input` (e.g.
+/// Claude/DeepSeek `description`, Antigravity `toolSummary`/`toolAction`) or in
+/// `raw_extension.meta` (`description`/`prompt`).
+pub fn extension_description(
+    raw_extension: Option<&AgentEventRawExtension>,
+    fallback_input: Option<&str>,
+) -> Option<String> {
+    if let Some(description) = input_json_string(
+        raw_extension,
+        fallback_input,
+        COMMAND_DESCRIPTION_INPUT_KEYS,
+    ) {
+        return Some(description);
+    }
+    let meta = &raw_extension?.meta;
+    COMMAND_DESCRIPTION_META_KEYS.iter().find_map(|key| {
+        meta.get(*key)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Human-readable intent description carried alongside a command execution, if any.
+pub fn command_description(command: &CommandPayload) -> Option<String> {
+    extension_description(command.raw_extension.as_ref(), None)
+        .map(|description| single_line_whitespace(&description))
+        .filter(|description| !description.is_empty())
+}
+
+fn input_json_string(
+    raw_extension: Option<&AgentEventRawExtension>,
+    fallback_input: Option<&str>,
+    keys: &[&str],
+) -> Option<String> {
+    let candidates = [
+        raw_extension.and_then(|extension| extension.raw_input.as_deref()),
+        raw_extension
+            .and_then(|extension| extension.full_detail.as_deref())
+            .and_then(|detail| detail.raw_input.as_deref()),
+        fallback_input,
+    ];
+    for source in candidates.into_iter().flatten() {
+        if source.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(source) else {
+            continue;
+        };
+        if let Some(found) = keys.iter().find_map(|key| {
+            value
+                .get(*key)?
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        }) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn single_line_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_command_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with("mcp__") {
+        return false;
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let bare = normalized
+        .strip_prefix("client_")
+        .or_else(|| normalized.strip_prefix("acp_"))
+        .or_else(|| normalized.strip_prefix("developer__"))
+        .unwrap_or(normalized.as_str());
+    matches!(
+        bare,
+        "command"
+            | "command_execution"
+            | "execute"
+            | "exec"
+            | "exec_command"
+            | "execute_code"
+            | "shell"
+            | "shell_command"
+            | "run_shell_command"
+            | "run_command"
+            | "terminal"
+            | "bash"
+            | "powershell"
+    )
+}
+
+fn is_command_tool_call(tool: &ToolCallPayload) -> bool {
+    is_command_tool_name(&tool.tool_name)
+        || tool
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.meta.get(vibex_core::CLAUDE_TOOL_NAME_META_KEY))
+            .is_some_and(|name| is_command_tool_name(name))
+}
+
+fn is_command_activity_row(row: &TimelineRow, items: &[TimelineItem]) -> bool {
+    if row.kind == TimelineRowKind::Command {
+        return true;
+    }
+    timeline_row_newest_item(row, items).is_some_and(|item| match &item.payload {
+        TimelinePayload::Command(_) => true,
+        TimelinePayload::ToolCall(tool) => is_command_tool_call(tool),
+        _ => false,
+    })
+}
+
+fn fallback_activity_label(primary: &str, row_title: &str) -> Option<String> {
+    let primary = primary.trim();
+    if !primary.is_empty() {
+        return Some(primary.to_string());
+    }
+    let title = row_title.trim();
+    (!title.is_empty()).then(|| title.to_string())
+}
+
+/// What a reader calls the activity `row` stands for: the tool call's own
+/// title, the command's intent description, the file, rather than the
+/// provider's tool kind or a raw shell command line.
+///
+/// Command rows (and command-executing tool calls) return their human-readable
+/// description when present and an empty string otherwise, so raw shell lines
+/// do not surface in compact status bars.
+pub fn timeline_row_activity_label(row: &TimelineRow, items: &[TimelineItem]) -> String {
+    let label = match timeline_row_newest_item(row, items).map(|item| &item.payload) {
+        Some(TimelinePayload::Command(command)) => command_description(command),
+        Some(TimelinePayload::ToolCall(tool)) if is_command_tool_call(tool) => {
+            extension_description(tool.raw_extension.as_ref(), tool.input_summary.as_deref())
+                .map(|description| single_line_whitespace(&description))
+                .filter(|description| !description.is_empty())
+        }
+        Some(TimelinePayload::ToolCall(tool)) => fallback_activity_label(&tool.summary, &row.title),
+        Some(TimelinePayload::FileOperation(file)) => {
+            fallback_activity_label(&file.summary, &row.title)
+        }
+        Some(TimelinePayload::WebSearch(search)) => {
+            fallback_activity_label(&search.query, &row.title)
+        }
+        Some(TimelinePayload::Collaboration(collaboration)) => {
+            fallback_activity_label(&collaboration.summary, &row.title)
+        }
+        _ if row.kind == TimelineRowKind::Command => None,
+        _ => fallback_activity_label("", &row.title),
+    };
+    label
+        .map(|label| {
+            label
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(160)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a subagent card states about its subagent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentCardFacts {
+    /// The subagent type (`Explore`, a custom agent's name, ...).
+    pub subagent_type: Option<String>,
+    /// What the main conversation asked it to do.
+    pub description: Option<String>,
+    /// Totals Claude Code reported when the subagent finished.
+    pub total_tokens: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub tool_use_count: Option<u64>,
+    /// Calls the turn shows under the card so far.
+    pub nested_tool_count: usize,
+    /// The newest nested row, for a running card's "current step".
+    pub current_step: Option<String>,
+}
+
+/// Reads the facts of the subagent `row` launched, from its timeline items and
+/// the rows nested under it.
+pub fn subagent_card_facts(
+    row: &TimelineRow,
+    items: &[TimelineItem],
+    nested: &[TimelineRow],
+) -> SubagentCardFacts {
+    let launch_item = timeline_row_newest_item(row, items);
+    let meta = |key: &str| launch_item.and_then(|item| item.event_meta_value(key));
+    let number = |key: &str| meta(key).and_then(|value| value.parse::<u64>().ok());
+    let launch_tool = launch_item.and_then(|item| match &item.payload {
+        TimelinePayload::ToolCall(tool) => Some(tool),
+        _ => None,
+    });
+    // A long prompt cuts the recorded input short of valid JSON; the call's
+    // title and the scalar type key still name the subagent then.
+    let raw_input = launch_tool
+        .and_then(|tool| tool.raw_extension.as_ref())
+        .and_then(|extension| extension.raw_input.as_deref())
+        .and_then(|input| serde_json::from_str::<serde_json::Value>(input).ok());
+    let input_text = |key: &str| {
+        raw_input
+            .as_ref()
+            .and_then(|input| input.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let tool_rows = nested
+        .iter()
+        .filter(|nested| is_subagent_tool_row(nested.kind))
+        .count();
+    SubagentCardFacts {
+        subagent_type: meta(vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY)
+            .map(str::to_string)
+            .or_else(|| input_text("subagent_type")),
+        description: input_text("description").or_else(|| {
+            launch_tool
+                .map(|tool| tool.summary.trim())
+                .filter(|summary| !summary.is_empty())
+                .map(str::to_string)
+        }),
+        total_tokens: number(vibex_core::CLAUDE_AGENT_TOTAL_TOKENS_META_KEY),
+        duration_ms: number(vibex_core::CLAUDE_AGENT_DURATION_MS_META_KEY),
+        tool_use_count: number(vibex_core::CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY),
+        nested_tool_count: tool_rows,
+        current_step: nested
+            .iter()
+            .rev()
+            .find(|nested| is_subagent_tool_row(nested.kind))
+            .map(|nested| timeline_row_activity_label(nested, items))
+            .filter(|title| !title.trim().is_empty()),
+    }
+}
+
+/// Whether `row` is a row of the session's background task list (see
+/// [`vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION`]). Such a row stays
+/// open while its work runs, which is not what the turn itself is doing.
+fn is_background_task_row(row: &TimelineRow, items: &[TimelineItem]) -> bool {
+    row.kind == TimelineRowKind::Collaboration
+        && timeline_row_newest_item(row, items).is_some_and(|item| {
+            matches!(
+                &item.payload,
+                TimelinePayload::Collaboration(collaboration)
+                    if collaboration.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+            )
+        })
+}
+
+fn is_subagent_tool_row(kind: TimelineRowKind) -> bool {
+    matches!(
+        kind,
+        TimelineRowKind::ToolCall
+            | TimelineRowKind::Command
+            | TimelineRowKind::FileOperation
+            | TimelineRowKind::WebSearch
+            | TimelineRowKind::Collaboration
+            | TimelineRowKind::ImageGeneration
+    )
+}
+
+/// What a running turn is waiting on, in priority order.
+///
+/// One reason for every surface: the request a person has to answer first,
+/// then a retry, then the subagents and background agents holding the turn
+/// open, then the tool that is running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnWaitReason {
+    /// A permission card is waiting for an answer.
+    Approval { title: String },
+    /// The provider is waiting to retry a model request.
+    Retry { title: String, detail: String },
+    /// Subagents of this turn are still working.
+    Subagents { count: usize, latest: String },
+    /// Work the Agent sent to the background holds the turn open.
+    BackgroundTasks { count: usize, latest: String },
+    /// A tool call is running.
+    Tool { title: String },
+}
+
+/// The one reason a running `turn` is still open, if the timeline says.
+///
+/// `background_tasks` reads the session's running background-task rows (see
+/// [`active_collaborations`]); it is only called when nothing in the turn
+/// itself is running, which is how a turn held open by background subagents
+/// reads. The turn's own background-task rows never count as a running tool,
+/// and running shell commands are omitted so neither command descriptions nor
+/// raw command lines appear in the status bar above the composer.
+pub fn turn_wait_reason(
+    turn: &TimelineConversationTurn,
+    items: &[TimelineItem],
+    background_tasks: impl FnOnce() -> Vec<ActiveCollaborationProjection>,
+) -> Option<TurnWaitReason> {
+    if turn.complete || turn.superseded {
+        return None;
+    }
+    let rows = turn
+        .process_rows
+        .iter()
+        .chain(turn.subagent_rows.values().flatten())
+        .collect::<Vec<_>>();
+    if turn.pending_permission
+        && let Some(row) = rows.iter().rev().find(|row| row.pending_permission)
+    {
+        if is_command_activity_row(row, items) {
+            return None;
+        }
+        let title = timeline_row_activity_label(row, items);
+        return (!title.is_empty()).then_some(TurnWaitReason::Approval { title });
+    }
+    if let Some(row) = turn
+        .process_rows
+        .iter()
+        .rev()
+        .find(|row| row.kind == TimelineRowKind::Retry && row.streaming)
+    {
+        return Some(TurnWaitReason::Retry {
+            title: row.title.clone(),
+            detail: row.body.clone(),
+        });
+    }
+    let running_subagents = turn
+        .process_rows
+        .iter()
+        .filter(|row| row.subagent_ref.is_some() && row.streaming)
+        .collect::<Vec<_>>();
+    if let Some(latest) = running_subagents.last() {
+        return Some(TurnWaitReason::Subagents {
+            count: running_subagents.len(),
+            latest: timeline_row_activity_label(latest, items),
+        });
+    }
+    if let Some(row) = turn.process_rows.iter().rev().find(|row| {
+        is_subagent_tool_row(row.kind) && row.streaming && !is_background_task_row(row, items)
+    }) {
+        if is_command_activity_row(row, items) {
+            return None;
+        }
+        let title = timeline_row_activity_label(row, items);
+        return (!title.is_empty()).then_some(TurnWaitReason::Tool { title });
+    }
+    // Background work only explains a turn that shows nothing else going on:
+    // while the model writes or thinks, that is what the turn is doing.
+    let busy = turn.live_status.is_some()
+        || turn
+            .conclusion_row
+            .as_ref()
+            .is_some_and(|row| row.streaming)
+        || turn
+            .process_rows
+            .iter()
+            .any(|row| row.streaming && !is_background_task_row(row, items));
+    if busy {
+        return None;
+    }
+    let background_tasks = background_tasks();
+    let held_by = background_tasks
+        .iter()
+        .filter(|task| task.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION)
+        .collect::<Vec<_>>();
+    held_by
+        .last()
+        .map(|latest| TurnWaitReason::BackgroundTasks {
+            count: held_by.len(),
+            latest: latest.summary.clone(),
+        })
 }
 
 pub fn timeline_process_activity_groups(rows: &[TimelineRow]) -> Vec<TimelineProcessActivityGroup> {
@@ -929,7 +1517,11 @@ fn timeline_process_activity_groups_matching(
     let mut group_start = None;
 
     for (index, row) in rows.iter().enumerate() {
-        if (is_process_activity_row(row.kind) && !row.id.starts_with("delegation:"))
+        // A subagent's launch is its own card, like a managed child's, and is
+        // never folded into a run of tool lines.
+        if (is_process_activity_row(row.kind)
+            && !row.id.starts_with("delegation:")
+            && row.subagent_ref.is_none())
             || (include_commands && row.kind == TimelineRowKind::Command)
             || (include_file_operations && row.kind == TimelineRowKind::FileOperation)
         {
@@ -1251,6 +1843,13 @@ fn tool_call_row_id(tool_call_id: &str, item: &TimelineItem) -> String {
     format!("tool:{tool_call_id}:{}", item.sequence)
 }
 
+/// Whether `item` continues the same speaker as `row`: the main conversation,
+/// or one and the same subagent. A subagent's words never fold into the main
+/// conversation's row, nor into another subagent's.
+fn same_subagent(row: &TimelineRow, item: &TimelineItem) -> bool {
+    row.subagent_parent_ref.as_deref() == item.subagent_parent_ref()
+}
+
 fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
     let resolved_permission_ids = items
         .iter()
@@ -1296,6 +1895,7 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                         && row.streaming
                         && row.conclusion == final_answer
                         && runtime_attribution_is_compatible(row, item)
+                        && same_subagent(row, item)
                 }) {
                     previous.body.push_str(&delta.text_delta);
                     if delta.text_delta.contains(RECONNECT_PROGRESS_PREFIX) {
@@ -1324,6 +1924,8 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                         failed: false,
                         runtime_attribution: runtime_attribution(item),
                         file_path: None,
+                        subagent_parent_ref: item.subagent_parent_ref().map(str::to_string),
+                        subagent_ref: None,
                     });
                 }
             }
@@ -1340,6 +1942,7 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                     row.kind == TimelineRowKind::AgentMessage
                         && row.streaming
                         && runtime_attribution_is_compatible(row, item)
+                        && same_subagent(row, item)
                 }) {
                     previous.body = message_text;
                     record_row_item(previous, item);
@@ -1377,6 +1980,7 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
                         row.kind == TimelineRowKind::Reasoning
                             && row.streaming
                             && runtime_attribution_is_compatible(row, item)
+                            && same_subagent(row, item)
                     })
                 {
                     previous.body.push_str(&reasoning.text);
@@ -1412,21 +2016,28 @@ fn timeline_rows_from_refs(items: &[&TimelineItem]) -> Vec<TimelineRow> {
             // Sessions recorded before the transcript tail stopped echoing
             // the wire keep those copies on disk; they are not drawn.
             TimelinePayload::ToolCall(tool) if is_claude_transcript_echo(tool) => {}
-            TimelinePayload::ToolCall(tool) => rows.push(simple_row(
-                item,
-                tool_call_row_id(&tool.tool_call_id, item),
-                TimelineRowKind::ToolCall,
-                tool.tool_name.clone(),
-                tool.output_summary
-                    .clone()
-                    .or_else(|| tool.input_summary.clone())
-                    .unwrap_or_else(|| tool.summary.clone()),
-                matches!(
-                    tool.status,
-                    vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
-                ),
-                true,
-            )),
+            TimelinePayload::ToolCall(tool) => {
+                let mut row = simple_row(
+                    item,
+                    tool_call_row_id(&tool.tool_call_id, item),
+                    TimelineRowKind::ToolCall,
+                    tool.tool_name.clone(),
+                    tool.output_summary
+                        .clone()
+                        .or_else(|| tool.input_summary.clone())
+                        .unwrap_or_else(|| tool.summary.clone()),
+                    matches!(
+                        tool.status,
+                        vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
+                    ),
+                    true,
+                );
+                // A subagent card states how its subagent ended.
+                if row.subagent_ref.is_some() {
+                    row.failed = tool.status == vibex_core::ToolCallStatus::Failed;
+                }
+                rows.push(row);
+            }
             TimelinePayload::Command(command) => rows.push(simple_row(
                 item,
                 format!("command:{}", item.id),
@@ -1863,6 +2474,8 @@ fn simple_row(
         failed: false,
         runtime_attribution: runtime_attribution(item),
         file_path: None,
+        subagent_parent_ref: item.subagent_parent_ref().map(str::to_string),
+        subagent_ref: item.subagent_ref().map(str::to_string),
     }
 }
 
@@ -3371,6 +3984,718 @@ mod tests {
         assert!(!timeline_turns[0].process_rows[0].streaming);
     }
 
+    fn claude_tool_item(
+        sequence: i64,
+        tool_call_id: &str,
+        summary: &str,
+        status: ToolCallStatus,
+        raw_input: Option<serde_json::Value>,
+        meta: &[(&str, &str)],
+    ) -> TimelineItem {
+        let mut item = item(
+            sequence,
+            None,
+            TimelinePayload::ToolCall(ToolCallPayload {
+                tool_call_id: tool_call_id.into(),
+                tool_name: "think".into(),
+                status,
+                summary: summary.into(),
+                input_summary: None,
+                output_summary: None,
+                raw_extension: Some(vibex_core::AgentEventRawExtension::new(
+                    Vec::new(),
+                    raw_input.map(|input| input.to_string()),
+                    None,
+                    Vec::new(),
+                    meta.iter()
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .collect(),
+                    false,
+                )),
+            }),
+        );
+        item.source = TimelineSource::Provider;
+        item
+    }
+
+    fn subagent_delta(sequence: i64, subagent_ref: &str, text: &str) -> TimelineItem {
+        let mut item = item(
+            sequence,
+            None,
+            TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                text_delta: text.into(),
+                chunk_index: 0,
+                phase: Some(AgentMessagePhase::Commentary),
+            }),
+        );
+        item.provider_correlation_id = Some(vibex_core::claude_subagent_message_correlation_id(
+            subagent_ref,
+            None,
+        ));
+        item
+    }
+
+    /// A Claude subagent's call and words carry its reference; its words are
+    /// never folded into the main conversation's, nor chosen as the answer; a
+    /// surface that nests moves them under the launching call.
+    fn subagent_turn_items(launch_status: ToolCallStatus) -> Vec<TimelineItem> {
+        let launch_meta: Vec<(&str, &str)> = if launch_status == ToolCallStatus::Completed {
+            vec![
+                (vibex_core::CLAUDE_SUBAGENT_REF_META_KEY, "ref_a"),
+                (vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY, "Explore"),
+                (vibex_core::CLAUDE_AGENT_TOTAL_TOKENS_META_KEY, "34500"),
+                (vibex_core::CLAUDE_AGENT_DURATION_MS_META_KEY, "62000"),
+                (vibex_core::CLAUDE_AGENT_TOOL_USE_COUNT_META_KEY, "12"),
+            ]
+        } else {
+            vec![(vibex_core::CLAUDE_SUBAGENT_REF_META_KEY, "ref_a")]
+        };
+        vec![
+            item(
+                1,
+                None,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Map the protocol".into(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+            ),
+            item(
+                2,
+                None,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "Let me look. ".into(),
+                    chunk_index: 0,
+                    phase: None,
+                }),
+            ),
+            subagent_delta(3, "ref_a", "I will read the envelope first."),
+            claude_tool_item(
+                4,
+                "call_agent",
+                "Explore the protocol",
+                launch_status,
+                Some(json!({ "description": "Explore the protocol", "subagent_type": "Explore" })),
+                &launch_meta,
+            ),
+            claude_tool_item(
+                5,
+                "call_read",
+                "Read protocol.rs",
+                ToolCallStatus::Completed,
+                None,
+                &[(vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, "ref_a")],
+            ),
+            subagent_delta(6, "ref_a", "The protocol has three layers."),
+            item(
+                7,
+                None,
+                TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                    text_delta: "Done.".into(),
+                    chunk_index: 1,
+                    phase: None,
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn subagent_words_stay_their_own_and_never_become_the_answer() {
+        let items = subagent_turn_items(ToolCallStatus::Completed);
+        let rows = timeline_rows(&items);
+        let main = rows
+            .iter()
+            .find(|row| row.body.starts_with("Let me look."))
+            .expect("the main conversation's row");
+        assert_eq!(main.body, "Let me look. ", "no subagent text folded in");
+        assert_eq!(main.subagent_parent_ref, None);
+        let subagent = rows
+            .iter()
+            .find(|row| row.body.contains("envelope"))
+            .expect("the subagent's row");
+        assert_eq!(subagent.subagent_parent_ref.as_deref(), Some("ref_a"));
+        let launch = rows
+            .iter()
+            .find(|row| row.subagent_ref.is_some())
+            .expect("the launching row");
+        assert_eq!(launch.subagent_ref.as_deref(), Some("ref_a"));
+
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let conclusion = turns[0].conclusion_row.as_ref().expect("an answer");
+        assert!(
+            !conclusion.body.contains("three layers"),
+            "the subagent's words are never the answer: {:?}",
+            conclusion.body
+        );
+        assert!(turns[0].subagent_rows.is_empty(), "nesting is opt-in");
+    }
+
+    #[test]
+    fn nesting_moves_a_subagent_s_rows_under_its_launch_and_reads_its_totals() {
+        let items = subagent_turn_items(ToolCallStatus::Completed);
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let before = turns[0].process_rows.len();
+        nest_subagent_rows(&mut turns[0]);
+        let nested = turns[0].subagent_rows.get("ref_a").expect("nested rows");
+        assert_eq!(nested.len(), 3, "two words rows and one call");
+        assert_eq!(turns[0].process_rows.len(), before - 3);
+        assert!(
+            turns[0]
+                .process_rows
+                .iter()
+                .all(|row| row.subagent_parent_ref.is_none())
+        );
+
+        let launch = turns[0]
+            .process_rows
+            .iter()
+            .find(|row| row.subagent_ref.is_some())
+            .unwrap();
+        let facts = subagent_card_facts(launch, &items, nested);
+        assert_eq!(facts.subagent_type.as_deref(), Some("Explore"));
+        assert_eq!(facts.description.as_deref(), Some("Explore the protocol"));
+        assert_eq!(facts.total_tokens, Some(34_500));
+        assert_eq!(facts.duration_ms, Some(62_000));
+        assert_eq!(facts.tool_use_count, Some(12));
+        assert_eq!(facts.nested_tool_count, 1);
+        assert_eq!(facts.current_step.as_deref(), Some("Read protocol.rs"));
+
+        // Nesting twice changes nothing.
+        let once = turns[0].clone();
+        nest_subagent_rows(&mut turns[0]);
+        assert_eq!(turns[0], once);
+    }
+
+    #[test]
+    fn a_running_turn_says_it_waits_on_its_subagent() {
+        let mut items = subagent_turn_items(ToolCallStatus::Started);
+        items.truncate(6);
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Running), true);
+        let turn = turns.last_mut().unwrap();
+        nest_subagent_rows(turn);
+        assert_eq!(
+            turn_wait_reason(turn, &items, Vec::new),
+            Some(TurnWaitReason::Subagents {
+                count: 1,
+                latest: "Explore the protocol".into(),
+            })
+        );
+
+        // Without a running subagent or tool, background work holding the
+        // turn open is the reason, even though its own row is in the turn
+        // and still open.
+        let mut quiet = items[..1].to_vec();
+        quiet.push(background_task_item(2, "task-a", ToolCallStatus::Started));
+        let turns = timeline_conversation_turns(&quiet, Some(AgentSessionState::Running), true);
+        assert!(
+            turns.last().unwrap().process_rows[0].streaming,
+            "the task's row is open while it runs"
+        );
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &quiet, || active_collaborations(
+                &quiet
+            )),
+            Some(TurnWaitReason::BackgroundTasks {
+                count: 1,
+                latest: "npm run dev".into(),
+            })
+        );
+        // While the model writes, that is what the turn is doing, and the
+        // task list is not even read.
+        let mut writing = items[..2].to_vec();
+        writing.push(background_task_item(3, "task-a", ToolCallStatus::Started));
+        let turns = timeline_conversation_turns(&writing, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &writing, || {
+                panic!("the task list is only read when the turn shows nothing else")
+            }),
+            None
+        );
+    }
+
+    fn background_task_item(sequence: i64, task: &str, status: ToolCallStatus) -> TimelineItem {
+        let mut item = item(
+            sequence,
+            None,
+            TimelinePayload::Collaboration(vibex_core::CollaborationPayload {
+                action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.into(),
+                status,
+                summary: "npm run dev".into(),
+                agent_label: Some("Background command".into()),
+                delegation_id: None,
+                child_session_id: None,
+                raw_extension: None,
+            }),
+        );
+        item.provider_correlation_id = Some(format!("claude-task:{task}"));
+        item
+    }
+
+    /// A model retry is named even when a later row, such as a background
+    /// task's, landed after it.
+    #[test]
+    fn a_retry_is_named_even_when_it_is_not_the_last_row() {
+        let items = vec![
+            item(
+                1,
+                None,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Map the protocol".into(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+            ),
+            retry_item(2, "retry-1", RetryPhase::Started, Some(1), Some(3), None),
+            background_task_item(3, "task-a", ToolCallStatus::Started),
+        ];
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Running), true);
+        assert!(matches!(
+            turn_wait_reason(turns.last().unwrap(), &items, Vec::new),
+            Some(TurnWaitReason::Retry { .. })
+        ));
+    }
+
+    #[test]
+    fn running_command_wait_reason_omits_command_description_and_raw_command() {
+        let user = item(
+            1,
+            None,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Run clippy".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+
+        let mut meta = BTreeMap::new();
+        meta.insert("description".to_string(), "Run targeted clippy".to_string());
+        let described_by_meta = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && \\\ncargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(r#"{"CommandLine":"mkdir -p ~/tmp && \\\ncargo clippy"}"#.into()),
+                        None,
+                        Vec::new(),
+                        meta,
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns =
+            timeline_conversation_turns(&described_by_meta, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
+        assert_eq!(
+            timeline_row_activity_label(&turn.process_rows[0], &described_by_meta),
+            "Run targeted clippy"
+        );
+        assert_eq!(
+            turn_wait_reason(turn, &described_by_meta, || {
+                panic!("a running command does not fall through to background tasks")
+            }),
+            None
+        );
+
+        let described_by_input = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && \\\ncargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(
+                            r#"{"CommandLine":"mkdir -p ~/tmp && \\\ncargo clippy","toolSummary":"Prepare temp dir and lint"}"#
+                                .into(),
+                        ),
+                        None,
+                        Vec::new(),
+                        BTreeMap::new(),
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns = timeline_conversation_turns(
+            &described_by_input,
+            Some(AgentSessionState::Running),
+            true,
+        );
+        let turn = turns.last().unwrap();
+        assert_eq!(
+            timeline_row_activity_label(&turn.process_rows[0], &described_by_input),
+            "Prepare temp dir and lint"
+        );
+        assert_eq!(turn_wait_reason(turn, &described_by_input, Vec::new), None);
+
+        let mut truncated_ext = AgentEventRawExtension::new(
+            Vec::new(),
+            Some(r#"{"CommandLine":"mkdir -p ~/tmp && ...(truncated)"#.into()),
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            true,
+        );
+        truncated_ext.full_detail = Some(Box::new(vibex_core::AgentEventFullDetail {
+            raw_input: Some(
+                r#"{"CommandLine":"mkdir -p ~/tmp && cargo clippy","toolAction":"Running clippy checks"}"#
+                    .into(),
+            ),
+            raw_output: None,
+            display_output: None,
+            diffs: Vec::new(),
+            truncated: false,
+        }));
+        let described_by_full_detail = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && cargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: Some(truncated_ext),
+                }),
+            ),
+        ];
+        let turns = timeline_conversation_turns(
+            &described_by_full_detail,
+            Some(AgentSessionState::Running),
+            true,
+        );
+        let turn = turns.last().unwrap();
+        assert_eq!(
+            timeline_row_activity_label(&turn.process_rows[0], &described_by_full_detail),
+            "Running clippy checks"
+        );
+        assert_eq!(
+            turn_wait_reason(turn, &described_by_full_detail, Vec::new),
+            None
+        );
+
+        let undescribed = vec![
+            user,
+            item(
+                2,
+                None,
+                TimelinePayload::Command(CommandPayload {
+                    command: "mkdir -p ~/tmp && \\\ncargo clippy".into(),
+                    cwd: None,
+                    status: vibex_core::CommandStatus::Started,
+                    exit_code: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+            background_task_item(3, "task-a", ToolCallStatus::Started),
+        ];
+        let turns =
+            timeline_conversation_turns(&undescribed, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
+        assert_eq!(
+            timeline_row_activity_label(&turn.process_rows[0], &undescribed),
+            ""
+        );
+        assert_eq!(
+            turn_wait_reason(turn, &undescribed, || {
+                panic!("a running command does not fall through to background tasks")
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn running_command_tool_call_wait_reason_omits_command_description_and_raw_command() {
+        let user = item(
+            1,
+            None,
+            TimelinePayload::UserMessage(UserMessagePayload {
+                text: "Check workspace".into(),
+                attachments: Vec::new(),
+                ..Default::default()
+            }),
+        );
+
+        let mut claude_meta = BTreeMap::new();
+        claude_meta.insert(
+            vibex_core::CLAUDE_TOOL_NAME_META_KEY.to_string(),
+            "Bash".to_string(),
+        );
+        let described = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "call-1".into(),
+                    tool_name: "execute".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "mkdir -p ~/tmp && \\\ncargo test".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(
+                            r#"{"command":"mkdir -p ~/tmp && cargo test","description":"Run desktop-model tests"}"#
+                                .into(),
+                        ),
+                        None,
+                        Vec::new(),
+                        claude_meta.clone(),
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns = timeline_conversation_turns(&described, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
+        assert_eq!(
+            timeline_row_activity_label(&turn.process_rows[0], &described),
+            "Run desktop-model tests"
+        );
+        assert_eq!(turn_wait_reason(turn, &described, Vec::new), None);
+
+        let undescribed = vec![
+            user.clone(),
+            item(
+                2,
+                None,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "call-2".into(),
+                    tool_name: "execute".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "mkdir -p ~/tmp && \\\ncargo test".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: Some(AgentEventRawExtension::new(
+                        Vec::new(),
+                        Some(r#"{"command":"mkdir -p ~/tmp && cargo test"}"#.into()),
+                        None,
+                        Vec::new(),
+                        claude_meta,
+                        false,
+                    )),
+                }),
+            ),
+        ];
+        let turns =
+            timeline_conversation_turns(&undescribed, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &undescribed, Vec::new),
+            None
+        );
+
+        let non_command = vec![
+            user,
+            item(
+                2,
+                None,
+                TimelinePayload::ToolCall(ToolCallPayload {
+                    tool_call_id: "call-3".into(),
+                    tool_name: "read_file".into(),
+                    status: ToolCallStatus::Started,
+                    summary: "Read protocol.rs".into(),
+                    input_summary: None,
+                    output_summary: None,
+                    raw_extension: None,
+                }),
+            ),
+        ];
+        let turns =
+            timeline_conversation_turns(&non_command, Some(AgentSessionState::Running), true);
+        assert_eq!(
+            turn_wait_reason(turns.last().unwrap(), &non_command, Vec::new),
+            Some(TurnWaitReason::Tool {
+                title: "Read protocol.rs".into(),
+            })
+        );
+    }
+
+    /// A subagent's thinking is drawn under its card in every display mode;
+    /// only the main conversation's thinking moves to the live status.
+    #[test]
+    fn subagent_thinking_survives_the_latest_at_bottom_mode() {
+        let mut items = subagent_turn_items(ToolCallStatus::Started);
+        items.truncate(5);
+        let mut thought = item(
+            6,
+            None,
+            TimelinePayload::Reasoning(vibex_core::ReasoningPayload {
+                text: "Start with the envelope.".into(),
+                is_final: false,
+            }),
+        );
+        thought.provider_correlation_id = Some(vibex_core::claude_subagent_message_correlation_id(
+            "ref_a", None,
+        ));
+        items.push(thought);
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Running), true);
+        let turn = turns.last().unwrap();
+        let row = turn
+            .process_rows
+            .iter()
+            .find(|row| row.kind == TimelineRowKind::Reasoning)
+            .expect("the subagent's thinking keeps its row");
+        assert_eq!(row.subagent_parent_ref.as_deref(), Some("ref_a"));
+        assert!(row.streaming);
+        assert_eq!(turn.live_status, None, "it is not the turn's own thinking");
+
+        let turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let row = turns[0]
+            .process_rows
+            .iter()
+            .find(|row| row.kind == TimelineRowKind::Reasoning)
+            .expect("a settled turn keeps it too");
+        assert!(!row.streaming, "and it no longer streams");
+    }
+
+    /// A failed subagent's card reads as failed, and a prompt long enough to
+    /// cut its recorded input short still leaves the card its task.
+    #[test]
+    fn a_failed_subagent_with_a_long_prompt_keeps_its_status_and_task() {
+        let mut items = subagent_turn_items(ToolCallStatus::Failed);
+        let TimelinePayload::ToolCall(tool) = &mut items[3].payload else {
+            panic!("the launching call");
+        };
+        let extension = tool.raw_extension.as_mut().unwrap();
+        extension.raw_input =
+            Some(r#"{"description":"Explore the protocol","prompt":"Read every"#.into());
+        extension.meta.insert(
+            vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY.into(),
+            "Explore".into(),
+        );
+        let raw_input = extension.raw_input.clone().unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&raw_input).is_err());
+
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        nest_subagent_rows(&mut turns[0]);
+        let launch = turns[0]
+            .process_rows
+            .iter()
+            .find(|row| row.subagent_ref.is_some())
+            .unwrap();
+        assert!(launch.failed);
+        let nested = turns[0].subagent_rows.get("ref_a").unwrap();
+        let facts = subagent_card_facts(launch, &items, nested);
+        assert_eq!(facts.subagent_type.as_deref(), Some("Explore"));
+        assert_eq!(facts.description.as_deref(), Some("Explore the protocol"));
+    }
+
+    /// A turn's helpers reach the rows nested under its cards: every row,
+    /// the rows a card draws, and the cards around a nested row.
+    #[test]
+    fn nested_rows_stay_reachable_from_their_turn() {
+        let mut items = subagent_turn_items(ToolCallStatus::Completed);
+        items.push(claude_tool_item(
+            8,
+            "call_inner",
+            "Plan the layers",
+            ToolCallStatus::Completed,
+            None,
+            &[
+                (vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, "ref_a"),
+                (vibex_core::CLAUDE_SUBAGENT_REF_META_KEY, "ref_b"),
+            ],
+        ));
+        items.push(claude_tool_item(
+            9,
+            "call_grep",
+            "Grep envelope",
+            ToolCallStatus::Completed,
+            None,
+            &[(vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, "ref_b")],
+        ));
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let flat = turns[0].rows().count();
+        nest_subagent_rows(&mut turns[0]);
+        let turn = &turns[0];
+        assert_eq!(turn.rows().count(), flat, "nesting hides no row");
+
+        let launch = turn
+            .process_rows
+            .iter()
+            .find(|row| row.subagent_ref.as_deref() == Some("ref_a"))
+            .unwrap();
+        let descendants = turn.subagent_descendants(launch);
+        assert_eq!(
+            descendants.len(),
+            turn.subagent_rows.values().map(Vec::len).sum::<usize>(),
+            "the outer card draws its subagent's rows and its subagent's subagent's"
+        );
+        let grep = descendants
+            .iter()
+            .find(|row| row.first_sequence == 9)
+            .expect("the inner subagent's call");
+        assert_eq!(
+            turn.enclosing_subagent_cards(grep),
+            vec!["ref_b".to_string(), "ref_a".to_string()]
+        );
+        assert!(turn.enclosing_subagent_cards(launch).is_empty());
+    }
+
+    /// A launch that names itself, or its own descendant, as its parent never
+    /// reaches a card the turn draws, so its rows stay among the turn's own.
+    #[test]
+    fn nesting_leaves_a_launch_loop_where_it_is() {
+        let launch = |sequence: i64, call: &str, subagent_ref: &str, parent: &str| {
+            claude_tool_item(
+                sequence,
+                call,
+                call,
+                ToolCallStatus::Completed,
+                None,
+                &[
+                    (vibex_core::CLAUDE_SUBAGENT_REF_META_KEY, subagent_ref),
+                    (vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, parent),
+                ],
+            )
+        };
+        let items = vec![
+            item(
+                1,
+                None,
+                TimelinePayload::UserMessage(UserMessagePayload {
+                    text: "Go".into(),
+                    attachments: Vec::new(),
+                    ..Default::default()
+                }),
+            ),
+            launch(2, "self", "ref_self", "ref_self"),
+            launch(3, "ping", "ref_ping", "ref_pong"),
+            launch(4, "pong", "ref_pong", "ref_ping"),
+            claude_tool_item(
+                5,
+                "read",
+                "Read",
+                ToolCallStatus::Completed,
+                None,
+                &[(vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY, "ref_ping")],
+            ),
+        ];
+        let mut turns = timeline_conversation_turns(&items, Some(AgentSessionState::Idle), false);
+        let before = turns[0].process_rows.clone();
+        nest_subagent_rows(&mut turns[0]);
+        assert_eq!(turns[0].process_rows, before, "every row stays in view");
+        assert!(turns[0].subagent_rows.is_empty());
+    }
+
     #[test]
     fn conversation_turn_projection_keeps_user_and_one_combined_agent_conclusion() {
         let items = [
@@ -3723,6 +5048,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let rows = vec![
             row("tool:read", TimelineRowKind::ToolCall),
@@ -3763,6 +5090,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let rows = vec![
             row("tool:read", TimelineRowKind::ToolCall),

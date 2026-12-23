@@ -224,28 +224,31 @@ use vibex_desktop_model::{
     PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
     ReasoningExpansionMode, RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection,
     RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
-    SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
-    SidebarHierarchyMode, SidebarModeTabOrder, SidebarMutationOutcome, SidebarMutationRejection,
-    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
-    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
+    SUBAGENT_NESTING_LIMIT, SessionContentWidthMode, SessionGroupSplitPosition,
+    SessionGroupUiState, SessionUiState, SidebarHierarchyMode, SidebarModeTabOrder,
+    SidebarMutationOutcome, SidebarMutationRejection, SidebarOrganizationItem,
+    SidebarOrganizationScope, SidebarOrganizationState, SidebarOrganizationView,
+    SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
     SidebarSessionSort, SidebarState, SidebarTopNavItem, SidebarTopNavMoveAction, SidebarUiState,
-    SidebarWorkspaceProjection, StartupDestination, TerminalOpenMode, TerminalWorkingDirectory,
-    ThemeMode as ModelThemeMode, ThrottledUiStateWriter, TimelineAnchorSpan,
-    TimelineConversationTurn, TimelineDelegationProjection, TimelineFollowState, TimelineModel,
-    TimelineProcessActivityGroup, TimelineRow, TimelineRowKind, UiStateStore, UnifiedDiffLineKind,
-    UpdateChannelPreference, WorkbenchRoute, WorkspaceContextProjection, WorkspaceLayoutState,
-    WorkspaceStateScope, WorktreeLifecycleDisplayState, active_collaborations,
-    clamp_editor_autosave_delay_ms, complete_string_order, composer_trigger_at,
-    current_active_goal, current_agent_plan, custom_worktree_path_is_absolute,
-    has_managed_child_agent_delegations, is_runtime_model_favorite, move_string_relative,
-    move_strings_relative, ordered_agent_ids, parse_unified_diff,
-    predicted_session_input_from_items, runtime_auth_source_use_count, runtime_selection_use_count,
+    SidebarWorkspaceProjection, StartupDestination, SubagentCardFacts, TerminalOpenMode,
+    TerminalWorkingDirectory, ThemeMode as ModelThemeMode, ThrottledUiStateWriter,
+    TimelineAnchorSpan, TimelineConversationTurn, TimelineDelegationProjection,
+    TimelineFollowState, TimelineModel, TimelineProcessActivityGroup, TimelineRow, TimelineRowKind,
+    TurnWaitReason, UiStateStore, UnifiedDiffLineKind, UpdateChannelPreference, WorkbenchRoute,
+    WorkspaceContextProjection, WorkspaceLayoutState, WorkspaceStateScope,
+    WorktreeLifecycleDisplayState, active_collaborations, clamp_editor_autosave_delay_ms,
+    complete_string_order, composer_trigger_at, current_active_goal, current_agent_plan,
+    custom_worktree_path_is_absolute, has_managed_child_agent_delegations,
+    is_runtime_model_favorite, move_string_relative, move_strings_relative, nest_subagent_rows,
+    ordered_agent_ids, parse_unified_diff, predicted_session_input_from_items,
+    runtime_auth_source_use_count, runtime_selection_use_count,
     sidebar_project_custom_logo_file_is_valid, sidebar_project_items_for_workspace_with_sort,
     sidebar_project_items_with_sort, sidebar_project_projections_with_workspace_order_and_sort,
-    sidebar_root_items, split_share, timeline_agent_message_count_after_sequence,
-    timeline_conversation_turns, timeline_conversation_turns_with_leading_turn_start,
-    timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation,
+    sidebar_root_items, split_share, subagent_card_facts,
+    timeline_agent_message_count_after_sequence, timeline_conversation_turns,
+    timeline_conversation_turns_with_leading_turn_start,
+    timeline_conversation_turns_with_reasoning_mode, timeline_row_delegation, turn_wait_reason,
 };
 use vibex_desktop_runtime::DriverState;
 use vibex_desktop_runtime::{
@@ -7607,6 +7610,14 @@ fn remote_sidebar_mutation_allows_parked_authority(
             | vibex_core::RemoteSidebarOrganizationMutation::SetProjectCollapsed { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::SetWorkspaceCollapsed { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::SetSessionPinned { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::CreateGroup { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::RenameGroup { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::DeleteGroup { .. }
@@ -7771,6 +7782,48 @@ fn remote_sidebar_mutation_is_queue_mutation(
             | vibex_core::RemoteSidebarOrganizationMutation::SetQueueManual { .. }
             | vibex_core::RemoteSidebarOrganizationMutation::SendQueuedSendNow { .. }
     )
+}
+
+fn remote_sidebar_mutation_is_bot_sidebar_mutation(
+    mutation: &vibex_core::RemoteSidebarOrganizationMutation,
+) -> bool {
+    matches!(
+        mutation,
+        vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
+            | vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
+    )
+}
+
+fn remap_remote_sidebar_bot_group_id(
+    mutation: &mut vibex_core::RemoteSidebarOrganizationMutation,
+    from: &str,
+    to: &str,
+) {
+    match mutation {
+        vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup { group_id, .. }
+        | vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { group_id }
+        | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed {
+            group_id, ..
+        }
+        | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { group_id, .. }
+            if group_id == from =>
+        {
+            *group_id = to.to_string();
+        }
+        vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup {
+            group_id: Some(group_id),
+            ..
+        } if group_id == from => {
+            *group_id = to.to_string();
+        }
+        _ => {}
+    }
 }
 
 fn sidebar_animation_id(scope: &'static str, state: SidebarAnimationState) -> ElementId {
@@ -8671,7 +8724,10 @@ impl ChildAgentTimelineState {
                 key.reasoning_display_mode,
             )
             .into_iter()
-            .map(Rc::new)
+            .map(|mut turn| {
+                nest_subagent_rows(&mut turn);
+                Rc::new(turn)
+            })
             .collect::<Vec<_>>(),
         );
         self.projection.turns = Some((key, turns.clone()));
@@ -9024,6 +9080,11 @@ pub struct SessionView {
     timeline_estimated_turn_heights: BTreeMap<String, (u64, f32)>,
     timeline_turn_layout_signature_cache: BTreeMap<String, (u64, u64)>,
     timeline_process_unit_heights: BTreeMap<String, TimelineProcessUnitHeight>,
+    /// What each Claude subagent card states, keyed by its launching row and
+    /// valid for the rows it was read from.
+    claude_subagent_card_facts_cache: HashMap<String, (u64, SubagentCardFacts)>,
+    /// How many subagent cards the row being rendered sits inside.
+    claude_subagent_card_depth: usize,
     /// The process-unit walk of each turn, keyed by turn id and stamped with the
     /// fingerprint of the inputs the walk read.
     ///
@@ -9320,6 +9381,8 @@ impl SessionView {
             timeline_estimated_turn_heights: BTreeMap::new(),
             timeline_turn_layout_signature_cache: BTreeMap::new(),
             timeline_process_unit_heights: BTreeMap::new(),
+            claude_subagent_card_facts_cache: HashMap::new(),
+            claude_subagent_card_depth: 0,
             timeline_process_units_cache: BTreeMap::new(),
             timeline_group_row_heights: BTreeMap::new(),
             #[cfg(test)]
@@ -9687,6 +9750,13 @@ fn timeline_item_resident_bytes(item: &TimelineItem) -> usize {
                 .map(|block| block.block_type.len().saturating_add(block.summary.len()))
                 .chain(extension.raw_input.iter().map(String::len))
                 .chain(extension.raw_output.iter().map(|output| output.text.len()))
+                .chain(extension.display_output.iter().map(String::len))
+                .chain(
+                    extension
+                        .full_detail
+                        .iter()
+                        .map(|detail| detail.text_bytes()),
+                )
                 .chain(
                     extension
                         .locations
@@ -10242,6 +10312,8 @@ fn refresh_conversation_turns_cache_incrementally(
             None
         },
     );
+    let mut suffix = suffix;
+    suffix.iter_mut().for_each(nest_subagent_rows);
     let Some(first_suffix) = suffix.first() else {
         return false;
     };
@@ -10339,7 +10411,11 @@ fn agent_streaming_delta_updates(
         let TimelinePayload::AgentMessageDelta(delta) = &event.item.payload else {
             return None;
         };
-        if delta.text_delta.contains("Reconnecting... ") {
+        // A subagent's words go under its card, which only the projection
+        // places; they never extend the main conversation's row in place.
+        if delta.text_delta.contains("Reconnecting... ")
+            || event.item.subagent_parent_ref().is_some()
+        {
             return None;
         }
         updates.push(AgentStreamingDeltaUpdate {
@@ -10589,6 +10665,7 @@ fn append_agent_streaming_deltas_to_cache(
     };
     if last_turn.complete
         || last_row.kind != TimelineRowKind::AgentMessage
+        || last_row.subagent_parent_ref.is_some()
         || !last_row.streaming
         || last_row.conclusion != conclusion
         || updates.iter().any(|update| update.conclusion != conclusion)
@@ -10641,6 +10718,7 @@ fn append_agent_streaming_deltas_to_cache(
         .user_row
         .iter_mut()
         .chain(turn.process_rows.iter_mut())
+        .chain(turn.subagent_rows.values_mut().flatten())
         .chain(turn.conclusion_row.iter_mut())
     {
         row.turn_item_count = turn.item_count;
@@ -10719,7 +10797,7 @@ fn agent_reasoning_delta_updates(
         let TimelinePayload::Reasoning(reasoning) = &event.item.payload else {
             return None;
         };
-        if reasoning.is_final {
+        if reasoning.is_final || event.item.subagent_parent_ref().is_some() {
             return None;
         }
         updates.push(AgentReasoningDeltaUpdate {
@@ -10775,6 +10853,7 @@ fn append_agent_reasoning_deltas_to_cache(
             last_turn.process_rows.last().filter(|row| {
                 row.kind == TimelineRowKind::Reasoning
                     && row.streaming
+                    && row.subagent_parent_ref.is_none()
                     && row.last_sequence == previous_sequence
                     && updates
                         .iter()
@@ -10862,6 +10941,7 @@ fn append_agent_reasoning_deltas_to_cache(
         .user_row
         .iter_mut()
         .chain(turn.process_rows.iter_mut())
+        .chain(turn.subagent_rows.values_mut().flatten())
         .chain(turn.conclusion_row.iter_mut())
     {
         row.turn_item_count = turn.item_count;
@@ -11673,11 +11753,7 @@ fn timeline_scroll_offset_for_anchor(
 /// of the rows it still holds. A turn whose rows are all empty has no identity
 /// to anchor on and reports `None`.
 fn timeline_turn_anchor_span(turn: &TimelineConversationTurn) -> Option<TimelineAnchorSpan> {
-    let rows = turn
-        .user_row
-        .iter()
-        .chain(turn.process_rows.iter())
-        .chain(turn.conclusion_row.iter());
+    let rows = turn.rows();
     let mut span: Option<TimelineAnchorSpan> = None;
     for row in rows {
         span = Some(match span {
@@ -12011,6 +12087,55 @@ fn agent_generation_status_label(
     agent_generation_phase_label(agent_generation_phase(turn), locale).to_string()
 }
 
+/// How many subagent cards keep their facts cached before the cache starts
+/// over.
+const CLAUDE_SUBAGENT_CARD_FACTS_CACHE_LIMIT: usize = 256;
+
+/// The [`VibexWorkbench::timeline_command_expansion`] key of a subagent card.
+fn timeline_subagent_card_key(subagent_ref: &str) -> String {
+    format!("subagent-card:{subagent_ref}")
+}
+
+/// The words the information bar states for what a running turn waits on.
+fn turn_wait_reason_text(reason: &TurnWaitReason) -> String {
+    match reason {
+        TurnWaitReason::Approval { title } => title.clone(),
+        TurnWaitReason::Retry { title, detail } => {
+            let detail = detail.lines().next().unwrap_or_default().trim();
+            if detail.is_empty() {
+                title.clone()
+            } else {
+                format!("{title} · {detail}")
+            }
+        }
+        TurnWaitReason::Subagents { count: 1, latest } => locale::text_filled(
+            "Waiting on subagent: {name}",
+            "等待子代理：{name}",
+            "等待子代理：{name}",
+            &[("name", latest.clone())],
+        ),
+        TurnWaitReason::Subagents { count, latest } => locale::text_filled(
+            "Waiting on {count} subagents · {name}",
+            "等待 {count} 个子代理 · {name}",
+            "等待 {count} 個子代理 · {name}",
+            &[("count", count.to_string()), ("name", latest.clone())],
+        ),
+        TurnWaitReason::BackgroundTasks { count: 1, latest } => locale::text_filled(
+            "Waiting on background work: {name}",
+            "等待后台工作：{name}",
+            "等待背景工作：{name}",
+            &[("name", latest.clone())],
+        ),
+        TurnWaitReason::BackgroundTasks { count, latest } => locale::text_filled(
+            "Waiting on {count} background tasks · {name}",
+            "等待 {count} 个后台任务 · {name}",
+            "等待 {count} 個背景任務 · {name}",
+            &[("count", count.to_string()), ("name", latest.clone())],
+        ),
+        TurnWaitReason::Tool { title } => title.clone(),
+    }
+}
+
 fn agent_generation_tool_call_count(turn: &TimelineConversationTurn) -> usize {
     turn.process_rows
         .iter()
@@ -12058,9 +12183,8 @@ fn agent_generation_compaction_count(
 }
 
 fn timeline_turn_file_changes_cache_sequence(turn: &TimelineConversationTurn) -> i64 {
-    turn.process_rows
-        .iter()
-        .chain(turn.conclusion_row.iter())
+    // A subagent's file changes are the turn's too, under its card or not.
+    turn.rows()
         .filter(|row| row.kind == TimelineRowKind::FileOperation)
         .map(|row| row.last_sequence)
         .max()
@@ -12633,13 +12757,22 @@ fn session_search_highlighted_text(
 /// Style painted behind one matched keyword.
 ///
 /// Only the keyword is tinted — never the message around it — and the find
-/// bar's current match is painted stronger than the other hits, so the row the
-/// bar scrolled to stays identifiable inside a wall of text.
+/// bar's current match wears solid warning fill paired with warning foreground
+/// ink so the active hit stays legible inside a wall of text.
 pub(crate) fn session_search_keyword_highlight(active: bool, cx: &App) -> HighlightStyle {
-    HighlightStyle {
-        background_color: Some(cx.theme().warning.opacity(if active { 0.65 } else { 0.42 })),
-        font_weight: Some(FontWeight::BOLD),
-        ..Default::default()
+    if active {
+        HighlightStyle {
+            color: Some(cx.theme().warning_foreground),
+            background_color: Some(cx.theme().warning),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        }
+    } else {
+        HighlightStyle {
+            background_color: Some(cx.theme().warning.opacity(0.42)),
+            font_weight: Some(FontWeight::BOLD),
+            ..Default::default()
+        }
     }
 }
 
@@ -14528,7 +14661,7 @@ impl Render for TimelineSurfaceView {
         // `cached` applies its style to the view, and a surface that sizes
         // itself through `flex_1` inside the pane needs the wrapper to take the
         // pane's height first.
-        // Note: `contain_text_selection` in `gpui-base 1.0.0` mutates the
+        // Note: `contain_text_selection` in `gpui-base 1.1.0` mutates the
         // `TextSelectionScopeStacks` global via `cx.global_mut` during every
         // layout/prepaint/paint pass, which invalidates gpui-fast view
         // retention across the entire window.
@@ -16646,6 +16779,9 @@ pub struct VibexWorkbench {
     /// this records rather than from what `new_session_agent_id` already says.
     new_session_logo_swap: Option<NewSessionLogoSwap>,
     new_session_runtime_selection: Option<SessionRuntimeSelection>,
+    /// Whether `new_session_runtime_selection` was resolved against a
+    /// provisional profile-only catalog before `list_runtime_options` arrived.
+    new_session_runtime_selection_provisional: bool,
     /// A chip tuning a new-session draft asked for, waiting for a frame that has
     /// a window to write it with.
     ///
@@ -16749,9 +16885,13 @@ pub struct VibexWorkbench {
     /// project sidebar list, addressable like delegated sessions).
     side_chat_sessions_by_id: BTreeMap<String, AgentSession>,
     /// Side-chat `side_chat_id -> (parent_session_id, Option<parent_title>)`
-    /// links discovered via `@` mention discovery for sessions not yet recorded
-    /// in local UI state.
+    /// links discovered via `@` mention discovery or remote sidebar snapshots
+    /// for sessions not yet recorded in local UI state.
     discovered_side_chat_parents: BTreeMap<String, (String, Option<String>)>,
+    /// Side-chat session ids advertised by the active remote authority's
+    /// sidebar organization snapshot (including hosts that publish ids without
+    /// a parent map). Cleared on authority switches.
+    remote_side_chat_session_ids: BTreeSet<String>,
     /// Retained render boundaries for open Side Chat tabs in [`CodeWorkbench`].
     side_chat_pane_views: BTreeMap<String, Entity<SideChatPaneView>>,
     /// Floating selection toolbar controller (Copy / Quote / Translate / Side Chat).
@@ -16844,6 +16984,10 @@ pub struct VibexWorkbench {
     /// out a shared handle keeps a split from deep-copying that list N times a
     /// frame.
     runtime_catalog: Option<Rc<SessionRuntimeOptionCatalog>>,
+    /// Whether `runtime_catalog` is currently a provisional configured-model
+    /// catalog built from profiles alone (before `AgentAccount` and route
+    /// options arrive from `list_runtime_options`).
+    runtime_catalog_is_provisional: bool,
     /// The cascade projections the composer renders, memoized against the
     /// catalog and selection each was derived from.
     ///
@@ -17108,6 +17252,7 @@ pub struct VibexWorkbench {
     auto_continue_countdown_tasks: BTreeMap<String, Task<()>>,
     last_visibility: WorkbenchVisibility,
     boot_task: Option<Task<()>>,
+    boot_generation: u64,
     event_task: Option<Task<()>>,
     agent_overview_task: Option<Task<()>>,
     /// Pacing and single-flight state for the background reads this shell
@@ -17632,6 +17777,7 @@ impl VibexWorkbench {
         let request = vibex_core::FetchTimelineItemRequest {
             session_id: item.session_id.clone(),
             sequence,
+            include_full_detail: true,
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
@@ -18427,6 +18573,19 @@ impl VibexWorkbench {
                 CodeWorkbenchEvent::InsertComposerReference { text, focus } => {
                     this.insert_composer_text_reference(text.clone(), *focus, window, cx);
                 }
+                CodeWorkbenchEvent::SendDiffReviewToAgent {
+                    workspace_id,
+                    prompt,
+                    auto_send,
+                } => {
+                    this.send_diff_review_to_agent(
+                        workspace_id.clone(),
+                        prompt.clone(),
+                        *auto_send,
+                        window,
+                        cx,
+                    );
+                }
                 CodeWorkbenchEvent::FocusWorkspaceSearchRequested => {
                     this.open_right_rail_mode(RightRailMode::Files, cx);
                 }
@@ -19118,6 +19277,7 @@ impl VibexWorkbench {
             new_session_agent_id: None,
             new_session_logo_swap: None,
             new_session_runtime_selection: None,
+            new_session_runtime_selection_provisional: false,
             pending_new_session_chip_selection: None,
             new_session_tools: SessionToolSettings::default(),
             new_session_runtime_menu_open: false,
@@ -19157,6 +19317,7 @@ impl VibexWorkbench {
             child_agent_rail_view: None,
             side_chat_sessions_by_id: BTreeMap::new(),
             discovered_side_chat_parents: BTreeMap::new(),
+            remote_side_chat_session_ids: BTreeSet::new(),
             side_chat_pane_views: BTreeMap::new(),
             selection_menu: crate::selection_menu::SelectionMenuController::default(),
             selection_menu_settle_task: None,
@@ -19182,6 +19343,7 @@ impl VibexWorkbench {
             child_agent_render_session: None,
             agent_streaming_surface_visible,
             runtime_catalog: None,
+            runtime_catalog_is_provisional: false,
             runtime_cascade_projection: Vec::new(),
             runtime_provider_profiles: Vec::new(),
             optimistic_runtime_selections: BTreeMap::new(),
@@ -19288,6 +19450,7 @@ impl VibexWorkbench {
             auto_continue_countdown_tasks: BTreeMap::new(),
             last_visibility: WorkbenchVisibility::resolve(DEFAULT_WIDTH, DEFAULT_HEIGHT),
             boot_task: None,
+            boot_generation: 0,
             event_task: None,
             agent_overview_task: None,
             remote_reads: RemoteReadState::default(),
@@ -19536,13 +19699,37 @@ impl VibexWorkbench {
     /// and when a panel is already on screen — the reader's own panel is never
     /// replaced under them. The bridge only attached here, so a shell driving a
     /// paired remote runtime never opens a panel for the machine underneath.
+    /// Returns `true` when an automatic computer-use panel open belongs to the
+    /// active Bot SayGo session driving the host's real screen and the user has
+    /// not opted into auto-opening the monitor panel during SayGo.
+    pub(crate) fn should_suppress_computer_panel_for_saygo(
+        &self,
+        computer_session_id: Option<&vibex_core::ComputerSessionId>,
+        agent_session_id: &VibexSessionId,
+    ) -> bool {
+        should_suppress_auto_computer_panel_for_saygo(
+            self.ui_state.computer.auto_open_panel_in_saygo,
+            self.ui_state.computer.virtual_desktop,
+            self.bot_shell.active_live_copilot.as_ref(),
+            computer_session_id,
+            agent_session_id,
+        )
+    }
+
     pub(crate) fn open_computer_panel_for_agent(
         &mut self,
+        computer_session_id: Option<vibex_core::ComputerSessionId>,
         agent_session_id: VibexSessionId,
         cx: &mut Context<Self>,
     ) {
         self.record_computer_session(&agent_session_id);
         if !self.ui_state.computer.auto_open_panel {
+            return;
+        }
+        if self.should_suppress_computer_panel_for_saygo(
+            computer_session_id.as_ref(),
+            &agent_session_id,
+        ) {
             return;
         }
         if self.computer_panel_window.is_some() || self.computer_panel_embedded.is_some() {
@@ -20715,9 +20902,11 @@ impl VibexWorkbench {
             };
             return;
         };
+        let boot_generation = self.bump_boot_generation();
         self.runtime_status = RuntimeStatus::Starting;
         self.runtime_note = None;
         self.runtime_note_error = None;
+        self.disconnect_remote_client(cx);
         self.detach_local_runtime(cx);
         let pending_shutdown = self.runtime_shutdown_done.take();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -20769,6 +20958,23 @@ impl VibexWorkbench {
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        // A newer runtime switch superseded this local boot while it was
+                        // starting in the background. Shut the orphaned runtime down
+                        // instead of overwriting the active authority's UI state/workspace.
+                        if let Ok(Ok((runtime, _, _))) = outcome {
+                            let shutdown =
+                                gpui_tokio::Tokio::spawn(
+                                    cx,
+                                    async move { runtime.shutdown().await },
+                                );
+                            this.retired_runtime_shutdowns
+                                .push(cx.spawn(async move |_, _| {
+                                    let _ = shutdown.await;
+                                }));
+                        }
+                        return;
+                    }
                     match outcome {
                         Ok(Ok((runtime, loaded_state, persistence_note))) => {
                             eprintln!("vibex-foundation: runtime-ready");
@@ -21387,11 +21593,35 @@ impl VibexWorkbench {
             .get(authority)
             .map(|parked_unread| parked_unread.session_ids.clone())
             .unwrap_or_default();
+        view.side_chat_session_ids = self
+            .ui_state
+            .session
+            .side_chat_sessions
+            .values()
+            .cloned()
+            .collect();
+        view.side_chat_parents = self
+            .ui_state
+            .session
+            .side_chat_sessions
+            .iter()
+            .filter(|(parent, side)| parent != side)
+            .map(|(parent, side)| (side.clone(), parent.clone()))
+            .collect();
+        let parked_bot_sidebar = self.ui_state.bot_sidebar.state_for(authority);
+        view.bot_pinned_keys = parked_bot_sidebar.pinned_keys;
+        view.bot_custom_groups = parked_bot_sidebar.groups;
+        view.bot_group_assignments = parked_bot_sidebar.bot_group_assignments;
+        view.bot_tags = parked_bot_sidebar.bot_tags;
         sidebar_organization_revision(&mut view);
         view
     }
 
     fn sidebar_organization_view(&self) -> SidebarOrganizationView {
+        let active_bot_sidebar = self
+            .ui_state
+            .bot_sidebar
+            .state_for(self.ui_state.sidebar.active_authority());
         let mut view = SidebarOrganizationView {
             revision: 0,
             organization: self.ui_state.sidebar.organization.clone(),
@@ -21450,6 +21680,18 @@ impl VibexWorkbench {
             scheduled_sends: self.published_scheduled_sends(),
             side_chat_session_ids: self.known_side_chat_session_ids(),
             side_chat_parents: self.known_side_chat_parents(),
+            active_control_tools: self
+                .session_active_controls
+                .iter()
+                .filter_map(|(session_id, controls)| {
+                    let tools = controls.active_tools();
+                    (!tools.is_empty()).then(|| (session_id.clone(), tools))
+                })
+                .collect(),
+            bot_pinned_keys: active_bot_sidebar.pinned_keys,
+            bot_custom_groups: active_bot_sidebar.groups,
+            bot_group_assignments: active_bot_sidebar.bot_group_assignments,
+            bot_tags: active_bot_sidebar.bot_tags,
         };
         // Keep the remote order complete even when a newly-created Worktree has
         // not been written to the persisted preference list yet. This lets a
@@ -22149,6 +22391,7 @@ impl VibexWorkbench {
         snapshot: &vibex_core::RemoteSidebarOrganizationSnapshot,
     ) {
         let view = SidebarOrganizationView::from_remote(snapshot);
+        self.ingest_remote_side_chat_metadata(&view.side_chat_session_ids, &view.side_chat_parents);
         // Hydrate the remote pre-send queue even when the remote sidebar has no
         // custom folders or ordering yet, so switching away and back always
         // restores queued messages from the remote authority.
@@ -22173,6 +22416,21 @@ impl VibexWorkbench {
         self.ui_state.sidebar.project_appearances = view.project_appearances;
         self.ui_state.sidebar.worktree_titles = view.worktree_titles;
         self.ui_state.sidebar.project_location_preferences = view.project_location_preferences;
+        if snapshot.bot_sidebar_synced {
+            let active_authority = self.ui_state.sidebar.active_authority().to_string();
+            let bot_pinned_keys = view.bot_pinned_keys.clone();
+            let bot_custom_groups = view.bot_custom_groups.clone();
+            let bot_group_assignments = view.bot_group_assignments.clone();
+            let bot_tags = view.bot_tags.clone();
+            self.ui_state
+                .bot_sidebar
+                .mutate_state_for(&active_authority, |bot_state| {
+                    bot_state.pinned_keys = bot_pinned_keys;
+                    bot_state.groups = bot_custom_groups;
+                    bot_state.bot_group_assignments = bot_group_assignments;
+                    bot_state.bot_tags = bot_tags;
+                });
+        }
         let actively_viewed = self
             .actively_viewed_project_session_id()
             .map(|id| id.as_str().to_string());
@@ -22288,6 +22546,20 @@ impl VibexWorkbench {
                 arrangement.project_location_preferences =
                     view.project_location_preferences.clone();
             });
+        if snapshot.bot_sidebar_synced {
+            let bot_pinned_keys = view.bot_pinned_keys.clone();
+            let bot_custom_groups = view.bot_custom_groups.clone();
+            let bot_group_assignments = view.bot_group_assignments.clone();
+            let bot_tags = view.bot_tags.clone();
+            self.ui_state
+                .bot_sidebar
+                .mutate_state_for(authority, |bot_state| {
+                    bot_state.pinned_keys = bot_pinned_keys;
+                    bot_state.groups = bot_custom_groups;
+                    bot_state.bot_group_assignments = bot_group_assignments;
+                    bot_state.bot_tags = bot_tags;
+                });
+        }
         self.sidebar_mirrors
             .update_organization(runtime_id, snapshot.clone());
         self.sidebar_store.invalidate_projection(runtime_id);
@@ -24376,21 +24648,47 @@ impl VibexWorkbench {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
-        let known_group_ids = pending
-            .local_created_group_id
-            .as_deref()
-            .map(|local_id| {
-                self.ui_state
-                    .sidebar
-                    .arrangement_for(&authority)
-                    .organization
-                    .groups
-                    .keys()
-                    .filter(|id| id.as_str() != local_id)
-                    .cloned()
-                    .collect::<BTreeSet<_>>()
-            })
-            .unwrap_or_default();
+        let is_bot_group_create = matches!(
+            &pending.mutation,
+            vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { .. }
+        );
+        let known_group_ids = if !is_bot_group_create {
+            pending
+                .local_created_group_id
+                .as_deref()
+                .map(|local_id| {
+                    self.ui_state
+                        .sidebar
+                        .arrangement_for(&authority)
+                        .organization
+                        .groups
+                        .keys()
+                        .filter(|id| id.as_str() != local_id)
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        let known_bot_group_ids = if is_bot_group_create {
+            pending
+                .local_created_group_id
+                .as_deref()
+                .map(|local_id| {
+                    self.ui_state
+                        .bot_sidebar
+                        .state_for(&authority)
+                        .groups
+                        .into_iter()
+                        .map(|group| group.id)
+                        .filter(|id| id.as_str() != local_id)
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
         let known_queued_message_ids = if pending.local_enqueued_message_id.is_some() {
             if self.active_remote_runtime_id().as_deref() == Some(runtime_id.as_str())
                 && self.ui_state.sidebar.active_authority() == authority
@@ -24420,6 +24718,8 @@ impl VibexWorkbench {
             _ => None,
         };
         let is_queue_mutation = remote_sidebar_mutation_is_queue_mutation(&pending.mutation);
+        let is_bot_sidebar_mutation =
+            remote_sidebar_mutation_is_bot_sidebar_mutation(&pending.mutation);
         let is_unread_mutation = matches!(
             &pending.mutation,
             vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
@@ -24510,7 +24810,43 @@ impl VibexWorkbench {
                                     },
                                 );
                             }
-                            if let Some(local_id) = local_created_group_id.as_deref()
+                            if is_bot_group_create
+                                && let Some(local_id) = local_created_group_id.as_deref()
+                                && let Some(server_id) = snapshot
+                                    .bot_custom_groups
+                                    .iter()
+                                    .find(|group| !known_bot_group_ids.contains(&group.id))
+                                    .map(|group| group.id.clone())
+                                && server_id != local_id
+                            {
+                                this.ui_state
+                                    .bot_sidebar
+                                    .mutate_state_for(&authority, |bot_state| {
+                                        for group in &mut bot_state.groups {
+                                            if group.id == local_id {
+                                                group.id = server_id.clone();
+                                            }
+                                        }
+                                        for assigned in bot_state.bot_group_assignments.values_mut()
+                                        {
+                                            if assigned == local_id {
+                                                *assigned = server_id.clone();
+                                            }
+                                        }
+                                    });
+                                this.sidebar_store.for_each_pending_mutation_mut(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        remap_remote_sidebar_bot_group_id(
+                                            &mut queued.mutation,
+                                            local_id,
+                                            &server_id,
+                                        );
+                                    },
+                                );
+                            }
+                            if !is_bot_group_create
+                                && let Some(local_id) = local_created_group_id.as_deref()
                                 && let Some(server_id) = snapshot
                                     .groups
                                     .iter()
@@ -24700,6 +25036,26 @@ impl VibexWorkbench {
                                         !matches!(
                                             queued.mutation,
                                             vibex_core::RemoteSidebarOrganizationMutation::SetSessionsUnread { .. }
+                                        )
+                                    },
+                                );
+                                if this.sidebar_store.has_pending_mutations(&task_runtime_id) {
+                                    this.drain_runtime_sidebar_mutations(task_runtime_id, cx);
+                                }
+                            } else if is_bot_sidebar_mutation
+                                && matches!(
+                                    error.code.as_str(),
+                                    "unsupported_mutation"
+                                        | "invalid_request"
+                                        | "method_not_found"
+                                        | "remote_sidebar_organization_shell_unavailable"
+                                )
+                            {
+                                this.sidebar_store.retain_pending_mutations(
+                                    &task_runtime_id,
+                                    |queued| {
+                                        !remote_sidebar_mutation_is_bot_sidebar_mutation(
+                                            &queued.mutation,
                                         )
                                     },
                                 );
@@ -24992,6 +25348,46 @@ impl VibexWorkbench {
                         ) {
                             self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
                         }
+                        if matches!(
+                            mutation,
+                            vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
+                        ) {
+                            let pinned_keys = view.bot_pinned_keys.clone();
+                            self.ui_state
+                                .bot_sidebar
+                                .mutate_state_for(authority, |bot_state| {
+                                    bot_state.pinned_keys = pinned_keys;
+                                });
+                        }
+                        if matches!(
+                            mutation,
+                            vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { .. }
+                                | vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup { .. }
+                                | vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { .. }
+                                | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed { .. }
+                                | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
+                                | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
+                        ) {
+                            let groups = view.bot_custom_groups.clone();
+                            let assignments = view.bot_group_assignments.clone();
+                            self.ui_state
+                                .bot_sidebar
+                                .mutate_state_for(authority, |bot_state| {
+                                    bot_state.groups = groups;
+                                    bot_state.bot_group_assignments = assignments;
+                                });
+                        }
+                        if matches!(
+                            mutation,
+                            vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
+                        ) {
+                            let bot_tags = view.bot_tags.clone();
+                            self.ui_state
+                                .bot_sidebar
+                                .mutate_state_for(authority, |bot_state| {
+                                    bot_state.bot_tags = bot_tags;
+                                });
+                        }
                         if effect.organization || effect.navigation {
                             self.queue_ui_state();
                         }
@@ -25088,6 +25484,48 @@ impl VibexWorkbench {
                             self.ui_state.sidebar.collapsed_workspace_ids =
                                 view.collapsed_workspace_ids.clone();
                             self.sidebar_state.pinned_ids = view.pinned_session_ids.clone();
+                            if matches!(
+                                mutation,
+                                vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned { .. }
+                            ) {
+                                let pinned_keys = view.bot_pinned_keys.clone();
+                                self.ui_state.bot_sidebar.mutate_state_for(
+                                    authority,
+                                    |bot_state| {
+                                        bot_state.pinned_keys = pinned_keys;
+                                    },
+                                );
+                            }
+                            if matches!(
+                                mutation,
+                                vibex_core::RemoteSidebarOrganizationMutation::CreateBotGroup { .. }
+                                    | vibex_core::RemoteSidebarOrganizationMutation::RenameBotGroup { .. }
+                                    | vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup { .. }
+                                    | vibex_core::RemoteSidebarOrganizationMutation::SetBotGroupCollapsed { .. }
+                                    | vibex_core::RemoteSidebarOrganizationMutation::MoveBotGroup { .. }
+                                    | vibex_core::RemoteSidebarOrganizationMutation::AssignBotGroup { .. }
+                            ) {
+                                let groups = view.bot_custom_groups.clone();
+                                let assignments = view.bot_group_assignments.clone();
+                                self.ui_state
+                                    .bot_sidebar
+                                    .mutate_state_for(authority, |bot_state| {
+                                        bot_state.groups = groups;
+                                        bot_state.bot_group_assignments = assignments;
+                                    });
+                            }
+                            if matches!(
+                                mutation,
+                                vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { .. }
+                            ) {
+                                let bot_tags = view.bot_tags.clone();
+                                self.ui_state.bot_sidebar.mutate_state_for(
+                                    authority,
+                                    |bot_state| {
+                                        bot_state.bot_tags = bot_tags;
+                                    },
+                                );
+                            }
                             self.ui_state.sidebar.hierarchy_mode = view.hierarchy_mode;
                             self.ui_state.sidebar.workspace_order = view.workspace_order.clone();
                             self.ui_state.sidebar.worktree_titles = view.worktree_titles.clone();
@@ -25664,6 +26102,11 @@ impl VibexWorkbench {
             state.workbench.active_tab = "agent".to_string();
         }
         self.ui_state = state;
+        let active_authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state
+            .bot_sidebar
+            .switch_authority(&active_authority);
+        self.ui_state.composer.switch_authority(&active_authority);
         if !self.ui_state.bot_sidebar.enabled {
             self.bot_shell.bot_mode = false;
         } else if !self.bot_shell.mode_manually_chosen {
@@ -28637,10 +29080,16 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn bump_boot_generation(&mut self) -> u64 {
+        self.boot_generation = self.boot_generation.wrapping_add(1);
+        self.boot_generation
+    }
+
     fn clear_pending_runtime_switch_for(&mut self, runtime_id: &str) -> bool {
         if self.runtime_switch_pending.as_deref() != Some(runtime_id) {
             return false;
         }
+        self.bump_boot_generation();
         self.boot_task = None;
         self.runtime_switch_pending = None;
         self.ssh_restore_fallback = None;
@@ -29629,6 +30078,11 @@ impl VibexWorkbench {
     /// terminals and Agent turns survive the round trip and switching back
     /// needs no boot.
     fn install_remote_client(&mut self, client: DesktopRemoteClient, cx: &mut Context<Self>) {
+        // Supersede any in-flight local boot or attach task so it cannot finish
+        // later and overwrite this remote authority's UI state or panic on an
+        // already-selected `CodeWorkbench` workspace.
+        self.bump_boot_generation();
+        self.boot_task = None;
         let outgoing_id = self.runtime_registry.active_runtime_id().to_string();
         if outgoing_id != client.runtime_id {
             self.capture_outgoing_focal_bot_mirror();
@@ -29950,10 +30404,14 @@ impl VibexWorkbench {
             }
             Err(last_error)
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        return;
+                    }
                     match outcome {
                         Ok(Ok(keepalive)) => {
                             this.wsl_keepalive = Some(keepalive);
@@ -30595,10 +31053,15 @@ impl VibexWorkbench {
             }
             Ok::<(TunnelProcess, TunnelSpec), SshRestoreError>((tunnel, spawn_spec))
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        this.runtime_pool.release_loopback_port(&runtime.id);
+                        return;
+                    }
                     match outcome {
                         Ok(Ok((tunnel, monitor_spec))) => {
                             this.runtime_switch_pending = None;
@@ -31119,9 +31582,20 @@ impl VibexWorkbench {
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             DesktopRemoteClient::start(runtime_id, credential).await
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = runner.await;
             let _ = entity.update(cx, |this, cx| {
+                if this.boot_generation != boot_generation {
+                    if let Ok(Ok(client)) = outcome
+                        && !this.runtime_pool.has_online_client(&client.runtime_id)
+                    {
+                        gpui_tokio::Tokio::handle(cx).spawn(async move {
+                            let _ = client.backend.disconnect().await;
+                        });
+                    }
+                    return;
+                }
                 match outcome {
                     Ok(Ok(client)) => {
                         this.ssh_restore_fallback = None;
@@ -31209,6 +31683,8 @@ impl VibexWorkbench {
     /// Shared by the first boot and by switching back from a remote runtime,
     /// which is why it neither starts nor stops the runtime itself.
     fn install_local_runtime(&mut self, runtime: Arc<DesktopRuntime>, cx: &mut Context<Self>) {
+        self.bump_boot_generation();
+        self.boot_task = None;
         self.disconnect_local_attached(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         self.runtime_status = RuntimeStatus::Ready;
@@ -31487,9 +31963,14 @@ impl VibexWorkbench {
                     };
                     let update_result = match event {
                         ComputerServiceEvent::AgentSessionStarted {
-                            agent_session_id, ..
+                            session_id,
+                            agent_session_id,
                         } => entity.update(cx, |this, cx| {
-                            this.open_computer_panel_for_agent(agent_session_id, cx);
+                            this.open_computer_panel_for_agent(
+                                Some(session_id),
+                                agent_session_id,
+                                cx,
+                            );
                         }),
                         ComputerServiceEvent::AgentControlChanged {
                             agent_session_id,
@@ -31821,11 +32302,14 @@ impl VibexWorkbench {
                 .flatten()
         });
         if !was_parked {
+            let boot_generation = self.bump_boot_generation();
             self.boot_task = Some(cx.spawn(
                 async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                     let successor = waiter.await.ok().flatten();
                     let _ = entity.update(cx, |this, cx| {
-                        if !matches!(this.runtime_status, RuntimeStatus::Yielded { .. }) {
+                        if this.boot_generation != boot_generation
+                            || !matches!(this.runtime_status, RuntimeStatus::Yielded { .. })
+                        {
                             return;
                         }
                         if let Some(record) = successor {
@@ -31916,12 +32400,26 @@ impl VibexWorkbench {
                 .map(|load| load.state);
             Ok::<_, vibex_core::VibexError>((attached, loaded_state, ui_path))
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        if let Ok(Ok((attached, _, _))) = outcome {
+                            gpui_tokio::Tokio::handle(cx).spawn(async move {
+                                let _ = attached.backend.disconnect().await;
+                            });
+                        }
+                        return;
+                    }
                     match outcome {
                         Ok(Ok((attached, loaded_state, ui_path))) => {
+                            // Detach any active authority/workspace before restoring
+                            // persisted UI state so `CodeWorkbench::restore_persisted_state`
+                            // always runs with no runtime workspace attached.
+                            this.disconnect_remote_client(cx);
+                            this.park_local_runtime(cx);
                             if let Some(state) = loaded_state {
                                 this.ui_writer = Some(ThrottledUiStateWriter::new(
                                     UiStateStore::new(ui_path),
@@ -31999,6 +32497,8 @@ impl VibexWorkbench {
         attached: LocalAttachedRuntime,
         cx: &mut Context<Self>,
     ) {
+        self.bump_boot_generation();
+        self.boot_task = None;
         self.disconnect_remote_client(cx);
         self.disconnect_local_attached(cx);
         self.timeline_inline_attachment_detail_failed.clear();
@@ -32158,10 +32658,14 @@ impl VibexWorkbench {
                 )
             })?
         });
+        let boot_generation = self.bump_boot_generation();
         self.boot_task = Some(cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
                 let outcome = runner.await;
                 let _ = entity.update(cx, |this, cx| {
+                    if this.boot_generation != boot_generation {
+                        return;
+                    }
                     match outcome {
                         Ok(Ok(())) => {
                             this.disconnect_local_attached(cx);
@@ -32382,6 +32886,7 @@ impl VibexWorkbench {
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
         self.discovered_side_chat_parents.clear();
+        self.remote_side_chat_session_ids.clear();
         self.side_chat_pane_views.clear();
         self.secondary_session_companions.clear();
         self.composer_runtime_menu_open = false;
@@ -32408,8 +32913,15 @@ impl VibexWorkbench {
         self.pending_new_session_workspace_setup = None;
         self.pending_new_session_open_project_menu = false;
         self.new_session_workspace_needs_inferred_target = false;
+        if !self.new_session_open
+            && self.new_session_attachments.is_empty()
+            && self.new_session_input.read(cx).value().trim().is_empty()
+        {
+            self.new_session_draft_initialized = false;
+        }
         self.new_session_agent_id = None;
         self.new_session_runtime_selection = None;
+        self.new_session_runtime_selection_provisional = false;
         self.new_session_folder_id = None;
         self.new_session_group_id = None;
         self.new_session_eligibility_error = None;
@@ -32426,6 +32938,7 @@ impl VibexWorkbench {
         );
         self.workspace_contexts.clear();
         self.runtime_catalog = None;
+        self.runtime_catalog_is_provisional = false;
         self.runtime_cascade_projection.clear();
         self.runtime_provider_profiles.clear();
         self.optimistic_runtime_selections.clear();
@@ -32496,11 +33009,15 @@ impl VibexWorkbench {
             CachedAuthorityNewSessionState {
                 agent_snapshots: self.agent_snapshots.clone(),
                 runtime_provider_profiles: self.runtime_provider_profiles.clone(),
-                runtime_catalog: self.runtime_catalog.clone(),
+                runtime_catalog: (!self.runtime_catalog_is_provisional)
+                    .then(|| self.runtime_catalog.clone())
+                    .flatten(),
                 agent_auth_contexts: self.agent_auth_contexts.clone(),
                 agent_subscription_quotas: self.agent_subscription_quotas.clone(),
                 new_session_agent_id: self.new_session_agent_id.clone(),
-                new_session_runtime_selection: self.new_session_runtime_selection.clone(),
+                new_session_runtime_selection: (!self.new_session_runtime_selection_provisional)
+                    .then(|| self.new_session_runtime_selection.clone())
+                    .flatten(),
                 new_session_workspace,
                 new_session_folder_id: self.new_session_folder_id.clone(),
                 new_session_group_id: self.new_session_group_id.clone(),
@@ -32533,10 +33050,12 @@ impl VibexWorkbench {
         self.agent_snapshots = cached.agent_snapshots;
         self.runtime_provider_profiles = cached.runtime_provider_profiles;
         self.runtime_catalog = cached.runtime_catalog;
+        self.runtime_catalog_is_provisional = false;
         self.agent_auth_contexts = cached.agent_auth_contexts;
         self.agent_subscription_quotas = cached.agent_subscription_quotas;
         self.new_session_agent_id = cached.new_session_agent_id;
         self.new_session_runtime_selection = cached.new_session_runtime_selection;
+        self.new_session_runtime_selection_provisional = false;
         self.new_session_workspace = cached.new_session_workspace;
         self.new_session_folder_id = cached.new_session_folder_id;
         self.new_session_group_id = cached.new_session_group_id;
@@ -32782,6 +33301,15 @@ impl VibexWorkbench {
         }
         if let Some(authority) = removed_authority {
             self.authority_new_session_caches.remove(&authority);
+            if self
+                .ui_state
+                .composer
+                .authority_runtime_preferences
+                .remove(&authority)
+                .is_some()
+            {
+                self.queue_ui_state();
+            }
             self.parked_composer_queues.remove(&authority);
             self.parked_unread_states.remove(&authority);
             if let Some(parked) = self.parked_optimistic_submissions.remove(&authority) {
@@ -35354,125 +35882,15 @@ impl VibexWorkbench {
                 return;
             };
             let mut bot_subscription = facade.bot().subscribe_bot_events().ok();
-            let mut last_refresh = std::time::Instant::now();
-            let mut last_bot_refresh = std::time::Instant::now();
+            let mut pacer = remote_read_pacing::SidebarMirrorPacer::new(std::time::Instant::now());
             loop {
-                enum PumpWake {
-                    Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
-                    Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
-                }
-                let wake = tokio::select! {
-                    event = subscription.next() => PumpWake::Backend(event),
-                    event = async {
-                        match bot_subscription.as_mut() {
-                            Some(sub) => sub.next().await,
-                            None => std::future::pending().await,
-                        }
-                    } => PumpWake::Bot(event),
-                };
-                match wake {
-                    PumpWake::Backend(Ok(Some(BackendEvent::Disconnected))) => {
-                        let _ = tx.send(MirrorSignal::Disconnected).await;
-                        return;
-                    }
-                    PumpWake::Backend(Ok(Some(BackendEvent::RuntimeRenamed(renamed)))) => {
-                        current_name = renamed.display_name.clone();
-                        if tx
-                            .send(MirrorSignal::Renamed(renamed.display_name))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                            pump_runtime_id.clone(),
-                            current_name.clone(),
-                            &facade,
-                            unix_timestamp_ms(),
-                        )
-                        .await
-                            && tx
-                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
-                                .await
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    PumpWake::Backend(Ok(Some(event)))
-                        if backend_event_invalidates_sidebar_mirror(&event) =>
-                    {
-                        let refresh_bots = matches!(
-                            event,
-                            BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
-                                | BackendEvent::Lagged { .. }
-                        );
-                        let elapsed = last_refresh.elapsed();
-                        let min_gap = Duration::from_millis(400);
-                        if elapsed < min_gap {
-                            tokio::time::sleep(min_gap - elapsed).await;
-                        }
-                        last_refresh = std::time::Instant::now();
-                        if refresh_bots {
-                            last_bot_refresh = last_refresh;
-                            let (mirror_res, bot_mirror_res) = tokio::join!(
-                                fetch_runtime_sidebar_mirror(
-                                    pump_runtime_id.clone(),
-                                    current_name.clone(),
-                                    &facade,
-                                    unix_timestamp_ms(),
-                                ),
-                                fetch_runtime_bot_mirror(&facade),
-                            );
-                            if let Ok(mirror) = mirror_res
-                                && tx
-                                    .send(MirrorSignal::Snapshot(Box::new(mirror)))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-                            if let Ok(bot_mirror) = bot_mirror_res
-                                && tx
-                                    .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
-                                    .await
-                                    .is_err()
-                            {
-                                return;
-                            }
-                        } else if let Ok(mirror) = fetch_runtime_sidebar_mirror(
-                            pump_runtime_id.clone(),
-                            current_name.clone(),
-                            &facade,
-                            unix_timestamp_ms(),
-                        )
-                        .await
-                            && tx
-                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
-                                .await
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    PumpWake::Backend(Ok(Some(_))) => {}
-                    PumpWake::Backend(Ok(None) | Err(_)) => {
-                        let _ = tx.send(MirrorSignal::Disconnected).await;
-                        return;
-                    }
-                    PumpWake::Bot(Ok(Some(
-                        vibex_core::BotEvent::ManagedSessionUpdated { .. }
-                        | vibex_core::BotEvent::BotUpdated { .. }
-                        | vibex_core::BotEvent::BotCreated { .. }
-                        | vibex_core::BotEvent::BotDeleted { .. },
-                    ))) => {
-                        let elapsed = last_refresh.elapsed();
-                        let min_gap = Duration::from_millis(400);
-                        if elapsed < min_gap {
-                            tokio::time::sleep(min_gap - elapsed).await;
-                        }
-                        last_refresh = std::time::Instant::now();
-                        last_bot_refresh = last_refresh;
+                let min_interval = remote_read_pacing::RemoteReadPacing::for_route(
+                    pump_backend.transport().is_relay_route(),
+                )
+                .sidebar_mirror_min_interval();
+                let due = pacer.take_due(std::time::Instant::now(), min_interval);
+                if due.any() {
+                    if due.sidebar && due.bots {
                         let (mirror_res, bot_mirror_res) = tokio::join!(
                             fetch_runtime_sidebar_mirror(
                                 pump_runtime_id.clone(),
@@ -35482,6 +35900,9 @@ impl VibexWorkbench {
                             ),
                             fetch_runtime_bot_mirror(&facade),
                         );
+                        let completed_at = std::time::Instant::now();
+                        pacer.record_sidebar_completed(completed_at);
+                        pacer.record_bots_completed(completed_at);
                         if let Ok(mirror) = mirror_res
                             && tx
                                 .send(MirrorSignal::Snapshot(Box::new(mirror)))
@@ -35498,19 +35919,27 @@ impl VibexWorkbench {
                         {
                             return;
                         }
-                    }
-                    PumpWake::Bot(Ok(Some(
-                        vibex_core::BotEvent::BotExpressionChanged { .. }
-                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
-                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
-                    ))) => {
-                        let elapsed = last_bot_refresh.elapsed();
-                        let min_gap = Duration::from_millis(400);
-                        if elapsed < min_gap {
-                            tokio::time::sleep(min_gap - elapsed).await;
+                    } else if due.sidebar {
+                        let mirror_res = fetch_runtime_sidebar_mirror(
+                            pump_runtime_id.clone(),
+                            current_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        )
+                        .await;
+                        pacer.record_sidebar_completed(std::time::Instant::now());
+                        if let Ok(mirror) = mirror_res
+                            && tx
+                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
                         }
-                        last_bot_refresh = std::time::Instant::now();
-                        if let Ok(bot_mirror) = fetch_runtime_bot_mirror(&facade).await
+                    } else if due.bots {
+                        let bot_mirror_res = fetch_runtime_bot_mirror(&facade).await;
+                        pacer.record_bots_completed(std::time::Instant::now());
+                        if let Ok(bot_mirror) = bot_mirror_res
                             && tx
                                 .send(MirrorSignal::BotMirror(Box::new(bot_mirror)))
                                 .await
@@ -35518,6 +35947,104 @@ impl VibexWorkbench {
                         {
                             return;
                         }
+                    }
+                    continue;
+                }
+                let next_deadline = pacer.next_deadline(min_interval);
+                enum PumpWake {
+                    Backend(vibex_backend::BackendResult<Option<BackendEvent>>),
+                    Bot(vibex_backend::BackendResult<Option<vibex_core::BotEvent>>),
+                    Flush,
+                }
+                let wake = tokio::select! {
+                    event = subscription.next() => PumpWake::Backend(event),
+                    event = async {
+                        match bot_subscription.as_mut() {
+                            Some(sub) => sub.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => PumpWake::Bot(event),
+                    () = async {
+                        match next_deadline {
+                            Some(deadline) => {
+                                tokio::time::sleep_until(
+                                    tokio::time::Instant::from_std(deadline),
+                                )
+                                .await;
+                            }
+                            None => std::future::pending().await,
+                        }
+                    } => PumpWake::Flush,
+                };
+                match wake {
+                    PumpWake::Flush => {}
+                    PumpWake::Backend(Ok(Some(BackendEvent::Disconnected))) => {
+                        let _ = tx.send(MirrorSignal::Disconnected).await;
+                        return;
+                    }
+                    PumpWake::Backend(Ok(Some(BackendEvent::RuntimeRenamed(renamed)))) => {
+                        current_name = renamed.display_name.clone();
+                        if tx
+                            .send(MirrorSignal::Renamed(renamed.display_name))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mirror_res = fetch_runtime_sidebar_mirror(
+                            pump_runtime_id.clone(),
+                            current_name.clone(),
+                            &facade,
+                            unix_timestamp_ms(),
+                        )
+                        .await;
+                        pacer.record_sidebar_completed(std::time::Instant::now());
+                        if let Ok(mirror) = mirror_res
+                            && tx
+                                .send(MirrorSignal::Snapshot(Box::new(mirror)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    PumpWake::Backend(Ok(Some(event)))
+                        if backend_event_invalidates_sidebar_mirror(&event) =>
+                    {
+                        pacer.request_sidebar();
+                        // When a live `BotEvent` stream is active, Bot updates
+                        // arrive directly on that stream; only fall back to a
+                        // Bot mirror re-read on stream lag or when the Bot
+                        // event subscription is absent.
+                        if matches!(event, BackendEvent::Lagged { .. })
+                            || (bot_subscription.is_none()
+                                && matches!(
+                                    event,
+                                    BackendEvent::ProjectionInvalidated(BackendProjection::Sidebar)
+                                ))
+                        {
+                            pacer.request_bots();
+                        }
+                    }
+                    PumpWake::Backend(Ok(Some(_))) => {}
+                    PumpWake::Backend(Ok(None) | Err(_)) => {
+                        let _ = tx.send(MirrorSignal::Disconnected).await;
+                        return;
+                    }
+                    PumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::ManagedSessionUpdated { .. }
+                        | vibex_core::BotEvent::BotUpdated { .. }
+                        | vibex_core::BotEvent::BotCreated { .. }
+                        | vibex_core::BotEvent::BotDeleted { .. },
+                    ))) => {
+                        pacer.request_both();
+                    }
+                    PumpWake::Bot(Ok(Some(
+                        vibex_core::BotEvent::BotExpressionChanged { .. }
+                        | vibex_core::BotEvent::NeedsYouUpdated { .. }
+                        | vibex_core::BotEvent::RoomReplyCompleted { .. },
+                    ))) => {
+                        pacer.request_bots();
                     }
                     PumpWake::Bot(Ok(Some(_))) => {}
                     PumpWake::Bot(Ok(None) | Err(_)) => {
@@ -39289,11 +39816,19 @@ impl VibexWorkbench {
                     }
                     match outcome {
                         Ok(Ok((agents, profiles))) => {
-                            let preferred_new_session_agent =
-                                this.new_session_agent_id.clone().or_else(|| {
+                            let preferred_new_session_agent = this
+                                .new_session_agent_id
+                                .clone()
+                                .or_else(|| {
                                     this.runtime_selection
                                         .as_ref()
                                         .map(|state| state.desired.agent_id.clone())
+                                })
+                                .or_else(|| {
+                                    this.ui_state
+                                        .composer
+                                        .fallback_default_runtime_selection()
+                                        .map(|selection| selection.agent_id.clone())
                                 });
                             this.new_session_agent_id = default_new_session_agent_id(
                                 &agents,
@@ -39313,6 +39848,7 @@ impl VibexWorkbench {
                                         &BTreeMap::new(),
                                         &BTreeMap::new(),
                                     )));
+                                this.runtime_catalog_is_provisional = true;
                             }
                             this.runtime_provider_profiles = profiles;
                             this.agent_snapshots = agents;
@@ -39495,6 +40031,7 @@ impl VibexWorkbench {
             && self.optimistically_removed_project_ids.is_empty()
             && !self.workspaces.is_empty())
         .then(|| self.workspaces.clone());
+        let bot_home_workspace_ids = self.bot_shell.bot_home_workspace_ids.clone();
         self.agent_error = None;
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let catalog = if let Some(shared_agent) = shared_agent.as_ref() {
@@ -39521,7 +40058,11 @@ impl VibexWorkbench {
             let held_workspaces = held_workspaces.filter(|held| {
                 !catalog.workspaces_changed
                     && sessions.iter().all(|session| {
-                        held.iter()
+                        remote_read_pacing::session_uses_bot_home_workspace(
+                            session,
+                            &bot_home_workspace_ids,
+                        ) || held
+                            .iter()
                             .any(|(_, workspace)| workspace.id == session.workspace_id)
                     })
             });
@@ -39666,7 +40207,6 @@ impl VibexWorkbench {
                             {
                                 sessions.insert(0, pending_session);
                             }
-                            let sessions_empty = sessions.is_empty();
                             let mut scoped_focus_record_history = false;
                             let mut scoped_focus_locate = false;
                             if let Some((target_rt, reveal_sid)) =
@@ -39740,7 +40280,7 @@ impl VibexWorkbench {
                                 this.ui_state.workbench.active_tab = "agent".to_string();
                                 this.queue_ui_state();
                             }
-                            let preferred = this
+                            let mut preferred = this
                                 .selected_session_id
                                 .as_ref()
                                 .filter(|selected| {
@@ -39762,11 +40302,19 @@ impl VibexWorkbench {
                             // Agents and Profiles the last full pass installed.
                             if let Some((agents, profiles)) = agent_catalog {
                                 this.remote_reads.overview_catalog_loaded = true;
-                                let preferred_new_session_agent =
-                                    this.new_session_agent_id.clone().or_else(|| {
+                                let preferred_new_session_agent = this
+                                    .new_session_agent_id
+                                    .clone()
+                                    .or_else(|| {
                                         this.runtime_selection
                                             .as_ref()
                                             .map(|state| state.desired.agent_id.clone())
+                                    })
+                                    .or_else(|| {
+                                        this.ui_state
+                                            .composer
+                                            .fallback_default_runtime_selection()
+                                            .map(|selection| selection.agent_id.clone())
                                     });
                                 this.new_session_agent_id = default_new_session_agent_id(
                                     &agents,
@@ -39783,6 +40331,7 @@ impl VibexWorkbench {
                                             &BTreeMap::new(),
                                             &BTreeMap::new(),
                                         )));
+                                    this.runtime_catalog_is_provisional = true;
                                 }
                                 this.runtime_provider_profiles = profiles;
                                 this.agent_snapshots = agents;
@@ -39905,6 +40454,7 @@ impl VibexWorkbench {
                                     .has_in_flight_mutations(&overview_runtime_id)
                             {
                                 this.apply_remote_sidebar_organization_snapshot(snapshot);
+                                this.refresh_active_side_chat_snapshots(cx);
                                 this.acknowledge_remote_actively_viewed_unread(snapshot, cx);
                                 this.sync_unsynced_remote_composer_queue_messages(cx);
                                 this.sidebar_store
@@ -39933,6 +40483,13 @@ impl VibexWorkbench {
                             // were read at is now this shell's.
                             if let Some(token) = catalog_commit.filter(|_| sidebar_installed) {
                                 this.commit_session_catalog(token);
+                            }
+                            let sessions_empty = this.sessions.is_empty();
+                            if preferred
+                                .as_ref()
+                                .is_some_and(|sid| this.is_side_chat_session_id(sid.as_str()))
+                            {
+                                preferred = this.sessions.first().map(|session| session.id.clone());
                             }
                             this.reconcile_sidebar_state();
                             let valid_cached_project =
@@ -40427,6 +40984,11 @@ impl VibexWorkbench {
                             this.agent_catalog_retry_pending = false;
                             this.agent_catalog_retry_task = None;
                             this.runtime_catalog = Some(Rc::new(catalog));
+                            this.runtime_catalog_is_provisional = false;
+                            if this.new_session_runtime_selection_provisional {
+                                this.new_session_runtime_selection = None;
+                                this.new_session_runtime_selection_provisional = false;
+                            }
                             if this.reconcile_new_session_runtime_selection()
                                 && this.new_session_open
                             {
@@ -40537,12 +41099,27 @@ impl VibexWorkbench {
             .new_session_agent_id
             .as_ref()
             .and_then(|agent_id| self.preferred_new_session_runtime_for_agent(agent_id));
-        let selection = new_session_runtime_selection_for_agent(
-            catalog,
-            self.new_session_agent_id.as_ref(),
-            preferred.as_ref(),
-        );
-        if self.new_session_open
+        let provisional_pending_auth_source = self.runtime_catalog_is_provisional
+            && preferred.as_ref().is_some_and(|selection| {
+                self.new_session_agent_id.as_ref() == Some(&selection.agent_id)
+                    && matches!(
+                        selection.auth_source,
+                        RuntimeAuthSource::AgentAccount { .. }
+                            | RuntimeAuthSource::ModelRoute { .. }
+                    )
+                    && !catalog_has_runtime_selection(catalog, selection)
+            });
+        let selection = if provisional_pending_auth_source {
+            preferred.clone()
+        } else {
+            new_session_runtime_selection_for_agent(
+                catalog,
+                self.new_session_agent_id.as_ref(),
+                preferred.as_ref(),
+            )
+        };
+        if !self.runtime_catalog_is_provisional
+            && self.new_session_open
             && let (Some(preferred), Some(effective)) = (preferred.as_ref(), selection.as_ref())
         {
             self.queue_runtime_config_degradation_notices_once(
@@ -40552,6 +41129,10 @@ impl VibexWorkbench {
             );
         }
         let changed = self.set_new_session_runtime_selection(selection);
+        if self.runtime_catalog_is_provisional {
+            self.new_session_runtime_selection_provisional =
+                self.new_session_runtime_selection.is_some();
+        }
         // The Agent id is assigned before the catalog resolves its selection.
         // Now that both are known, the remembered transport can be checked
         // against the Agent and profile actually on the page. The id is cloned
@@ -40575,12 +41156,21 @@ impl VibexWorkbench {
             return Some(default.clone());
         }
         let selected_runtime = self.selected_runtime_selection();
+        let draft = (!self.new_session_runtime_selection_provisional)
+            .then_some(self.new_session_runtime_selection.as_ref())
+            .flatten();
         new_session_runtime_preference_for_agent(
             agent_id,
-            self.new_session_runtime_selection.as_ref(),
+            draft,
             &self.ui_state.composer.runtime_selections_by_agent,
             selected_runtime.as_ref(),
         )
+        .or_else(|| {
+            self.ui_state
+                .composer
+                .fallback_runtime_selection_for_agent(agent_id)
+                .cloned()
+        })
     }
 
     fn set_new_session_runtime_selection(
@@ -40589,14 +41179,23 @@ impl VibexWorkbench {
     ) -> bool {
         let changed = self.new_session_runtime_selection != selection;
         self.new_session_runtime_selection = selection;
+        self.new_session_runtime_selection_provisional = false;
         changed
     }
 
     fn remember_runtime_selection(&mut self, selection: &SessionRuntimeSelection) {
         self.runtime_preference_write_fence
             .begin(&selection.agent_id);
+        let selection = persisted_runtime_selection(self.runtime_catalog.as_deref(), selection);
+        let default_changed = self.ui_state.composer.default_runtime_selection.as_ref()
+            != Some(&selection)
+            || self.ui_state.composer.last_used_runtime_selection.as_ref() != Some(&selection);
         self.ui_state.composer.default_runtime_selection = Some(selection.clone());
-        self.persist_runtime_selection(selection);
+        self.ui_state.composer.last_used_runtime_selection = Some(selection.clone());
+        self.persist_runtime_selection(&selection);
+        if default_changed {
+            self.queue_ui_state();
+        }
     }
 
     fn remember_runtime_selection_if_current(
@@ -40608,7 +41207,16 @@ impl VibexWorkbench {
             .runtime_preference_write_fence
             .is_current(&selection.agent_id, epoch)
         {
-            self.persist_runtime_selection(selection);
+            let selection = persisted_runtime_selection(self.runtime_catalog.as_deref(), selection);
+            let default_changed = self.ui_state.composer.default_runtime_selection.as_ref()
+                != Some(&selection)
+                || self.ui_state.composer.last_used_runtime_selection.as_ref() != Some(&selection);
+            self.ui_state.composer.default_runtime_selection = Some(selection.clone());
+            self.ui_state.composer.last_used_runtime_selection = Some(selection.clone());
+            self.persist_runtime_selection(&selection);
+            if default_changed {
+                self.queue_ui_state();
+            }
         }
     }
 
@@ -41062,6 +41670,17 @@ impl VibexWorkbench {
         // that carried the archive, so remote clients are told from the same
         // event rather than from this teardown.
         if !session_belongs_on_sidebar(&session) {
+            // Archived Bot direct topics stay browsable inside the Bots sidebar
+            // (`Archived (N)`), so live snapshots of them must not tear down
+            // the open Bot timeline or trigger the Projects New Session home.
+            if self.is_bot_session_record(&session) {
+                self.bot_shell.sync_home_session_snapshot(&session);
+                if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == session.id) {
+                    existing.archived_at_ms = session.archived_at_ms;
+                    existing.updated_at_ms = session.updated_at_ms;
+                }
+                return;
+            }
             if self.has_tracked_session_row(session.id.as_str()) {
                 self.forget_session_row(session.id.as_str());
                 self.reconcile_sidebar_state();
@@ -42633,6 +43252,8 @@ impl VibexWorkbench {
     /// folders.
     fn activate_sidebar_authority(&mut self, authority: &str, cx: &mut Context<Self>) {
         if self.ui_state.sidebar.active_authority() == authority {
+            self.ui_state.bot_sidebar.switch_authority(authority);
+            self.ui_state.composer.switch_authority(authority);
             self.restore_parked_optimistic_submissions(authority);
             self.restore_parked_unread_state(authority);
             return;
@@ -42644,6 +43265,12 @@ impl VibexWorkbench {
         self.park_active_optimistic_submissions(&previous_authority);
         self.park_active_unread_state(&previous_authority);
         self.ui_state.sidebar.switch_authority(authority);
+        self.ui_state.bot_sidebar.switch_authority(authority);
+        self.ui_state.composer.switch_authority(authority);
+        let route_group_order = self.ui_state.composer.route_group_order.clone();
+        self.management_view.update(cx, |management, cx| {
+            management.set_route_group_order(route_group_order, cx);
+        });
         self.restore_parked_composer_queue(authority);
         self.restore_parked_optimistic_submissions(authority);
         self.restore_parked_unread_state(authority);
@@ -42798,15 +43425,22 @@ impl VibexWorkbench {
                 // A worktree whose band the filter emptied leaves the column
                 // with it: an empty card would claim that Worktree has no
                 // sessions, which is a statement about the repository rather
-                // than about the filter. Its `agent_summary` stays the real one
-                // wherever the card is still painted.
+                // than about the filter. Recompute `agent_summary` from the
+                // surviving sessions so the project row's session count badge
+                // and running mark match the active filter.
                 let workspaces = group
                     .workspaces
                     .iter()
                     .filter_map(|workspace| {
                         let mut workspace = workspace.clone();
                         workspace.sessions.retain(keep);
-                        (!workspace.sessions.is_empty()).then_some(workspace)
+                        (!workspace.sessions.is_empty()).then(|| {
+                            workspace.agent_summary =
+                                vibex_desktop_model::WorkspaceAgentSummary::from_sessions(
+                                    &workspace.sessions,
+                                );
+                            workspace
+                        })
                     })
                     .collect::<Vec<_>>();
                 let compact_sessions = group
@@ -42819,10 +43453,6 @@ impl VibexWorkbench {
                     row_id: group.row_id.clone(),
                     project: group.project.clone(),
                     workspaces,
-                    // The card's badges keep reporting the project's real
-                    // totals: `agent_summary` is the projection's own count and
-                    // is deliberately left alone here, exactly as it is for a
-                    // search that narrows the visible rows.
                     compact_sessions,
                 })
             })
@@ -42956,7 +43586,13 @@ impl VibexWorkbench {
                     .filter_map(|workspace| {
                         let mut workspace = workspace.clone();
                         workspace.sessions.retain(keep);
-                        (!workspace.sessions.is_empty()).then_some(workspace)
+                        (!workspace.sessions.is_empty()).then(|| {
+                            workspace.agent_summary =
+                                vibex_desktop_model::WorkspaceAgentSummary::from_sessions(
+                                    &workspace.sessions,
+                                );
+                            workspace
+                        })
                     })
                     .collect::<Vec<_>>();
                 let compact_sessions = group
@@ -49848,6 +50484,13 @@ impl VibexWorkbench {
         // reasoning, and a cut sentence of it belongs to the timeline's pending
         // row rather than to a status bar that must read as a phase.
         let phase_label = agent_generation_status_label(&turn, locale);
+        // What the turn is waiting on, read from its rows: the subagent, the
+        // retry, the running call, or the background work holding it open.
+        // The task list is only read when nothing in the turn explains it.
+        let wait_reason = turn_wait_reason(&turn, &self.timeline.items, || {
+            active_collaborations(&self.timeline.items)
+        })
+        .map(|reason| turn_wait_reason_text(&reason));
         let duration = format_compact_duration(started_at_ms, None);
         let tool_count = agent_generation_tool_call_count(&turn);
         let compaction_count = self
@@ -49935,6 +50578,22 @@ impl VibexWorkbench {
                         }),
                 )
                 .child(phase_label)
+                .when_some(wait_reason, |this, reason| {
+                    this.child(separator()).child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "agent-generation-wait-reason:{}",
+                                turn.id
+                            )))
+                            .min_w_0()
+                            .max_w(px(320.0))
+                            .truncate()
+                            .child(reason.clone())
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(reason.clone()).build(window, cx)
+                            }),
+                    )
+                })
                 .child(separator())
                 .child(duration)
                 .when(tool_count > 0, |this| {
@@ -50220,27 +50879,23 @@ impl VibexWorkbench {
         let session = self.registered_session(session_id.as_str())?;
         let agent_id = session.agent_id.clone();
         let catalog = self.runtime_catalog.as_ref()?;
-        if let Some(selection) = self
+        let preferred = self
             .ui_state
             .composer
             .runtime_selections_by_agent
             .get(&agent_id)
-            .cloned()
-            .filter(|selection| {
-                catalog.options.iter().any(|option| {
-                    option.selection.agent_id == selection.agent_id
-                        && option.selection.auth_source == selection.auth_source
-                        && option.selection.model == selection.model
-                })
-            })
-        {
-            return Some(selection);
-        }
-        catalog
-            .options
-            .iter()
-            .find(|option| option.selection.agent_id == agent_id)
-            .map(|option| option.selection.clone())
+            .or_else(|| {
+                self.ui_state
+                    .composer
+                    .fallback_runtime_selection_for_agent(&agent_id)
+            });
+        new_session_runtime_selection_for_agent(catalog, Some(&agent_id), preferred).or_else(|| {
+            catalog
+                .options
+                .iter()
+                .find(|option| option.selection.agent_id == agent_id)
+                .map(|option| option.selection.clone())
+        })
     }
 
     fn active_runtime_controls_pending(&self) -> bool {
@@ -51190,7 +51845,14 @@ impl VibexWorkbench {
             })
     }
 
+    /// The view's turns, with each Claude subagent's rows under its card.
     fn conversation_turns(&self) -> Vec<TimelineConversationTurn> {
+        let mut turns = self.conversation_turns_flat();
+        turns.iter_mut().for_each(nest_subagent_rows);
+        turns
+    }
+
+    fn conversation_turns_flat(&self) -> Vec<TimelineConversationTurn> {
         if let Some(items) = self
             .pending_user_message_edit
             .as_ref()
@@ -52963,10 +53625,16 @@ impl VibexWorkbench {
         // The pending-request index feeds the sidebar rows directly, so it only
         // needs a repaint and an invalidation broadcast, not a projection
         // rebuild.
-        if update_pending_user_requests(&mut self.pending_user_request_ids, &events) {
+        let pending_requests_changed =
+            update_pending_user_requests(&mut self.pending_user_request_ids, &events);
+        if pending_requests_changed {
             sidebar_changed = true;
         }
-        if sidebar_changed || unread_changed {
+        // Only broadcast remote sidebar invalidation when unread state or
+        // pending user requests change; periodic 1s streaming timestamp
+        // repaints are local UI cosmetics and must not fan out remote
+        // `CatalogChangeKind::Sidebar` invalidations while turns stream.
+        if unread_changed || pending_requests_changed {
             self.publish_sidebar_invalidation();
         }
         // Group the batch by session. Every session on screen owns its own view,
@@ -53160,6 +53828,39 @@ impl VibexWorkbench {
             })
             .collect();
         let ui_surface_changed = !updated_ui_surface_ids.is_empty();
+        if self.selected_session_id.as_ref() == Some(session_id) {
+            for event in &events {
+                let diagnostic_output: Option<String> = match &event.item.payload {
+                    TimelinePayload::Command(command)
+                        if command.status != vibex_core::CommandStatus::Started =>
+                    {
+                        timeline_tool_detail::output(
+                            command.raw_extension.as_ref(),
+                            command.output_summary.as_deref(),
+                            command.exit_code,
+                        )
+                        .or_else(|| command.output_summary.clone())
+                    }
+                    TimelinePayload::ToolCall(tool)
+                        if matches!(
+                            tool.status,
+                            vibex_core::ToolCallStatus::Completed
+                                | vibex_core::ToolCallStatus::Failed
+                        ) =>
+                    {
+                        tool.output_summary.clone()
+                    }
+                    _ => None,
+                };
+                if let Some(output) = diagnostic_output
+                    && !output.trim().is_empty()
+                {
+                    self.code_workbench.update(cx, |workbench, cx| {
+                        workbench.ingest_command_diagnostics(&output, cx);
+                    });
+                }
+            }
+        }
 
         let previous_end_sequence = self.timeline.authoritative_end_sequence;
         let updates_existing_item = previous_end_sequence
@@ -53607,6 +54308,17 @@ impl VibexWorkbench {
                         .session_active_controls
                         .remove(session.id.as_str())
                         .is_some();
+                    if self.is_bot_session_record(&session) {
+                        let bot_topic_changed =
+                            !hidden && self.bot_shell.sync_home_session_snapshot(&session);
+                        if let Some(existing) =
+                            self.sessions.iter_mut().find(|s| s.id == session.id)
+                        {
+                            existing.archived_at_ms = session.archived_at_ms;
+                            existing.updated_at_ms = session.updated_at_ms;
+                        }
+                        return (self.bot_shell.bot_mode && bot_topic_changed) || control_cleared;
+                    }
                     let row_dropped = !hidden && self.has_tracked_session_row(session.id.as_str());
                     if row_dropped {
                         self.forget_session_row(session.id.as_str());
@@ -53766,6 +54478,42 @@ impl VibexWorkbench {
                     .retain(|parent, side| !removed.contains(parent) && !removed.contains(side));
                 self.delegated_tree
                     .retain(|session_id, _| !removed.contains(session_id));
+                // Keep Bot mode on the active Bot's home topic when a direct
+                // sub-topic is deleted (including from another client), instead
+                // of leaving `selected_session_id` blank.
+                if self.bot_shell.bot_mode {
+                    let mut removed_active_bot_id = None;
+                    for (bot_id, topics) in self.bot_shell.home_sessions_by_bot.iter_mut() {
+                        topics.retain(|t| !removed.contains(t.session_id.as_str()));
+                        if self
+                            .bot_shell
+                            .selected_session_by_bot
+                            .get(bot_id)
+                            .is_some_and(|sid| removed.contains(sid.as_str()))
+                        {
+                            self.bot_shell.selected_session_by_bot.remove(bot_id);
+                            if self.bot_shell.space_target.as_ref()
+                                == Some(&bot_wiring::BotSpaceTarget::Bot(bot_id.clone()))
+                            {
+                                removed_active_bot_id = Some(bot_id.clone());
+                            }
+                        }
+                    }
+                    self.bot_shell
+                        .selected_home_sessions
+                        .retain(|t| !removed.contains(t.session_id.as_str()));
+                    if let Some(bot_id) = removed_active_bot_id
+                        && let Some(home_sid) = self
+                            .bot_shell
+                            .bots
+                            .iter()
+                            .find(|b| b.id == bot_id)
+                            .and_then(|b| b.home_session_id.clone())
+                        && !removed.contains(home_sid.as_str())
+                    {
+                        self.restore_bot_home_topic_after_removal(&bot_id, home_sid, cx);
+                    }
+                }
                 self.reconcile_sidebar_state();
                 self.publish_sidebar_invalidation();
                 self.queue_ui_state();
@@ -54845,6 +55593,9 @@ impl VibexWorkbench {
         turn.process_activity_groups_with_commands_and_file_operations
             .len()
             .hash(&mut hasher);
+        // Subagent cards draw rows that are not process rows. Opening one, or
+        // a nested row landing under it, changes the turn's shape.
+        self.hash_timeline_subagent_shape(turn, &mut hasher);
         hasher.finish()
     }
 
@@ -54963,6 +55714,8 @@ impl VibexWorkbench {
             self.command_permission_rows_are_linked(&pair[0], &pair[1])
                 .hash(&mut hasher);
         }
+        self.hash_timeline_subagent_launches(turn, &mut hasher);
+        self.hash_timeline_subagent_shape(turn, &mut hasher);
 
         {
             let mut hash_groups = |groups: &[TimelineProcessActivityGroup]| {
@@ -55900,6 +56653,111 @@ impl VibexWorkbench {
     fn set_timeline_disclosure(&mut self, row_id: String, turn_id: Option<&str>, expanded: bool) {
         self.prepare_timeline_disclosure(turn_id, expanded);
         self.timeline_command_expansion.insert(row_id, expanded);
+    }
+
+    /// Whether the card of the subagent `subagent_ref` names is open. Cards
+    /// start collapsed, like Claude Code's own.
+    fn timeline_subagent_card_expanded(&self, subagent_ref: &str) -> bool {
+        self.timeline_command_expansion
+            .get(&timeline_subagent_card_key(subagent_ref))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Hashes what a turn's subagent cards draw beyond their launching rows:
+    /// for every subagent with rows, whether its card is open, how many rows
+    /// it holds and how far they reach, and each nested row's own state and
+    /// disclosure. Cost is in nested rows, which a turn without subagents
+    /// does not have.
+    fn hash_timeline_subagent_shape(
+        &self,
+        turn: &TimelineConversationTurn,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        turn.subagent_rows.len().hash(hasher);
+        for (subagent_ref, rows) in &turn.subagent_rows {
+            subagent_ref.hash(hasher);
+            self.timeline_subagent_card_expanded(subagent_ref)
+                .hash(hasher);
+            rows.len().hash(hasher);
+            rows.iter().map(|row| row.last_sequence).max().hash(hasher);
+            for row in rows {
+                self.hash_timeline_subagent_row(row, hasher);
+            }
+        }
+    }
+
+    /// One row's part of [`Self::hash_timeline_subagent_shape`].
+    fn hash_timeline_subagent_row(&self, row: &TimelineRow, hasher: &mut impl std::hash::Hasher) {
+        row.id.hash(hasher);
+        std::mem::discriminant(&row.kind).hash(hasher);
+        row.streaming.hash(hasher);
+        row.failed.hash(hasher);
+        row.pending_permission.hash(hasher);
+        row.body.is_empty().hash(hasher);
+        self.timeline_command_expansion
+            .get(&row.id)
+            .copied()
+            .hash(hasher);
+        self.reasoning_expansion.get(&row.id).copied().hash(hasher);
+        row.subagent_ref
+            .as_deref()
+            .map(|subagent_ref| self.timeline_subagent_card_expanded(subagent_ref))
+            .hash(hasher);
+    }
+
+    /// Hashes the card state of every subagent launched straight from the
+    /// turn's own rows, including cards that hold no rows yet.
+    fn hash_timeline_subagent_launches(
+        &self,
+        turn: &TimelineConversationTurn,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        for row in turn
+            .process_rows
+            .iter()
+            .filter(|row| row.subagent_ref.is_some())
+        {
+            self.hash_timeline_subagent_row(row, hasher);
+        }
+    }
+
+    /// The content revision of the process unit a row paints.
+    ///
+    /// A subagent card's height follows the rows nested under it and whether
+    /// it is open, none of which moves the launching row's own sequence, so a
+    /// card folds them in. A nested card does the same, one level per launch.
+    fn timeline_process_row_revision(
+        &self,
+        turn: &TimelineConversationTurn,
+        row: &TimelineRow,
+    ) -> i64 {
+        let Some(subagent_ref) = row.subagent_ref.as_deref() else {
+            return row.last_sequence;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        row.last_sequence.hash(&mut hasher);
+        let mut pending = vec![(subagent_ref, 0usize)];
+        while let Some((subagent_ref, depth)) = pending.pop() {
+            subagent_ref.hash(&mut hasher);
+            let expanded = self.timeline_subagent_card_expanded(subagent_ref);
+            expanded.hash(&mut hasher);
+            let Some(rows) = turn.subagent_rows.get(subagent_ref) else {
+                continue;
+            };
+            rows.len().hash(&mut hasher);
+            for nested in rows {
+                nested.last_sequence.hash(&mut hasher);
+                self.hash_timeline_subagent_row(nested, &mut hasher);
+                if expanded
+                    && depth + 1 < SUBAGENT_NESTING_LIMIT
+                    && let Some(child) = nested.subagent_ref.as_deref()
+                {
+                    pending.push((child, depth + 1));
+                }
+            }
+        }
+        hasher.finish() as i64
     }
 
     /// Whether this frame's rows are drawn against the bottom of their boxes.
@@ -63205,12 +64063,17 @@ impl VibexWorkbench {
             return;
         }
         entry.searched = Some(text.clone());
-        let background = session_search_keyword_highlight(entry.active, cx)
-            .background_color
-            .unwrap_or_default();
+        let style = session_search_keyword_highlight(entry.active, cx);
+        let background = style.background_color.unwrap_or_default();
         let highlights = session_search_match_ranges(text.as_str(), &query)
             .into_iter()
-            .map(|range| RangeHighlight::new(range, background));
+            .map(|range| {
+                let highlight = RangeHighlight::new(range, background);
+                match style.color {
+                    Some(foreground) => highlight.with_foreground(foreground),
+                    None => highlight,
+                }
+            });
         state.update(cx, |state, cx| {
             let _ = state.set_range_highlights(highlights, cx);
         });
@@ -65598,8 +66461,14 @@ impl VibexWorkbench {
             self.new_session_schedule = None;
             self.reset_new_session_rephrase();
             let preferred_agent = self
-                .selected_runtime_selection()
-                .map(|selection| selection.agent_id)
+                .ui_state
+                .composer
+                .fallback_default_runtime_selection()
+                .map(|selection| selection.agent_id.clone())
+                .or_else(|| {
+                    self.selected_runtime_selection()
+                        .map(|selection| selection.agent_id)
+                })
                 .or_else(|| {
                     self.selected_session_id
                         .as_ref()
@@ -65615,13 +66484,31 @@ impl VibexWorkbench {
                 .as_ref()
                 .and_then(|agent_id| self.preferred_new_session_runtime_for_agent(agent_id));
             let selection = self.runtime_catalog.as_ref().and_then(|catalog| {
-                new_session_runtime_selection_for_agent(
-                    catalog,
-                    self.new_session_agent_id.as_ref(),
-                    preferred_runtime.as_ref(),
-                )
+                let provisional_pending_auth_source = self.runtime_catalog_is_provisional
+                    && preferred_runtime.as_ref().is_some_and(|selection| {
+                        self.new_session_agent_id.as_ref() == Some(&selection.agent_id)
+                            && matches!(
+                                selection.auth_source,
+                                RuntimeAuthSource::AgentAccount { .. }
+                                    | RuntimeAuthSource::ModelRoute { .. }
+                            )
+                            && !catalog_has_runtime_selection(catalog, selection)
+                    });
+                if provisional_pending_auth_source {
+                    preferred_runtime.clone()
+                } else {
+                    new_session_runtime_selection_for_agent(
+                        catalog,
+                        self.new_session_agent_id.as_ref(),
+                        preferred_runtime.as_ref(),
+                    )
+                }
             });
             self.set_new_session_runtime_selection(selection);
+            if self.runtime_catalog_is_provisional {
+                self.new_session_runtime_selection_provisional =
+                    self.new_session_runtime_selection.is_some();
+            }
             // The remembered transport is global; the Agent this draft
             // defaults to may not offer it. Reconcile once the draft's
             // selection is known, so the page cannot open on a terminal mode
@@ -67452,6 +68339,7 @@ impl VibexWorkbench {
             cx.notify();
             return;
         }
+        self.remember_runtime_selection(&selection);
         // A terminal-mode session has no runtime binding to select, but it does
         // need the workspace it will run in, so the branch happens before any
         // ACP mutation is composed.
@@ -71001,7 +71889,9 @@ impl VibexWorkbench {
             // already made. Opening it here keeps the placeholder from being
             // painted at all; the window-aware half of the navigation runs in
             // the render pass, the same way the startup setup does.
-            if session_removal_opens_new_session_home(&self.ui_state.workbench.active_tab) {
+            if !self.bot_shell.bot_mode
+                && session_removal_opens_new_session_home(&self.ui_state.workbench.active_tab)
+            {
                 self.new_session_open = true;
                 self.session_removal_new_session_pending = true;
             }
@@ -73252,23 +74142,32 @@ impl VibexWorkbench {
             return false;
         }
         let turns = self.conversation_turns();
-        let Some((turn_index, turn)) = turns.iter().enumerate().find(|(_, turn)| {
-            turn.id == target.turn_id
-                || turn
-                    .user_row
-                    .iter()
-                    .chain(turn.process_rows.iter())
-                    .chain(turn.conclusion_row.iter())
-                    .any(|row| {
-                        target.item_id.as_ref().is_some_and(|item_id| {
-                            row.item_ids.iter().any(|candidate| candidate == item_id)
-                        }) || (row.first_sequence..=row.last_sequence)
-                            .contains(&target.first_sequence)
-                    })
-        }) else {
+        let row_matches =
+            |row: &TimelineRow| {
+                target.item_id.as_ref().is_some_and(|item_id| {
+                    row.item_ids.iter().any(|candidate| candidate == item_id)
+                }) || (row.first_sequence..=row.last_sequence).contains(&target.first_sequence)
+            };
+        let Some((turn_index, turn)) = turns
+            .iter()
+            .enumerate()
+            .find(|(_, turn)| turn.id == target.turn_id || turn.rows().any(&row_matches))
+        else {
             return false;
         };
         let turn_id = turn.id.clone();
+        // A match inside a subagent's rows is only drawn, and so can only
+        // report where it landed, once every card around it is open.
+        let nested_match = |row: &&TimelineRow| match target.item_id.as_ref() {
+            Some(item_id) => row.item_ids.iter().any(|candidate| candidate == item_id),
+            None => row_matches(row),
+        };
+        if let Some(row) = turn.subagent_rows.values().flatten().find(nested_match) {
+            for subagent_ref in turn.enclosing_subagent_cards(row) {
+                self.timeline_command_expansion
+                    .insert(timeline_subagent_card_key(&subagent_ref), true);
+            }
+        }
         self.pending_session_search_jump = None;
         self.session_search_highlight_item_id = target.item_id.clone();
         // Centering the turn is not enough: the matched row has to report its
@@ -77792,6 +78691,67 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    /// Dispatch inline Diff review comments to the active Agent session (or
+    /// open a prefilled new session when no chat session is active). When
+    /// `auto_send` is true and the active composer has no unsent draft or
+    /// attachments, submit immediately; otherwise append and focus the
+    /// composer so existing user input is never clobbered.
+    fn send_diff_review_to_agent(
+        &mut self,
+        workspace_id: Option<vibex_core::WorkspaceId>,
+        prompt: String,
+        auto_send: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.trim().is_empty() {
+            return;
+        }
+        let has_active_chat_session = self.view_session_id.is_some()
+            && !self.composer_terminal_mode
+            && !self
+                .selected_session()
+                .is_some_and(AgentSession::is_terminal);
+        if !has_active_chat_session {
+            self.open_new_session_with_prompt(workspace_id, prompt, window, cx);
+            return;
+        }
+        let composer_input = self.ensure_composer_input(window, cx);
+        let composer_empty = composer_input.read(cx).value().trim().is_empty()
+            && self.composer_attachments.is_empty()
+            && self.composer_queue_edit_in_composer.is_none();
+        if auto_send && composer_empty {
+            composer_input.update(cx, |input, cx| {
+                input.set_value(prompt, window, cx);
+            });
+            self.submit_composer(window, cx);
+            window.push_notification(
+                (
+                    NotificationType::Success,
+                    locale::text(
+                        "Diff review sent to Agent",
+                        "已将 Diff 批注发送给 Agent",
+                        "已將 Diff 批註傳送給 Agent",
+                    ),
+                ),
+                cx,
+            );
+        } else {
+            self.insert_composer_text_reference(prompt, true, window, cx);
+            window.push_notification(
+                (
+                    NotificationType::Info,
+                    locale::text(
+                        "Diff review inserted into composer",
+                        "已将 Diff 批注填入输入框",
+                        "已將 Diff 批註填入輸入框",
+                    ),
+                ),
+                cx,
+            );
+        }
+    }
+
     fn set_theme(&mut self, mode: ModelThemeMode, window: &mut Window, cx: &mut Context<Self>) {
         self.ui_state.appearance.theme = mode;
         let backdrop = self.backdrop();
@@ -78834,6 +79794,12 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn set_computer_auto_open_panel_in_saygo(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ui_state.computer.auto_open_panel_in_saygo = enabled;
+        self.queue_ui_state();
+        cx.notify();
+    }
+
     fn set_computer_allow_self_target(&mut self, allowed: bool, cx: &mut Context<Self>) {
         self.ui_state.computer.allow_self_target = allowed;
         self.queue_ui_state();
@@ -79597,6 +80563,7 @@ impl VibexWorkbench {
             self.runtime_preference_write_fence.begin(&agent_id);
         }
         self.ui_state.composer.default_runtime_selection = None;
+        self.ui_state.composer.last_used_runtime_selection = None;
         self.ui_state.composer.runtime_selections_by_agent.clear();
         self.ui_state.composer.runtime_selections_by_model.clear();
         if self.reconcile_new_session_runtime_selection() && self.new_session_open {
@@ -82393,6 +83360,8 @@ impl VibexWorkbench {
     }
 
     fn reset_bot_sidebar_organization(&mut self, cx: &mut Context<Self>) {
+        let authority = self.ui_state.sidebar.active_authority().to_string();
+        self.ui_state.bot_sidebar.switch_authority(&authority);
         let sb = &mut self.ui_state.bot_sidebar;
         let changed = !sb.pinned_keys.is_empty()
             || !sb.groups.is_empty()
@@ -82402,12 +83371,40 @@ impl VibexWorkbench {
         if !changed {
             return;
         }
-        sb.pinned_keys.clear();
-        sb.groups.clear();
+        let prev_pins = std::mem::take(&mut sb.pinned_keys);
+        let prev_groups = std::mem::take(&mut sb.groups);
         sb.bot_group_assignments.clear();
-        sb.bot_tags.clear();
+        let prev_tags = std::mem::take(&mut sb.bot_tags);
         sb.inspector_width = None;
+        sb.normalize();
         self.queue_ui_state();
+        if self.remote_client.is_some() {
+            for key in prev_pins {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::SetBotPinned {
+                        key,
+                        pinned: false,
+                    },
+                    cx,
+                );
+            }
+            for group in prev_groups {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::DeleteBotGroup {
+                        group_id: group.id,
+                    },
+                    cx,
+                );
+            }
+            for bot_id in prev_tags.into_keys() {
+                self.enqueue_remote_sidebar_mutation(
+                    vibex_core::RemoteSidebarOrganizationMutation::SetBotTag { bot_id, tag: None },
+                    cx,
+                );
+            }
+        } else {
+            self.publish_sidebar_invalidation();
+        }
         cx.notify();
     }
 
@@ -89451,19 +90448,18 @@ impl VibexWorkbench {
         let project_id = group.project.id.clone();
         let project_id_string = project_id.as_str().to_string();
         let project_name = self.sidebar_project_display_name(&group.project);
-        // The badge next to the project title reports the project's total
+        // The badge next to the project title reports the project's visible
         // session count, summed across every workspace (worktree) it owns.
-        // Per-workspace summaries ignore the active search filter, so the
-        // badge keeps reporting the real total while sessions are filtered.
+        // When a sidebar filter is active, each workspace's summary reflects
+        // the sessions surviving the filter; otherwise it reports the full total.
         let project_session_count = group
             .workspaces
             .iter()
             .map(|workspace| workspace.agent_summary.total)
             .sum::<usize>();
         // The trailing mark reports only the sessions that are running right
-        // now, across every workspace. It is hidden at zero so an idle project
-        // keeps a clean row, and it is deliberately independent of the search
-        // filter for the same reason the total badge is.
+        // now, across every workspace (matching the active sidebar filter when
+        // narrowed). It is hidden at zero so an idle project keeps a clean row.
         let project_running_session_count = group
             .workspaces
             .iter()
@@ -94707,6 +95703,11 @@ impl VibexWorkbench {
         }
 
         let agent_row = self.render_runtime_agent_row(catalog, agent_id, new_session, cx);
+        let model_picker_update = if self.local_authority().is_some() && !favorites_view {
+            agent_updates::model_picker_update_item(&self.agent_update_snapshot, agent_id).cloned()
+        } else {
+            None
+        };
 
         v_flex()
             .h_full()
@@ -94890,6 +95891,21 @@ impl VibexWorkbench {
                 v_flex()
                     .w_full()
                     .flex_none()
+                    .when_some(model_picker_update, |this, item| {
+                        let update_workbench = workbench.clone();
+                        this.child(runtime_menu_separator(cx)).child(
+                            agent_updates::render_model_picker_update_row(
+                                &item,
+                                menu_prefix,
+                                move |action, _window, cx| {
+                                    let _ = update_workbench.update(cx, |this, cx| {
+                                        this.handle_agent_update_panel_action(action, cx);
+                                    });
+                                },
+                                cx,
+                            ),
+                        )
+                    })
                     .child(runtime_menu_separator(cx))
                     .child(
                         h_flex().w_full().p(px(6.0)).child(
@@ -99396,6 +100412,7 @@ impl VibexWorkbench {
         let request = vibex_core::FetchTimelineItemRequest {
             session_id: session_id.clone(),
             sequence,
+            include_full_detail: false,
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
@@ -103783,6 +104800,215 @@ impl VibexWorkbench {
             })
     }
 
+    /// [`subagent_card_facts`] for a card, read once per change of the card's
+    /// rows rather than once per frame: it parses the launching call's input.
+    fn claude_subagent_card_facts(
+        &mut self,
+        row: &TimelineRow,
+        nested: &[TimelineRow],
+    ) -> SubagentCardFacts {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.child_agent_render_session
+            .as_ref()
+            .map(VibexSessionId::as_str)
+            .hash(&mut hasher);
+        row.last_sequence.hash(&mut hasher);
+        nested.len().hash(&mut hasher);
+        for nested in nested {
+            nested.id.hash(&mut hasher);
+            nested.last_sequence.hash(&mut hasher);
+        }
+        let signature = hasher.finish();
+        if let Some((cached, facts)) = self.claude_subagent_card_facts_cache.get(&row.id)
+            && *cached == signature
+        {
+            return facts.clone();
+        }
+        let facts = subagent_card_facts(row, &self.active_timeline().items, nested);
+        if self.claude_subagent_card_facts_cache.len() >= CLAUDE_SUBAGENT_CARD_FACTS_CACHE_LIMIT {
+            self.claude_subagent_card_facts_cache.clear();
+        }
+        self.claude_subagent_card_facts_cache
+            .insert(row.id.clone(), (signature, facts.clone()));
+        facts
+    }
+
+    /// One Claude Code subagent as a card: its type and task, its status, and
+    /// either its current step (while it works) or its totals (once done). The
+    /// rows it produced open under it; collapsed by default, like the CLI.
+    fn render_claude_subagent_card(
+        &mut self,
+        row: &TimelineRow,
+        turn: &TimelineConversationTurn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let subagent_ref = row.subagent_ref.clone().unwrap_or_default();
+        let nested = turn
+            .subagent_rows
+            .get(&subagent_ref)
+            .cloned()
+            .unwrap_or_default();
+        let facts = self.claude_subagent_card_facts(row, &nested);
+        let expanded = self.timeline_subagent_card_expanded(&subagent_ref);
+        let status = if row.failed {
+            vibex_core::ToolCallStatus::Failed
+        } else if row.streaming && !timeline_turn_finished(turn) {
+            vibex_core::ToolCallStatus::Progress
+        } else {
+            vibex_core::ToolCallStatus::Completed
+        };
+        let title = match (facts.subagent_type.as_deref(), facts.description.as_deref()) {
+            (Some(kind), Some(description)) => format!("{kind} · {description}"),
+            (Some(kind), None) => kind.to_string(),
+            (None, Some(description)) => description.to_string(),
+            (None, None) => locale::text("Subagent", "子代理", "子代理").to_string(),
+        };
+        let mut facts_line = Vec::<String>::new();
+        if status == vibex_core::ToolCallStatus::Progress {
+            if let Some(step) = facts.current_step.as_ref() {
+                facts_line.push(step.clone());
+            }
+            if facts.nested_tool_count > 0 {
+                facts_line.push(locale::text_filled(
+                    "{count} tool uses",
+                    "{count} 次工具调用",
+                    "{count} 次工具呼叫",
+                    &[("count", facts.nested_tool_count.to_string())],
+                ));
+            }
+        } else {
+            let tool_uses = facts
+                .tool_use_count
+                .map(|count| count as usize)
+                .unwrap_or(facts.nested_tool_count);
+            if tool_uses > 0 {
+                facts_line.push(locale::text_filled(
+                    "{count} tool uses",
+                    "{count} 次工具调用",
+                    "{count} 次工具呼叫",
+                    &[("count", tool_uses.to_string())],
+                ));
+            }
+            if let Some(tokens) = facts.total_tokens {
+                facts_line.push(format!(
+                    "{} {}",
+                    format_compact_tokens(tokens),
+                    locale::text("tokens", "tokens", "tokens")
+                ));
+            }
+            if let Some(duration_ms) = facts.duration_ms {
+                facts_line.push(format_compact_duration(
+                    0,
+                    Some(i64::try_from(duration_ms).unwrap_or(i64::MAX)),
+                ));
+            }
+        }
+        let card_id = format!("claude-subagent-card:{}", row.id);
+        let toggle_key = timeline_subagent_card_key(&subagent_ref);
+        let toggle_turn_id = turn.id.clone();
+        let header = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new(format!("{card_id}:toggle"))
+                    .ghost()
+                    .w_7()
+                    .px_0()
+                    .icon(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .tooltip(if expanded {
+                        locale::text("Collapse subagent", "收起子代理", "收起子代理")
+                    } else {
+                        locale::text("Expand subagent", "展开子代理", "展開子代理")
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // Through the disclosure path, so the turn's cached
+                        // view and measured heights let go of the old shape.
+                        this.set_timeline_disclosure(
+                            toggle_key.clone(),
+                            Some(&toggle_turn_id),
+                            !expanded,
+                        );
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_sm()
+                    .font_medium()
+                    .child(title),
+            )
+            .child(Self::render_child_agent_status_badge(status));
+        let mut details = v_flex().min_w_0().flex_1().gap_1().child(header);
+        if !facts_line.is_empty() {
+            details = details.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(facts_line.join(" · ")),
+            );
+        }
+        // The projection only nests acyclic chains within the limit; the guard
+        // keeps a card from recursing past it whatever it is handed.
+        if expanded && self.claude_subagent_card_depth < SUBAGENT_NESTING_LIMIT {
+            self.claude_subagent_card_depth += 1;
+            let children = nested
+                .iter()
+                .map(|child| self.render_timeline_row(child, turn, None, None, window, cx))
+                .collect::<Vec<_>>();
+            self.claude_subagent_card_depth -= 1;
+            details = details.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pt_1()
+                    .gap_2()
+                    .children(children),
+            );
+        }
+        h_flex()
+            .id(card_id)
+            .w_full()
+            .min_w_0()
+            .items_stretch()
+            .gap_2()
+            .py_1()
+            .child(
+                v_flex()
+                    .w(px(20.0))
+                    .flex_none()
+                    .items_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        Icon::new(IconName::User)
+                            .size(px(16.0))
+                            .flex_none()
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.0))
+                            .w(px(1.0))
+                            .flex_1()
+                            .bg(cx.theme().muted_foreground.opacity(0.46)),
+                    ),
+            )
+            .child(details)
+            .into_any_element()
+    }
+
     fn render_agent_delegation_card(
         &mut self,
         row: &TimelineRow,
@@ -104557,6 +105783,9 @@ impl VibexWorkbench {
             TimelineRowKind::ImageGeneration => {
                 self.render_image_generation_card(row, turn_live, window, cx)
             }
+            TimelineRowKind::ToolCall if row.subagent_ref.is_some() => {
+                self.render_claude_subagent_card(row, turn, window, cx)
+            }
             TimelineRowKind::ToolCall
             | TimelineRowKind::WebSearch
             | TimelineRowKind::Collaboration
@@ -105222,12 +106451,7 @@ impl VibexWorkbench {
         let body = self
             .conversation_turns_cache
             .iter()
-            .flat_map(|turn| {
-                turn.user_row
-                    .iter()
-                    .chain(turn.process_rows.iter())
-                    .chain(turn.conclusion_row.iter())
-            })
+            .flat_map(|turn| turn.rows())
             .find(|row| row.id == row_id)
             .map(|row| row.body.clone());
         if let Some(body) = body {
@@ -105235,15 +106459,12 @@ impl VibexWorkbench {
         }
     }
 
-    /// The row with `row_id` in the conversation this view is drawing.
+    /// The row with `row_id` in the conversation this view is drawing,
+    /// including a row drawn inside a subagent card.
     fn timeline_row_by_id(&self, row_id: &str) -> Option<&TimelineRow> {
-        self.conversation_turns_cache.iter().find_map(|turn| {
-            turn.user_row
-                .as_ref()
-                .filter(|row| row.id == row_id)
-                .or_else(|| turn.process_rows.iter().find(|row| row.id == row_id))
-                .or_else(|| turn.conclusion_row.as_ref().filter(|row| row.id == row_id))
-        })
+        self.conversation_turns_cache
+            .iter()
+            .find_map(|turn| turn.rows().find(|row| row.id == row_id))
     }
 
     /// Copy the conversation as prose: user messages and Agent answers only.
@@ -107928,14 +109149,15 @@ impl VibexWorkbench {
             } else {
                 let row = &turn.process_rows[row_index];
                 let arriving = self.prose_row_is_arriving(row);
+                let revision = self.timeline_process_row_revision(turn, row);
                 units.push(TimelineProcessUnit {
                     rows: row_index..row_index + 1,
                     id: row.id.clone(),
-                    revision: row.last_sequence,
+                    revision,
                     streaming: arriving,
                     estimated_height: cached_timeline_process_unit_height(
                         self.timeline_process_unit_heights.get(&row.id),
-                        row.last_sequence,
+                        revision,
                         arriving,
                     )
                     .unwrap_or_else(|| self.estimated_timeline_row_height_projected(row, false)),
@@ -108037,9 +109259,11 @@ impl VibexWorkbench {
             .as_deref()
             .or(self.pending_session_search_reveal_item_id.as_deref())?;
         units.iter().position(|unit| {
-            turn.process_rows[unit.rows.clone()]
-                .iter()
-                .any(|row| row.item_ids.iter().any(|id| id == pending))
+            turn.process_rows[unit.rows.clone()].iter().any(|row| {
+                std::iter::once(row)
+                    .chain(turn.subagent_descendants(row))
+                    .any(|row| row.item_ids.iter().any(|id| id == pending))
+            })
         })
     }
 
@@ -112668,8 +113892,15 @@ impl VibexWorkbench {
                     .gap_2()
                     .px_3()
                     .py_3()
+                    // A plan or a long command can be the whole title, and
+                    // every box below is bounded too, so the answer buttons
+                    // stay on screen however much the Agent sends.
                     .child(
                         div()
+                            .min_w_0()
+                            .max_h(px(160.0))
+                            .overflow_y_lazy_scrollbar(format!("permission-title:{}", row.id))
+                            .scroll_gutter()
                             .text_sm()
                             .font_medium()
                             .text_color(cx.theme().foreground)
@@ -112682,9 +113913,20 @@ impl VibexWorkbench {
                             cx,
                         ))
                     })
+                    .when_some(projection.diff, |this, diff| {
+                        this.child(render_permission_diff(
+                            format!("permission-diff:{}", row.id),
+                            &diff,
+                            cx,
+                        ))
+                    })
                     .when(!projection.details.is_empty(), |this| {
                         this.child(
                             v_flex()
+                                .min_w_0()
+                                .max_h(px(200.0))
+                                .overflow_y_lazy_scrollbar(format!("permission-details:{}", row.id))
+                                .scroll_gutter()
                                 .gap(px(6.0))
                                 .text_color(cx.theme().muted_foreground)
                                 .children(projection.details.iter().map(|(label, value)| {
@@ -112771,11 +114013,17 @@ impl VibexWorkbench {
                 |(index, (option_id, label, response))| {
                     let resolve_id = request_id.clone();
                     let resolve_session_id = resolve_session_id.clone();
+                    // A key is shown only on the button it answers exactly:
+                    // with two options of a kind, `Y` names neither.
                     let keycap = match response {
                         PermissionResponseKind::Approve => Some("Y"),
                         PermissionResponseKind::Deny => Some("N"),
                         PermissionResponseKind::AlwaysAllowForSession => None,
-                    };
+                    }
+                    .filter(|_| {
+                        bare_key_permission_option(&request.response_options, response)
+                            == Some(option_id.clone())
+                    });
                     let display_label = match keycap {
                         Some(key) => format!("{label} [{key}]"),
                         None => label.clone(),
@@ -113586,9 +114834,21 @@ impl VibexWorkbench {
                                             .flex_none()
                                             .text_xs()
                                             .text_color(cx.theme().muted_foreground)
-                                            .child(agent_activity_status_label(
-                                                collaboration.status,
-                                            )),
+                                            .child(if collaboration.started_at_ms > 0 {
+                                                format!(
+                                                    "{} · {}",
+                                                    agent_activity_status_label(
+                                                        collaboration.status,
+                                                    ),
+                                                    format_compact_duration(
+                                                        collaboration.started_at_ms,
+                                                        None,
+                                                    )
+                                                )
+                                            } else {
+                                                agent_activity_status_label(collaboration.status)
+                                                    .to_string()
+                                            }),
                                     ),
                             )
                             .child(
@@ -118346,6 +119606,9 @@ impl VibexWorkbench {
         if let Some(last_proc) = turn.process_rows.last() {
             last_proc.last_sequence.hash(&mut hasher);
         }
+        // A subagent card opens and closes without any process row moving.
+        self.hash_timeline_subagent_launches(turn, &mut hasher);
+        self.hash_timeline_subagent_shape(turn, &mut hasher);
         if let Some(resolved_surfaces) = resolved_ui_surfaces {
             for row in turn
                 .process_rows
@@ -118699,6 +119962,9 @@ impl VibexWorkbench {
             }
         }
         turn.process_rows.len().hash(&mut hasher);
+        // A subagent card opens and closes without any process row moving.
+        self.hash_timeline_subagent_launches(turn, &mut hasher);
+        self.hash_timeline_subagent_shape(turn, &mut hasher);
         if process_expanded {
             for row in &turn.process_rows {
                 row.id.hash(&mut hasher);
@@ -121354,11 +122620,7 @@ struct TurnFileChangeAccumulator {
 }
 
 fn timeline_turn_sequence_range(turn: &TimelineConversationTurn) -> Option<(i64, i64)> {
-    let mut rows = turn
-        .user_row
-        .iter()
-        .chain(turn.process_rows.iter())
-        .chain(turn.conclusion_row.iter());
+    let mut rows = turn.rows();
     let first = rows.next()?;
     let mut start = first.first_sequence;
     let mut end = first.last_sequence;
@@ -122140,6 +123402,8 @@ fn plan_step_status_text(status: vibex_core::PlanStepStatus) -> &'static str {
 struct PermissionCardProjection {
     action: Option<String>,
     details: Vec<(String, String)>,
+    /// The change an Edit or Write would make, as a unified diff.
+    diff: Option<String>,
 }
 
 fn permission_request_is_pending(
@@ -122426,6 +123690,7 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
     let mut projection = PermissionCardProjection {
         action: None,
         details: Vec::new(),
+        diff: None,
     };
     for detail in &request.details {
         let value = detail.value.trim();
@@ -122446,6 +123711,9 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
             "args" | "arguments" => {
                 push_permission_detail(&mut projection.details, "args", value);
             }
+            "diff" => {
+                projection.diff.get_or_insert_with(|| value.to_string());
+            }
             label if label.contains("env") => {
                 push_permission_detail(&mut projection.details, "env", value);
             }
@@ -122454,12 +123722,45 @@ fn permission_card_projection(request: &vibex_core::PermissionRequest) -> Permis
             _ => push_permission_detail(&mut projection.details, &detail.label, value),
         }
     }
+    // An Edit or Write card's raw input is the diff again, as JSON.
+    if projection.diff.is_some() {
+        projection.details.retain(|(label, _)| label != "input");
+    }
     projection
+}
+
+/// The option a bare `Y` or `N` answers with, if the key names one.
+///
+/// `Some(Some(id))` is the single option of that kind; `Some(None)` sends the
+/// kind alone, for a provider without options or a card with several deny
+/// options (each refuses, and the runtime takes the narrowest). `None` means
+/// the key names nothing: the card offers no option of the kind, or offers
+/// two allow options of it, and guessing could grant more than was meant.
+fn bare_key_permission_option(
+    options: &[vibex_core::PermissionResponseOption],
+    response: PermissionResponseKind,
+) -> Option<Option<String>> {
+    if options.is_empty() {
+        return Some(None);
+    }
+    let mut matching = options.iter().filter(|option| option.response == response);
+    let first = matching.next()?;
+    if matching.next().is_none() {
+        return Some(Some(first.option_id.clone()));
+    }
+    (response == PermissionResponseKind::Deny).then_some(None)
 }
 
 fn project_permission_input(value: &str, projection: &mut PermissionCardProjection) {
     let Ok(input) = serde_json::from_str::<serde_json::Value>(value) else {
-        projection.action.get_or_insert_with(|| value.to_string());
+        // JSON that does not parse is a raw input the runtime cut at its
+        // size limit, not a command; it is listed as a detail rather than
+        // shown as the action. Anything else is the adapter's own text.
+        if value.starts_with(['{', '[']) {
+            push_permission_detail(&mut projection.details, "input", value);
+        } else {
+            projection.action.get_or_insert_with(|| value.to_string());
+        }
         return;
     };
     let Some(object) = input.as_object() else {
@@ -122490,6 +123791,88 @@ fn project_permission_input(value: &str, projection: &mut PermissionCardProjecti
             push_permission_detail(&mut projection.details, "args", &args);
         }
     }
+}
+
+/// An Edit or Write card's unified diff, one coloured line per row, in a
+/// bounded scroll box so a large change does not push the answer buttons off
+/// screen.
+fn render_permission_diff(id: String, diff: &str, cx: &App) -> AnyElement {
+    let rows = permission_diff_lines(diff).into_iter().map(|(line, kind)| {
+        let color = match kind {
+            PermissionDiffLine::Header | PermissionDiffLine::Hunk => cx.theme().muted_foreground,
+            PermissionDiffLine::Added => cx.theme().success,
+            PermissionDiffLine::Removed => cx.theme().danger,
+            PermissionDiffLine::Context => cx.theme().foreground.opacity(0.82),
+        };
+        div().min_w_0().text_color(color).child(if line.is_empty() {
+            " ".to_string()
+        } else {
+            line.to_string()
+        })
+    });
+    v_flex()
+        .min_w_0()
+        .max_h(px(320.0))
+        .overflow_y_lazy_scrollbar(id)
+        .rounded_md()
+        .bg(cx.theme().muted.opacity(0.55))
+        .px(px(10.0))
+        .py_2()
+        .scroll_gutter()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(cx.theme().mono_font_size)
+        .font_weight(code_font_weight(cx))
+        .line_height(gpui::relative(1.5))
+        .children(rows)
+        .into_any_element()
+}
+
+/// What one line of a permission diff is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermissionDiffLine {
+    /// `--- path` / `+++ path`.
+    Header,
+    /// `@@ -a,b +c,d @@`.
+    Hunk,
+    Added,
+    Removed,
+    Context,
+}
+
+/// Each line of a unified diff with what it is.
+///
+/// A file header is a `--- ` line directly followed by a `+++ ` line (and
+/// that `+++ ` line). Matching the prefix alone coloured a removed line whose
+/// own text starts with `--` (a SQL or Lua comment) as a header.
+fn permission_diff_lines(diff: &str) -> Vec<(&str, PermissionDiffLine)> {
+    let lines = diff.lines().collect::<Vec<_>>();
+    let mut kinds = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.starts_with("--- ")
+            && lines
+                .get(index + 1)
+                .is_some_and(|next| next.starts_with("+++ "))
+        {
+            kinds.push((line, PermissionDiffLine::Header));
+            kinds.push((lines[index + 1], PermissionDiffLine::Header));
+            index += 2;
+            continue;
+        }
+        let kind = if line.starts_with("@@") {
+            PermissionDiffLine::Hunk
+        } else if line.starts_with('+') {
+            PermissionDiffLine::Added
+        } else if line.starts_with('-') {
+            PermissionDiffLine::Removed
+        } else {
+            PermissionDiffLine::Context
+        };
+        kinds.push((line, kind));
+        index += 1;
+    }
+    kinds
 }
 
 fn push_permission_detail(details: &mut Vec<(String, String)>, label: &str, value: &str) {
@@ -123155,14 +124538,29 @@ fn tool_card_projection(
             {
                 details.push(ToolCardDetailBlock::Invocation { value, raw });
             }
+            // A command Claude Code ran itself settles as a tool call with
+            // the exit status in its metadata, as `tool_detail::project`
+            // reads it.
+            let exit_code = tool
+                .raw_extension
+                .as_ref()
+                .and_then(|extension| extension.meta.get("exit_code"))
+                .and_then(|code| code.parse::<i32>().ok());
             if let Some(output) = timeline_tool_detail::output(
                 tool.raw_extension.as_ref(),
                 tool.output_summary.as_deref(),
-                None,
+                exit_code,
             ) {
                 details.push(ToolCardDetailBlock::Mono {
                     label: locale::text("Output", "输出", "輸出").to_string(),
                     value: output,
+                });
+            }
+            if let Some(code) = exit_code.filter(|code| *code != 0) {
+                details.push(ToolCardDetailBlock::Text {
+                    label: locale::text("Exit code", "退出码", "結束代碼").to_string(),
+                    value: code.to_string(),
+                    accent: false,
                 });
             }
             if details.is_empty()
@@ -123196,7 +124594,7 @@ fn tool_card_projection(
                 operation
                     .raw_extension
                     .as_ref()
-                    .is_some_and(|extension| extension.raw_output.is_some())
+                    .is_some_and(|extension| extension.reader_output().is_some())
                     || timeline_activity::activity_target(summary, activity.icon())
                         != operation.path
             }),
@@ -125387,21 +126785,103 @@ fn new_session_runtime_selection_for_agent(
     agent_id: Option<&AgentId>,
     preferred: Option<&SessionRuntimeSelection>,
 ) -> Option<SessionRuntimeSelection> {
-    if let Some(agent_id) = agent_id {
-        if let Some(preferred) = preferred.filter(|selection| {
-            &selection.agent_id == agent_id && catalog_has_runtime_selection(catalog, selection)
+    let agent_id = agent_id?;
+    if let Some(preferred) = preferred.filter(|selection| {
+        &selection.agent_id == agent_id && catalog_has_runtime_selection(catalog, selection)
+    }) {
+        return Some(preferred.clone());
+    }
+    // Each runtime instance generates its own random `AgentAuthContextId`, so
+    // an `AgentAccount` preference remembered on another authority fails exact
+    // `auth_source` equality. Match the target authority's `AgentAccount` by
+    // Agent + model (then any available `AgentAccount` option for that Agent)
+    // before falling back to third-party Provider profiles.
+    if let Some(preferred) = preferred.filter(|selection| {
+        &selection.agent_id == agent_id
+            && matches!(
+                selection.auth_source,
+                RuntimeAuthSource::AgentAccount { .. }
+            )
+    }) {
+        if let Some(option) = catalog.options.iter().find(|option| {
+            option.availability == vibex_core::RuntimeOptionAvailability::Available
+                && &option.selection.agent_id == agent_id
+                && matches!(
+                    option.selection.auth_source,
+                    RuntimeAuthSource::AgentAccount { .. }
+                )
+                && option.selection.model == preferred.model
         }) {
-            return Some(preferred.clone());
+            return Some(adapt_selection_to_option(option, preferred));
         }
         if let Some(option) = catalog.options.iter().find(|option| {
             option.availability == vibex_core::RuntimeOptionAvailability::Available
                 && &option.selection.agent_id == agent_id
+                && matches!(
+                    option.selection.auth_source,
+                    RuntimeAuthSource::AgentAccount { .. }
+                )
         }) {
             return Some(option.selection.clone());
         }
-        return None;
     }
-    None
+    // Align the default fallback with the model picker UI, which orders
+    // authenticated Agent accounts ahead of third-party Provider profiles.
+    if let Some(option) = catalog.options.iter().find(|option| {
+        option.availability == vibex_core::RuntimeOptionAvailability::Available
+            && &option.selection.agent_id == agent_id
+            && matches!(
+                option.selection.auth_source,
+                RuntimeAuthSource::AgentAccount { .. }
+            )
+    }) {
+        return Some(option.selection.clone());
+    }
+    catalog
+        .options
+        .iter()
+        .find(|option| {
+            option.availability == vibex_core::RuntimeOptionAvailability::Available
+                && &option.selection.agent_id == agent_id
+        })
+        .map(|option| option.selection.clone())
+}
+
+fn adapt_selection_to_option(
+    option: &SessionRuntimeOption,
+    preferred: &SessionRuntimeSelection,
+) -> SessionRuntimeSelection {
+    let mut adapted = option.selection.clone();
+    if let Some(effort) = preferred.reasoning_effort.as_ref().filter(|value| {
+        option.reasoning_efforts.is_empty()
+            || option
+                .reasoning_efforts
+                .iter()
+                .any(|candidate| &candidate.value == *value)
+    }) {
+        adapted.reasoning_effort = Some(effort.clone());
+    }
+    if let Some(mode_id) = preferred.mode_id.as_ref().filter(|value| {
+        option.modes.is_empty()
+            || option
+                .modes
+                .iter()
+                .any(|candidate| &candidate.value == *value)
+    }) {
+        adapted.mode_id = Some(mode_id.clone());
+    }
+    for (key, value) in &preferred.config_values {
+        let accepted = option.features.is_empty()
+            || option
+                .features
+                .iter()
+                .find(|feature| &feature.id == key)
+                .is_some_and(|feature| feature.accepts_value(value));
+        if accepted {
+            adapted.config_values.insert(key.clone(), value.clone());
+        }
+    }
+    adapted
 }
 
 fn new_session_runtime_preference_for_agent(
@@ -136130,8 +137610,8 @@ impl FoundationSettings {
             release_notes_url: active_update_channel.releases_page_url().to_string(),
             issues_url: "https://github.com/vibex-ai/vibex/issues".to_string(),
             discussions_url: "https://github.com/vibex-ai/vibex/discussions".to_string(),
-            website_url: "https://vibex.peatboy.com/".to_string(),
-            docs_url: "https://vibex.peatboy.com/docs".to_string(),
+            website_url: "https://vibex-ai.dev/".to_string(),
+            docs_url: "https://vibex-ai.dev/docs".to_string(),
             license_url: "https://www.gnu.org/licenses/agpl-3.0.html".to_string(),
             source_url: "https://github.com/vibex-ai/vibex".to_string(),
             agent_updates_local_available,
@@ -136165,12 +137645,16 @@ impl FoundationSettings {
                     wb.ui_state.sidebar.organization.show_bot_created_worktrees;
                 let bot_show_unread_badge = wb.ui_state.bot_sidebar.show_unread_badge;
                 let bot_inspector_width = wb.ui_state.bot_sidebar.inspector_width.unwrap_or(360);
-                let bot_sidebar_pinned_count = wb.ui_state.bot_sidebar.pinned_keys.len();
-                let bot_sidebar_group_count = wb.ui_state.bot_sidebar.groups.len();
+                let active_bot_sidebar = wb
+                    .ui_state
+                    .bot_sidebar
+                    .state_for(wb.ui_state.sidebar.active_authority());
+                let bot_sidebar_pinned_count = active_bot_sidebar.pinned_keys.len();
+                let bot_sidebar_group_count = active_bot_sidebar.groups.len();
                 let bot_sidebar_has_organization = bot_sidebar_pinned_count > 0
                     || bot_sidebar_group_count > 0
-                    || !wb.ui_state.bot_sidebar.bot_group_assignments.is_empty()
-                    || !wb.ui_state.bot_sidebar.bot_tags.is_empty()
+                    || !active_bot_sidebar.bot_group_assignments.is_empty()
+                    || !active_bot_sidebar.bot_tags.is_empty()
                     || wb.ui_state.bot_sidebar.inspector_width.is_some();
                 let editor_autosave = wb.ui_state.preview.editor_autosave;
                 let editor_autosave_delay_ms = wb.ui_state.preview.editor_autosave_delay_ms;
@@ -137561,6 +139045,12 @@ impl FoundationSettings {
                     .update(cx, |wb, cx| wb.set_computer_auto_open_panel(enabled, cx));
                 cx.notify();
             }
+            SettingsCommand::SetComputerAutoOpenPanelInSayGo(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_computer_auto_open_panel_in_saygo(enabled, cx)
+                });
+                cx.notify();
+            }
             SettingsCommand::SetComputerApprovalPolicy(policy) => {
                 let _ = self
                     .workbench
@@ -138583,7 +140073,10 @@ impl Render for VibexWorkbench {
                     // A session selected between the removal and this frame is
                     // the page the reader asked for: selecting one closes the
                     // home, and a closed home is left closed.
-                    if this.new_session_open && this.selected_session_id.is_none() {
+                    if this.new_session_open
+                        && this.selected_session_id.is_none()
+                        && !this.bot_shell.bot_mode
+                    {
                         this.open_new_session(None, window, cx);
                     }
                 });
@@ -139030,19 +140523,20 @@ impl Render for VibexWorkbench {
                         && let Some((session_id, request)) =
                             this.active_pending_permission_request()
                     {
-                        let option_id = request
-                            .response_options
-                            .iter()
-                            .find(|option| option.response == response_kind)
-                            .map(|option| option.option_id.clone());
-                        this.resolve_permission(
-                            session_id,
-                            request.id.to_string(),
-                            response_kind,
-                            option_id,
-                            cx,
-                        );
-                        cx.stop_propagation();
+                        // A key that names no single option does nothing;
+                        // the card's buttons are still there to choose from.
+                        if let Some(option_id) =
+                            bare_key_permission_option(&request.response_options, response_kind)
+                        {
+                            this.resolve_permission(
+                                session_id,
+                                request.id.to_string(),
+                                response_kind,
+                                option_id,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
                     }
                 }
             }))
@@ -141243,8 +142737,8 @@ fn markdown_text_view(
     })
 }
 
-/// A session Markdown view that claims workspace image embeds and inline
-/// reference tokens.
+/// A session Markdown view that claims workspace image embeds, inline
+/// reference tokens, GitHub alerts, LaTeX math, and Mermaid/PlantUML diagrams.
 fn session_markdown_text_view(
     state: &Entity<TextViewState>,
     presentation: MarkdownPresentation,
@@ -141258,12 +142752,12 @@ fn session_markdown_text_view(
     // message's links are attachment keys rather than destinations and keep
     // their own view, which is built by `markdown_text_view`.
     let view = markdown_text_view(state, presentation, cx, on_link_click)
-        .link_tooltip(crate::markdown::link_tooltip);
-    if image_plugin.is_none() && token_plugin.is_none() {
-        return view;
-    }
-    let mut extensions = MarkdownExtensions::default();
-    let mut parser_revision: u64 = 0;
+        .link_tooltip(crate::markdown::link_tooltip)
+        .code_block_actions(crate::markdown::code_block_actions)
+        .table_actions(crate::markdown::table_actions);
+    let mut extensions =
+        crate::markdown::apply_rich_markdown_extensions(MarkdownExtensions::default());
+    let mut parser_revision: u64 = crate::markdown::RICH_MARKDOWN_BASE_PARSER_REVISION;
     if let Some(plugin) = image_plugin {
         parser_revision ^= plugin.parser_revision().rotate_left(17);
         extensions = extensions.plugin(plugin);
@@ -142158,6 +143652,31 @@ fn push_conversation_row(out: &mut String, speaker: &str, body: &str) {
     out.push_str("\n\n");
     out.push_str(body);
     out.push_str("\n\n");
+}
+
+fn should_suppress_auto_computer_panel_for_saygo(
+    auto_open_panel_in_saygo: bool,
+    global_virtual_desktop: bool,
+    active_live: Option<&vibex_core::BotLiveCoPilotSnapshot>,
+    computer_session_id: Option<&vibex_core::ComputerSessionId>,
+    agent_session_id: &VibexSessionId,
+) -> bool {
+    if auto_open_panel_in_saygo || global_virtual_desktop {
+        return false;
+    }
+    let Some(live) = active_live else {
+        return false;
+    };
+    if live.phase == vibex_core::BotLiveCoPilotPhase::Stopped
+        || live.capture_scope == vibex_core::BotLiveCaptureScope::VirtualDesktop
+    {
+        return false;
+    }
+    let matches_computer_session =
+        computer_session_id.is_some_and(|csid| live.computer_session_id.as_ref() == Some(csid));
+    let matches_ephemeral_session =
+        live.ephemeral_agent_session_id.as_ref() == Some(agent_session_id);
+    matches_computer_session || matches_ephemeral_session
 }
 
 #[cfg(test)]
@@ -144768,6 +146287,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let started_at = Instant::now();
         let (first_source, first_sequence) = timeline_markdown_source_snapshot(
@@ -144957,6 +146478,7 @@ mod tests {
         let turn = |id: &str, complete: bool, pending_permission: bool| TimelineConversationTurn {
             id: id.into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -144986,6 +146508,7 @@ mod tests {
         let mut turn = TimelineConversationTurn {
             id: "turn:streaming-conclusion".into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -145012,6 +146535,8 @@ mod tests {
                 failed: false,
                 runtime_attribution: None,
                 file_path: None,
+                subagent_parent_ref: None,
+                subagent_ref: None,
             }),
             runtime_attribution: None,
             complete: false,
@@ -145096,6 +146621,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = |process_rows: Vec<TimelineRow>,
                     conclusion_row: Option<TimelineRow>,
@@ -145103,6 +146630,7 @@ mod tests {
                     pending_permission: bool| TimelineConversationTurn {
             id: "turn:progress".to_string(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows,
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -145226,12 +146754,15 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = |process_rows: Vec<TimelineRow>,
                     conclusion_row: Option<TimelineRow>,
                     pending_permission: bool| TimelineConversationTurn {
             id: "turn:progress".to_string(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows,
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -145509,6 +147040,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         }
     }
 
@@ -145614,6 +147147,78 @@ mod tests {
                     value: "fn main() {}".to_string(),
                 },
             ]
+        );
+    }
+
+    /// A command an Agent ran itself settles as a tool call: a failure shows
+    /// its exit status, and a file change shows the Agent's own rendering of
+    /// its result.
+    #[test]
+    fn tool_call_projection_shows_a_failed_exit_and_the_display_output() {
+        let row = projection_test_row(TimelineRowKind::ToolCall);
+        let extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{\"command\":\"cargo test\"}".to_string()),
+            Some(
+                vibex_core::AgentEventRawOutput::new(
+                    vibex_core::AgentEventRawOutputMode::Snapshot,
+                    "test failed",
+                )
+                .0,
+            ),
+            Vec::new(),
+            std::collections::BTreeMap::from([("exit_code".to_string(), "101".to_string())]),
+            false,
+        );
+        let payload = vibex_core::TimelinePayload::ToolCall(vibex_core::ToolCallPayload {
+            tool_call_id: "call:1".to_string(),
+            tool_name: "execute".to_string(),
+            status: vibex_core::ToolCallStatus::Failed,
+            summary: "cargo test".to_string(),
+            input_summary: None,
+            output_summary: None,
+            raw_extension: Some(extension),
+        });
+        let projection = tool_card_projection(&row, Some(&payload));
+        assert!(
+            projection.details.contains(&ToolCardDetailBlock::Text {
+                label: locale::text("Exit code", "退出码", "結束代碼").to_string(),
+                value: "101".to_string(),
+                accent: false,
+            }),
+            "{:?}",
+            projection.details
+        );
+
+        let row = projection_test_row(TimelineRowKind::FileOperation);
+        let path = "apps/desktop/src/app.rs";
+        let payload =
+            vibex_core::TimelinePayload::FileOperation(vibex_core::FileOperationPayload {
+                operation: vibex_core::FileOperationKind::Edit,
+                path: path.to_string(),
+                summary: path.to_string(),
+                old_text: None,
+                new_text: None,
+                patch: None,
+                raw_extension: Some(
+                    vibex_core::AgentEventRawExtension::new(
+                        Vec::new(),
+                        None,
+                        None,
+                        Vec::new(),
+                        Default::default(),
+                        false,
+                    )
+                    .with_display_output(Some("Applied 2 edits".to_string())),
+                ),
+            });
+        let projection = tool_card_projection(&row, Some(&payload));
+        assert_eq!(
+            projection.details,
+            vec![ToolCardDetailBlock::File {
+                path: path.to_string(),
+                summary: Some("Applied 2 edits".to_string()),
+            }]
         );
     }
 
@@ -145789,6 +147394,138 @@ mod tests {
         // paint a background, which used to bury the keyword in a yellow block.
         assert!(!reveal.contains(".bg("));
         assert!(reveal.contains(".on_prepaint("));
+    }
+
+    /// A Claude subagent card opens and closes through the disclosure path, and
+    /// every fingerprint that decides whether a turn's cached view, its layout
+    /// or a measured height still holds moves with the card and with the rows
+    /// nested under it. A settled turn otherwise kept the view it cached with
+    /// the card closed, and a running one kept the launching row's old height.
+    #[gpui::test]
+    fn subagent_card_disclosure_and_nested_rows_move_every_turn_fingerprint(
+        cx: &mut TestAppContext,
+    ) {
+        struct SubagentCardProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for SubagentCardProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.workbench.clone()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let workbench = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            SubagentCardProbe { workbench }
+        });
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+        let row =
+            |id: &str, sequence: i64, parent: Option<&str>, launches: Option<&str>| TimelineRow {
+                id: id.into(),
+                kind: TimelineRowKind::ToolCall,
+                item_ids: vec![format!("timeline_{sequence}")],
+                turn_id: Some("turn:subagent".into()),
+                turn_item_count: 0,
+                turn_failed: false,
+                turn_pending_permission: false,
+                conclusion: false,
+                first_sequence: sequence,
+                last_sequence: sequence,
+                timestamp_ms: sequence,
+                title: "Read".into(),
+                body: "src/protocol.rs".into(),
+                streaming: false,
+                collapsible: true,
+                pending_permission: false,
+                failed: false,
+                runtime_attribution: None,
+                file_path: None,
+                subagent_parent_ref: parent.map(str::to_string),
+                subagent_ref: launches.map(str::to_string),
+            };
+        let mut turn = TimelineConversationTurn {
+            id: "turn:subagent".into(),
+            user_row: None,
+            subagent_rows: BTreeMap::from([(
+                "ref_a".to_string(),
+                vec![row("tool:read:3", 3, Some("ref_a"), None)],
+            )]),
+            process_rows: vec![row("tool:agent:2", 2, None, Some("ref_a"))],
+            process_activity_groups: Vec::new(),
+            process_activity_groups_with_commands: Vec::new(),
+            process_activity_groups_with_file_operations: Vec::new(),
+            process_activity_groups_with_commands_and_file_operations: Vec::new(),
+            live_status: None,
+            conclusion_row: None,
+            runtime_attribution: None,
+            complete: true,
+            superseded: false,
+            failed: false,
+            pending_permission: false,
+            item_count: 3,
+            started_at_ms: 1,
+            ended_at_ms: Some(3),
+        };
+        let fingerprints = |view: &mut VibexWorkbench,
+                            turn: &TimelineConversationTurn,
+                            cx: &mut Context<VibexWorkbench>| {
+            [
+                view.timeline_turn_shape_key(turn, None),
+                view.timeline_turn_layout_signature_uncached(turn, None),
+                view.settled_timeline_turn_fingerprint(turn, 0, 1, px(20.0), None, cx),
+                view.settled_timeline_turn_geometry_fingerprint(turn, 0, 1, cx),
+                view.timeline_process_units(turn)[0].revision as u64,
+            ]
+        };
+        let assert_all_moved = |before: [u64; 5], after: [u64; 5], what: &str| {
+            let names = [
+                "shape key",
+                "layout signature",
+                "settled fingerprint",
+                "settled geometry fingerprint",
+                "launching unit revision",
+            ];
+            for ((before, after), name) in before.iter().zip(after.iter()).zip(names) {
+                assert_ne!(before, after, "{what} should move the {name}");
+            }
+        };
+
+        workbench.update(cx, |view, cx| {
+            let closed = fingerprints(view, &turn, cx);
+            assert_eq!(
+                closed,
+                fingerprints(view, &turn, cx),
+                "stable when unchanged"
+            );
+
+            view.set_timeline_disclosure(timeline_subagent_card_key("ref_a"), Some(&turn.id), true);
+            assert!(view.timeline_subagent_card_expanded("ref_a"));
+            let open = fingerprints(view, &turn, cx);
+            assert_all_moved(closed, open, "opening the card");
+
+            turn.subagent_rows.get_mut("ref_a").unwrap().push(row(
+                "tool:grep:4",
+                4,
+                Some("ref_a"),
+                None,
+            ));
+            let grown = fingerprints(view, &turn, cx);
+            assert_all_moved(open, grown, "a row landing under the card");
+
+            view.set_timeline_disclosure("tool:grep:4".into(), Some(&turn.id), true);
+            let nested_open = fingerprints(view, &turn, cx);
+            assert_all_moved(grown, nested_open, "a nested row's own disclosure");
+        });
     }
 
     /// Closing find takes the keyword tint off the surfaces it painted.
@@ -149251,6 +150988,8 @@ mod tests {
                 RightRailActivity::Editor,
                 RightRailActivity::ChildAgents,
                 RightRailActivity::SideChat,
+                RightRailActivity::Computer,
+                RightRailActivity::Phone,
             ]
         );
         assert_eq!(
@@ -149266,6 +151005,8 @@ mod tests {
                 RightRailActivity::Files,
                 RightRailActivity::Git,
                 RightRailActivity::SideChat,
+                RightRailActivity::Computer,
+                RightRailActivity::Phone,
             ]
         );
         assert_eq!(
@@ -153880,6 +155621,136 @@ mod tests {
     }
 
     #[test]
+    fn new_session_runtime_selection_prefers_agent_account_across_instances_ahead_of_providers() {
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let local_ctx = vibex_core::AgentAuthContextId::new();
+        let dev_ctx = vibex_core::AgentAuthContextId::new();
+        let magpie_profile = ProviderProfileId::parse("provider_magpie").unwrap();
+
+        let magpie_option = SessionRuntimeOption {
+            selection: SessionRuntimeSelection::provider(
+                antigravity.clone(),
+                magpie_profile,
+                "models/anyrouter/gemini-4-neon",
+            ),
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Magpie".into(),
+            model_label: "models/anyrouter/gemini-4-neon".into(),
+            reasoning_efforts: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let dev_account_opus = SessionRuntimeOption {
+            selection: SessionRuntimeSelection {
+                model: RuntimeModelSelection::explicit("claude-opus-5.5"),
+                ..SessionRuntimeSelection::agent_default(antigravity.clone(), dev_ctx.clone())
+            },
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Agent Account".into(),
+            model_label: "Claude Opus 5.5".into(),
+            reasoning_efforts: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let dev_account_neon = SessionRuntimeOption {
+            selection: SessionRuntimeSelection {
+                model: RuntimeModelSelection::explicit("gemini-4-neon"),
+                ..SessionRuntimeSelection::agent_default(antigravity.clone(), dev_ctx.clone())
+            },
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Agent Account".into(),
+            model_label: "Gemini Neon".into(),
+            reasoning_efforts: vec![SessionConfigValue {
+                value: "xhigh".into(),
+                label: Some("XHigh".into()),
+            }],
+            modes: vec![SessionConfigValue {
+                value: "default".into(),
+                label: Some("Default".into()),
+            }],
+            features: Vec::new(),
+            availability: RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        // ProviderProfile sorts before AgentAccount in RuntimeOptionCatalogService,
+        // so Magpie sits at index 0.
+        let dev_catalog = SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: vec![
+                magpie_option.clone(),
+                dev_account_opus.clone(),
+                dev_account_neon.clone(),
+            ],
+        };
+
+        // 1. Cross-instance AgentAccount preference with a foreign auth_context_id
+        //    must match dev's AgentAccount + same model and preserve valid tuning.
+        let local_preferred = SessionRuntimeSelection {
+            model: RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("xhigh".into()),
+            mode_id: Some("default".into()),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), local_ctx.clone())
+        };
+        let resolved = new_session_runtime_selection_for_agent(
+            &dev_catalog,
+            Some(&antigravity),
+            Some(&local_preferred),
+        )
+        .expect("should resolve against dev catalog");
+        assert_eq!(
+            resolved.auth_source,
+            RuntimeAuthSource::agent_account(dev_ctx.clone())
+        );
+        assert_eq!(resolved.model_id(), Some("gemini-4-neon"));
+        assert_eq!(resolved.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(resolved.mode_id.as_deref(), Some("default"));
+
+        // 2. Foreign AgentAccount preference whose model no longer exists still
+        //    stays on dev's AgentAccount rather than jumping to Magpie.
+        let removed_model_preferred = SessionRuntimeSelection {
+            model: RuntimeModelSelection::explicit("deprecated-neon"),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), local_ctx)
+        };
+        let resolved_account = new_session_runtime_selection_for_agent(
+            &dev_catalog,
+            Some(&antigravity),
+            Some(&removed_model_preferred),
+        )
+        .expect("should fall back to dev AgentAccount");
+        assert_eq!(
+            resolved_account.auth_source,
+            RuntimeAuthSource::agent_account(dev_ctx.clone())
+        );
+
+        // 3. With no preference, authenticated AgentAccount outranks ProviderProfile.
+        let default_resolved =
+            new_session_runtime_selection_for_agent(&dev_catalog, Some(&antigravity), None)
+                .expect("should pick default option");
+        assert_eq!(
+            default_resolved.auth_source,
+            RuntimeAuthSource::agent_account(dev_ctx)
+        );
+
+        // 4. An explicit ProviderProfile preference on dev is still respected.
+        let explicit_magpie = new_session_runtime_selection_for_agent(
+            &dev_catalog,
+            Some(&antigravity),
+            Some(&magpie_option.selection),
+        )
+        .expect("should honor explicit provider selection");
+        assert_eq!(explicit_magpie, magpie_option.selection);
+    }
+
+    #[test]
     fn runtime_provider_model_search_matches_provider_and_model_names() {
         assert!(runtime_search_matches(
             "openai",
@@ -157865,10 +159736,13 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = TimelineConversationTurn {
             id: "turn:stream".into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: vec![reasoning_row],
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -158096,6 +159970,8 @@ mod tests {
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let turn = |process_rows: Vec<TimelineRow>,
                     conclusion_row: Option<TimelineRow>,
@@ -158103,6 +159979,7 @@ mod tests {
                     pending_permission: bool| TimelineConversationTurn {
             id: "turn:generation".to_string(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows,
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -158599,6 +160476,154 @@ mod tests {
         assert!(answerable.contains("self.permission_alert_is_dismissed(Some(session_id))"));
         assert!(answerable.contains("session_awaits_user_input("));
         assert!(answerable.contains("session.display_state()"));
+    }
+
+    /// A raw input the runtime cut at its size limit no longer parses. It is
+    /// not a command, so it is not shown as the card's action, and next to a
+    /// diff it is dropped as the same change again.
+    #[test]
+    fn a_truncated_raw_input_is_not_the_cards_action() {
+        let mut request = vibex_core::PermissionRequest {
+            id: RequestId::new(),
+            session_id: VibexSessionId::parse("session_permission_truncated").unwrap(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::FileWrite,
+            title: "Write `big.txt`".into(),
+            details: vec![vibex_core::PermissionActionDetail {
+                label: "input".into(),
+                value: format!(
+                    "{{\"file_path\":\"big.txt\",\"content\":\"{}...(truncated)",
+                    "x".repeat(64)
+                ),
+            }],
+            allowed_responses: vec![PermissionResponseKind::Approve],
+            response_options: Vec::new(),
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        };
+        let projection = permission_card_projection(&request);
+        assert_eq!(projection.action, None);
+        assert_eq!(projection.details.len(), 1);
+        assert_eq!(projection.details[0].0, "input");
+
+        request.details.push(vibex_core::PermissionActionDetail {
+            label: "diff".into(),
+            value: "--- big.txt\n+++ big.txt\n@@ -0,0 +1,1 @@\n+xxxx\n".into(),
+        });
+        let projection = permission_card_projection(&request);
+        assert_eq!(projection.action, None);
+        assert!(projection.details.is_empty(), "{:?}", projection.details);
+        assert!(projection.diff.is_some());
+    }
+
+    /// Only a `--- `/`+++ ` pair is a file header: a removed `-- comment`
+    /// or an added `++i` is a change.
+    #[test]
+    fn permission_diff_headers_are_told_from_changed_lines() {
+        let diff = "--- a.sql\n+++ a.sql\n@@ -1,2 +1,2 @@\n--- old comment\n+++i;\n context";
+        assert_eq!(
+            permission_diff_lines(diff)
+                .into_iter()
+                .map(|(_, kind)| kind)
+                .collect::<Vec<_>>(),
+            vec![
+                PermissionDiffLine::Header,
+                PermissionDiffLine::Header,
+                PermissionDiffLine::Hunk,
+                PermissionDiffLine::Removed,
+                PermissionDiffLine::Added,
+                PermissionDiffLine::Context,
+            ]
+        );
+    }
+
+    /// `Y` and `N` answer only an option they name exactly.
+    #[test]
+    fn a_bare_key_answers_only_the_option_it_names() {
+        let option = |id: &str, response| vibex_core::PermissionResponseOption {
+            option_id: id.to_string(),
+            label: id.to_string(),
+            response,
+        };
+        // Claude's plan approval, with the option ids `claude-agent-acp` sends.
+        let plan = vec![
+            option(
+                "exit-plan-bypass",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option(
+                "exit-plan-auto",
+                PermissionResponseKind::AlwaysAllowForSession,
+            ),
+            option("exit-plan-default", PermissionResponseKind::Approve),
+            option("reject", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            bare_key_permission_option(&plan, PermissionResponseKind::Approve),
+            Some(Some("exit-plan-default".to_string()))
+        );
+        assert_eq!(
+            bare_key_permission_option(&plan, PermissionResponseKind::Deny),
+            Some(Some("reject".to_string()))
+        );
+        let two_approves = vec![
+            option("once", PermissionResponseKind::Approve),
+            option("once-here", PermissionResponseKind::Approve),
+            option("no", PermissionResponseKind::Deny),
+            option("never", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            bare_key_permission_option(&two_approves, PermissionResponseKind::Approve),
+            None,
+            "Y cannot say which approve was meant"
+        );
+        assert_eq!(
+            bare_key_permission_option(&two_approves, PermissionResponseKind::Deny),
+            Some(None),
+            "N leaves the narrowest refusal to the runtime"
+        );
+        let always_only = vec![
+            option("always", PermissionResponseKind::AlwaysAllowForSession),
+            option("no", PermissionResponseKind::Deny),
+        ];
+        assert_eq!(
+            bare_key_permission_option(&always_only, PermissionResponseKind::Approve),
+            None,
+            "Y never becomes an always-allow"
+        );
+        assert_eq!(
+            bare_key_permission_option(&[], PermissionResponseKind::Approve),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn permission_projection_carries_an_edit_diff_apart_from_the_details() {
+        let request = vibex_core::PermissionRequest {
+            id: RequestId::new(),
+            session_id: VibexSessionId::parse("session_permission_diff").unwrap(),
+            project_id: None,
+            workspace_id: None,
+            provider_request_id: None,
+            risk_category: vibex_core::PermissionRiskCategory::FileWrite,
+            title: "Edit `src/lib.rs`".into(),
+            details: vec![vibex_core::PermissionActionDetail {
+                label: "diff".into(),
+                value: "--- src/lib.rs\n+++ src/lib.rs\n@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n"
+                    .into(),
+            }],
+            allowed_responses: vec![PermissionResponseKind::Approve],
+            response_options: Vec::new(),
+            status: vibex_core::PermissionRequestStatus::Pending,
+            requested_at_ms: 1,
+            expires_at_ms: None,
+        };
+        let projection = permission_card_projection(&request);
+        assert!(projection.diff.as_deref().unwrap().contains("+fn b() {}"));
+        assert!(projection.details.is_empty());
     }
 
     #[test]
@@ -159469,9 +161494,16 @@ mod tests {
             })
             .map(|(body, _)| body)
             .expect("agent overview should remain inspectable");
-        assert!(overview.contains("project_auto_continue_enabled(&session.project_id)"));
-        assert!(overview.contains("auto_continue_session_overrides"));
-        assert!(overview.contains("this.auto_continue_session_ids = this"));
+        assert!(overview.contains("this.rehydrate_auto_continue_session_ids();"));
+
+        let rehydrate = source
+            .split_once("    fn rehydrate_auto_continue_session_ids(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn cache_auto_continue_turn_status("))
+            .map(|(body, _)| body)
+            .expect("auto-continue rehydration should remain inspectable");
+        assert!(rehydrate.contains("project_auto_continue_enabled(&session.project_id)"));
+        assert!(rehydrate.contains("auto_continue_session_overrides"));
+        assert!(rehydrate.contains("self.auto_continue_session_ids = self"));
     }
 
     #[test]
@@ -163488,10 +165520,13 @@ mod tests {
         let open = render[pending..]
             .find("this.open_new_session(None, window, cx);")
             .expect("a removal should reuse the normal New Session flow");
-        assert!(
-            render[pending..pending + open]
-                .contains("if this.new_session_open && this.selected_session_id.is_none()")
-        );
+        let guard = render[pending..pending + open]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(guard.contains(
+            "if this.new_session_open && this.selected_session_id.is_none() && !this.bot_shell.bot_mode"
+        ));
 
         // The flag is consumed by the frame that acts on it, so a later render
         // cannot repeat the navigation.
@@ -164309,6 +166344,7 @@ mod tests {
         let turn = TimelineConversationTurn {
             id: "turn:superseded".into(),
             user_row: None,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -169897,6 +171933,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn persisted_state_restore_guards_against_stale_boot_and_attached_workspace() {
+        let source = include_str!("app.rs");
+
+        let install_remote = source
+            .split_once("    fn install_remote_client(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn refresh_runtime_compatibility("))
+            .map(|(body, _)| body)
+            .expect("install_remote_client should remain inspectable");
+        assert!(
+            install_remote.contains("self.bump_boot_generation();"),
+            "switching to a remote runtime must invalidate any in-flight local boot task"
+        );
+        assert!(
+            install_remote.contains("self.boot_task = None;"),
+            "switching to a remote runtime must cancel any in-flight local boot task"
+        );
+
+        let boot_local = source
+            .split_once("    fn boot_local_runtime(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn log_desktop_startup_stage_end("))
+            .map(|(body, _)| body)
+            .expect("boot_local_runtime should remain inspectable");
+        let guard = boot_local
+            .find("if this.boot_generation != boot_generation")
+            .expect("boot_local_runtime must reject superseded completions");
+        let apply = boot_local
+            .find("this.apply_loaded_ui_state(state, cx);")
+            .expect("boot_local_runtime must apply loaded UI state");
+        assert!(
+            guard < apply,
+            "boot_local_runtime must check boot_generation before restoring persisted UI state"
+        );
+
+        let attach_local = source
+            .split_once("    fn attach_to_local_home_owner(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn install_local_attached_runtime("))
+            .map(|(body, _)| body)
+            .expect("attach_to_local_home_owner should remain inspectable");
+        let attach_guard = attach_local
+            .find("if this.boot_generation != boot_generation")
+            .expect("attach_to_local_home_owner must reject superseded completions");
+        let detach = attach_local.find("this.park_local_runtime(cx);").expect(
+            "attach_to_local_home_owner must detach any active workspace before restoring state",
+        );
+        let attach_apply = attach_local
+            .find("this.apply_loaded_ui_state(state, cx);")
+            .expect("attach_to_local_home_owner must apply loaded UI state");
+        assert!(
+            attach_guard < detach && detach < attach_apply,
+            "attach_to_local_home_owner must check boot_generation and detach the active workspace before restoring persisted UI state"
+        );
+    }
+
     /// A session read must never be answered by the parked embedded runtime.
     ///
     /// Switching to a paired authority parks the embedded runtime instead of
@@ -170639,7 +172729,8 @@ mod tests {
             .expect("the panel group should be one inspectable card");
         assert!(
             panel_group.contains("SetComputerPanelMode")
-                && panel_group.contains("SetComputerAutoOpenPanel"),
+                && panel_group.contains("SetComputerAutoOpenPanel")
+                && panel_group.contains("SetComputerAutoOpenPanelInSayGo"),
             "the automatic switch belongs beside the panel it opens"
         );
         assert!(
@@ -170676,6 +172767,114 @@ mod tests {
             !toggle.contains("if self.ui_state.computer.panel_mode == mode {\n            return;"),
             "the toggle must not early-return on the preference"
         );
+    }
+
+    #[test]
+    fn saygo_suppresses_auto_computer_panel_only_for_real_screen_saygo_sessions() {
+        let saygo_comp_sid = vibex_core::ComputerSessionId::new();
+        let saygo_ephemeral_sid = VibexSessionId::new();
+        let other_comp_sid = vibex_core::ComputerSessionId::new();
+        let other_agent_sid = VibexSessionId::new();
+
+        let make_live = |scope: vibex_core::BotLiveCaptureScope,
+                         phase: vibex_core::BotLiveCoPilotPhase| {
+            vibex_core::BotLiveCoPilotSnapshot {
+                seq: 1,
+                session_id: vibex_core::BotLiveSessionId::new(),
+                bot_id: vibex_core::BotId::new(),
+                bot_name: "Capsule".to_string(),
+                mode: vibex_core::BotLiveCoPilotMode::CoOp,
+                capture_scope: scope,
+                phase,
+                expression_hint: vibex_core::BotLiveExpressionHint::Listening,
+                speaking: false,
+                muted: false,
+                speak_replies: false,
+                stt_model_downloading: false,
+                stt_download_percent: None,
+                scene_generation: 1,
+                latest_pointer: None,
+                pending_confirm: None,
+                overlay_shapes: Vec::new(),
+                demo_recording: None,
+                linked_worker_sessions: Vec::new(),
+                computer_session_id: Some(saygo_comp_sid.clone()),
+                ephemeral_agent_session_id: Some(saygo_ephemeral_sid.clone()),
+                capabilities: vibex_core::BotLivePlatformCapabilities {
+                    display_server: vibex_core::ComputerPlatform::LinuxWayland,
+                    audio_capture: vibex_core::BotLiveCapabilitySupport::Full,
+                    audio_playback: vibex_core::BotLiveCapabilitySupport::Full,
+                    cua_driver_version: None,
+                    cua_driver_meets_floor: true,
+                    cua_persistent_transport: true,
+                    cua_agent_cursor: false,
+                    cua_diff_observation: true,
+                    physical_input_monitor: vibex_core::BotLiveCapabilitySupport::Degraded,
+                    click_through_overlay: vibex_core::BotLiveCapabilitySupport::Full,
+                    capture_hud_exclusion: vibex_core::BotLiveCapabilitySupport::Degraded,
+                    virtual_desktop_fallback: vibex_core::BotLiveCapabilitySupport::Full,
+                    notes: Vec::new(),
+                },
+                started_at_ms: 1_000,
+                last_activity_at_ms: 1_000,
+            }
+        };
+
+        let real_live = make_live(
+            vibex_core::BotLiveCaptureScope::ActiveWindow,
+            vibex_core::BotLiveCoPilotPhase::Listening,
+        );
+        // Active SayGo controlling the real screen suppresses auto-open by default
+        // for both `live_act` (computer_session_id) and `BotAgentLiveBackend` (ephemeral_agent_session_id).
+        assert!(should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&real_live),
+            Some(&saygo_comp_sid),
+            &other_agent_sid,
+        ));
+        assert!(should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&real_live),
+            Some(&other_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
+        // Unrelated regular Agents still auto-open the computer panel even while SayGo is active.
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&real_live),
+            Some(&other_comp_sid),
+            &other_agent_sid,
+        ));
+        // Explicit user opt-in allows the floating panel during SayGo.
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            true,
+            false,
+            Some(&real_live),
+            Some(&saygo_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
+        // Virtual desktop always keeps its viewport auto-open.
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            false,
+            true,
+            Some(&real_live),
+            Some(&saygo_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
+        let vdesk_live = make_live(
+            vibex_core::BotLiveCaptureScope::VirtualDesktop,
+            vibex_core::BotLiveCoPilotPhase::Listening,
+        );
+        assert!(!should_suppress_auto_computer_panel_for_saygo(
+            false,
+            false,
+            Some(&vdesk_live),
+            Some(&saygo_comp_sid),
+            &saygo_ephemeral_sid,
+        ));
     }
 
     /// A machine with no driver cannot turn computer use on, and the switch
@@ -171525,7 +173724,9 @@ mod tests {
             .map(|(body, _)| body)
             .expect("agent sidebar should remain inspectable");
         assert!(sidebar.contains("let bot_tabs_visible = self.ui_state.bot_sidebar.enabled;"));
-        assert!(sidebar.contains("bot_tabs_visible.then(||"));
+        assert!(sidebar.contains("(has_instance_tabs || bot_tabs_visible).then(||"));
+        assert!(sidebar.contains(".when(bot_tabs_visible, |this|"));
+        assert!(sidebar.contains("self.render_sidebar_mode_tabs(cx)"));
         assert!(sidebar.contains(".children(mode_tabs)"));
 
         let shell = source
@@ -172950,6 +175151,8 @@ Intro paragraph.
                 failed: false,
                 runtime_attribution: None,
                 file_path: file_path.map(str::to_string),
+                subagent_parent_ref: None,
+                subagent_ref: None,
             };
         let turn = TimelineConversationTurn {
             id: "turn:preview".into(),
@@ -172959,6 +175162,7 @@ Intro paragraph.
                 "  Continue\nnow  ",
                 None,
             )),
+            subagent_rows: Default::default(),
             process_rows: vec![
                 row(
                     "file-a",
@@ -173081,10 +175285,13 @@ Intro paragraph.
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         });
         Rc::new(TimelineConversationTurn {
             id: id.to_string(),
             user_row,
+            subagent_rows: Default::default(),
             process_rows: Vec::new(),
             process_activity_groups: Vec::new(),
             process_activity_groups_with_commands: Vec::new(),
@@ -179375,6 +181582,8 @@ Intro paragraph.
             failed: false,
             runtime_attribution: None,
             file_path: None,
+            subagent_parent_ref: None,
+            subagent_ref: None,
         };
         let rows = visible_agent_timeline_rows(vec![
             row("notice", TimelineRowKind::SystemNotice),
@@ -187558,16 +189767,36 @@ mod route_picker_tests {
             this.invalidate_sidebar_projection_cache();
 
             this.set_sidebar_session_filter(bot_filter, cx);
+            let focal_bot_groups = this.sidebar_filtered_groups();
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups()),
+                collect_ids(&focal_bot_groups),
                 expected_bot_ids,
                 "focal remote Bot sessions filter must fall back to mirror while Bot snapshot is pending"
             );
-            this.set_sidebar_session_filter(user_filter, cx);
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups()),
+                focal_bot_groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.total)
+                    .sum::<usize>(),
+                expected_bot_ids.len(),
+                "filtered focal project badge count must reflect Bot sessions filter"
+            );
+            this.set_sidebar_session_filter(user_filter, cx);
+            let focal_user_groups = this.sidebar_filtered_groups();
+            assert_eq!(
+                collect_ids(&focal_user_groups),
                 expected_user_ids,
                 "focal remote User sessions filter must fall back to mirror while Bot snapshot is pending"
+            );
+            assert_eq!(
+                focal_user_groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.total)
+                    .sum::<usize>(),
+                expected_user_ids.len(),
+                "filtered focal project badge count must reflect User sessions filter"
             );
 
             let preserved_mirror = this.snapshot_focal_sidebar_mirror();
@@ -187696,51 +189925,82 @@ mod route_picker_tests {
                 set
             };
 
+            let project_counts = |groups: &Rc<Vec<SidebarProjectProjection>>| -> (usize, usize) {
+                let total = groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.total)
+                    .sum::<usize>();
+                let running = groups
+                    .iter()
+                    .flat_map(|g| &g.workspaces)
+                    .map(|ws| ws.agent_summary.running)
+                    .sum::<usize>();
+                (total, running)
+            };
+
             // Running
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Running), cx);
+            let running_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&running_groups),
                 BTreeSet::from([s_running.as_str().to_string()])
             );
+            assert_eq!(project_counts(&running_groups), (1, 1));
 
             // Waiting for you (outranks running when both flags are set)
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::WaitingForYou), cx);
+            let waiting_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&waiting_groups),
                 BTreeSet::from([s_waiting.as_str().to_string()])
             );
+            assert_eq!(project_counts(&waiting_groups), (1, 0));
 
             // Failed
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Failed), cx);
+            let failed_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&failed_groups),
                 BTreeSet::from([s_failed.as_str().to_string()])
             );
+            assert_eq!(project_counts(&failed_groups), (1, 0));
 
             // Unread (excludes Running)
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Unread), cx);
+            let unread_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&unread_groups),
                 BTreeSet::from([s_unread.as_str().to_string()])
             );
+            assert_eq!(project_counts(&unread_groups), (1, 0));
 
             // Pinned
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Pinned), cx);
+            let pinned_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&pinned_groups),
                 BTreeSet::from([s_pinned.as_str().to_string()])
             );
+            assert_eq!(project_counts(&pinned_groups), (1, 0));
 
             // Today
             this.set_sidebar_session_filter(filter_of(SidebarSessionFilter::Today), cx);
+            let today_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
             assert_eq!(
-                collect_ids(&this.sidebar_filtered_groups_for_runtime("remote-filters")),
+                collect_ids(&today_groups),
                 BTreeSet::from([
                     s_running.as_str().to_string(),
                     s_waiting.as_str().to_string(),
                     s_unread.as_str().to_string(),
                 ])
             );
+            assert_eq!(project_counts(&today_groups), (3, 1));
+
+            // Clearing the filter restores the full project counts.
+            this.set_sidebar_session_filter(SidebarSessionFilters::default(), cx);
+            let all_groups = this.sidebar_filtered_groups_for_runtime("remote-filters");
+            assert_eq!(project_counts(&all_groups), (6, 1));
 
             // Offline cached mirror still preserves Failed and Pinned filters.
             this.sidebar_mirrors
@@ -187989,6 +190249,207 @@ mod route_picker_tests {
                 this.new_session_workspace.origin_workspace_id.is_none(),
                 "explicit scoped project override must clear stale origin_workspace_id"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn switching_authorities_keeps_preferred_agent_and_agent_account_over_codex_and_provider(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(hint_layer::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let workbench: Rc<RefCell<Option<Entity<VibexWorkbench>>>> = Rc::new(RefCell::new(None));
+        let slot = workbench.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                VibexWorkbench::with_initial_state(
+                    None,
+                    DesktopUiStateV1::default(),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let workbench = workbench
+            .borrow()
+            .clone()
+            .expect("the window should have built the workbench");
+
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let codex = AgentId::parse("codex").unwrap();
+        let local_ctx = vibex_core::AgentAuthContextId::new();
+        let dev_ctx = vibex_core::AgentAuthContextId::new();
+        let magpie_profile = vibex_core::ProviderProfileId::parse("provider_magpie").unwrap();
+        let local_neon = SessionRuntimeSelection {
+            model: RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("xhigh".into()),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), local_ctx.clone())
+        };
+        let make_agent = |id: &str, label: &str, order: u32| -> AgentSnapshotEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "label": label,
+                "runtimeKind": "acp",
+                "sourceKind": "builtin",
+                "added": true,
+                "enabled": true,
+                "orderIndex": order,
+                "installed": true,
+                "configured": true,
+                "installStatus": "installed",
+                "managedInstall": {"managed": true, "status": "installed"},
+                "configStatus": "configured",
+                "runtimeStatus": "ready",
+                "models": [],
+                "modes": [],
+                "capabilityHints": [],
+                "env": {},
+                "params": {},
+                "diagnostics": [],
+                "nativeConfigPaths": []
+            }))
+            .expect("agent fixture")
+        };
+        let agents = vec![
+            make_agent("codex", "Codex", 0),
+            make_agent("antigravity", "Google Antigravity", 1),
+        ];
+        let magpie_option = SessionRuntimeOption {
+            selection: SessionRuntimeSelection::provider(
+                antigravity.clone(),
+                magpie_profile,
+                "models/anyrouter/gemini-4-neon",
+            ),
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Magpie".into(),
+            model_label: "models/anyrouter/gemini-4-neon".into(),
+            reasoning_efforts: Vec::new(),
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: vibex_core::RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let dev_neon_option = SessionRuntimeOption {
+            selection: SessionRuntimeSelection {
+                model: RuntimeModelSelection::explicit("gemini-4-neon"),
+                ..SessionRuntimeSelection::agent_default(antigravity.clone(), dev_ctx.clone())
+            },
+            agent_label: "Google Antigravity".into(),
+            auth_source_label: "Agent Account".into(),
+            model_label: "Gemini Neon".into(),
+            reasoning_efforts: vec![vibex_core::SessionConfigValue {
+                value: "xhigh".into(),
+                label: Some("XHigh".into()),
+            }],
+            modes: Vec::new(),
+            features: Vec::new(),
+            availability: vibex_core::RuntimeOptionAvailability::Available,
+            member_count: 1,
+            auto_routes: false,
+        };
+        let provisional_dev_catalog = SessionRuntimeOptionCatalog {
+            revision: 1,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: vec![magpie_option.clone()],
+        };
+        let enriched_dev_catalog = SessionRuntimeOptionCatalog {
+            revision: 2,
+            agents: Vec::new(),
+            auth_sources: Vec::new(),
+            options: vec![magpie_option, dev_neon_option],
+        };
+
+        cx.update(|window, cx| {
+            workbench.update(cx, |this, cx| {
+                // On local, the user works with Antigravity AgentAccount + Gemini Neon.
+                this.remember_runtime_selection(&local_neon);
+                this.new_session_draft_initialized = true;
+                this.new_session_open = false;
+
+                // Switch to unvisited remote authority `server:dev`.
+                this.reset_authority_state(cx);
+                this.activate_sidebar_authority("server:dev", cx);
+                assert!(
+                    !this.new_session_draft_initialized,
+                    "switching authority while new-session is closed with an empty draft should allow re-initialization"
+                );
+
+                // Even if dev auto-selected an old Codex session, opening a new session
+                // must follow the remembered Antigravity preference instead of Codex.
+                let old_codex_session_id = VibexSessionId::parse("session_dev_old_codex").unwrap();
+                this.sessions = vec![AgentSession {
+                    id: old_codex_session_id.clone(),
+                    title: "Old Codex".into(),
+                    project_id: ProjectId::parse("project_dev").unwrap(),
+                    workspace_id: vibex_core::WorkspaceId::parse("workspace_dev").unwrap(),
+                    workspace_root: "/srv/dev".into(),
+                    workspace_mode: WorkspaceMode::CurrentCheckout,
+                    agent_id: codex.clone(),
+                    state: AgentSessionState::Idle,
+                    safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    last_message_at_ms: 1,
+                    archived_at_ms: None,
+                    deleted_at_ms: None,
+                    tools: SessionToolSettings::default(),
+                    transport: vibex_core::SessionTransport::Acp,
+                    terminal: None,
+                }];
+                this.selected_session_id = Some(old_codex_session_id);
+                this.agent_snapshots = agents.clone();
+
+                // Frame 1: provisional profile-only catalog arrives (only Magpie, no AgentAccount).
+                this.runtime_catalog = Some(Rc::new(provisional_dev_catalog));
+                this.runtime_catalog_is_provisional = true;
+                this.open_new_session(None, window, cx);
+                assert_eq!(this.new_session_agent_id.as_ref(), Some(&antigravity));
+                assert!(
+                    matches!(
+                        this.new_session_runtime_selection
+                            .as_ref()
+                            .map(|selection| &selection.auth_source),
+                        Some(RuntimeAuthSource::AgentAccount { .. })
+                    ),
+                    "provisional profile-only catalog must not flash Magpie ahead of AgentAccount"
+                );
+                assert!(this.new_session_runtime_selection_provisional);
+
+                // Frame 2: authoritative catalog arrives with dev's AgentAccount + Gemini Neon.
+                this.runtime_catalog = Some(Rc::new(enriched_dev_catalog));
+                this.runtime_catalog_is_provisional = false;
+                if this.new_session_runtime_selection_provisional {
+                    this.new_session_runtime_selection = None;
+                    this.new_session_runtime_selection_provisional = false;
+                }
+                this.reconcile_new_session_runtime_selection();
+                let resolved = this
+                    .new_session_runtime_selection
+                    .as_ref()
+                    .expect("enriched dev catalog must resolve a selection");
+                assert_eq!(resolved.agent_id, antigravity);
+                assert_eq!(
+                    resolved.auth_source,
+                    RuntimeAuthSource::agent_account(dev_ctx.clone())
+                );
+                assert_eq!(resolved.model_id(), Some("gemini-4-neon"));
+                assert_eq!(resolved.reasoning_effort.as_deref(), Some("xhigh"));
+
+                // Persisting dev's selection and switching back to local keeps local's auth_context_id.
+                this.remember_runtime_selection(&resolved.clone());
+                this.reset_authority_state(cx);
+                this.activate_sidebar_authority(SidebarUiState::LOCAL_AUTHORITY, cx);
+                assert_eq!(
+                    this.ui_state.composer.default_runtime_selection,
+                    Some(local_neon)
+                );
+            });
         });
     }
 

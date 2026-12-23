@@ -113,7 +113,7 @@ use vibex_core::{TimelineRedactionState, WorkspaceMode};
 use vibex_db::{
     AgentAuthContextRepository, AgentAuthModelCatalogRepository,
     AgentAuthenticationOperationRepository, AgentModelProviderBindingRepository,
-    AgentRuntimeOptionSnapshotRepository, AgentRuntimeProbeRepository,
+    AgentReportedModeOutcome, AgentRuntimeOptionSnapshotRepository, AgentRuntimeProbeRepository,
     AgentRuntimeProfileRepository, AgentSessionRuntimeRepository,
     ProviderModelRuntimeOptionSnapshotRepository, ProviderRuntimeOptionSnapshotRepository,
     RuntimeBindingRepository, SessionRepository, SwitchOperationRecord, apply_migrations,
@@ -265,9 +265,34 @@ const ACP_FS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_FS_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 const ACP_IMAGE_ATTACHMENT_BYTE_LIMIT: u64 = 5 * 1024 * 1024;
 const ACP_SUMMARY_LIMIT: usize = 2000;
+/// The bound on one permission card's title or detail, in characters.
+///
+/// A person approves from this text, so it is kept whole up to a size no real
+/// command, plan or edit reaches; the old 300-character summary bound cut long
+/// Bash commands and plans mid-line. The bound only keeps a misbehaving adapter
+/// from parking megabytes in a card.
+const ACP_PERMISSION_TEXT_LIMIT: usize = 32 * 1024;
+/// How many changes one permission card's diff shows.
+const ACP_PERMISSION_DIFF_ITEM_LIMIT: usize = 16;
+/// How much old and new text, in bytes, one permission card diffs in all.
+/// The diff runs on the ACP reader; a larger change is named, not diffed.
+const ACP_PERMISSION_DIFF_INPUT_LIMIT: usize = 2 * ACP_PERMISSION_TEXT_LIMIT;
 const ACP_ACTIVE_MESSAGE_LIMIT: usize = 64 * 1024;
 const ACP_ACTIVE_TOOL_CALL_LIMIT: usize = 32;
 const ACP_PENDING_PERMISSION_LIMIT: usize = 32;
+/// How many finished tool-call ids an attachment remembers, to recognise late
+/// updates for them. See `AcpAttachmentShared::completed_tool_calls`.
+const ACP_COMPLETED_TOOL_CALL_MEMORY: usize = 256;
+/// How many finished Claude calls with a diff an attachment keeps whole, so
+/// the final patch of their late PostToolUse update still reaches the row.
+/// See `AcpAttachmentShared::finished_patch_calls`.
+const ACP_FINISHED_PATCH_CALL_MEMORY: usize = 16;
+/// The longest output a kept finished call holds on to. Edit and Write
+/// report a line; anything longer is already in the stored full detail.
+const ACP_FINISHED_PATCH_OUTPUT_LIMIT: usize = 16 * 1024;
+/// The newest output of a running command a tool call snapshot keeps for its
+/// row. The row shows a few kilobytes of it (`running_output_tail`).
+const ACP_TERMINAL_OUTPUT_TAIL_LIMIT: usize = 8 * 1024;
 const ACP_PENDING_ELICITATION_LIMIT: usize = 32;
 const ACP_ELICITATION_FIELD_LIMIT: usize = 32;
 const ACP_ELICITATION_OPTION_LIMIT: usize = 64;
@@ -488,6 +513,27 @@ pub(crate) const PARENT_SESSION_ENV_KEYS: &[&str] = &[
     "CLAUDE_AGENT_SDK_VERSION",
 ];
 
+/// The `claude-agent-acp` variable that picks the SDK's thinking display mode.
+const CLAUDE_THINKING_DISPLAY_ENV: &str = "CLAUDE_CODE_THINKING_DISPLAY";
+const CLAUDE_THINKING_DISPLAY_SUMMARIZED: &str = "summarized";
+
+/// Whether no one has chosen a Claude thinking display mode for this launch:
+/// not the Profile overlay, not an explicit unset, not the user's environment.
+fn claude_thinking_display_unset(
+    env_overlays: &[(String, String)],
+    env_unsets: &[String],
+    user_environment_has: impl Fn(&str) -> bool,
+) -> bool {
+    let key = CLAUDE_THINKING_DISPLAY_ENV;
+    !env_overlays
+        .iter()
+        .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        && !env_unsets
+            .iter()
+            .any(|unset| unset.eq_ignore_ascii_case(key))
+        && !user_environment_has(key)
+}
+
 /// Extra environment injected into short-lived probe processes so ACP CLIs do
 /// not open interactive login browsers while Vibex lists models.
 pub(crate) const PROBE_ENV: &[(&str, &str)] = &[
@@ -535,6 +581,9 @@ struct AcpRpcFailure {
     code: String,
     message: String,
     data_kind: protocol::AcpRpcFailureDataKind,
+    /// A turn refused because an account usage limit was hit, with the reset
+    /// the Agent named (Claude's `-32003` with `data.errorKind: "rate_limit"`).
+    usage_limit: Option<protocol::AcpUsageLimitFailure>,
 }
 
 impl AcpRpcFailure {
@@ -543,6 +592,7 @@ impl AcpRpcFailure {
             code: "acp_process_exited".to_string(),
             message: "ACP agent process exited before responding".to_string(),
             data_kind: protocol::AcpRpcFailureDataKind::Other,
+            usage_limit: None,
         }
     }
 }
@@ -983,6 +1033,10 @@ fn build_agent_initialize_params(
 ) -> Value {
     let advertise_client_fs =
         crate::dialect::agent_advertises_client_fs_capabilities(agent_id.as_str());
+    let mut v1_policy = crate::dialect::agent_v1_capabilities_policy(agent_id.as_str());
+    if process_streams_terminal_output_deltas(agent_id) {
+        v1_policy = v1_policy.with_streamed_terminal_output();
+    }
     protocol::build_initialize_params_with_policy(
         read_text_file && advertise_client_fs,
         write_text_file && advertise_client_fs,
@@ -990,7 +1044,7 @@ fn build_agent_initialize_params(
         terminal_auth,
         mcp_servers,
         crate::dialect::agent_supports_parameterized_model_picker(agent_id.as_str()),
-        crate::dialect::agent_v1_capabilities_policy(agent_id.as_str()),
+        v1_policy,
     )
 }
 
@@ -1116,6 +1170,13 @@ fn build_session_fork_params(
     mcp_servers: &[AcpMcpServerDescriptor],
 ) -> Value {
     protocol::build_session_fork_params(native_session_id, cwd, mcp_servers_json(mcp_servers))
+}
+
+/// `session/fork` params with the process's session `_meta` merged in, next
+/// to any fork extension block already there.
+fn with_fork_session_meta(mut params: Value, session_request_meta: Option<&Value>) -> Value {
+    protocol::attach_session_request_meta(&mut params, session_request_meta);
+    params
 }
 
 fn build_inclusive_session_fork_params(
@@ -1786,6 +1847,21 @@ static NEXT_AGENT_TURN_ID: AtomicU64 = AtomicU64::new(1);
 /// Such a turn is how the Agent reports on a command it sent to the
 /// background, so ending one releases the oldest command the attachment
 /// holds for that (see [`ACP_BACKGROUND_COMMAND_MAX_HOLD`]).
+/// Keeps the process hold only for the background tasks the task list still
+/// shows. An interrupted turn does not stop a backgrounded task, and Claude Code
+/// reports each task's own end, so the list and the process's life agree;
+/// wakeups, foreground subagents and unlisted work are released.
+fn keep_sdk_holds_for_listed_tasks(state: &mut AcpAttachmentShared) {
+    let listed = state
+        .claude_task_board
+        .shown_task_ids()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    state
+        .claude_sdk_holds
+        .retain_tasks(listed.iter().map(String::as_str));
+}
+
 fn take_agent_turn(state: &mut AcpAttachmentShared) -> Option<ActiveTurn> {
     if !state
         .active_turn
@@ -1804,7 +1880,8 @@ fn holds_background_command(state: &mut AcpAttachmentShared) -> bool {
     state
         .background_commands
         .retain(|(_, since)| since.elapsed() < ACP_BACKGROUND_COMMAND_MAX_HOLD);
-    !state.background_commands.is_empty()
+    let sdk_holds = state.claude_sdk_holds.holds(Instant::now());
+    !state.background_commands.is_empty() || sdk_holds
 }
 
 /// An Antigravity `agent_message_chunk` that matches a terminal error emitted
@@ -2566,7 +2643,7 @@ fn credential_shape_reason(message: &str) -> &'static str {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProviderAccessFailureKind {
+pub(crate) enum ProviderAccessFailureKind {
     OutOfCredit,
     QuotaExceeded,
     RateLimit,
@@ -2670,12 +2747,14 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
         "usage limit exceeded",
         "free usage exceeded",
         "plan limit reached",
+        "you're out of extra usage",
         "额度已用尽",
         "额度不足",
         "配额已用尽",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        || names_claude_subscription_limit(&lower)
     {
         return Some(ProviderAccessFailureKind::QuotaExceeded);
     }
@@ -2693,6 +2772,24 @@ fn classify_provider_access_failure(message: &str) -> Option<ProviderAccessFailu
     }
 
     None
+}
+
+/// Claude Code's own wording for a subscription limit ("You've hit your
+/// session limit", "You've reached your weekly limit"). The opening alone also
+/// starts sentences about other things ("You've reached your max turns"), so a
+/// `limit` must follow it.
+fn names_claude_subscription_limit(lower: &str) -> bool {
+    [
+        "you've hit your",
+        "you have hit your",
+        "you've reached your",
+    ]
+    .iter()
+    .any(|opening| {
+        lower
+            .find(opening)
+            .is_some_and(|start| lower[start + opening.len()..].contains("limit"))
+    })
 }
 
 #[cfg(test)]
@@ -3797,18 +3894,120 @@ struct ToolCallSnapshot {
     output_summary: Option<String>,
     raw_input: Option<Value>,
     raw_output_state: Option<ToolCallOutputState>,
-    /// Accumulated `_meta.terminal_output.data` text.
+    /// Accumulated `_meta.terminal_output.data` text, up to
+    /// [`vibex_core::FULL_DETAIL_TEXT_LIMIT`].
     ///
     /// An adapter that streams a command sends each chunk exactly once instead
     /// of resending the whole output, so the host has to hold the running text:
     /// `raw_output_delta` derives an append by comparing against the previous
     /// full text, and handing it one chunk at a time would report every chunk
     /// after the first as a replacement snapshot and drop what came before it.
+    /// Past the limit the head stays and [`Self::terminal_output_truncated`]
+    /// says more came.
     terminal_output: String,
+    /// The command printed more than [`Self::terminal_output`] holds.
+    terminal_output_truncated: bool,
+    /// The newest output, at least [`ACP_TERMINAL_OUTPUT_TAIL_LIMIT`] bytes of
+    /// it once there is that much: what a running command's row shows.
+    terminal_output_tail: String,
+    /// The process asked for `_meta.terminal_output_delta`, so a
+    /// `terminal_output` it sends is the whole output so far, not a chunk.
+    ///
+    /// `claude-agent-acp` streams a running command as delta chunks and, once
+    /// it streamed any, settles with the whole output again under
+    /// `terminal_output` to replace them (`withStreamedTerminal`).
+    terminal_output_replaces: bool,
+    /// The whole latest output, up to [`vibex_core::FULL_DETAIL_TEXT_LIMIT`];
+    /// the events carry it cut to a row. Set by an update that reported the
+    /// output itself, or settled the call: a running command's output is
+    /// read whole once, when it ends.
+    full_raw_output: Option<String>,
+    /// The output was longer than [`Self::full_raw_output`] keeps.
+    full_raw_output_truncated: bool,
+    /// The `content` of the update that reported the result, as opposed to
+    /// the display copy of the input an Agent sends when the call starts.
+    result_content: Option<Value>,
     content: Option<Value>,
     locations: Vec<vibex_core::AgentEventLocation>,
     meta: BTreeMap<String, String>,
     started: bool,
+}
+
+impl ToolCallSnapshot {
+    /// Adds streamed command output: to the head, up to the full detail's
+    /// limit, and to the rolling tail a running row shows.
+    fn append_terminal_output(&mut self, fragment: &str) {
+        let room = vibex_core::FULL_DETAIL_TEXT_LIMIT.saturating_sub(self.terminal_output.len());
+        if fragment.len() <= room {
+            self.terminal_output.push_str(fragment);
+        } else {
+            self.terminal_output
+                .push_str(&fragment[..floor_char_boundary(fragment, room)]);
+            self.terminal_output_truncated = true;
+        }
+        let start = ceil_char_boundary(
+            fragment,
+            fragment
+                .len()
+                .saturating_sub(ACP_TERMINAL_OUTPUT_TAIL_LIMIT),
+        );
+        self.terminal_output_tail.push_str(&fragment[start..]);
+        // Trimmed in steps of the limit, so a chunk costs its own size.
+        if self.terminal_output_tail.len() > 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT {
+            let start = ceil_char_boundary(
+                &self.terminal_output_tail,
+                self.terminal_output_tail.len() - ACP_TERMINAL_OUTPUT_TAIL_LIMIT,
+            );
+            self.terminal_output_tail.drain(..start);
+        }
+    }
+
+    fn clear_terminal_output(&mut self) {
+        self.terminal_output.clear();
+        self.terminal_output_truncated = false;
+        self.terminal_output_tail.clear();
+    }
+
+    /// A copy for the events of an update that did not settle the call.
+    ///
+    /// The output head can hold a megabyte and a running command sends an
+    /// update per chunk; the events of a running call only read its newest
+    /// lines, so the copy carries the tail in place of the head.
+    fn live_copy(&mut self) -> Self {
+        let head = std::mem::take(&mut self.terminal_output);
+        let mut copy = self.clone();
+        self.terminal_output = head;
+        copy.terminal_output = std::mem::take(&mut copy.terminal_output_tail);
+        copy
+    }
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// A finished tool call kept for its late final patch.
+struct FinishedPatchCall {
+    tool_call_id: String,
+    status: ToolCallStatus,
+    snapshot: ToolCallSnapshot,
+    raw_output: Option<AgentEventRawOutput>,
+    /// Long strings of the input were cut to keep the call small. The row's
+    /// own cut of the input reads the same; the stored full input is the
+    /// whole one and must not be replaced by this copy.
+    input_trimmed: bool,
 }
 
 #[derive(Default)]
@@ -3845,6 +4044,19 @@ struct AcpAttachmentShared {
     model_substitution_notice: Option<(String, String)>,
     /// The last Mode replacement this attachment reported, for the same reason.
     mode_substitution_notice: Option<(String, String)>,
+    /// Session config mutations Vibex has on the wire for this attachment.
+    /// While one is, a mode the Agent reports is that mutation's answer, which
+    /// the mutation confirms itself, not a change the Agent made on its own.
+    config_mutations_in_flight: usize,
+    /// Modes the Agent may move this session into on its own although the
+    /// move is an escalation, keyed by [`agent_mode_key`]: a mode a person
+    /// chose on a permission card, such as "Yes, and auto-accept edits" when
+    /// approving a plan, and the mode the session ran before the Agent last
+    /// changed it. See [`AcpSessionAttachment::begin_agent_mode_adoption`].
+    agent_mode_consents: BTreeMap<String, vibex_core::AgentModeConsent>,
+    /// The mode the Agent last reported, waiting for
+    /// [`AcpSessionAttachment::begin_agent_mode_adoption`].
+    reported_agent_mode: Option<String>,
     session_config_state: Option<ProviderSessionConfigState>,
     session_runtime_config_state: SessionRuntimeConfigState,
     session_config_planner: Option<SessionConfigPlanner>,
@@ -3859,12 +4071,36 @@ struct AcpAttachmentShared {
     /// `session_config_not_converged`.
     last_config_replay_failure: Option<SessionRuntimeConfigFieldOutcome>,
     tool_calls: HashMap<String, ToolCallSnapshot>,
+    /// Ids of tool calls that already completed or failed, newest last,
+    /// bounded by [`ACP_COMPLETED_TOOL_CALL_MEMORY`]. Kept across turns.
+    ///
+    /// The Claude adapter sends a status-less `tool_call_update` from its
+    /// PostToolUse hook after every tool result. By then the call has left
+    /// `tool_calls`, so without this memory the update rebuilt a nameless
+    /// "Started" snapshot under the same correlation id and overwrote the
+    /// finished row.
+    completed_tool_calls: VecDeque<String>,
+    /// Finished Claude calls that reported a diff, newest last, bounded by
+    /// [`ACP_FINISHED_PATCH_CALL_MEMORY`].
+    ///
+    /// Claude Code's final patch of an Edit or Write arrives in that late
+    /// PostToolUse update. The update itself must not reopen or rename the
+    /// row, so the finished call is re-sent whole with the final diff in
+    /// place of the one built from the input.
+    finished_patch_calls: VecDeque<FinishedPatchCall>,
     compactions: HashMap<String, CompactionRecord>,
     usage: Option<AgentTokenUsage>,
     claude_background_work: ClaudeBackgroundWorkRegistry,
     /// Tool calls whose command the Agent sent to the background, oldest
     /// first, with when each was seen. See [`ACP_BACKGROUND_COMMAND_MAX_HOLD`].
     background_commands: VecDeque<(String, Instant)>,
+    /// Background work Claude Code reported over its SDK stream (task
+    /// lifecycle, scheduled wakeups). Bounded per entry; see
+    /// [`crate::claude_sdk::ClaudeBackgroundWorkHolds`].
+    claude_sdk_holds: crate::claude_sdk::ClaudeBackgroundWorkHolds,
+    /// The background work Claude Code reported, as the rows of the session's
+    /// background task list. See [`crate::claude_sdk::ClaudeBackgroundTaskBoard`].
+    claude_task_board: crate::claude_sdk::ClaudeBackgroundTaskBoard,
 }
 
 struct AcpSessionAttachment {
@@ -3892,6 +4128,47 @@ struct AcpSessionAttachment {
 
 struct TerminalCreateWorkGuard {
     attachment: Arc<AcpSessionAttachment>,
+}
+
+/// A mode the Agent switched to on its own that the attachment may adopt as
+/// the session's mode once the database records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentModeAdoption {
+    session_id: VibexSessionId,
+    binding_id: RuntimeBindingId,
+    native_session_id: String,
+    activation_generation: i64,
+    mode: String,
+    /// The session's preferred mode when the Agent reported the change. The
+    /// adoption applies only while it still is.
+    previous_mode: Option<String>,
+    /// Why the change may sit above the session's safety ceiling, if it may.
+    consent: Option<vibex_core::AgentModeConsent>,
+}
+
+/// Marks a Vibex session config mutation as on the wire for one attachment
+/// until dropped. See `AcpAttachmentShared::config_mutations_in_flight`.
+struct ConfigMutationInFlight {
+    attachment: Arc<AcpSessionAttachment>,
+}
+
+impl ConfigMutationInFlight {
+    fn begin(attachment: &Arc<AcpSessionAttachment>) -> Self {
+        if let Ok(mut state) = attachment.state.lock() {
+            state.config_mutations_in_flight = state.config_mutations_in_flight.saturating_add(1);
+        }
+        Self {
+            attachment: Arc::clone(attachment),
+        }
+    }
+}
+
+impl Drop for ConfigMutationInFlight {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.attachment.state.lock() {
+            state.config_mutations_in_flight = state.config_mutations_in_flight.saturating_sub(1);
+        }
+    }
 }
 
 impl Drop for TerminalCreateWorkGuard {
@@ -4444,6 +4721,10 @@ pub(crate) struct AcpProcess {
     opencode_error_bridge_enabled: bool,
     attachment_router: Weak<AcpAttachmentRouter>,
     quota_updates: broadcast::Sender<AgentSubscriptionQuota>,
+    agent_mode_changes: broadcast::Sender<VibexSessionId>,
+    /// Where a mode the Agent changed on its own is recorded durably. `None`
+    /// keeps such a change live-only (probe processes, tests).
+    database_path: Option<PathBuf>,
     observability: Arc<RuntimeObservability>,
     log_context: RuntimeLogContext,
     #[cfg(test)]
@@ -4636,6 +4917,10 @@ impl AcpSessionAttachment {
                 turn_has_response = true;
             }
         }
+        // A replayed mode is history, not a change the Agent just made.
+        if let Ok(mut state) = self.state.lock() {
+            state.reported_agent_mode = None;
+        }
         let Ok(events) = self.finish_turn(turn_has_response) else {
             return;
         };
@@ -4683,6 +4968,293 @@ impl AcpSessionAttachment {
 
     fn set_activation_generation(&self, next: i64) {
         self.activation_generation.store(next, Ordering::Release);
+    }
+
+    /// Notes a mode the Agent reported. The process judges it once routing
+    /// has released the attachment registry; see
+    /// [`Self::begin_agent_mode_adoption`].
+    fn note_agent_reported_mode(&self, mode: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.reported_agent_mode = Some(mode.to_string());
+        }
+    }
+
+    /// Judges the mode the Agent last reported, when it switched to it on its
+    /// own, and returns the adoption the process records durably.
+    ///
+    /// Claude Code leaves plan mode for the mode the user picked when approving
+    /// the plan, and enters plan mode when it decides to plan. Until now only
+    /// the live mode moved: the preference stayed on the old mode, so the next
+    /// prompt failed the turn fence or a rebuilt attachment replayed the old
+    /// mode over the Agent's.
+    ///
+    /// Runs only for the committed current attachment (the caller routes it
+    /// there). A report is left alone while Vibex has its own config mutation
+    /// on the wire, since that mutation confirms its own answer.
+    ///
+    /// Otherwise the Agent runs the reported mode now, whatever Vibex makes of
+    /// it, so it becomes the effective mode at once. Until the preference
+    /// follows, in [`Self::finish_agent_mode_adoption`] after the database
+    /// recorded it, the runtime is unconverged: the turn fence refuses the next
+    /// prompt and materialization reconciles the Agent back to the preference
+    /// first. That is all a refused change ever gets. An escalation (see
+    /// [`vibex_core::is_agent_mode_escalation`]) is refused unless it has
+    /// consent on this attachment.
+    fn begin_agent_mode_adoption(&self) -> Option<AgentModeAdoption> {
+        let generation = self.activation_generation();
+        let process = self.process();
+        let (adoption, snapshot, refused_notice) = {
+            let mut state = self.state.lock().ok()?;
+            let reported = state.reported_agent_mode.take()?;
+            if state.config_mutations_in_flight > 0 {
+                return None;
+            }
+            // Pi mirrors thinking levels through ACP modes, and a launch-pinned
+            // mode is the only mode the runtime records for its process.
+            if process.agent_id.as_str() == PI_AGENT_ID || process.startup_mode.is_some() {
+                return None;
+            }
+            let previous = state.session_runtime_config_state.preferred_mode.clone();
+            let mode = normalize_reported_effective_mode(
+                &process.agent_id,
+                previous.as_deref(),
+                Some(reported),
+            )?;
+            let runtime_state = &mut state.session_runtime_config_state;
+            runtime_state.effective_mode = Some(mode.clone());
+            runtime_state.applied_activation_generation = None;
+            runtime_state.mark_generation_if_converged(generation);
+            let snapshot = runtime_state.clone();
+            let mut refused_notice = None;
+            let adoption = if previous.as_deref() == Some(mode.as_str()) {
+                None
+            } else {
+                let escalation = vibex_core::is_agent_mode_escalation(previous.as_deref(), &mode);
+                let consent = if escalation {
+                    state
+                        .agent_mode_consents
+                        .get(&agent_mode_key(&mode))
+                        .copied()
+                } else {
+                    Some(vibex_core::AgentModeConsent::AlreadyHeld)
+                };
+                if consent.is_none() {
+                    tracing::warn!(
+                        target: "vibex_agent_acp",
+                        session_id = %self.logical_session_id,
+                        mode = mode.as_str(),
+                        previous_mode = previous.as_deref().unwrap_or("<none>"),
+                        "not adopting a mode the Agent switched to that widens permissions without the user's consent"
+                    );
+                    let kept_label = previous
+                        .as_deref()
+                        .map(|prev| format!("'{prev}'"))
+                        .unwrap_or_else(|| "the session's current mode".to_string());
+                    refused_notice = Some(format!(
+                        "Refused Agent switch to mode '{mode}' without user approval; keeping {kept_label} for the next turn."
+                    ));
+                    None
+                } else {
+                    Some(AgentModeAdoption {
+                        session_id: self.logical_session_id.clone(),
+                        binding_id: self.binding_id.clone(),
+                        native_session_id: self.native_session_id.clone(),
+                        activation_generation: generation,
+                        mode,
+                        previous_mode: previous,
+                        consent,
+                    })
+                }
+            };
+            (adoption, snapshot, refused_notice)
+        };
+        if let Ok(mut states) = process.runtime_config_states.lock() {
+            states.insert(self.binding_id.clone(), snapshot);
+        }
+        if let Some(message) = refused_notice {
+            self.emit_session_state_event(AcpEvent::SystemNotice {
+                level: SystemNoticeLevel::Warning,
+                message,
+            });
+        }
+        adoption
+    }
+
+    /// Selects the `AutoEdit` downgrade target (preferring `acceptEdits`) when
+    /// a person's plan-card escalation (`auto` / `bypassPermissions`) exceeds
+    /// the session's safety ceiling. Returns `None` when the session was
+    /// already at or above `AutoEdit` (so its existing mode stands).
+    fn downgrade_mode_for_refused_plan_escalation(
+        &self,
+        previous_mode: Option<&str>,
+    ) -> Option<String> {
+        if previous_mode.is_some_and(|prev| {
+            vibex_core::classify_mode_rank(prev) >= vibex_core::AgentModeRank::AutoEdit
+        }) {
+            return None;
+        }
+        let state = self.state.lock().ok()?;
+        let discovered_modes: Vec<String> = state
+            .session_config_state
+            .as_ref()
+            .map(|cfg| cfg.modes.iter().map(|m| m.value.clone()).collect())
+            .unwrap_or_default();
+        drop(state);
+
+        if let Some(exact) = discovered_modes
+            .iter()
+            .find(|mode| mode.eq_ignore_ascii_case("acceptEdits"))
+        {
+            return Some(exact.clone());
+        }
+        if self.process().agent_id.as_str() == "claude" {
+            return Some("acceptEdits".to_string());
+        }
+        discovered_modes.into_iter().find(|mode| {
+            vibex_core::classify_mode_rank(mode) == vibex_core::AgentModeRank::AutoEdit
+        })
+    }
+
+    /// Records a downgraded `fallback_mode` (such as `acceptEdits`) as the
+    /// session's preference while leaving `effective_mode` at the Agent's
+    /// reported live mode so reconciliation pushes `fallback_mode` before the
+    /// next turn.
+    fn finish_agent_mode_downgrade(
+        &self,
+        adoption: &AgentModeAdoption,
+        fallback_mode: &str,
+    ) -> bool {
+        if self.binding_id != adoption.binding_id
+            || self.activation_generation() != adoption.activation_generation
+        {
+            return false;
+        }
+        let snapshot = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            let current = &state.session_runtime_config_state;
+            if state.config_mutations_in_flight > 0
+                || current.preferred_mode != adoption.previous_mode
+                || current.effective_mode.as_deref() != Some(adoption.mode.as_str())
+            {
+                return false;
+            }
+            state
+                .agent_mode_consents
+                .remove(&agent_mode_key(&adoption.mode));
+            if let Some(previous) = adoption.previous_mode.as_deref() {
+                state.agent_mode_consents.insert(
+                    agent_mode_key(previous),
+                    vibex_core::AgentModeConsent::AlreadyHeld,
+                );
+            }
+            let runtime_state = &mut state.session_runtime_config_state;
+            runtime_state.preferred_mode = Some(fallback_mode.to_string());
+            runtime_state.applied_activation_generation = None;
+            runtime_state.mark_generation_if_converged(adoption.activation_generation);
+            runtime_state.clone()
+        };
+        if let Ok(mut states) = self.process().runtime_config_states.lock() {
+            states.insert(self.binding_id.clone(), snapshot);
+        }
+        true
+    }
+
+    /// Makes an adoption the database recorded the session's preference on
+    /// this attachment, so the runtime converges on the Agent's mode again.
+    ///
+    /// Applies only while nothing moved since
+    /// [`Self::begin_agent_mode_adoption`]: the same binding and generation,
+    /// no Vibex config mutation on the wire, the same preference, and the Agent
+    /// still running the mode. Otherwise the runtime stays unconverged and is
+    /// reconciled to the preference before the next turn. Returns whether the
+    /// preference moved.
+    fn finish_agent_mode_adoption(&self, adoption: &AgentModeAdoption) -> bool {
+        if self.binding_id != adoption.binding_id
+            || self.activation_generation() != adoption.activation_generation
+        {
+            return false;
+        }
+        let snapshot = {
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            let current = &state.session_runtime_config_state;
+            if state.config_mutations_in_flight > 0
+                || current.preferred_mode != adoption.previous_mode
+                || current.effective_mode.as_deref() != Some(adoption.mode.as_str())
+            {
+                return false;
+            }
+            // A consent is spent by the change it allowed; going back to the
+            // mode the session had stays allowed.
+            state
+                .agent_mode_consents
+                .remove(&agent_mode_key(&adoption.mode));
+            if let Some(previous) = adoption.previous_mode.as_deref() {
+                state.agent_mode_consents.insert(
+                    agent_mode_key(previous),
+                    vibex_core::AgentModeConsent::AlreadyHeld,
+                );
+            }
+            let runtime_state = &mut state.session_runtime_config_state;
+            runtime_state.preferred_mode = Some(adoption.mode.clone());
+            runtime_state.applied_activation_generation = None;
+            runtime_state.mark_generation_if_converged(adoption.activation_generation);
+            runtime_state.clone()
+        };
+        if let Ok(mut states) = self.process().runtime_config_states.lock() {
+            states.insert(self.binding_id.clone(), snapshot);
+        }
+        true
+    }
+
+    /// Remembers the mode a permission answer chose, so the Agent's switch to
+    /// it may be adopted as the session's mode. See
+    /// [`Self::begin_agent_mode_adoption`].
+    ///
+    /// Any answer to a plan approval first drops every earlier consent, so a
+    /// narrower choice ("manually approve edits") also takes back a broader
+    /// one given before. The chosen mode is then consented only when a person
+    /// gave the answer, with the response kind the option itself carries, and
+    /// the option is published with the kind the adapter gives that choice:
+    /// a parent Agent, a scheduled policy or an answer read as something else
+    /// never lets the Agent widen the session.
+    fn record_permission_mode_grant(
+        &self,
+        option: &PermissionOptionSummary,
+        resolution: &vibex_core::PermissionResolution,
+    ) {
+        let Some((mode, published_kind)) = mode_granted_by_permission_option(&option.option_id)
+        else {
+            return;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.agent_mode_consents.clear();
+        let person = matches!(
+            resolution.responder,
+            Some(vibex_core::ApprovalResponder::Human)
+        );
+        if person
+            && option.kind == published_kind
+            && permission_option_response(option) == Some(resolution.response)
+        {
+            state.agent_mode_consents.insert(
+                agent_mode_key(mode),
+                vibex_core::AgentModeConsent::PersonChoice,
+            );
+        }
+    }
+
+    /// Drops every consent for the Agent to widen the session on its own; the
+    /// user chose the session's mode themselves.
+    fn revoke_agent_mode_consents(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.agent_mode_consents.clear();
+        }
     }
 
     fn lease_snapshot(&self) -> Option<crate::process_registry::AcpProcessSnapshot> {
@@ -5136,9 +5708,13 @@ impl AcpSessionAttachment {
         }
     }
 
+    /// Forgets the background work this attachment holds the process for:
+    /// backgrounded commands and the SDK holds of anything the task list does
+    /// not show. Work that is still running announces itself again.
     fn clear_background_commands(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.background_commands.clear();
+            keep_sdk_holds_for_listed_tasks(&mut state);
         }
     }
 
@@ -6756,7 +7332,16 @@ impl AcpSessionAttachment {
     }
 
     fn merge_prompt_response_usage_with_presence(&self, response: &Value) -> (bool, bool) {
-        let decoded = decode_prompt_response_usage(response);
+        let mut decoded = decode_prompt_response_usage(response);
+        // Only Claude's adapter documents its `model_usage` rows as covering
+        // the same scope as `usage`; other agents keep their main reading.
+        if self.process().agent_id.as_str() == CLAUDE_AGENT_ID
+            && let Some(usage) = decoded.usage.as_mut()
+            && let Some(all_models) =
+                decode_quota_model_usage_total(response, &mut decoded.diagnostics)
+        {
+            prefer_all_model_usage(&mut usage.cumulative, all_models);
+        }
         emit_usage_decode_diagnostics(&decoded.diagnostics);
         match decoded.usage {
             Some(usage) => (true, self.merge_and_publish_usage(usage, false)),
@@ -6882,6 +7467,7 @@ impl AcpSessionAttachment {
                     binding_id: self.binding_id.as_str().to_string(),
                     activation_generation: self.activation_generation(),
                 })
+                .saturating_add(state.claude_sdk_holds.task_count(Instant::now()))
                 .min(u32::MAX as usize) as u32,
             lease_counts: RuntimeLeaseRoleCounts::default(),
             usage: state.usage.clone(),
@@ -6955,6 +7541,7 @@ impl AcpSessionAttachment {
         let profile_id = process.auth_source.provider_profile_id().cloned();
         let generation = self.activation_generation();
         let mut runtime_snapshot = None;
+        let mut reported_mode_change = None;
         if let Ok(mut state) = self.state.lock() {
             let raw_current_model = extract_current_model_id(update);
             let current_model = raw_current_model
@@ -7124,6 +7711,13 @@ impl AcpSessionAttachment {
                 // advance, so a converged report stays usable.
                 next.applied_activation_generation = None;
                 next.mark_generation_if_converged(generation);
+                // A mode the option set reports that nobody asked for is the
+                // Agent's own change; see `begin_agent_mode_adoption`.
+                if next.effective_mode != previous.effective_mode
+                    && next.effective_mode != next.preferred_mode
+                {
+                    reported_mode_change = next.effective_mode.clone();
+                }
                 state.session_runtime_config_state = next.clone();
                 state.session_config_planner = Some(planner);
                 runtime_snapshot = Some(next);
@@ -7135,6 +7729,9 @@ impl AcpSessionAttachment {
             states.insert(self.binding_id.clone(), runtime_snapshot);
         }
         self.publish_profile_config_evidence();
+        if let Some(mode) = reported_mode_change {
+            self.note_agent_reported_mode(&mode);
+        }
     }
 
     fn session_config_planner(&self) -> Option<SessionConfigPlanner> {
@@ -7187,6 +7784,10 @@ impl AcpSessionAttachment {
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
+            // The background task list is left alone: an interrupted turn does
+            // not stop a backgrounded command, and Claude Code reports each
+            // task's own end.
+            keep_sdk_holds_for_listed_tasks(&mut state);
             state.active_terminal_ids.clear();
             agent_turn
         } else {
@@ -7209,14 +7810,19 @@ impl AcpSessionAttachment {
         // A turn the Agent started on its own has no prompt that the crash
         // could fail, so it ends here.
         self.end_agent_turn(None);
-        if let Ok(mut state) = self.state.lock() {
+        let stopped_tasks = if let Ok(mut state) = self.state.lock() {
             state.pending_permissions.clear();
             state.pending_elicitations.clear();
             state.pending_terminal_creates.clear();
             state.terminal_creates_in_flight = 0;
             state.claude_background_work = ClaudeBackgroundWorkRegistry::default();
             state.background_commands.clear();
-        }
+            state.claude_sdk_holds.clear();
+            state.claude_task_board.drain_stopped()
+        } else {
+            Vec::new()
+        };
+        self.emit_claude_task_rows(stopped_tasks);
     }
 
     /// The live command catalog this attachment was told about, if any.
@@ -7292,6 +7898,9 @@ impl AcpSessionAttachment {
         self.observe_agent_turn_update(kind, update);
         if matches!(kind, "tool_call" | "tool_call_update") {
             self.observe_background_command(update);
+            if let Some(tool_call_id) = update.get("toolCallId").and_then(Value::as_str) {
+                self.observe_claude_scheduled_wakeup(update, tool_call_id);
+            }
         }
         // Any recognized session update proves the Adapter was alive during the
         // turn, even when it carries no model output (command confirmations,
@@ -7493,13 +8102,30 @@ impl AcpSessionAttachment {
                     }
                     self.recover_active_retries();
                     self.record_opencode_stream_progress();
-                    self.append_assistant_text(&text, phase);
+                    // A Claude Code subagent's text is its own: it never joins
+                    // the answer the turn settles with, and it is marked as
+                    // commentary so no surface can pick it as the conclusion.
+                    let claude_parent = claude_parent_tool_use_id(update)
+                        .map(|parent| claude_subagent_ref(&process.compatibility_identity, parent));
+                    let (phase, message_id) = match claude_parent {
+                        Some(parent) => (
+                            Some(AgentMessagePhase::Commentary),
+                            Some(vibex_core::claude_subagent_message_correlation_id(
+                                &parent,
+                                acp_message_id(update, None).as_deref(),
+                            )),
+                        ),
+                        None => {
+                            self.append_assistant_text(&text, phase);
+                            (phase, acp_message_id(update, subagent.as_ref()))
+                        }
+                    };
                     let chunk_index = self.next_chunk_index();
                     self.emit_turn_event(AcpEvent::AssistantDelta {
                         text_delta: text,
                         chunk_index,
                         phase,
-                        message_id: acp_message_id(update, subagent.as_ref()),
+                        message_id,
                     });
                 }
             }
@@ -7517,10 +8143,17 @@ impl AcpSessionAttachment {
                     }
                     self.recover_active_retries();
                     self.record_opencode_stream_progress();
+                    let message_id = match claude_parent_tool_use_id(update) {
+                        Some(parent) => Some(vibex_core::claude_subagent_message_correlation_id(
+                            &claude_subagent_ref(&process.compatibility_identity, parent),
+                            acp_message_id(update, None).as_deref(),
+                        )),
+                        None => acp_message_id(update, subagent.as_ref()),
+                    };
                     self.emit_turn_event(AcpEvent::Reasoning {
                         text,
                         is_final: false,
-                        message_id: acp_message_id(update, subagent.as_ref()),
+                        message_id,
                     });
                 }
             }
@@ -7586,9 +8219,19 @@ impl AcpSessionAttachment {
                     {
                         return;
                     }
+                    let pi = self.process().agent_id.as_str() == PI_AGENT_ID;
                     if let Ok(mut state) = self.state.lock() {
                         state.current_mode_id = Some(mode.clone());
+                        // Pi's modes are thinking levels, never a session mode.
+                        if !pi && let Some(discovery) = state.session_config_state.as_mut() {
+                            discovery.current_mode = Some(ProviderSessionConfigValue {
+                                value: mode.clone(),
+                                label: None,
+                            });
+                            discovery.updated_at_ms = unix_timestamp_ms();
+                        }
                     }
+                    self.note_agent_reported_mode(&mode);
                     self.emit_turn_event(AcpEvent::SystemNotice {
                         level: SystemNoticeLevel::Info,
                         message: format!("ACP agent switched to mode {mode}"),
@@ -7623,39 +8266,13 @@ impl AcpSessionAttachment {
     }
 
     fn handle_claude_extension(&self, method: &str, params: &Value) {
-        if method == "_claude/sdkMessage"
-            && let Some(message) = params.get("message").and_then(Value::as_object)
-            && message.get("type").and_then(Value::as_str) == Some("system")
-            && message.get("subtype").and_then(Value::as_str) == Some("api_retry")
-        {
-            let attempt = message
-                .get("attempt")
-                .or_else(|| message.get("retryAttempt"))
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            let max_attempts = message
-                .get("maxRetries")
-                .or_else(|| message.get("maxAttempts"))
-                .and_then(Value::as_u64)
-                .and_then(|value| u32::try_from(value).ok());
-            let delay_ms = message
-                .get("retryDelayMs")
-                .or_else(|| message.get("delayMs"))
-                .and_then(Value::as_u64);
-            let reason = message
-                .get("error")
-                .or_else(|| message.get("message"))
-                .and_then(Value::as_str)
-                .map(bounded_session_content)
-                .filter(|value| !value.is_empty());
-            self.emit_retry_signal(AcpRetrySignal {
-                kind: RetryKind::ModelRequest,
-                phase: RetryPhase::Started,
-                attempt,
-                max_attempts,
-                delay_ms,
-                reason,
-            });
+        if method == "_claude/sdkMessage" {
+            if let Some(message) = params
+                .get("message")
+                .and_then(crate::claude_sdk::decode_sdk_system_message)
+            {
+                self.handle_claude_sdk_message(message);
+            }
             return;
         }
         let Some(event) = decode_claude_extension(method, params) else {
@@ -7684,6 +8301,174 @@ impl AcpSessionAttachment {
         }
     }
 
+    /// One message of the filtered SDK stream Vibex asks Claude for (see
+    /// `claude_session::CLAUDE_RAW_SDK_SYSTEM_SUBTYPES`).
+    fn handle_claude_sdk_message(&self, message: crate::claude_sdk::ClaudeSdkSystemMessage) {
+        use crate::claude_sdk::ClaudeSdkSystemMessage as Message;
+        match message {
+            Message::ApiRetry(retry) => {
+                // A retry is the turn still working, also on a turn the Agent
+                // started on its own, where nothing else may arrive meanwhile.
+                self.touch_active_turn_activity();
+                self.emit_retry_signal(AcpRetrySignal {
+                    kind: RetryKind::ModelRequest,
+                    phase: RetryPhase::Started,
+                    attempt: retry.attempt,
+                    max_attempts: retry.max_retries,
+                    delay_ms: retry.retry_delay_ms,
+                    reason: retry
+                        .reason
+                        .map(|reason| bounded_session_content(&reason))
+                        .filter(|reason| !reason.is_empty()),
+                });
+            }
+            Message::HookStarted(_) => {
+                // A hook that runs keeps the turn alive: a slow `Stop` hook
+                // must not read as a quiet turn that has ended.
+                self.touch_active_turn_activity();
+            }
+            Message::HookResponse(hook) => {
+                self.touch_active_turn_activity();
+                if hook.cancelled() {
+                    let message = format!("The {} was cancelled", hook.label());
+                    self.emit_session_state_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Info,
+                        message: bounded_session_content(&message),
+                    });
+                } else if hook.failed() {
+                    let label = hook.label();
+                    let message = match (hook.exit_code, hook.detail()) {
+                        (Some(code), Some(detail)) => {
+                            format!("The {label} failed (exit {code}): {detail}")
+                        }
+                        (Some(code), None) => format!("The {label} failed (exit {code})"),
+                        (None, Some(detail)) => format!("The {label} failed: {detail}"),
+                        (None, None) => format!("The {label} failed"),
+                    };
+                    self.emit_session_state_event(AcpEvent::SystemNotice {
+                        level: SystemNoticeLevel::Warning,
+                        message: bounded_session_content(&message),
+                    });
+                }
+            }
+            Message::Notification { text, priority } => {
+                let level = match priority.as_deref() {
+                    Some("high" | "immediate") => SystemNoticeLevel::Warning,
+                    _ => SystemNoticeLevel::Info,
+                };
+                let message = bounded_session_content(&text);
+                if !message.is_empty() {
+                    self.emit_session_state_event(AcpEvent::SystemNotice { level, message });
+                }
+            }
+            task_message => {
+                let rows = if let Ok(mut state) = self.state.lock() {
+                    let now = Instant::now();
+                    state.claude_sdk_holds.apply(&task_message, now);
+                    state.claude_task_board.apply(&task_message, now)
+                } else {
+                    Vec::new()
+                };
+                self.emit_claude_task_rows(rows);
+            }
+        }
+    }
+
+    /// Ends every row the background task list still shows as stopped, and
+    /// lets go of the holds that kept the process for them.
+    fn stop_claude_task_rows(&self) {
+        let rows = self
+            .state
+            .lock()
+            .map(|mut state| {
+                state.claude_sdk_holds.clear();
+                state.claude_task_board.drain_stopped()
+            })
+            .unwrap_or_default();
+        self.emit_claude_task_rows(rows);
+    }
+
+    /// Writes rows of the session's background task list.
+    ///
+    /// Each task is one collaboration row: every update of a task shares the
+    /// task's correlation id, so the timeline folds them into one row and the
+    /// task list reads the newest status.
+    fn emit_claude_task_rows(&self, rows: Vec<crate::claude_sdk::ClaudeTaskRowUpdate>) {
+        use crate::claude_sdk::ClaudeTaskRowPhase;
+        if rows.is_empty() {
+            return;
+        }
+        let identity = self.process().compatibility_identity.clone();
+        for row in rows {
+            let status = match row.phase {
+                ClaudeTaskRowPhase::Started => ToolCallStatus::Started,
+                ClaudeTaskRowPhase::Progress => ToolCallStatus::Progress,
+                ClaudeTaskRowPhase::Completed => ToolCallStatus::Completed,
+                ClaudeTaskRowPhase::Failed => ToolCallStatus::Failed,
+            };
+            self.emit_session_state_event(AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                provider_correlation_id: crate::stable_event_correlation_id(
+                    &identity,
+                    &format!("claude-task:{}", row.task_id),
+                    "collaboration",
+                    0,
+                ),
+                event: crate::CanonicalAgentEvent::Collaboration(
+                    vibex_core::CollaborationPayload {
+                        action: vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION.to_string(),
+                        status,
+                        summary: row.summary,
+                        agent_label: Some(row.label),
+                        delegation_id: None,
+                        child_session_id: None,
+                        raw_extension: None,
+                    },
+                ),
+            }));
+        }
+    }
+
+    /// Holds the process until a `ScheduleWakeup` Claude made has fired.
+    ///
+    /// A `/loop` wakeup is no task, so the task lifecycle never names it; the
+    /// tool call is the only sign. The call's `delaySeconds` says when it fires.
+    /// A call that fails (including one the user denied) or is cancelled
+    /// schedules nothing, so its hold is released.
+    fn observe_claude_scheduled_wakeup(&self, update: &Value, tool_call_id: &str) {
+        if self.process().agent_id.as_str() != CLAUDE_AGENT_ID {
+            return;
+        }
+        if matches!(
+            update.get("status").and_then(Value::as_str),
+            Some("failed" | "cancelled" | "canceled")
+        ) {
+            // A later update may not restate the tool name; the id is enough.
+            if let Ok(mut state) = self.state.lock() {
+                state.claude_sdk_holds.release_wakeup(tool_call_id);
+            }
+            return;
+        }
+        let is_wakeup = update
+            .pointer("/_meta/claudeCode/toolName")
+            .and_then(Value::as_str)
+            .or_else(|| update.get("title").and_then(Value::as_str))
+            == Some("ScheduleWakeup");
+        if !is_wakeup {
+            return;
+        }
+        let Some(delay) = update
+            .pointer("/rawInput/delaySeconds")
+            .and_then(claude_wakeup_delay)
+        else {
+            return;
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .claude_sdk_holds
+                .hold_wakeup(tool_call_id, delay, Instant::now());
+        }
+    }
+
     fn handle_codex_extension(&self, method: &str, params: &Value) {
         let process = self.process();
         let Some(input) =
@@ -7694,6 +8479,61 @@ impl AcpSessionAttachment {
         for event in normalize_agent_event(AgentEventEnricherKind::Codex, &input) {
             self.emit_turn_event(AcpEvent::Canonical(event));
         }
+    }
+
+    /// Who a Claude Code permission request comes from, when it is a subagent.
+    ///
+    /// The adapter announces a subagent's tool call before it asks, stamped
+    /// with the launching `Agent`/`Task` call; the request names the same call
+    /// or only its id. The launching call is still open, so its snapshot has
+    /// the subagent's type and description.
+    fn claude_subagent_label_for(&self, tool_call: Option<&Value>) -> Option<String> {
+        let tool_call = tool_call?;
+        let state = self.state.lock().ok()?;
+        let parent = claude_parent_tool_use_id(tool_call)
+            .map(str::to_string)
+            .or_else(|| {
+                let id = tool_call
+                    .get("toolCallId")
+                    .or_else(|| tool_call.get("id"))
+                    .and_then(Value::as_str)?;
+                state
+                    .tool_calls
+                    .get(id)?
+                    .meta
+                    .get(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY)
+                    .cloned()
+            })?;
+        let launch = state.tool_calls.get(&parent);
+        let input_text = |key: &str| {
+            launch
+                .and_then(|snapshot| snapshot.raw_input.as_ref())
+                .and_then(|input| input.get(key))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let kind = input_text("subagent_type").or_else(|| {
+            launch.and_then(|snapshot| {
+                snapshot
+                    .meta
+                    .get(crate::claude_meta::CLAUDE_SUBAGENT_TYPE_META_KEY)
+                    .cloned()
+            })
+        });
+        let description = input_text("description").or_else(|| {
+            launch
+                .map(|snapshot| snapshot.title.trim().to_string())
+                .filter(|title| !title.is_empty())
+        });
+        let label = match (kind, description) {
+            (Some(kind), Some(description)) => format!("{kind} · {description}"),
+            (Some(kind), None) => kind,
+            (None, Some(description)) => description,
+            (None, None) => "Subagent".to_string(),
+        };
+        Some(bounded_session_content(&label))
     }
 
     fn merge_tool_call_update(
@@ -7712,17 +8552,51 @@ impl AcpSessionAttachment {
             return Vec::new();
         };
         let tool_call_id = subagent_scoped_id(subagent, raw_tool_call_id);
+        let terminal_output_replaces =
+            process_streams_terminal_output_deltas(&self.process().agent_id);
         let Ok(mut state) = self.state.lock() else {
             return Vec::new();
         };
+        if is_late_update_for_finished_tool_call(&state, kind, &tool_call_id, update) {
+            let Some(finished) = apply_late_final_patch(&mut state, &tool_call_id, update) else {
+                return Vec::new();
+            };
+            drop(state);
+            let process = self.process();
+            let mut events = normalize_tool_call_snapshot(
+                process.event_enricher,
+                &process.compatibility_identity,
+                tool_call_id,
+                finished.status,
+                finished.snapshot,
+                finished.raw_output,
+            );
+            if finished.input_trimmed {
+                drop_full_detail_input(&mut events);
+            }
+            return events;
+        }
+        if !state.tool_calls.contains_key(&tool_call_id) && is_terminal_only_update(update) {
+            return Vec::new();
+        }
         let snapshot = state.tool_calls.entry(tool_call_id.clone()).or_default();
+        snapshot.terminal_output_replaces = terminal_output_replaces;
         let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
         let completed = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
-        let mut snapshot = snapshot.clone();
-        if completed {
-            state.tool_calls.remove(&tool_call_id);
-        }
+        let mut snapshot = if completed {
+            let snapshot = state.tool_calls.remove(&tool_call_id).unwrap_or_default();
+            remember_completed_tool_call(&mut state, &tool_call_id);
+            snapshot
+        } else {
+            snapshot.live_copy()
+        };
+        // A Claude subagent's call is no step of the main conversation, so it
+        // leaves the answer the main conversation is writing alone.
+        let claude_subagent_call = snapshot
+            .meta
+            .contains_key(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY);
         if status == ToolCallStatus::Started
+            && !claude_subagent_call
             && let Some(turn) = state.active_turn.as_mut()
         {
             turn.assistant_segment.clear();
@@ -7731,6 +8605,12 @@ impl AcpSessionAttachment {
         }
         drop(state);
         let process = self.process();
+        attribute_claude_subagent(
+            &mut snapshot.meta,
+            &process.compatibility_identity,
+            raw_tool_call_id,
+            snapshot.raw_input.as_ref(),
+        );
         if (process.event_enricher == AgentEventEnricherKind::Antigravity
             || process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID)
             && let Some(gemini_home) = process.antigravity_home.as_deref()
@@ -7754,6 +8634,18 @@ impl AcpSessionAttachment {
                     cached.meta.insert("description".to_string(), bounded);
                 }
             }
+        }
+        if completed
+            && process.event_enricher == AgentEventEnricherKind::Claude
+            && let Ok(mut state) = self.state.lock()
+        {
+            retain_finished_patch_call(
+                &mut state,
+                &tool_call_id,
+                status,
+                &snapshot,
+                raw_output.as_ref(),
+            );
         }
         let events = normalize_tool_call_snapshot(
             process.event_enricher,
@@ -7795,6 +8687,183 @@ impl AcpSessionAttachment {
         }
         events
     }
+}
+
+/// Whether `update` is a status-less follow-up for a call that already
+/// finished, such as the Claude adapter's PostToolUse hook update.
+///
+/// Such an update must not reopen the call: the snapshot is gone, so merging
+/// it would start a new, nameless one in `Started` state under the same id.
+/// An update that carries a status is still applied, as before.
+fn is_late_update_for_finished_tool_call(
+    state: &AcpAttachmentShared,
+    kind: &str,
+    tool_call_id: &str,
+    update: &Value,
+) -> bool {
+    kind == "tool_call_update"
+        && update.get("status").is_none_or(Value::is_null)
+        && !state.tool_calls.contains_key(tool_call_id)
+        && state
+            .completed_tool_calls
+            .iter()
+            .any(|completed| completed == tool_call_id)
+}
+
+fn content_has_diff(content: Option<&Value>) -> bool {
+    match content {
+        Some(Value::Array(items)) => items
+            .iter()
+            .any(|item| item.get("type").and_then(Value::as_str) == Some("diff")),
+        Some(item) => item.get("type").and_then(Value::as_str) == Some("diff"),
+        None => false,
+    }
+}
+
+/// Keeps a finished call that reported a diff, so its late final patch can
+/// still be applied. Calls without a diff have no patch to wait for.
+fn retain_finished_patch_call(
+    state: &mut AcpAttachmentShared,
+    tool_call_id: &str,
+    status: ToolCallStatus,
+    snapshot: &ToolCallSnapshot,
+    raw_output: Option<&AgentEventRawOutput>,
+) {
+    if !content_has_diff(snapshot.content.as_ref()) {
+        return;
+    }
+    state
+        .finished_patch_calls
+        .retain(|kept| kept.tool_call_id != tool_call_id);
+    if state.finished_patch_calls.len() >= ACP_FINISHED_PATCH_CALL_MEMORY {
+        state.finished_patch_calls.pop_front();
+    }
+    let mut snapshot = snapshot.clone();
+    snapshot.clear_terminal_output();
+    snapshot.raw_output_state = None;
+    // The late update brings the content the patch is read from.
+    snapshot.content = None;
+    let input_trimmed = snapshot
+        .raw_input
+        .as_mut()
+        .is_some_and(|input| trim_long_strings(input, ACP_FINISHED_PATCH_OUTPUT_LIMIT));
+    if snapshot
+        .full_raw_output
+        .as_ref()
+        .is_some_and(|text| text.len() > ACP_FINISHED_PATCH_OUTPUT_LIMIT)
+    {
+        // The stored full detail already holds it; a later update folds over
+        // that rather than replacing it.
+        snapshot.full_raw_output = None;
+    }
+    state.finished_patch_calls.push_back(FinishedPatchCall {
+        tool_call_id: tool_call_id.to_string(),
+        status,
+        snapshot,
+        raw_output: raw_output.cloned(),
+        input_trimmed,
+    });
+}
+
+/// Cuts every string in `value` longer than `limit` bytes, and says whether
+/// any was cut.
+///
+/// What precedes the cut is unchanged, so a row that keeps the first few
+/// kilobytes of the input as JSON text reads the same.
+fn trim_long_strings(value: &mut Value, limit: usize) -> bool {
+    let mut cut = false;
+    match value {
+        Value::String(text) if text.len() > limit => {
+            text.truncate(floor_char_boundary(text, limit));
+            cut = true;
+        }
+        // Every string is cut, so no short-circuit.
+        Value::Array(items) => {
+            for item in items {
+                cut |= trim_long_strings(item, limit);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                cut |= trim_long_strings(field, limit);
+            }
+        }
+        _ => {}
+    }
+    cut
+}
+
+/// Leaves the input of an event's full detail out, so the stored whole one
+/// stays.
+fn drop_full_detail_input(events: &mut [AcpEvent]) {
+    for event in events {
+        let AcpEvent::Canonical(event) = event else {
+            continue;
+        };
+        if let Some(Some(extension)) = event.event.raw_extension_slot()
+            && let Some(detail) = extension.full_detail.as_mut()
+        {
+            detail.raw_input = None;
+            if detail.is_empty() {
+                extension.full_detail = None;
+            }
+        }
+    }
+}
+
+/// The finished call with the late update's final diff in place of the one
+/// built from the input, or `None` when the update carries no diff or the
+/// call is no longer kept. Status, title and output stay those of the
+/// finished call.
+fn apply_late_final_patch(
+    state: &mut AcpAttachmentShared,
+    tool_call_id: &str,
+    update: &Value,
+) -> Option<FinishedPatchCall> {
+    let content = update
+        .get("content")
+        .filter(|content| content_has_diff(Some(content)))?;
+    let kept = state
+        .finished_patch_calls
+        .iter_mut()
+        .find(|kept| kept.tool_call_id == tool_call_id)?;
+    kept.snapshot.content = Some(content.clone());
+    if let Some(locations) = update.get("locations") {
+        kept.snapshot.locations = crate::parse_event_locations(Some(locations));
+    }
+    if let Some(meta) = update.get("_meta").or_else(|| update.get("meta")) {
+        for (key, value) in crate::parse_event_meta(Some(meta)) {
+            kept.snapshot.meta.insert(key, value);
+        }
+    }
+    Some(FinishedPatchCall {
+        tool_call_id: kept.tool_call_id.clone(),
+        status: kept.status,
+        snapshot: kept.snapshot.clone(),
+        raw_output: kept.raw_output.clone(),
+        input_trimmed: kept.input_trimmed,
+    })
+}
+
+fn remember_completed_tool_call(state: &mut AcpAttachmentShared, tool_call_id: &str) {
+    // A finished id seen again is the newest again, so it is the last to be
+    // forgotten rather than keeping its old place in line.
+    if let Some(index) = state
+        .completed_tool_calls
+        .iter()
+        .position(|completed| completed == tool_call_id)
+    {
+        if let Some(id) = state.completed_tool_calls.remove(index) {
+            state.completed_tool_calls.push_back(id);
+        }
+        return;
+    }
+    if state.completed_tool_calls.len() >= ACP_COMPLETED_TOOL_CALL_MEMORY {
+        state.completed_tool_calls.pop_front();
+    }
+    state
+        .completed_tool_calls
+        .push_back(tool_call_id.to_string());
 }
 
 fn antigravity_snapshot_needs_description(snapshot: &ToolCallSnapshot) -> bool {
@@ -7904,39 +8973,99 @@ fn merge_tool_call_snapshot(
         snapshot.raw_input = Some(raw_input.clone());
         snapshot.input_summary = truncate_optional_summary(raw_input.to_string());
     }
+    let status_raw =
+        update
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(if kind == "tool_call" {
+                "pending"
+            } else {
+                "in_progress"
+            });
+    let settled = matches!(
+        status_raw,
+        "completed" | "failed" | "cancelled" | "canceled"
+    );
     // An adapter that streams a terminal-backed command delivers each chunk
     // once, under the spec's reserved `_meta`, and settles with the
     // un-streamed tail plus `_meta.terminal_exit`. Accumulate the chunks so
-    // the delta below sees a growing text rather than a lone fragment.
+    // the delta below sees a growing text rather than a lone fragment. An
+    // empty chunk adds nothing, and must not wipe what a replacing adapter
+    // streamed before it.
     let streamed_terminal = streamed_terminal_output(update);
-    if let Some(fragment) = streamed_terminal
-        && !fragment.is_empty()
-    {
-        snapshot.terminal_output.push_str(fragment);
+    if let Some(fragment) = streamed_terminal.filter(|fragment| !fragment.is_empty()) {
+        if snapshot.terminal_output_replaces {
+            snapshot.clear_terminal_output();
+        }
+        snapshot.append_terminal_output(fragment);
     }
-    let raw_output_text = update
+    let streamed_terminal_delta = streamed_terminal_output_delta(update);
+    if let Some(fragment) = streamed_terminal_delta {
+        snapshot.append_terminal_output(fragment);
+    }
+    let streamed_terminal = streamed_terminal.or(streamed_terminal_delta);
+    let reported_raw_output = update
         .get("rawOutput")
         .map(|value| match value {
             Value::String(value) => value.clone(),
             _ => value.to_string(),
         })
-        .and_then(safe_tool_raw_output)
-        .or_else(|| {
-            (!snapshot.terminal_output.is_empty())
-                .then(|| snapshot.terminal_output.clone())
-                .and_then(safe_tool_raw_output)
-        });
-    let raw_output = raw_output_text
-        .as_deref()
-        .and_then(|next| raw_output_delta(&mut snapshot.raw_output_state, next));
+        .and_then(safe_tool_raw_output);
+    let from_terminal = reported_raw_output.is_none() && !snapshot.terminal_output.is_empty();
+    let raw_output_text = reported_raw_output.or_else(|| {
+        if !from_terminal {
+            return None;
+        }
+        // A running command's row only shows its newest lines; the head is
+        // read once, when the call settles.
+        let text = if snapshot.terminal_output_replaces && !settled {
+            snapshot.terminal_output_tail.clone()
+        } else {
+            snapshot.terminal_output.clone()
+        };
+        safe_tool_raw_output(text)
+    });
+    let raw_output = if snapshot.terminal_output_replaces {
+        // Every event carries the output as a whole: the newest lines while
+        // the command runs, and the output itself once it settles. An append
+        // would leave a stored row with only its last chunk.
+        raw_output_text.as_deref().map(|text| {
+            snapshot.raw_output_state = None;
+            let text = if settled {
+                text.to_string()
+            } else {
+                crate::tool_detail::running_output_tail(text)
+            };
+            AgentEventRawOutput::new(AgentEventRawOutputMode::Snapshot, text).0
+        })
+    } else {
+        raw_output_text
+            .as_deref()
+            .and_then(|next| raw_output_delta(&mut snapshot.raw_output_state, next))
+    };
+    if let Some(text) = raw_output_text.as_deref()
+        && (settled || !from_terminal)
+    {
+        let (text, cut) = bounded_full_detail_text(text);
+        snapshot.full_raw_output = Some(text);
+        snapshot.full_raw_output_truncated =
+            cut || (from_terminal && snapshot.terminal_output_truncated);
+    }
     let raw_output_provided = update.get("rawOutput").is_some() || streamed_terminal.is_some();
     if raw_output_provided {
-        snapshot.output_summary = raw_output_text
-            .as_deref()
-            .and_then(truncate_optional_summary);
+        // A running command's summary still opens on its first line.
+        let summary = if from_terminal {
+            safe_tool_raw_output(snapshot.terminal_output.clone())
+        } else {
+            raw_output_text.clone()
+        };
+        snapshot.output_summary = summary.as_deref().and_then(truncate_optional_summary);
     }
     if let Some(content) = update.get("content") {
         snapshot.content = Some(content.clone());
+        if settled || update.get("rawOutput").is_some() {
+            snapshot.result_content = Some(content.clone());
+        }
     }
     // Only derive `output_summary` from `content` when this update either
     // supplied fresh content (without explicit `rawOutput`) or when no
@@ -7968,15 +9097,6 @@ fn merge_tool_call_snapshot(
             .meta
             .insert("exit_code".to_string(), exit_code.to_string());
     }
-    let status_raw =
-        update
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or(if kind == "tool_call" {
-                "pending"
-            } else {
-                "in_progress"
-            });
     let status = match status_raw {
         "pending" | "in_progress" if !snapshot.started => ToolCallStatus::Started,
         "pending" | "in_progress" => ToolCallStatus::Progress,
@@ -8192,7 +9312,39 @@ fn normalize_tool_call_snapshot(
     } else {
         snapshot.title
     };
-    normalize_agent_event(
+    let settled = matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed);
+    // Claude Code's `content` is a display rendering of the result, so it is
+    // what a reader sees; other Agents keep their raw output.
+    let display_output = (event_enricher == AgentEventEnricherKind::Claude
+        && (settled || snapshot.result_content.is_some()))
+    .then(|| {
+        crate::tool_detail::display_output(
+            snapshot.result_content.as_ref(),
+            &snapshot.terminal_output,
+            snapshot.full_raw_output.as_deref(),
+        )
+    })
+    .flatten();
+    let full_detail = settled
+        .then(|| {
+            let (diffs, diffs_truncated) = if event_enricher == AgentEventEnricherKind::Claude {
+                crate::tool_detail::content_diffs(snapshot.content.as_ref())
+            } else {
+                (Vec::new(), false)
+            };
+            crate::tool_detail::full_detail(
+                snapshot
+                    .raw_input
+                    .as_ref()
+                    .map(crate::events::stable_json_text),
+                snapshot.full_raw_output.clone(),
+                display_output.clone(),
+                diffs,
+                diffs_truncated || snapshot.full_raw_output_truncated,
+            )
+        })
+        .flatten();
+    let mut events = normalize_agent_event(
         event_enricher,
         &AgentEventInput {
             source: AgentEventInputSource::Live,
@@ -8208,10 +9360,40 @@ fn normalize_tool_call_snapshot(
             locations: snapshot.locations,
             meta: snapshot.meta,
         },
-    )
-    .into_iter()
-    .map(AcpEvent::Canonical)
-    .collect()
+    );
+    if display_output.is_some() || full_detail.is_some() {
+        // The detail belongs to the event that renders the tool, which is the
+        // first one; a file enricher can add more events for the same call.
+        if let Some(extension) = events
+            .first_mut()
+            .and_then(|event| event.event.raw_extension_slot())
+        {
+            let current = extension.take().unwrap_or_else(|| {
+                vibex_core::AgentEventRawExtension::new(
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                    BTreeMap::new(),
+                    false,
+                )
+            });
+            *extension = Some(
+                current
+                    .with_display_output(display_output)
+                    .with_full_detail(full_detail),
+            );
+        }
+    }
+    events.into_iter().map(AcpEvent::Canonical).collect()
+}
+
+/// Whether Vibex asks this Agent for `_meta.terminal_output_delta`.
+///
+/// Only `claude-agent-acp` reads it, and it runs commands itself: the host
+/// gets their output to show, never a terminal to run.
+pub(crate) fn process_streams_terminal_output_deltas(agent_id: &AgentId) -> bool {
+    agent_id.as_str() == crate::registry::CLAUDE_AGENT_ID
 }
 
 impl Drop for AcpSessionAttachment {
@@ -8982,17 +10164,37 @@ impl AcpProcess {
                     .with_diagnostic("rpcMessage", rpc_message)
                     .with_diagnostic("stderrSummary", stderr_summary))
                 } else if method == AcpOperation::SessionPrompt.method()
-                    && let Some(failure_kind) = classify_provider_access_failure(&rpc_message)
+                    && let Some(failure_kind) = failure
+                        .usage_limit
+                        .as_ref()
+                        .map(|limit| limit.access_failure_kind(&failure.code))
+                        .or_else(|| classify_provider_access_failure(&rpc_message))
                 {
-                    Err(
-                        VibexError::provider("provider_access_unavailable", failure_kind.message())
-                            .with_recovery_hint(failure_kind.recovery_hint())
-                            .with_diagnostic("accessFailureKind", failure_kind.as_str())
-                            .with_diagnostic("method", method)
-                            .with_diagnostic("rpcCode", failure.code)
-                            .with_diagnostic("rpcMessage", rpc_message)
-                            .with_diagnostic("stderrSummary", stderr_summary),
-                    )
+                    let resets_at = failure
+                        .usage_limit
+                        .as_ref()
+                        .and_then(|limit| limit.resets_at.clone());
+                    // The reset rides in the message, which every surface and
+                    // the Bot's quota pause already read. It goes after a blank
+                    // line, the shape the timeline keeps for a detail behind a
+                    // known sentence, so the sentence is still translated.
+                    let message = match resets_at.as_deref() {
+                        Some(resets_at) => {
+                            format!("{}\n\nResets at {resets_at}", failure_kind.message())
+                        }
+                        None => failure_kind.message().to_string(),
+                    };
+                    let mut error = VibexError::provider("provider_access_unavailable", message)
+                        .with_recovery_hint(failure_kind.recovery_hint())
+                        .with_diagnostic("accessFailureKind", failure_kind.as_str())
+                        .with_diagnostic("method", method)
+                        .with_diagnostic("rpcCode", failure.code)
+                        .with_diagnostic("rpcMessage", rpc_message)
+                        .with_diagnostic("stderrSummary", stderr_summary);
+                    if let Some(resets_at) = resets_at {
+                        error = error.with_diagnostic("resetsAt", resets_at);
+                    }
+                    Err(error)
                 } else {
                     // §7.2 error taxonomy: `-32601` is a single-operation
                     // downgrade signal; callers inspect `protocolErrorKind`
@@ -9489,6 +10691,7 @@ impl AcpProcess {
             code: OPENCODE_MODEL_API_ERROR_CODE.to_string(),
             message: error.message,
             data_kind: protocol::AcpRpcFailureDataKind::Other,
+            usage_limit: None,
         }));
     }
 
@@ -9524,7 +10727,11 @@ impl AcpProcess {
         let has_id = value.get("id").is_some();
         match (method, has_id) {
             (Some(method), true) => self.handle_incoming_request(&method, &value),
-            (Some(method), false) => self.handle_notification(&method, &value),
+            (Some(method), false) => {
+                if let Some(adoption) = self.handle_notification(&method, &value) {
+                    self.record_agent_mode_adoption(adoption).await;
+                }
+            }
             (None, _) => self.handle_response(&value).await,
         }
     }
@@ -9561,6 +10768,7 @@ impl AcpProcess {
                     .unwrap_or_else(|| "unknown".to_string()),
                 message: rpc_failure_message(error),
                 data_kind: protocol::classify_rpc_failure_data(error.get("data")),
+                usage_limit: protocol::classify_usage_limit_failure(error.get("data")),
             })
         } else {
             Ok(value.get("result").cloned().unwrap_or(Value::Null))
@@ -9710,6 +10918,9 @@ impl AcpProcess {
                 if let Some(kind) = string_field(tool_call, &["kind"]) {
                     push_detail(&mut details, "tool", &kind);
                 }
+                if let Some(label) = attachment.claude_subagent_label_for(tool_call) {
+                    push_detail(&mut details, "subagent", &label);
+                }
                 if let Some(tool_call_id) = string_field(tool_call, &["toolCallId", "id"]) {
                     push_detail(&mut details, "toolCallId", &tool_call_id);
                 }
@@ -9723,8 +10934,16 @@ impl AcpProcess {
                 }) {
                     push_detail(&mut details, "input", &input_text);
                 }
+                if let Some(diff) = permission_diff_text(tool_call) {
+                    push_detail(&mut details, "diff", &diff);
+                }
                 let locations = tool_call_location_paths(tool_call);
                 if !locations.is_empty() {
+                    // One path per line, so a path cannot carry a line break.
+                    let locations: Vec<String> = locations
+                        .iter()
+                        .map(|path| single_line_path(path))
+                        .collect();
                     push_detail(&mut details, "path", &locations.join("\n"));
                 }
                 if !options.is_empty() {
@@ -10149,36 +11368,31 @@ impl AcpProcess {
         });
     }
 
-    fn handle_notification(&self, method: &str, value: &Value) {
+    /// Handles one notification. Returns a mode the Agent switched to on its
+    /// own that the caller still has to record; see
+    /// [`Self::record_agent_mode_adoption`].
+    fn handle_notification(&self, method: &str, value: &Value) -> Option<AgentModeAdoption> {
         if method.starts_with("_claude/") {
-            let Some(params) = value.get("params") else {
-                return;
-            };
+            let params = value.get("params")?;
             let _ = self.with_routed_params(params, method, |attachment| {
                 attachment.handle_claude_extension(method, params)
             });
-            return;
+            return None;
         }
         if method.starts_with("_codex/") {
-            let Some(params) = value.get("params") else {
-                return;
-            };
+            let params = value.get("params")?;
             let _ = self.with_routed_params(params, method, |attachment| {
                 attachment.handle_codex_extension(method, params)
             });
-            return;
+            return None;
         }
         match AcpOperation::from_method(method) {
             AcpOperation::SessionUpdate => {
-                let Some(params) = value.get("params") else {
-                    return;
-                };
-                self.handle_session_update(params);
+                let params = value.get("params")?;
+                return self.handle_session_update(params);
             }
             AcpOperation::QuotaStatusUpdate => {
-                let Some(params) = value.get("params") else {
-                    return;
-                };
+                let params = value.get("params")?;
                 let Ok(notification) =
                     serde_json::from_value::<AcpQuotaStatusUpdateNotification>(params.clone())
                 else {
@@ -10187,7 +11401,7 @@ impl AcpProcess {
                         agent_id = %self.agent_id,
                         "Ignored malformed ACP quota/status_update notification"
                     );
-                    return;
+                    return None;
                 };
                 let snapshot = crate::quota::convert_acp_quota_pools(
                     &self.agent_id,
@@ -10197,9 +11411,7 @@ impl AcpProcess {
                 let _ = self.quota_updates.send(snapshot);
             }
             AcpOperation::ElicitationComplete => {
-                let Some(params) = value.get("params") else {
-                    return;
-                };
+                let params = value.get("params")?;
                 if let Ok(notification) =
                     serde_json::from_value::<AcpCompleteElicitationNotification>(params.clone())
                 {
@@ -10242,14 +11454,18 @@ impl AcpProcess {
                 );
             }
         }
+        None
     }
 
-    fn handle_session_update(&self, params: &Value) {
+    /// Applies one `session/update`, and returns a mode the Agent switched to
+    /// on its own that the caller still has to record; see
+    /// [`Self::record_agent_mode_adoption`].
+    fn handle_session_update(&self, params: &Value) -> Option<AgentModeAdoption> {
         if self.capture_probe_config_update(params) {
-            return;
+            return None;
         }
         if self.capture_session_replay(params) {
-            return;
+            return None;
         }
         let session_update_kind = params
             .get("update")
@@ -10268,10 +11484,12 @@ impl AcpProcess {
                 true,
                 |attachment| attachment.handle_session_update(params),
             ) {
-                AcpNativeRouteOutcome::Delivered(_) | AcpNativeRouteOutcome::Consumed => return,
+                AcpNativeRouteOutcome::Delivered(_) | AcpNativeRouteOutcome::Consumed => {
+                    return None;
+                }
                 AcpNativeRouteOutcome::Diagnostic(
                     SessionAttachmentRouteRejection::UnknownNativeSessionId,
-                ) if self.buffer_available_commands(params) => return,
+                ) if self.buffer_available_commands(params) => return None,
                 AcpNativeRouteOutcome::Diagnostic(_) => {}
             }
         }
@@ -10292,6 +11510,185 @@ impl AcpProcess {
             })
         };
         let _ = routed;
+        // A mode the Agent reported is judged in a second pass, and recorded
+        // by the caller: the first pass runs under the attachment registry,
+        // and the database write must not.
+        if matches!(
+            session_update_kind,
+            Some("current_mode_update" | "config_option_update" | "config_options_update")
+        ) {
+            return self
+                .with_routed_params(params, AcpOperation::SessionUpdate.method(), |attachment| {
+                    attachment.begin_agent_mode_adoption()
+                })
+                .flatten();
+        }
+        None
+    }
+
+    /// Records a mode the Agent switched to on its own as the session's mode:
+    /// in the database first, then on the attachment, then to listeners so
+    /// clients show it.
+    ///
+    /// The stdout reader awaits this so later updates apply in order, but the
+    /// database work runs on a blocking thread with a short lock wait, and a
+    /// contended write is retried only briefly. A change the database does not
+    /// record (superseded by a user change, above the session's ceiling, or a
+    /// failed write) is never adopted: the attachment stays unconverged and is
+    /// reconciled to the preference before the next turn.
+    async fn record_agent_mode_adoption(&self, adoption: AgentModeAdoption) {
+        let outcome = match self.database_path.clone() {
+            Some(database_path) => {
+                match record_agent_mode_durably(database_path, adoption.clone()).await {
+                    Ok(outcome) => Some(outcome),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "vibex_agent_acp",
+                            session_id = %adoption.session_id,
+                            error_code = %error.code,
+                            "failed to record the mode the Agent switched to"
+                        );
+                        return;
+                    }
+                }
+            }
+            // Probe processes and tests keep such a change live-only.
+            None => None,
+        };
+        if let Some(outcome) = outcome
+            && !outcome.is_recorded()
+        {
+            if outcome == AgentReportedModeOutcome::AboveCeiling {
+                let fallback_mode =
+                    if adoption.consent == Some(vibex_core::AgentModeConsent::PersonChoice) {
+                        self.with_routed_native(
+                            Some(adoption.native_session_id.as_str()),
+                            AcpOperation::SessionUpdate.method(),
+                            |attachment| {
+                                attachment.downgrade_mode_for_refused_plan_escalation(
+                                    adoption.previous_mode.as_deref(),
+                                )
+                            },
+                        )
+                        .flatten()
+                    } else {
+                        None
+                    };
+
+                if let (Some(database_path), Some(fallback)) =
+                    (self.database_path.clone(), fallback_mode)
+                {
+                    let mut downgrade = adoption.clone();
+                    downgrade.mode = fallback.clone();
+                    match record_agent_mode_durably_with_live_effective(
+                        database_path,
+                        downgrade,
+                        adoption.mode.clone(),
+                    )
+                    .await
+                    {
+                        Ok(downgrade_outcome) if downgrade_outcome.is_recorded() => {
+                            let applied = self
+                                .with_routed_native(
+                                    Some(adoption.native_session_id.as_str()),
+                                    AcpOperation::SessionUpdate.method(),
+                                    |attachment| {
+                                        let ok = attachment
+                                            .finish_agent_mode_downgrade(&adoption, &fallback);
+                                        attachment.emit_session_state_event(
+                                            AcpEvent::SystemNotice {
+                                                level: SystemNoticeLevel::Warning,
+                                                message: format!(
+                                                    "Mode '{}' is not permitted by this session's safety settings; downgraded to '{}' for the next turn.",
+                                                    adoption.mode, fallback
+                                                ),
+                                            },
+                                        );
+                                        ok
+                                    },
+                                )
+                                .unwrap_or(false);
+                            if !applied {
+                                tracing::info!(
+                                    target: "vibex_agent_acp",
+                                    session_id = %adoption.session_id,
+                                    mode = adoption.mode.as_str(),
+                                    fallback = fallback.as_str(),
+                                    "the attachment moved on before the downgraded mode was applied"
+                                );
+                            }
+                            if downgrade_outcome == AgentReportedModeOutcome::Recorded {
+                                let _ = self.agent_mode_changes.send(adoption.session_id.clone());
+                            }
+                            return;
+                        }
+                        Ok(downgrade_outcome) => {
+                            tracing::info!(
+                                target: "vibex_agent_acp",
+                                session_id = %adoption.session_id,
+                                mode = adoption.mode.as_str(),
+                                fallback = fallback.as_str(),
+                                outcome = ?downgrade_outcome,
+                                "could not record downgraded mode after ceiling refusal"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "vibex_agent_acp",
+                                session_id = %adoption.session_id,
+                                error_code = %error.code,
+                                "failed to record downgraded mode after ceiling refusal"
+                            );
+                        }
+                    }
+                }
+
+                let kept_label = adoption
+                    .previous_mode
+                    .as_deref()
+                    .map(|prev| format!("'{prev}'"))
+                    .unwrap_or_else(|| "the session's current mode".to_string());
+                let _ = self.with_routed_native(
+                    Some(adoption.native_session_id.as_str()),
+                    AcpOperation::SessionUpdate.method(),
+                    |attachment| {
+                        attachment.emit_session_state_event(AcpEvent::SystemNotice {
+                            level: SystemNoticeLevel::Warning,
+                            message: format!(
+                                "Mode '{}' is not permitted by this session's safety settings; keeping {} for the next turn.",
+                                adoption.mode, kept_label
+                            ),
+                        });
+                    },
+                );
+            }
+            tracing::info!(
+                target: "vibex_agent_acp",
+                session_id = %adoption.session_id,
+                mode = adoption.mode.as_str(),
+                outcome = ?outcome,
+                "not adopting the mode the Agent switched to"
+            );
+            return;
+        }
+        let adopted = self
+            .with_routed_native(
+                Some(adoption.native_session_id.as_str()),
+                AcpOperation::SessionUpdate.method(),
+                |attachment| attachment.finish_agent_mode_adoption(&adoption),
+            )
+            .unwrap_or(false);
+        if !adopted {
+            tracing::info!(
+                target: "vibex_agent_acp",
+                session_id = %adoption.session_id,
+                mode = adoption.mode.as_str(),
+                "the attachment moved on before the Agent's mode was adopted"
+            );
+        }
+        if outcome == Some(AgentReportedModeOutcome::Recorded) {
+            let _ = self.agent_mode_changes.send(adoption.session_id.clone());
+        }
     }
 
     /// Watches one turn the Agent started on its own until it settles.
@@ -10780,6 +12177,10 @@ pub struct AcpRuntimeClient {
     session_event_senders:
         Mutex<HashMap<VibexSessionId, mpsc::UnboundedSender<ProviderSessionEvent>>>,
     quota_updates: broadcast::Sender<AgentSubscriptionQuota>,
+    /// Sessions whose mode the Agent changed on its own and that this
+    /// runtime recorded as the session's mode. See
+    /// [`AcpRuntimeClient::subscribe_agent_mode_changes`].
+    agent_mode_changes: broadcast::Sender<VibexSessionId>,
     process_registry: AcpProcessRegistry<AcpProcess>,
     observability: Arc<RuntimeObservability>,
     pub(crate) compatibility_registry: AcpCompatibilityRegistry,
@@ -13503,6 +14904,7 @@ impl ActiveWorkGate for AcpRuntimeSwitchBridge {
                     state.active_turn = None;
                     state.tool_calls.clear();
                     state.background_commands.clear();
+                    keep_sdk_holds_for_listed_tasks(&mut state);
                     agent_turn
                 } else {
                     None
@@ -14642,6 +16044,7 @@ impl AcpRuntimeClient {
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
             session_event_senders: Mutex::new(HashMap::new()),
             quota_updates: broadcast::channel(64).0,
+            agent_mode_changes: broadcast::channel(64).0,
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -14686,6 +16089,7 @@ impl AcpRuntimeClient {
             prompt_gate_sessions: Mutex::new(BTreeSet::new()),
             session_event_senders: Mutex::new(HashMap::new()),
             quota_updates: broadcast::channel(64).0,
+            agent_mode_changes: broadcast::channel(64).0,
             process_registry: AcpProcessRegistry::with_observability(observability.clone()),
             observability,
             compatibility_registry: AcpCompatibilityRegistry::builtin()
@@ -14707,6 +16111,15 @@ impl AcpRuntimeClient {
     /// published by running ACP processes across all agents.
     pub fn subscribe_quota_updates(&self) -> broadcast::Receiver<AgentSubscriptionQuota> {
         self.quota_updates.subscribe()
+    }
+
+    /// Subscribes to sessions whose mode the Agent changed on its own, such as
+    /// Claude Code leaving plan mode for the mode the user approved the plan
+    /// with. The runtime has already recorded the new mode as the session's
+    /// mode when this fires; a listener only has to republish the session's
+    /// runtime selection so clients show it.
+    pub fn subscribe_agent_mode_changes(&self) -> broadcast::Receiver<VibexSessionId> {
+        self.agent_mode_changes.subscribe()
     }
 
     /// Queries an already-running, initialized ACP process for `agent_id` via
@@ -15880,6 +17293,9 @@ impl AcpRuntimeClient {
             protocol::build_session_cancel_params(&attachment.native_session_id),
         );
         attachment.clear_turn_and_host_requests();
+        // Detached, the session hears nothing more from its tasks; end the
+        // rows its task list still shows rather than leave them running.
+        attachment.stop_claude_task_rows();
         let remaining = attachment.lease.detach().unwrap_or_default();
         if remaining == 0 {
             let instance_id = attachment.process_instance_id().clone();
@@ -17506,6 +18922,22 @@ impl AcpRuntimeClient {
             // PATH, falling back to ZCode Desktop's bundled CLI when absent.
             command.env("ZCODE_BIN", zcode_bin);
         }
+        if agent_id.as_str() == crate::registry::CLAUDE_AGENT_ID
+            && claude_thinking_display_unset(&env_overlays, env_unsets, |key| {
+                std::env::var_os(key).is_some()
+                    || vibex_config_switch::host_shell_env_var(key).is_some()
+            })
+        {
+            // Recent Claude models send empty thinking blocks unless a display
+            // mode is asked for. The adapter reads this variable into the SDK's
+            // `thinking.display` and keeps the user's `MAX_THINKING_TOKENS`, so
+            // asking for summaries changes what is shown, not how much Claude
+            // thinks. A value the user set anywhere wins.
+            command.env(
+                CLAUDE_THINKING_DISPLAY_ENV,
+                CLAUDE_THINKING_DISPLAY_SUMMARIZED,
+            );
+        }
         // Retained for the filesystem host: an agent's native state home is
         // only knowable from the overlay it was launched with.
         let spawn_env_overlays = env_overlays.clone();
@@ -17696,6 +19128,8 @@ impl AcpRuntimeClient {
             opencode_error_bridge_enabled,
             attachment_router: Arc::downgrade(&self.attachment_router),
             quota_updates: self.quota_updates.clone(),
+            agent_mode_changes: self.agent_mode_changes.clone(),
+            database_path: Some(self.config_service.database_path().to_path_buf()),
             observability: self.observability.clone(),
             log_context,
             #[cfg(test)]
@@ -18292,6 +19726,12 @@ impl AcpRuntimeClient {
                 &process.wire_mcp_servers(),
             )
         };
+        // The fork is a new session on the same process, so it carries the
+        // same session `_meta` as `session/new` and `session/load`: for Claude
+        // that is the provider Profile's settings (endpoint, model aliases,
+        // environment). Without it the forked session fell back to the
+        // adapter's defaults and could talk to a different endpoint or model.
+        let params = with_fork_session_meta(params, process.session_request_meta());
         let (result, registration_barrier) = process
             .request_with_registration_barrier(
                 AcpOperation::SessionFork.method(),
@@ -19063,16 +20503,26 @@ impl AcpRuntimeClient {
         }
 
         let generation = attachment.fence().activation_generation as i64;
+        // Mode reports that arrive while this mutation is on the wire are its
+        // answer, not a change the Agent made on its own.
+        let _in_flight = ConfigMutationInFlight::begin(&payload);
         // Commit the patch's preferences before its first wire request so every
         // field confirms against one revision, and so a field that fails still
         // leaves its preference recorded for a later replay.
         let mut preferred_state = payload.runtime_config_state();
         let mut preferred_changed = false;
+        let mut mode_changed = false;
         for field in &fields {
             if runtime_config_preferred_value(&preferred_state, field) != field.value {
                 set_runtime_config_preferred(&mut preferred_state, field);
                 preferred_changed = true;
+                mode_changed |= field.kind == SessionConfigFieldKind::Mode;
             }
+        }
+        // The session's mode is the user's choice again: nothing the Agent was
+        // allowed to move into before still stands.
+        if mode_changed {
+            payload.revoke_agent_mode_consents();
         }
         if preferred_changed {
             preferred_state.state_revision = preferred_state
@@ -19761,6 +21211,35 @@ impl AcpRuntimeClient {
         Ok(confirmation)
     }
 
+    /// Puts the session's own runtime config back on a live attachment that
+    /// runs something else, before a turn uses it.
+    ///
+    /// The Agent can change its mode on its own, such as Claude Code leaving
+    /// plan mode for the mode a plan was approved with. When the session does
+    /// not adopt that change (an escalation above its ceiling, a pending user
+    /// change, or a failed write), the attachment keeps running the Agent's
+    /// mode. Only a rebuilt attachment replays the preference, so without this
+    /// a fenced turn is refused for good and an unfenced turn runs in the
+    /// refused mode. The caller holds the session's operation lock.
+    async fn reconcile_attachment_to_preference(
+        &self,
+        attachment: &AcpAttachmentHandle,
+    ) -> VibexResult<()> {
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        if payload
+            .runtime_config_state()
+            .is_applied_to_generation(generation)
+        {
+            return Ok(());
+        }
+        let replay = self
+            .replay_attachment_preferred_state(attachment, AttachmentMutationMode::Current)
+            .await?;
+        payload.set_last_config_replay_failure(first_non_applied_config_outcome(&replay.outcomes));
+        Ok(())
+    }
+
     async fn replay_attachment_preferred_state(
         &self,
         attachment: &AcpAttachmentHandle,
@@ -20013,6 +21492,7 @@ impl AcpRuntimeClient {
                     selected_model_from_binding(binding).as_deref(),
                 )
                 .await?;
+                self.reconcile_attachment_to_preference(&current).await?;
                 return Ok(current);
             }
             self.detach_attachment(current.fence()).await;
@@ -25140,6 +26620,7 @@ impl AcpClient for AcpRuntimeClient {
                         "fenced ACP turn has no current committed attachment",
                     )
                 })?;
+            self.reconcile_attachment_to_preference(&attachment).await?;
             self.validate_fenced_turn_attachment(
                 &attachment,
                 required_runtime,
@@ -25805,12 +27286,21 @@ impl AcpClient for AcpRuntimeClient {
             request.resolution.response,
             request.resolution.provider_resolution_id.as_deref(),
         ) {
-            Some(option_id) => json!({
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": option_id
+            Some(option_id) => {
+                if let Some(option) = pending
+                    .options
+                    .iter()
+                    .find(|option| option.option_id == option_id)
+                {
+                    payload.record_permission_mode_grant(option, &request.resolution);
                 }
-            }),
+                json!({
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": option_id
+                    }
+                })
+            }
             None => permission_cancelled_response(),
         };
         process.respond_ok(pending.rpc_id, response);
@@ -26800,50 +28290,86 @@ fn select_resolution_permission_option(
             })
             .map(|option| option.option_id.clone());
     }
+    // Without an id, answer only with an option that is unambiguously what
+    // was asked, and never with a broader grant: a one-time approval must not
+    // become an always-allow, and when two always-allow options exist (plan
+    // approval's "auto" and "bypass permissions") neither is guessed. Nothing
+    // chosen answers the request as cancelled, which the agent treats as a
+    // refusal.
     match response {
         PermissionResponseKind::Approve => {
-            select_permission_option(options, &["allow_once", "allow_always", "approve"])
+            select_unique_permission_option(options, &["allow_once", "approve"])
         }
         PermissionResponseKind::AlwaysAllowForSession => {
-            select_permission_option(options, &["allow_always", "allow_once", "approve"])
+            match select_unique_permission_option(
+                options,
+                &["allow_always", "always_allow", "alwaysAllow"],
+            ) {
+                // A narrower one-time allow is a safe reading when the request
+                // offers no always-allow at all.
+                PermissionOptionPick::None => {
+                    select_unique_permission_option(options, &["allow_once", "approve"])
+                }
+                pick => pick,
+            }
         }
         PermissionResponseKind::Deny => {
-            select_permission_option(options, &["reject_once", "reject_always", "deny", "reject"])
+            for kind in ["reject_once", "reject", "deny", "reject_always"] {
+                if let Some(option) = options.iter().find(|option| option.kind == kind) {
+                    return Some(option.option_id.clone());
+                }
+            }
+            PermissionOptionPick::None
+        }
+    }
+    .into()
+}
+
+/// The outcome of picking a provider option by kind.
+#[derive(Debug, PartialEq, Eq)]
+enum PermissionOptionPick {
+    One(String),
+    None,
+    Ambiguous,
+}
+
+impl From<PermissionOptionPick> for Option<String> {
+    fn from(pick: PermissionOptionPick) -> Self {
+        match pick {
+            PermissionOptionPick::One(option_id) => Some(option_id),
+            PermissionOptionPick::None | PermissionOptionPick::Ambiguous => None,
         }
     }
 }
 
+/// The first option of the first listed kind that the request offers.
+///
+/// Only for answers Vibex gives itself (its own internal tools); a person's
+/// answer goes through [`select_resolution_permission_option`].
 fn select_permission_option(
     options: &[PermissionOptionSummary],
     preferred_kinds: &[&str],
 ) -> Option<String> {
-    for preferred in preferred_kinds {
-        if let Some(option) = options.iter().find(|option| option.kind == *preferred) {
-            return Some(option.option_id.clone());
-        }
-    }
-    // Approvals fall back to the first allow-flavored option before giving up.
-    if preferred_kinds
-        .first()
-        .map(|kind| kind.starts_with("allow"))
-        .unwrap_or(false)
-    {
-        return options
+    preferred_kinds.iter().find_map(|preferred| {
+        options
             .iter()
-            .find(|option| option.kind.starts_with("allow"))
-            .map(|option| option.option_id.clone());
+            .find(|option| option.kind == *preferred)
+            .map(|option| option.option_id.clone())
+    })
+}
+
+fn select_unique_permission_option(
+    options: &[PermissionOptionSummary],
+    kinds: &[&str],
+) -> PermissionOptionPick {
+    let mut matching = options
+        .iter()
+        .filter(|option| kinds.contains(&option.kind.as_str()));
+    match (matching.next(), matching.next()) {
+        (Some(option), None) => PermissionOptionPick::One(option.option_id.clone()),
+        (None, _) => PermissionOptionPick::None,
+        (Some(_), Some(_)) => PermissionOptionPick::Ambiguous,
     }
-    if preferred_kinds
-        .first()
-        .map(|kind| kind.starts_with("reject") || *kind == "deny")
-        .unwrap_or(false)
-    {
-        return options
-            .iter()
-            .find(|option| option.kind.starts_with("reject") || option.kind == "deny")
-            .map(|option| option.option_id.clone());
-    }
-    None
 }
 
 fn parse_permission_options(value: Option<&Value>) -> Vec<PermissionOptionSummary> {
@@ -26944,7 +28470,7 @@ fn permission_title(tool_call: Option<&Value>, params: &Value) -> String {
     let Some(raw) = raw else {
         return "ACP permission request".to_string();
     };
-    let title = bounded_text(&raw);
+    let title = permission_text(&raw);
     if title.is_empty() {
         "ACP permission request".to_string()
     } else {
@@ -27137,17 +28663,140 @@ fn string_field(value: Option<&Value>, keys: &[&str]) -> Option<String> {
     })
 }
 
+/// Permission text kept whole up to [`ACP_PERMISSION_TEXT_LIMIT`] characters.
+fn permission_text(value: &str) -> String {
+    let value = value.trim();
+    if value.chars().count() <= ACP_PERMISSION_TEXT_LIMIT {
+        return value.to_string();
+    }
+    let prefix: String = value.chars().take(ACP_PERMISSION_TEXT_LIMIT).collect();
+    format!("{prefix}...(truncated)")
+}
+
+/// The change an Edit or Write permission would make, as a unified diff.
+///
+/// The adapter sends Write's preview as a `diff` content item (`path`,
+/// `oldText`, `newText`). Edit sends only its input (`file_path`,
+/// `old_string`, `new_string`, or `edits` for several), so the diff is built
+/// from that: the replaced fragment, which is what Claude Code shows too.
+/// Anything else has no diff.
+///
+/// This runs on the ACP reader, so the work is bounded: at most
+/// [`ACP_PERMISSION_DIFF_ITEM_LIMIT`] changes are diffed, and only while
+/// their text fits in [`ACP_PERMISSION_DIFF_INPUT_LIMIT`]. The rest are
+/// counted in a closing line instead of being dropped silently.
+fn permission_diff_text(tool_call: Option<&Value>) -> Option<String> {
+    let tool_call = tool_call?;
+    let mut changes: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+    if let Some(items) = tool_call.get("content").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("diff") {
+                continue;
+            }
+            changes.push((
+                item.get("path").and_then(Value::as_str).unwrap_or_default(),
+                item.get("oldText").and_then(Value::as_str),
+                item.get("newText").and_then(Value::as_str),
+            ));
+        }
+    }
+    if changes.is_empty()
+        && let Some(input) = tool_call.get("rawInput").and_then(Value::as_object)
+    {
+        let path = ["file_path", "path", "filePath"]
+            .iter()
+            .find_map(|key| input.get(*key).and_then(Value::as_str))
+            .unwrap_or_default();
+        match input.get("edits") {
+            Some(Value::Array(edits)) => {
+                changes.extend(edits.iter().filter_map(Value::as_object).map(|edit| {
+                    (
+                        path,
+                        edit.get("old_string").and_then(Value::as_str),
+                        edit.get("new_string").and_then(Value::as_str),
+                    )
+                }));
+            }
+            _ => changes.push((
+                path,
+                input.get("old_string").and_then(Value::as_str),
+                input.get("new_string").and_then(Value::as_str),
+            )),
+        }
+    }
+    let mut patches = Vec::new();
+    let mut budget = ACP_PERMISSION_DIFF_INPUT_LIMIT;
+    let mut omitted = 0_usize;
+    for (path, old_text, new_text) in changes {
+        if old_text.is_none() && new_text.is_none() {
+            continue;
+        }
+        let size = old_text.map_or(0, str::len) + new_text.map_or(0, str::len);
+        if patches.len() >= ACP_PERMISSION_DIFF_ITEM_LIMIT || size > budget {
+            omitted += 1;
+            continue;
+        }
+        budget -= size;
+        if let Some(patch) = permission_patch(path, old_text, new_text) {
+            patches.push(patch);
+        }
+    }
+    if omitted > 0 {
+        patches.push(format!(
+            "... {omitted} more change{} not shown",
+            if omitted == 1 { "" } else { "s" }
+        ));
+    }
+    (!patches.is_empty()).then(|| patches.join("\n"))
+}
+
+/// One change as a unified diff whose headers name `path`.
+///
+/// A side the adapter did not send stays `None`, so a new file's preview is
+/// written out line by line instead of being diffed against an empty file.
+fn permission_patch(path: &str, old_text: Option<&str>, new_text: Option<&str>) -> Option<String> {
+    let payload = vibex_core::FileOperationPayload {
+        operation: vibex_core::FileOperationKind::Edit,
+        path: path.to_string(),
+        summary: String::new(),
+        old_text: old_text.map(str::to_string),
+        new_text: new_text.map(str::to_string),
+        patch: None,
+        raw_extension: None,
+    };
+    let patch = payload.canonical_patch()?.text;
+    if path.is_empty() {
+        return Some(patch);
+    }
+    // Name the file in the header, so a card with several files reads right.
+    // A line break in the path would start a forged diff line, so control
+    // characters are written escaped.
+    let path = single_line_path(path);
+    Some(
+        patch
+            .replacen("--- old\n", &format!("--- {path}\n"), 1)
+            .replacen("+++ new\n", &format!("+++ {path}\n"), 1),
+    )
+}
+
+/// `path` on one line: control characters (`\n`, `\r`, ...) escaped.
+fn single_line_path(path: &str) -> String {
+    let mut line = String::with_capacity(path.len());
+    for ch in path.chars() {
+        if ch.is_control() {
+            line.extend(ch.escape_default());
+        } else {
+            line.push(ch);
+        }
+    }
+    line
+}
+
 fn push_detail(details: &mut Vec<PermissionActionDetail>, label: &str, value: &str) {
-    let value = bounded_text(value);
+    let value = permission_text(value);
     if value.is_empty() {
         return;
     }
-    let value = if value.len() > ACP_SUMMARY_LIMIT {
-        let prefix: String = value.chars().take(ACP_SUMMARY_LIMIT).collect();
-        format!("{prefix}...(truncated)")
-    } else {
-        value
-    };
     details.push(PermissionActionDetail {
         label: label.to_string(),
         value,
@@ -27206,6 +28855,61 @@ fn streamed_terminal_output(update: &Value) -> Option<&str> {
         .and_then(|meta| meta.get("terminal_output"))
         .and_then(|terminal| terminal.get("data"))
         .and_then(Value::as_str)
+}
+
+/// One chunk of a running command's output, to append to what came before.
+///
+/// Sent instead of `terminal_output` to a client that declared
+/// `_meta.terminal_output_delta` (`claude-agent-acp`).
+fn streamed_terminal_output_delta(update: &Value) -> Option<&str> {
+    update
+        .get("_meta")
+        .and_then(|meta| meta.get("terminal_output_delta"))
+        .and_then(|terminal| terminal.get("data"))
+        .and_then(Value::as_str)
+}
+
+/// An update that only moves a terminal: output or exit, and nothing else.
+///
+/// `claude-agent-acp` sends the exit of a command that went to the background
+/// when its task ends, long after the tool call settled. With no snapshot left
+/// to attach it to, it would otherwise open an empty "tool" row.
+fn is_terminal_only_update(update: &Value) -> bool {
+    let Some(object) = update.as_object() else {
+        return false;
+    };
+    let only_identity_and_meta = object.keys().all(|key| {
+        matches!(
+            key.as_str(),
+            "sessionUpdate" | "toolCallId" | "id" | "_meta"
+        )
+    });
+    let Some(meta) = object.get("_meta").and_then(Value::as_object) else {
+        return false;
+    };
+    only_identity_and_meta
+        && !meta.is_empty()
+        && meta.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "terminal_output"
+                    | "terminal_output_delta"
+                    | "terminal_exit"
+                    | "terminal_info"
+                    | "claudeCode"
+            )
+        })
+        && meta.keys().any(|key| key.starts_with("terminal_"))
+}
+
+/// `text` cut to what a tool call's full detail keeps, and whether it had to
+/// be cut.
+fn bounded_full_detail_text(text: &str) -> (String, bool) {
+    let limit = vibex_core::FULL_DETAIL_TEXT_LIMIT;
+    if text.len() <= limit {
+        return (text.to_string(), false);
+    }
+    (text[..floor_char_boundary(text, limit)].to_string(), true)
 }
 
 /// The exit status an adapter reports beside the settled terminal tail.
@@ -27352,6 +29056,77 @@ fn subagent_scoped_id(attribution: Option<&AcpSubagentAttribution>, id: &str) ->
         Some(child) => format!("subagent:{child}:{id}"),
         None => id.to_string(),
     }
+}
+
+/// The opaque reference a Claude Code subagent goes by on the timeline.
+///
+/// The provider's own tool-call ids never cross the timeline boundary, so the
+/// `Agent`/`Task` call that launched a subagent and every report the subagent
+/// makes are matched by this hash of the launching call's id instead.
+fn claude_subagent_ref(compatibility_identity: &str, tool_use_id: &str) -> String {
+    crate::stable_event_correlation_id(compatibility_identity, tool_use_id, "claude_subagent", 0)
+}
+
+/// Turns Claude Code's subagent attribution into the timeline's references.
+///
+/// A report's `parentToolUseId` is replaced with the opaque reference of its
+/// subagent, and an `Agent`/`Task` call gains the reference its subagent's
+/// reports will name, and its subagent type from the call's input while the
+/// result has not named it yet: the recorded input is cut at 4 KB, so a long
+/// prompt leaves a reader no JSON to find the type in. Metadata without
+/// Claude Code keys is left alone.
+fn attribute_claude_subagent(
+    meta: &mut BTreeMap<String, String>,
+    compatibility_identity: &str,
+    tool_use_id: &str,
+    raw_input: Option<&Value>,
+) {
+    use crate::claude_meta::{
+        CLAUDE_PARENT_TOOL_USE_ID_META_KEY, CLAUDE_SUBAGENT_REF_META_KEY,
+        CLAUDE_SUBAGENT_TYPE_META_KEY, CLAUDE_TOOL_NAME_META_KEY,
+    };
+    if let Some(parent) = meta.get_mut(CLAUDE_PARENT_TOOL_USE_ID_META_KEY) {
+        *parent = claude_subagent_ref(compatibility_identity, parent);
+    }
+    if meta
+        .get(CLAUDE_TOOL_NAME_META_KEY)
+        .is_some_and(|name| is_claude_subagent_tool(name))
+    {
+        meta.insert(
+            CLAUDE_SUBAGENT_REF_META_KEY.to_string(),
+            claude_subagent_ref(compatibility_identity, tool_use_id),
+        );
+        if !meta.contains_key(CLAUDE_SUBAGENT_TYPE_META_KEY)
+            && let Some(kind) = raw_input
+                .and_then(|input| input.get("subagent_type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|kind| !kind.is_empty())
+        {
+            meta.insert(
+                CLAUDE_SUBAGENT_TYPE_META_KEY.to_string(),
+                kind.chars().take(CLAUDE_SUBAGENT_TYPE_LIMIT).collect(),
+            );
+        }
+    }
+}
+
+/// Longest subagent type a launching row's metadata carries.
+const CLAUDE_SUBAGENT_TYPE_LIMIT: usize = 160;
+
+/// Whether a Claude Code tool launches a subagent.
+fn is_claude_subagent_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "Agent" | "Task")
+}
+
+/// The `Agent`/`Task` call a Claude Code update came from, as the provider
+/// names it (`_meta.claudeCode.parentToolUseId`).
+fn claude_parent_tool_use_id(update: &Value) -> Option<&str> {
+    update
+        .pointer("/_meta/claudeCode/parentToolUseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 /// The Agent's id for the message one update belongs to.
@@ -27531,6 +29306,130 @@ fn decode_prompt_response_usage(response: &Value) -> AcpUsageDecode {
         }),
         diagnostics,
     }
+}
+
+/// A `ScheduleWakeup` call's `delaySeconds`: a whole or fractional number of
+/// seconds that is finite and not negative, rounded up. Anything else is no
+/// delay at all rather than one that fires at once.
+fn claude_wakeup_delay(value: &Value) -> Option<Duration> {
+    if let Some(seconds) = value.as_u64() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let seconds = value.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+    // Too large for a `Duration` is still a wakeup; the hold caps it.
+    Some(Duration::try_from_secs_f64(seconds.ceil()).unwrap_or(Duration::MAX))
+}
+
+/// Most `_meta.quota.model_usage` rows read from one prompt response.
+const QUOTA_MODEL_USAGE_ROW_LIMIT: usize = 32;
+
+/// The sum of a prompt response's `_meta.quota.model_usage` rows.
+///
+/// A prompt response's `usage` counts the main agent loop only. Claude's
+/// adapter adds one `model_usage` row per model under `_meta.quota`, and those
+/// rows also count subagents, compaction and auxiliary calls, over the same
+/// scope (`claude-agent-acp` resets both together). `None` when the response
+/// carries no rows, or no row with a counter.
+///
+/// The sum is all or nothing: a row that is not an object with a
+/// `token_count`, a row without `totalTokens`, a counter that fails to decode,
+/// more rows than [`QUOTA_MODEL_USAGE_ROW_LIMIT`], or a sum past
+/// [`MAX_AGENT_USAGE_TOKEN_VALUE`] all give `None`, so a partial or
+/// out-of-range reading never replaces the main loop's. Why goes to
+/// `diagnostics`.
+fn decode_quota_model_usage_total(
+    response: &Value,
+    diagnostics: &mut Vec<AcpUsageDecodeDiagnostic>,
+) -> Option<AgentUsageTokenValues> {
+    const FIELD: &str = "_meta.quota.model_usage";
+    let rows = response.pointer("/_meta/quota/model_usage")?.as_array()?;
+    if rows.len() > QUOTA_MODEL_USAGE_ROW_LIMIT {
+        diagnostics.push(AcpUsageDecodeDiagnostic {
+            code: "acp_usage_rows_truncated",
+            field: FIELD,
+        });
+        return None;
+    }
+    let mut total = AgentUsageTokenValues::default();
+    for row in rows {
+        let Some(count) = row.get("token_count").filter(|count| count.is_object()) else {
+            diagnostics.push(AcpUsageDecodeDiagnostic {
+                code: "acp_usage_row_malformed",
+                field: FIELD,
+            });
+            return None;
+        };
+        for (slot, field, required) in [
+            (&mut total.input_tokens, "inputTokens", false),
+            (&mut total.output_tokens, "outputTokens", false),
+            (&mut total.cached_read_tokens, "cachedInputTokens", false),
+            (&mut total.cached_write_tokens, "cachedWriteTokens", false),
+            (&mut total.total_tokens, "totalTokens", true),
+        ] {
+            if count.get(field).is_none() && !required {
+                continue;
+            }
+            let value = bounded_usage_token(count, field, false, required, diagnostics)?;
+            let Some(sum) = slot
+                .unwrap_or(0)
+                .checked_add(value)
+                .filter(|sum| *sum <= MAX_AGENT_USAGE_TOKEN_VALUE)
+            else {
+                diagnostics.push(AcpUsageDecodeDiagnostic {
+                    code: "acp_usage_token_out_of_range",
+                    field,
+                });
+                return None;
+            };
+            *slot = Some(sum);
+        }
+    }
+    total.any_reported().then_some(total)
+}
+
+/// Takes the all-model counters when they cover more than the main loop's.
+///
+/// They are the accounting-grade figure, but only when they cover the main
+/// loop: the main loop must state its own total, and the all-model reading
+/// must be at least as large in the total and in every counter the main loop
+/// reported. Anything less means the rows are partial (an adapter that
+/// reported only some models, or a counter it left out), so the main-loop
+/// reading is kept whole rather than mixed.
+fn prefer_all_model_usage(
+    main_loop: &mut AgentUsageTokenValues,
+    all_models: AgentUsageTokenValues,
+) {
+    let (Some(main_total), Some(all_total)) = (main_loop.total_tokens, all_models.total_tokens)
+    else {
+        return;
+    };
+    if all_total <= main_total {
+        return;
+    }
+    let covers = |main: Option<u64>, all: Option<u64>| match (main, all) {
+        (Some(main), Some(all)) => all >= main,
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
+    if !covers(main_loop.input_tokens, all_models.input_tokens)
+        || !covers(main_loop.output_tokens, all_models.output_tokens)
+        || !covers(main_loop.cached_read_tokens, all_models.cached_read_tokens)
+        || !covers(
+            main_loop.cached_write_tokens,
+            all_models.cached_write_tokens,
+        )
+    {
+        return;
+    }
+    main_loop.input_tokens = all_models.input_tokens.or(main_loop.input_tokens);
+    main_loop.output_tokens = all_models.output_tokens.or(main_loop.output_tokens);
+    main_loop.cached_read_tokens = all_models
+        .cached_read_tokens
+        .or(main_loop.cached_read_tokens);
+    main_loop.cached_write_tokens = all_models
+        .cached_write_tokens
+        .or(main_loop.cached_write_tokens);
+    main_loop.total_tokens = Some(all_total);
 }
 
 /// Reads an adapter's own declaration of what its `usage` counters cover.
@@ -27978,6 +29877,114 @@ pub(crate) fn extract_current_model_id(response: &Value) -> Option<String> {
         })
         .map(bounded_text)
         .filter(|value| !value.is_empty())
+}
+
+/// The key a mode is consented under: trimmed and ASCII lowercase, so a
+/// consent and the Agent's later report name the same mode however each
+/// spells it.
+fn agent_mode_key(mode: &str) -> String {
+    mode.trim().to_ascii_lowercase()
+}
+
+/// How long one attempt to record an Agent's own mode change waits on a
+/// SQLite write lock. The stdout reader waits for the write, so it must not
+/// inherit the connection's long default busy timeout.
+const AGENT_MODE_RECORD_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
+/// Pauses before retrying a write that found the database locked.
+const AGENT_MODE_RECORD_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+];
+
+/// Records `adoption` in the database on a blocking thread, retrying briefly
+/// while another writer holds the lock.
+async fn record_agent_mode_durably(
+    database_path: PathBuf,
+    adoption: AgentModeAdoption,
+) -> VibexResult<AgentReportedModeOutcome> {
+    let live_effective = adoption.mode.clone();
+    record_agent_mode_durably_with_live_effective(database_path, adoption, live_effective).await
+}
+
+async fn record_agent_mode_durably_with_live_effective(
+    database_path: PathBuf,
+    adoption: AgentModeAdoption,
+    live_effective_mode: String,
+) -> VibexResult<AgentReportedModeOutcome> {
+    let mut retries = AGENT_MODE_RECORD_RETRY_DELAYS.iter();
+    loop {
+        let path = database_path.clone();
+        let attempt = adoption.clone();
+        let effective = live_effective_mode.clone();
+        let recorded = tokio::task::spawn_blocking(move || {
+            let mut conn = open_database(&path)?;
+            conn.busy_timeout(AGENT_MODE_RECORD_BUSY_TIMEOUT)
+                .map_err(|error| {
+                    VibexError::storage(
+                        "acp_agent_mode_record_failed",
+                        "failed to configure the database connection",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                })?;
+            AgentSessionRuntimeRepository::adopt_agent_reported_mode_with_live_effective(
+                &mut conn,
+                &attempt.session_id,
+                &attempt.binding_id,
+                attempt.activation_generation,
+                &attempt.mode,
+                &effective,
+                attempt.consent,
+            )
+        })
+        .await
+        .map_err(|_| {
+            VibexError::process(
+                "acp_agent_mode_record_failed",
+                "recording the Agent's mode did not finish",
+            )
+        })?;
+        match recorded {
+            Err(error) if is_sqlite_lock_contention(&error) => match retries.next() {
+                Some(delay) => sleep(*delay).await,
+                None => return Err(error),
+            },
+            other => return other,
+        }
+    }
+}
+
+/// Whether `error` is SQLite reporting another writer's lock, which clears
+/// once that writer commits.
+fn is_sqlite_lock_contention(error: &VibexError) -> bool {
+    error.diagnostics.iter().any(|diagnostic| {
+        let value = diagnostic.value.to_ascii_lowercase();
+        value.contains("database is locked")
+            || value.contains("database table is locked")
+            || value.contains("database busy")
+            || value.contains("sqlite_busy")
+    })
+}
+
+/// The mode a permission option switches the session to, for the options
+/// that do: the Claude adapter's plan approval answers.
+///
+/// Returns the mode with the option kind the adapter publishes for it. The ids
+/// are `@agentclientprotocol/claude-agent-acp`'s plan approval answers; the
+/// `exit-plan-clear-*` variants, which also clear the context, are accepted
+/// for the same modes.
+fn mode_granted_by_permission_option(option_id: &str) -> Option<(&'static str, &'static str)> {
+    match option_id {
+        "exit-plan-bypass" | "exit-plan-clear-bypass" => {
+            Some(("bypassPermissions", "allow_always"))
+        }
+        "exit-plan-auto" | "exit-plan-clear-auto" => Some(("auto", "allow_always")),
+        "exit-plan-accept-edits" | "exit-plan-clear-accept-edits" => {
+            Some(("acceptEdits", "allow_always"))
+        }
+        "exit-plan-default" => Some(("default", "allow_once")),
+        _ => None,
+    }
 }
 
 fn extract_current_mode_id(response: &Value) -> Option<String> {
@@ -28970,6 +30977,373 @@ mod tests {
         ] {
             assert_eq!(parse_pi_retry_announcement(invalid), None, "{invalid}");
         }
+    }
+
+    /// Claude Code's filtered SDK stream drives retries, hook and Claude Code
+    /// notices, and holds the process while background work is running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_sdk_stream_drives_retries_notices_and_background_holds() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "claude-sdk-stream",
+            Some(vibex_core::AgentId::parse(CLAUDE_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let payload = client.current_attachment(&session_id).unwrap().payload();
+        assert!(!payload.has_background_command_hold());
+        let sdk = |message: Value| {
+            payload.handle_claude_extension(
+                "_claude/sdkMessage",
+                &json!({ "sessionId": "mock-session-1", "message": message }),
+            );
+        };
+
+        payload.begin_turn(TurnSink::Buffer(Vec::new())).unwrap();
+        sdk(json!({
+            "type": "system", "subtype": "api_retry", "attempt": 2, "max_retries": 10,
+            "retry_delay_ms": 8_000, "error_status": 529, "error": "overloaded"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "task_started", "task_id": "monitor-1",
+            "description": "watch the dev server", "task_type": "monitor",
+            "is_backgrounded": true
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "hook_response", "hook_id": "h1",
+            "hook_name": "lint", "hook_event": "PostToolUse", "output": "", "stdout": "",
+            "stderr": "eslint: 3 problems", "exit_code": 1, "outcome": "error"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "hook_response", "hook_id": "h2",
+            "hook_name": "fmt", "hook_event": "Stop", "output": "", "stdout": "",
+            "stderr": "", "exit_code": 1, "outcome": "cancelled"
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "notification", "key": "update",
+            "text": "Claude Code has an update", "priority": "high"
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "wake-1",
+                "title": "ScheduleWakeup",
+                "kind": "other",
+                "status": "pending",
+                "rawInput": { "delaySeconds": 1_200, "prompt": "check again" },
+                "_meta": { "claudeCode": { "toolName": "ScheduleWakeup" } }
+            }
+        }));
+        let events = payload.finish_turn(false).unwrap();
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Retry {
+                phase: RetryPhase::Started,
+                attempt: Some(2),
+                max_attempts: Some(10),
+                delay_ms: Some(8_000),
+                reason: Some(reason),
+                ..
+            } if reason == "overloaded (HTTP 529)"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Warning, message }
+                if message.contains("PostToolUse hook \"lint\" failed (exit 1)")
+                    && message.contains("eslint: 3 problems")
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Warning, message }
+                if message == "Claude Code has an update"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::SystemNotice { level: SystemNoticeLevel::Info, message }
+                if message == "The Stop hook \"fmt\" was cancelled"
+        )));
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                AcpEvent::SystemNotice { message, .. } if message.contains("\"fmt\" failed")
+            )),
+            "a cancelled hook is not reported as failed"
+        );
+
+        // The monitor and the wakeup both hold the idle sweep off, without
+        // posing as confirmed work that would block a runtime switch.
+        assert!(payload.has_background_command_hold());
+        assert!(!payload.active_work_snapshot().background_work);
+        sdk(json!({
+            "type": "system", "subtype": "task_notification", "task_id": "monitor-1",
+            "status": "completed", "output_file": "/tmp/monitor-1", "summary": "done"
+        }));
+        assert!(
+            payload.has_background_command_hold(),
+            "the scheduled wakeup still holds"
+        );
+        // A wakeup call that fails (or is denied) schedules nothing; the
+        // update that says so need not restate the tool name.
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "wake-1",
+                "status": "failed"
+            }
+        }));
+        assert!(!payload.has_background_command_hold());
+
+        // A foreground subagent is the turn's own work: it neither holds the
+        // process nor counts as background work, even while it reports
+        // progress.
+        let background_count = || {
+            payload
+                .runtime_attachment_snapshot(&session_id, RuntimeAttachmentStatus::Ready)
+                .unwrap()
+                .active_background_work_count
+        };
+        assert_eq!(background_count(), 0);
+        sdk(json!({
+            "type": "system", "subtype": "task_started", "task_id": "agent-1",
+            "description": "review the diff", "task_type": "local_agent",
+            "is_backgrounded": false
+        }));
+        sdk(json!({
+            "type": "system", "subtype": "task_progress", "task_id": "agent-1",
+            "description": "review the diff", "last_tool_name": "Read"
+        }));
+        assert_eq!(background_count(), 0);
+        sdk(json!({
+            "type": "system", "subtype": "task_updated", "task_id": "agent-1",
+            "patch": { "is_backgrounded": true }
+        }));
+        assert_eq!(background_count(), 1, "moved to the background, it counts");
+
+        // Stopping the turn does not stop a backgrounded task: the task list
+        // still shows it, so its hold stays until Claude Code reports its end.
+        client.interrupt(&binding).await.unwrap();
+        assert!(payload.has_background_command_hold());
+        assert_eq!(background_count(), 1, "still listed, still held");
+        sdk(json!({
+            "type": "system", "subtype": "task_updated", "task_id": "agent-1",
+            "patch": { "status": "stopped" }
+        }));
+        assert!(!payload.has_background_command_hold());
+        assert_eq!(background_count(), 0);
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    /// A Claude subagent's calls and words are attributed to the `Agent` call
+    /// that launched it, through opaque references; its text never joins the
+    /// answer, its permission requests name it, and Claude Code's background
+    /// tasks become rows of the session's task list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_subagents_and_background_tasks_are_attributed() {
+        let Some(fixture) = MockAcpFixture::create_for_agent(
+            "claude-subagent-attribution",
+            Some(vibex_core::AgentId::parse(CLAUDE_AGENT_ID).unwrap()),
+        ) else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let payload = client.current_attachment(&session_id).unwrap().payload();
+
+        payload.begin_turn(TurnSink::Buffer(Vec::new())).unwrap();
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "toolu_agent",
+                "title": "Explore the protocol",
+                "kind": "think",
+                "status": "pending",
+                "rawInput": {
+                    "description": "Explore the protocol",
+                    "subagent_type": "Explore",
+                    "prompt": "Read the protocol module"
+                },
+                "_meta": { "claudeCode": { "toolName": "Agent" } }
+            }
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "toolu_read",
+                "title": "Read protocol.rs",
+                "kind": "read",
+                "status": "pending",
+                "rawInput": { "file_path": "src/protocol.rs" },
+                "_meta": {
+                    "claudeCode": { "toolName": "Read", "parentToolUseId": "toolu_agent" }
+                }
+            }
+        }));
+        assert_eq!(
+            payload
+                .claude_subagent_label_for(Some(&json!({ "toolCallId": "toolu_read" })))
+                .as_deref(),
+            Some("Explore · Explore the protocol"),
+            "a request that only names the call still finds its subagent"
+        );
+        assert_eq!(
+            payload.claude_subagent_label_for(Some(&json!({ "toolCallId": "toolu_agent" }))),
+            None,
+            "the main conversation's own call is no subagent's"
+        );
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "The protocol has three layers." },
+                "_meta": { "claudeCode": { "parentToolUseId": "toolu_agent" } }
+            }
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": "Start with the envelope." },
+                "_meta": { "claudeCode": { "parentToolUseId": "toolu_agent" } }
+            }
+        }));
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Done." }
+            }
+        }));
+        // A subagent still working starts a call while the main conversation
+        // is writing; the answer it is writing stays whole.
+        payload.handle_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "toolu_grep",
+                "title": "Grep envelope",
+                "kind": "search",
+                "status": "pending",
+                "rawInput": { "pattern": "envelope" },
+                "_meta": {
+                    "claudeCode": { "toolName": "Grep", "parentToolUseId": "toolu_agent" }
+                }
+            }
+        }));
+        payload.handle_claude_extension(
+            "_claude/sdkMessage",
+            &json!({
+                "sessionId": "mock-session-1",
+                "message": {
+                    "type": "system", "subtype": "task_started", "task_id": "bash-1",
+                    "description": "npm run dev", "task_type": "local_bash",
+                    "is_backgrounded": true
+                }
+            }),
+        );
+        let events = payload.finish_turn(true).unwrap();
+
+        let canonical_meta = |wanted: &str| {
+            events
+                .iter()
+                .find_map(|event| match event {
+                    AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                        event: crate::CanonicalAgentEvent::ToolCall(tool),
+                        ..
+                    }) if tool.summary == wanted => {
+                        tool.raw_extension.as_ref().map(|ext| ext.meta.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("a tool row for {wanted}"))
+        };
+        let launch = canonical_meta("Explore the protocol");
+        let subagent_ref = launch
+            .get(vibex_core::CLAUDE_SUBAGENT_REF_META_KEY)
+            .expect("the Agent row carries its subagent's reference")
+            .clone();
+        assert!(
+            !subagent_ref.contains("toolu_"),
+            "the provider id never leaves"
+        );
+        assert_eq!(
+            launch
+                .get(vibex_core::CLAUDE_SUBAGENT_TYPE_META_KEY)
+                .map(String::as_str),
+            Some("Explore"),
+            "a running launch names its subagent type before the result does"
+        );
+        let nested = canonical_meta("Read protocol.rs");
+        assert_eq!(
+            nested.get(vibex_core::CLAUDE_PARENT_TOOL_USE_ID_META_KEY),
+            Some(&subagent_ref),
+            "the nested call names the same reference"
+        );
+
+        let subagent_message =
+            vibex_core::claude_subagent_message_correlation_id(&subagent_ref, None);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::AssistantDelta {
+                text_delta,
+                phase: Some(AgentMessagePhase::Commentary),
+                message_id: Some(message_id),
+                ..
+            } if text_delta == "The protocol has three layers." && *message_id == subagent_message
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Reasoning { text, message_id: Some(message_id), .. }
+                if text == "Start with the envelope." && *message_id == subagent_message
+        )));
+        // The answer the turn settles with is the main conversation's alone.
+        let answer = events
+            .iter()
+            .filter_map(|event| match event {
+                AcpEvent::AssistantMessage {
+                    text,
+                    is_final: true,
+                } => Some(text.clone()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(!answer.contains("three layers"), "answer was {answer:?}");
+        assert!(answer.contains("Done."), "answer was {answer:?}");
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                event: crate::CanonicalAgentEvent::Collaboration(task),
+                ..
+            }) if task.action == vibex_core::BACKGROUND_TASK_COLLABORATION_ACTION
+                && task.status == ToolCallStatus::Started
+                && task.summary == "npm run dev"
+                && task.agent_label.as_deref() == Some("Background command")
+        )));
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -30274,6 +32648,7 @@ mod tests {
             locations: Vec::new(),
             meta: BTreeMap::from([("exitCode".to_string(), "0".to_string())]),
             started: true,
+            ..ToolCallSnapshot::default()
         };
         let raw_output = AgentEventRawOutput::new(AgentEventRawOutputMode::Append, "ok").0;
         let codex = normalize_tool_call_snapshot(
@@ -30542,6 +32917,586 @@ mod tests {
         );
     }
 
+    fn tool_call_of(events: &[AcpEvent]) -> &vibex_core::ToolCallPayload {
+        events
+            .iter()
+            .find_map(|event| match event {
+                AcpEvent::Canonical(crate::NormalizedAgentEvent {
+                    event: crate::CanonicalAgentEvent::ToolCall(call),
+                    ..
+                }) => Some(call),
+                _ => None,
+            })
+            .expect("a tool call event")
+    }
+
+    #[test]
+    fn claude_command_output_streams_as_a_tail_and_settles_whole_with_its_full_detail() {
+        let mut snapshot = ToolCallSnapshot {
+            terminal_output_replaces: true,
+            ..ToolCallSnapshot::default()
+        };
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "bash-1",
+                "title": "cargo test",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": { "command": "cargo test" },
+                "content": [{ "type": "content", "content": { "type": "text", "text": "Run tests" } }],
+                "_meta": { "terminal_info": { "terminal_id": "bash-1" } }
+            }),
+        );
+        let chunk: String = (0..400)
+            .map(|line| format!("test case {line} ... ok\n"))
+            .collect();
+        let (status, running) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "_meta": { "terminal_output_delta": { "terminal_id": "bash-1", "data": chunk } }
+            }),
+        );
+        assert_eq!(status, ToolCallStatus::Progress);
+        let running = running.expect("a running command reports its output");
+        assert_eq!(running.mode, AgentEventRawOutputMode::Snapshot);
+        assert!(running.text.starts_with("...\n"));
+        assert!(running.text.ends_with("test case 399 ... ok\n"));
+        // The start frame's description is not mistaken for the result.
+        assert!(snapshot.result_content.is_none());
+
+        let whole = format!("{chunk}test result: ok. 400 passed\n");
+        let (status, settled) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "status": "completed",
+                "content": [{ "type": "terminal", "terminalId": "bash-1" }],
+                "_meta": {
+                    "terminal_info": { "terminal_id": "bash-1" },
+                    "terminal_output": { "terminal_id": "bash-1", "data": whole },
+                    "terminal_exit": { "terminal_id": "bash-1", "exit_code": 0, "signal": null }
+                }
+            }),
+        );
+        assert_eq!(status, ToolCallStatus::Completed);
+        // `terminal_output` replaced the streamed chunks instead of repeating them.
+        assert_eq!(snapshot.terminal_output, whole);
+        assert_eq!(
+            settled.as_ref().unwrap().mode,
+            AgentEventRawOutputMode::Snapshot
+        );
+        assert!(
+            settled
+                .as_ref()
+                .unwrap()
+                .text
+                .starts_with("test case 0 ... ok")
+        );
+
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "bash-1".to_string(),
+            status,
+            snapshot,
+            settled,
+        );
+        let call = tool_call_of(&events);
+        let extension = call.raw_extension.as_ref().unwrap();
+        assert_eq!(
+            extension.meta.get("exit_code").map(String::as_str),
+            Some("0")
+        );
+        let detail = extension
+            .full_detail
+            .as_ref()
+            .expect("the whole output is kept");
+        assert_eq!(detail.raw_output.as_deref(), Some(whole.as_str()));
+        assert_eq!(detail.display_output.as_deref(), Some(whole.trim_end()));
+        assert_eq!(extension.reader_output(), Some(whole.trim_end()));
+    }
+
+    /// A command that prints more than a full detail keeps holds its head
+    /// and a short tail, not its whole output, and its stored detail says it
+    /// was cut.
+    #[test]
+    fn a_long_command_output_is_held_bounded_and_settles_marked_cut() {
+        let mut snapshot = ToolCallSnapshot {
+            terminal_output_replaces: true,
+            ..ToolCallSnapshot::default()
+        };
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "bash-1", "title": "yes", "kind": "execute", "status": "pending" }),
+        );
+        let chunk = "y\n".repeat(32 * 1024);
+        let chunks = vibex_core::FULL_DETAIL_TEXT_LIMIT / chunk.len() + 4;
+        for index in 0..chunks {
+            let data = format!("{chunk}chunk {index}\n");
+            let (_, running) = merge_tool_call_snapshot(
+                &mut snapshot,
+                "tool_call_update",
+                &json!({
+                    "toolCallId": "bash-1",
+                    "_meta": { "terminal_output_delta": { "terminal_id": "bash-1", "data": data } }
+                }),
+            );
+            let running = running.expect("a running command reports its newest lines");
+            assert!(running.text.ends_with(&format!("chunk {index}\n")));
+            assert!(snapshot.terminal_output.len() <= vibex_core::FULL_DETAIL_TEXT_LIMIT);
+            assert!(snapshot.terminal_output_tail.len() <= 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT);
+            assert!(
+                snapshot.full_raw_output.is_none(),
+                "a running command's output is read whole once, when it ends"
+            );
+            // What a running update's events carry is the tail, not the head.
+            let live = snapshot.live_copy();
+            assert!(live.terminal_output.len() <= 2 * ACP_TERMINAL_OUTPUT_TAIL_LIMIT);
+        }
+        assert!(snapshot.terminal_output_truncated);
+        assert!(snapshot.terminal_output.starts_with("y\ny\n"));
+
+        // An empty chunk leaves what streamed before it.
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "_meta": { "terminal_output": { "terminal_id": "bash-1", "data": "" } }
+            }),
+        );
+        assert_eq!(
+            snapshot.terminal_output.len(),
+            vibex_core::FULL_DETAIL_TEXT_LIMIT
+        );
+
+        let (status, settled) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "bash-1",
+                "status": "completed",
+                "_meta": { "terminal_exit": { "terminal_id": "bash-1", "exit_code": 0 } }
+            }),
+        );
+        assert!(snapshot.full_raw_output_truncated);
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "bash-1".to_string(),
+            status,
+            snapshot,
+            settled,
+        );
+        let detail = tool_call_of(&events)
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the head is kept");
+        assert!(detail.truncated, "the detail says the output was cut");
+        assert_eq!(
+            detail.raw_output.as_ref().map(String::len),
+            Some(vibex_core::FULL_DETAIL_TEXT_LIMIT)
+        );
+    }
+
+    /// An output an Agent reports whole, past the limit, is kept cut and
+    /// said to be.
+    #[test]
+    fn a_reported_output_past_the_limit_is_marked_cut() {
+        let (text, cut) = bounded_full_detail_text(&"é".repeat(vibex_core::FULL_DETAIL_TEXT_LIMIT));
+        assert!(cut);
+        assert!(text.len() <= vibex_core::FULL_DETAIL_TEXT_LIMIT);
+        assert_eq!(bounded_full_detail_text("ok"), ("ok".to_string(), false));
+
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "grep-1", "title": "Grep", "kind": "search", "status": "pending" }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "grep-1",
+                "status": "completed",
+                "rawOutput": "m".repeat(vibex_core::FULL_DETAIL_TEXT_LIMIT + 1)
+            }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::StandardCoding,
+            "standard-test",
+            "grep-1".to_string(),
+            status,
+            snapshot,
+            raw_output,
+        );
+        let detail = tool_call_of(&events)
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the output is kept");
+        assert!(detail.truncated);
+    }
+
+    #[test]
+    fn claude_results_read_as_the_adapter_rendered_them_and_keep_their_diffs() {
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": "read-1",
+                "title": "Read src/lib.rs",
+                "kind": "read",
+                "status": "pending",
+                "rawInput": { "file_path": "/w/src/lib.rs" }
+            }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "read-1",
+                "status": "completed",
+                "rawOutput": "     1\tpub fn a() {}\n\n<system-reminder>\nmodel only\n</system-reminder>\n",
+                "content": [{
+                    "type": "content",
+                    "content": { "type": "text", "text": "```\n     1\tpub fn a() {}\n```" }
+                }]
+            }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "read-1".to_string(),
+            status,
+            snapshot,
+            raw_output,
+        );
+        let extension = tool_call_of(&events).raw_extension.clone().unwrap();
+        assert_eq!(
+            extension.display_output.as_deref(),
+            Some("     1\tpub fn a() {}")
+        );
+        assert_eq!(extension.reader_output(), Some("     1\tpub fn a() {}"));
+        // Short text needs nothing beside the row.
+        assert!(extension.full_detail.is_none());
+
+        let mut edit = ToolCallSnapshot::default();
+        let long = "y".repeat(vibex_core::AgentEventRawExtension::ROW_TEXT_LIMIT * 2);
+        let _ = merge_tool_call_snapshot(
+            &mut edit,
+            "tool_call",
+            &json!({
+                "toolCallId": "edit-1",
+                "title": "Edit src/lib.rs",
+                "kind": "edit",
+                "status": "pending",
+                "rawInput": { "file_path": "/w/src/lib.rs", "old_string": "a", "new_string": long },
+                "content": [{ "type": "diff", "path": "/w/src/lib.rs", "oldText": "a", "newText": long }]
+            }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut edit,
+            "tool_call_update",
+            &json!({ "toolCallId": "edit-1", "status": "completed", "rawOutput": "Updated" }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            "edit-1".to_string(),
+            status,
+            edit,
+            raw_output,
+        );
+        let extension = tool_call_of(&events).raw_extension.clone().unwrap();
+        let detail = extension
+            .full_detail
+            .as_ref()
+            .expect("the edit keeps its diff and input");
+        assert_eq!(detail.diffs.len(), 1);
+        assert_eq!(detail.diffs[0].new_text, long);
+        assert!(detail.raw_input.as_ref().unwrap().contains(&long));
+        assert_eq!(
+            extension.full_raw_input(),
+            detail.raw_input.as_deref(),
+            "the full input wins over the row's cut one"
+        );
+    }
+
+    /// Claude Code's final patch of an Edit arrives in the status-less
+    /// PostToolUse update after the call finished. The row keeps its status,
+    /// title and output, and the final diff replaces the one built from the
+    /// input.
+    #[test]
+    fn a_late_final_patch_reaches_the_finished_row_without_reopening_it() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_edit".to_string();
+        let started = json!({
+            "toolCallId": id,
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "status": "pending",
+            "content": [{ "type": "diff", "path": "src/lib.rs", "oldText": "one", "newText": "uno" }]
+        });
+        let finished = json!({
+            "toolCallId": id,
+            "status": "completed",
+            "rawOutput": "The file src/lib.rs has been updated."
+        });
+        let mut finished_status = ToolCallStatus::Started;
+        let mut finished_output = None;
+        for (kind, update) in [("tool_call", &started), ("tool_call_update", &finished)] {
+            let snapshot = state.tool_calls.entry(id.clone()).or_default();
+            let (status, raw_output) = merge_tool_call_snapshot(snapshot, kind, update);
+            if status == ToolCallStatus::Completed {
+                let snapshot = state.tool_calls.remove(&id).unwrap();
+                remember_completed_tool_call(&mut state, &id);
+                retain_finished_patch_call(&mut state, &id, status, &snapshot, raw_output.as_ref());
+                finished_status = status;
+                finished_output = raw_output;
+            }
+        }
+        assert_eq!(finished_status, ToolCallStatus::Completed);
+        assert!(finished_output.is_some());
+
+        let hook = json!({
+            "toolCallId": id,
+            "content": [
+                { "type": "diff", "path": "src/lib.rs", "oldText": "a\none", "newText": "a\nuno" },
+                { "type": "diff", "path": "src/lib.rs", "oldText": "two", "newText": "dos" }
+            ],
+            "locations": [{ "path": "src/lib.rs", "line": 2 }],
+            "_meta": { "claudeCode": { "toolName": "Edit" } }
+        });
+        assert!(is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+        let late = apply_late_final_patch(&mut state, &id, &hook).expect("the call is kept");
+        assert_eq!(late.status, ToolCallStatus::Completed);
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            late.status,
+            late.snapshot,
+            late.raw_output,
+        );
+        let call = tool_call_of(&events);
+        assert_eq!(call.status, ToolCallStatus::Completed);
+        assert_eq!(call.summary, "Edit `src/lib.rs`");
+        let detail = call
+            .raw_extension
+            .as_ref()
+            .and_then(|extension| extension.full_detail.as_ref())
+            .expect("the final diffs are kept");
+        let new_texts: Vec<&str> = detail
+            .diffs
+            .iter()
+            .map(|diff| diff.new_text.as_str())
+            .collect();
+        assert_eq!(new_texts, ["a\nuno", "dos"]);
+
+        // An update without a diff, or for a call that reported none, adds
+        // nothing and stays dropped.
+        let marker_only = json!({
+            "toolCallId": id,
+            "_meta": { "claudeCode": { "toolResponse": { "filePath": "src/lib.rs" } } }
+        });
+        assert!(apply_late_final_patch(&mut state, &id, &marker_only).is_none());
+        let mut plain = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut plain,
+            "tool_call",
+            &json!({ "toolCallId": "toolu_read", "title": "Read", "kind": "read", "status": "completed" }),
+        );
+        retain_finished_patch_call(
+            &mut state,
+            "toolu_read",
+            ToolCallStatus::Completed,
+            &plain,
+            None,
+        );
+        assert!(apply_late_final_patch(&mut state, "toolu_read", &hook).is_none());
+
+        // The memory is bounded and keeps the newest calls.
+        let mut kept = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(&mut kept, "tool_call", &started);
+        for index in 0..(ACP_FINISHED_PATCH_CALL_MEMORY + 4) {
+            retain_finished_patch_call(
+                &mut state,
+                &format!("toolu_e{index}"),
+                ToolCallStatus::Completed,
+                &kept,
+                None,
+            );
+        }
+        assert_eq!(
+            state.finished_patch_calls.len(),
+            ACP_FINISHED_PATCH_CALL_MEMORY
+        );
+        assert!(apply_late_final_patch(&mut state, &id, &hook).is_none());
+    }
+
+    /// A kept Write holds its input cut, not the whole file it wrote, and
+    /// its late patch leaves the stored whole input alone while the row's
+    /// own cut reads the same.
+    #[test]
+    fn a_kept_call_holds_its_input_cut_and_its_patch_keeps_the_stored_input() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_write".to_string();
+        let content = "w".repeat(ACP_FINISHED_PATCH_OUTPUT_LIMIT * 8);
+        let mut snapshot = ToolCallSnapshot::default();
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({
+                "toolCallId": id,
+                "title": "Write src/big.rs",
+                "kind": "edit",
+                "status": "pending",
+                "rawInput": { "file_path": "src/big.rs", "content": content },
+                "content": [{ "type": "diff", "path": "src/big.rs", "oldText": null, "newText": content }]
+            }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({ "toolCallId": id, "status": "completed", "rawOutput": "Wrote it" }),
+        );
+        let settled = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            status,
+            snapshot.clone(),
+            raw_output.clone(),
+        );
+        retain_finished_patch_call(&mut state, &id, status, &snapshot, raw_output.as_ref());
+        let kept = &state.finished_patch_calls[0];
+        assert!(kept.input_trimmed);
+        assert!(kept.snapshot.content.is_none());
+        assert!(
+            kept.snapshot.raw_input.as_ref().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .len()
+                <= ACP_FINISHED_PATCH_OUTPUT_LIMIT
+        );
+
+        let hook = json!({
+            "toolCallId": id,
+            "content": [{ "type": "diff", "path": "src/big.rs", "oldText": null, "newText": "final" }]
+        });
+        let late = apply_late_final_patch(&mut state, &id, &hook).unwrap();
+        assert!(late.input_trimmed);
+        let mut events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::Claude,
+            "claude-test",
+            id.clone(),
+            late.status,
+            late.snapshot,
+            late.raw_output,
+        );
+        drop_full_detail_input(&mut events);
+        let patched = tool_call_of(&events).raw_extension.clone().unwrap();
+        let original = tool_call_of(&settled).raw_extension.clone().unwrap();
+        assert_eq!(
+            patched.raw_input, original.raw_input,
+            "the row reads the same"
+        );
+        let detail = patched.full_detail.expect("the final diff is kept");
+        assert!(detail.raw_input.is_none(), "the stored whole input stays");
+        assert_eq!(detail.diffs[0].new_text, "final");
+    }
+
+    #[test]
+    fn other_agents_keep_their_raw_output_and_still_keep_long_text_in_full() {
+        let mut snapshot = ToolCallSnapshot::default();
+        let long = "z".repeat(vibex_core::AgentEventRawExtension::ROW_TEXT_LIMIT + 100);
+        let _ = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call",
+            &json!({ "toolCallId": "t-1", "title": "Grep", "kind": "search", "status": "pending" }),
+        );
+        let (status, raw_output) = merge_tool_call_snapshot(
+            &mut snapshot,
+            "tool_call_update",
+            &json!({
+                "toolCallId": "t-1",
+                "status": "completed",
+                "rawOutput": long,
+                "content": [{ "type": "content", "content": { "type": "text", "text": "summary" } }]
+            }),
+        );
+        let events = normalize_tool_call_snapshot(
+            AgentEventEnricherKind::StandardCoding,
+            "standard-test",
+            "t-1".to_string(),
+            status,
+            snapshot,
+            raw_output,
+        );
+        let extension = tool_call_of(&events).raw_extension.clone().unwrap();
+        assert_eq!(extension.display_output, None);
+        assert_eq!(extension.reader_output(), Some(long.as_str()));
+    }
+
+    #[test]
+    fn a_terminal_only_update_is_recognized() {
+        assert!(is_terminal_only_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bash-1",
+            "_meta": { "terminal_exit": { "terminal_id": "bash-1", "exit_code": null, "signal": null } }
+        })));
+        assert!(!is_terminal_only_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bash-1",
+            "status": "completed",
+            "_meta": { "terminal_exit": { "terminal_id": "bash-1", "exit_code": 0 } }
+        })));
+        assert!(!is_terminal_only_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "edit-1",
+            "_meta": { "claudeCode": { "toolName": "Edit" } }
+        })));
+    }
+
+    #[test]
+    fn claude_asks_for_streamed_command_output_without_a_host_terminal() {
+        let claude = AgentId::parse("claude").unwrap();
+        let params = build_agent_initialize_params(&claude, true, true, false, true, true);
+        let capabilities = &params["clientCapabilities"];
+        assert_eq!(capabilities["terminal"], json!(false));
+        assert_eq!(capabilities["_meta"]["terminal_output"], json!(true));
+        assert_eq!(capabilities["_meta"]["terminal_output_delta"], json!(true));
+        assert_eq!(capabilities["meta"]["terminal_output"], json!(true));
+
+        // Other Agents keep their terminal capability as configured.
+        let gemini = AgentId::parse("gemini").unwrap();
+        let params = build_agent_initialize_params(&gemini, true, true, false, true, true);
+        assert_eq!(
+            params["clientCapabilities"]["_meta"]["terminal_output"],
+            json!(false)
+        );
+        assert!(
+            params["clientCapabilities"]["_meta"]
+                .get("terminal_output_delta")
+                .is_none()
+        );
+    }
+
     #[test]
     fn restore_response_treats_session_id_as_optional_consistency_evidence() {
         let native_session_id = "native-session";
@@ -30795,6 +33750,8 @@ mod tests {
             opencode_error_bridge_enabled: false,
             attachment_router: Weak::new(),
             quota_updates: broadcast::channel(16).0,
+            agent_mode_changes: broadcast::channel(16).0,
+            database_path: None,
             observability: Arc::new(RuntimeObservability::new()),
             log_context: RuntimeLogContext::new("test_process"),
             lifecycle_events: Mutex::new(Vec::new()),
@@ -31275,6 +34232,7 @@ mod tests {
                 code: "-32603".to_string(),
                 message: "Internal error: 1113 余额不足或无可用资源包,请充值。".to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -31303,6 +34261,288 @@ mod tests {
         }));
     }
 
+    /// Claude's `-32003` names the usage limit and when it resets; the turn
+    /// error keeps both instead of reading as a transport failure.
+    #[tokio::test]
+    async fn claude_usage_limit_failures_keep_the_reset_time() {
+        let process = test_process(
+            AcpProcessInstanceId::new(),
+            None,
+            None,
+            None,
+            Arc::new(DisabledAcpTerminalHost),
+            false,
+            false,
+        );
+        let (response, receiver) = oneshot::channel();
+        let data = json!({
+            "poolId": "session",
+            "meterId": "five_hour",
+            "resetsAt": "2026-12-22T15:00:00Z",
+            "errorKind": "rate_limit",
+            "rateLimit": { "status": "rejected" }
+        });
+        response
+            .send(Err(AcpRpcFailure {
+                code: "-32003".to_string(),
+                message: "You've hit your session limit".to_string(),
+                data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: protocol::classify_usage_limit_failure(Some(&data)),
+            }))
+            .unwrap();
+
+        let error = match process
+            .finish_started_request(
+                AcpOperation::SessionPrompt.method(),
+                Duration::from_secs(1),
+                StartedAcpRequest {
+                    id: 1,
+                    prompt_session_id: None,
+                    stderr_sequence: 0,
+                    response: receiver,
+                    registration_release: None,
+                },
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a usage-limit failure must not return an ACP response"),
+        };
+
+        assert_eq!(error.code, "provider_access_unavailable");
+        assert_eq!(
+            error.message,
+            "The model provider rejected the request because the current quota limit was \
+             reached\n\nResets at 2026-12-22T15:00:00Z"
+        );
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "accessFailureKind" && diagnostic.value == "quota_exceeded"
+        }));
+        assert!(error.diagnostics.iter().any(|diagnostic| {
+            diagnostic.key == "resetsAt" && diagnostic.value == "2026-12-22T15:00:00Z"
+        }));
+    }
+
+    #[test]
+    fn claude_wording_for_a_subscription_limit_is_a_quota_failure() {
+        for message in [
+            "You've hit your weekly limit · resets Mon 9am",
+            "You've reached your session limit",
+            "You're out of extra usage · resets 3pm",
+        ] {
+            assert_eq!(
+                classify_provider_access_failure(message),
+                Some(ProviderAccessFailureKind::QuotaExceeded),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            classify_provider_access_failure("You've reached your max turns"),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_turn_usage_counts_every_model_it_used() {
+        let response = json!({
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 100, "outputTokens": 50,
+                "cachedReadTokens": 1_000, "cachedWriteTokens": 0, "totalTokens": 1_150
+            },
+            "_meta": { "quota": {
+                "token_count": { "totalTokens": 1_150 },
+                "model_usage": [
+                    { "model": "claude-opus-5", "token_count": {
+                        "inputTokens": 100, "outputTokens": 50, "cachedInputTokens": 1_000,
+                        "cachedWriteTokens": 0, "totalTokens": 1_150 } },
+                    { "model": "claude-haiku-5", "token_count": {
+                        "inputTokens": 400, "outputTokens": 20, "cachedInputTokens": 0,
+                        "cachedWriteTokens": 30, "totalTokens": 450 } }
+                ]
+            } }
+        });
+        let mut main = decode_prompt_response_usage(&response)
+            .usage
+            .expect("the response reports usage")
+            .cumulative;
+        assert_eq!(main.total_tokens, Some(1_150));
+        let mut diagnostics = Vec::new();
+        let all = decode_quota_model_usage_total(&response, &mut diagnostics)
+            .expect("model rows are present");
+        assert!(diagnostics.is_empty());
+        prefer_all_model_usage(&mut main, all);
+        assert_eq!(main.total_tokens, Some(1_600));
+        assert_eq!(main.input_tokens, Some(500));
+        assert_eq!(main.output_tokens, Some(70));
+        assert_eq!(main.cached_read_tokens, Some(1_000));
+        assert_eq!(main.cached_write_tokens, Some(30));
+
+        // Partial rows never lower the main-loop reading.
+        let mut kept = AgentUsageTokenValues {
+            total_tokens: Some(2_000),
+            ..AgentUsageTokenValues::default()
+        };
+        prefer_all_model_usage(
+            &mut kept,
+            AgentUsageTokenValues {
+                total_tokens: Some(10),
+                ..AgentUsageTokenValues::default()
+            },
+        );
+        assert_eq!(kept.total_tokens, Some(2_000));
+        assert!(
+            decode_quota_model_usage_total(&json!({ "usage": {} }), &mut diagnostics).is_none()
+        );
+    }
+
+    /// The all-model reading replaces the main loop's only when it covers it:
+    /// a main loop with no total, or a counter the rows report lower or not
+    /// at all, keeps the main-loop reading whole.
+    #[test]
+    fn claude_all_model_usage_never_lowers_a_main_loop_counter() {
+        let main = AgentUsageTokenValues {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            cached_read_tokens: Some(1_000),
+            total_tokens: Some(1_150),
+            ..AgentUsageTokenValues::default()
+        };
+        let all = AgentUsageTokenValues {
+            input_tokens: Some(500),
+            output_tokens: Some(70),
+            cached_read_tokens: Some(1_000),
+            cached_write_tokens: Some(30),
+            total_tokens: Some(1_600),
+            ..AgentUsageTokenValues::default()
+        };
+        let kept = |main: AgentUsageTokenValues, all: AgentUsageTokenValues| {
+            let mut merged = main.clone();
+            prefer_all_model_usage(&mut merged, all);
+            assert_eq!(merged, main, "the main-loop reading is kept whole");
+        };
+
+        // No main-loop total: nothing to compare against.
+        kept(
+            AgentUsageTokenValues {
+                total_tokens: None,
+                ..main.clone()
+            },
+            all.clone(),
+        );
+        // A larger total, but one counter below the main loop's.
+        kept(
+            main.clone(),
+            AgentUsageTokenValues {
+                output_tokens: Some(49),
+                ..all.clone()
+            },
+        );
+        // A larger total, but a counter the main loop reported is missing.
+        kept(
+            main.clone(),
+            AgentUsageTokenValues {
+                cached_read_tokens: None,
+                ..all.clone()
+            },
+        );
+
+        let mut merged = main.clone();
+        prefer_all_model_usage(&mut merged, all.clone());
+        assert_eq!(merged, all);
+    }
+
+    /// A sum that would pass the storage bound, or rows that are partial, are
+    /// refused whole with a diagnostic, so the turn keeps its main-loop usage.
+    #[test]
+    fn claude_all_model_usage_is_refused_when_out_of_range_or_partial() {
+        let row = |total: Value| json!({ "model": "m", "token_count": { "totalTokens": total } });
+        let response = |rows: Vec<Value>| json!({ "_meta": { "quota": { "model_usage": rows } } });
+        let refused = |response: Value, code: &str| {
+            let mut diagnostics = Vec::new();
+            assert!(decode_quota_model_usage_total(&response, &mut diagnostics).is_none());
+            assert!(
+                diagnostics.iter().any(|diagnostic| diagnostic.code == code),
+                "expected {code}"
+            );
+        };
+
+        let half = MAX_AGENT_USAGE_TOKEN_VALUE / 2 + 1;
+        refused(
+            response(vec![row(json!(half)), row(json!(half))]),
+            "acp_usage_token_out_of_range",
+        );
+        refused(
+            response(vec![row(json!(10)), row(json!(-1))]),
+            "acp_usage_token_malformed",
+        );
+        refused(
+            response(vec![
+                row(json!(10)),
+                json!({ "model": "m", "token_count": { "inputTokens": 5 } }),
+            ]),
+            "acp_usage_field_missing",
+        );
+        refused(
+            response(vec![row(json!(10)), json!({ "model": "m" })]),
+            "acp_usage_row_malformed",
+        );
+        refused(
+            response(vec![row(json!(1)); QUOTA_MODEL_USAGE_ROW_LIMIT + 1]),
+            "acp_usage_rows_truncated",
+        );
+
+        let mut diagnostics = Vec::new();
+        let at_bound = decode_quota_model_usage_total(
+            &response(vec![
+                row(json!(MAX_AGENT_USAGE_TOKEN_VALUE - 1)),
+                row(json!(1)),
+            ]),
+            &mut diagnostics,
+        )
+        .expect("a sum at the bound is kept");
+        assert_eq!(at_bound.total_tokens, Some(MAX_AGENT_USAGE_TOKEN_VALUE));
+        assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn claude_wakeup_delay_rejects_negative_and_non_numeric_values() {
+        assert_eq!(
+            claude_wakeup_delay(&json!(1_200)),
+            Some(Duration::from_secs(1_200))
+        );
+        assert_eq!(
+            claude_wakeup_delay(&json!(0.4)),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(claude_wakeup_delay(&json!(1e300)), Some(Duration::MAX));
+        assert_eq!(claude_wakeup_delay(&json!(-5)), None);
+        assert_eq!(claude_wakeup_delay(&json!(-0.5)), None);
+        assert_eq!(claude_wakeup_delay(&json!("60")), None);
+    }
+
+    #[test]
+    fn claude_thinking_display_defaults_only_when_nobody_chose_one() {
+        let none = |_: &str| false;
+        assert!(claude_thinking_display_unset(&[], &[], none));
+        assert!(!claude_thinking_display_unset(
+            &[(
+                "CLAUDE_CODE_THINKING_DISPLAY".to_string(),
+                "omitted".to_string()
+            )],
+            &[],
+            none
+        ));
+        assert!(!claude_thinking_display_unset(
+            &[],
+            &["CLAUDE_CODE_THINKING_DISPLAY".to_string()],
+            none
+        ));
+        assert!(!claude_thinking_display_unset(&[], &[], |key| {
+            key == "CLAUDE_CODE_THINKING_DISPLAY"
+        }));
+    }
+
     #[tokio::test]
     async fn json_rpc_gateway_failures_keep_the_gateway_code() {
         let process = test_process(
@@ -31321,6 +34561,7 @@ mod tests {
                 message: r#"{"error":{"message":"Every Key serving `group/a` is cooling down after a failure.","type":"model_gateway_keys_cooling","code":"model_gateway_keys_cooling"}}"#
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -31369,6 +34610,7 @@ mod tests {
                 code: "-32000".to_string(),
                 message: "Authentication required: run `auggie login`".to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -31476,6 +34718,7 @@ mod tests {
                           DEEPSEEK_API_KEY to the raw key alone (the web Models page writes it)"
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -31555,6 +34798,7 @@ mod tests {
                           arguments:\n{\"title\": \"记录你的工作偏好\", \"spec\": version\": 1}"
                     .to_string(),
                 data_kind: protocol::AcpRpcFailureDataKind::Other,
+                usage_limit: None,
             }))
             .unwrap();
 
@@ -34015,6 +37259,341 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
                 Some("allow-prefix"),
             ),
             None
+        );
+        // Two always-allow options and no id: neither is guessed.
+        assert_eq!(
+            select_resolution_permission_option(
+                &scoped,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            ),
+            None
+        );
+    }
+
+    /// A permission card keeps a long command whole, and an Edit or Write
+    /// card carries the change as a unified diff.
+    #[test]
+    fn permission_cards_keep_long_text_and_show_edit_diffs() {
+        let command = format!("bash -c '{}'", "echo step && ".repeat(100));
+        assert!(command.len() > 1_000);
+        assert_eq!(permission_text(&command), command.trim());
+        let huge = "x".repeat(ACP_PERMISSION_TEXT_LIMIT + 10);
+        assert!(permission_text(&huge).ends_with("...(truncated)"));
+
+        let edit = json!({
+            "toolCallId": "toolu_1",
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "rawInput": {
+                "file_path": "src/lib.rs",
+                "old_string": "fn a() {}\n",
+                "new_string": "fn b() {}\n"
+            }
+        });
+        let diff = permission_diff_text(Some(&edit)).unwrap();
+        assert!(diff.contains("--- src/lib.rs"), "{diff}");
+        assert!(diff.contains("-fn a() {}"), "{diff}");
+        assert!(diff.contains("+fn b() {}"), "{diff}");
+
+        let write = json!({
+            "toolCallId": "toolu_2",
+            "kind": "edit",
+            "content": [{ "type": "diff", "path": "new.txt", "oldText": null, "newText": "hello\n" }],
+            "rawInput": { "file_path": "new.txt", "content": "hello\n" }
+        });
+        let diff = permission_diff_text(Some(&write)).unwrap();
+        assert!(diff.contains("+++ new.txt"), "{diff}");
+        assert!(diff.contains("+hello"), "{diff}");
+
+        let multi = json!({
+            "rawInput": {
+                "file_path": "a.rs",
+                "edits": [
+                    { "old_string": "one", "new_string": "uno" },
+                    { "old_string": "two", "new_string": "dos" }
+                ]
+            }
+        });
+        let diff = permission_diff_text(Some(&multi)).unwrap();
+        assert!(diff.contains("+uno") && diff.contains("+dos"), "{diff}");
+
+        let bash = json!({ "kind": "execute", "rawInput": { "command": "ls" } });
+        assert_eq!(permission_diff_text(Some(&bash)), None);
+    }
+
+    /// The diff runs on the ACP reader: a new file is written out rather
+    /// than diffed, a flood of edits is cut to a count, and a path cannot
+    /// forge diff lines.
+    #[test]
+    fn permission_diffs_are_bounded_and_single_line_headed() {
+        // A one-sided Write keeps its missing side as `None`.
+        let write = json!({
+            "content": [{ "type": "diff", "path": "new.txt", "oldText": null, "newText": "a\nb\n" }]
+        });
+        let diff = permission_diff_text(Some(&write)).unwrap();
+        assert!(diff.contains("@@ -0,0 +1,2 @@"), "{diff}");
+
+        let edits: Vec<Value> = (0..100)
+            .map(|index| json!({ "old_string": format!("old {index}"), "new_string": format!("new {index}") }))
+            .collect();
+        let many = json!({ "rawInput": { "file_path": "a.rs", "edits": edits } });
+        let diff = permission_diff_text(Some(&many)).unwrap();
+        assert_eq!(
+            diff.matches("+++ a.rs").count(),
+            ACP_PERMISSION_DIFF_ITEM_LIMIT
+        );
+        assert!(
+            diff.ends_with(&format!(
+                "... {} more changes not shown",
+                100 - ACP_PERMISSION_DIFF_ITEM_LIMIT
+            )),
+            "{diff}"
+        );
+
+        let huge = json!({
+            "rawInput": {
+                "file_path": "big.rs",
+                "old_string": "a\n".repeat(ACP_PERMISSION_DIFF_INPUT_LIMIT),
+                "new_string": "b\n"
+            }
+        });
+        assert_eq!(
+            permission_diff_text(Some(&huge)).as_deref(),
+            Some("... 1 more change not shown")
+        );
+
+        let forged = json!({
+            "rawInput": {
+                "file_path": "a.rs\n+++ b.rs\n@@ -1 +1 @@\n+evil",
+                "old_string": "x",
+                "new_string": "y"
+            }
+        });
+        let diff = permission_diff_text(Some(&forged)).unwrap();
+        assert!(
+            diff.starts_with("--- a.rs\\n+++ b.rs\\n@@ -1 +1 @@\\n+evil\n"),
+            "{diff}"
+        );
+        assert_eq!(
+            diff.lines().filter(|line| line.starts_with("+++")).count(),
+            1
+        );
+        assert!(!diff.lines().any(|line| line == "+evil"), "{diff}");
+        assert_eq!(single_line_path("a\r\nb"), "a\\r\\nb");
+    }
+
+    /// The Claude adapter's PostToolUse hook sends a status-less
+    /// `tool_call_update` after the result. It must not reopen the finished
+    /// call as a nameless running row.
+    #[test]
+    fn late_hook_update_does_not_reopen_a_finished_tool_call() {
+        let mut state = AcpAttachmentShared::default();
+        let id = "toolu_1".to_string();
+        let started = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": "Edit `src/lib.rs`",
+            "kind": "edit",
+            "status": "pending"
+        });
+        let finished = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": "completed"
+        });
+        let hook = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "_meta": { "claudeCode": { "toolName": "Edit", "toolResponse": { "filePath": "src/lib.rs" } } }
+        });
+        for (kind, update) in [("tool_call", &started), ("tool_call_update", &finished)] {
+            assert!(!is_late_update_for_finished_tool_call(
+                &state, kind, &id, update
+            ));
+            let snapshot = state.tool_calls.entry(id.clone()).or_default();
+            let (status, _) = merge_tool_call_snapshot(snapshot, kind, update);
+            if matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                state.tool_calls.remove(&id);
+                remember_completed_tool_call(&mut state, &id);
+            }
+        }
+        assert!(state.tool_calls.is_empty());
+        assert!(is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+        // A different call, or an update that states a status, is applied.
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            "toolu_2",
+            &hook
+        ));
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &finished
+        ));
+        // A fresh `tool_call` with the same id is a new call, not a late update.
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call",
+            &id,
+            &started
+        ));
+
+        // The memory is bounded and keeps the newest ids.
+        for index in 0..(ACP_COMPLETED_TOOL_CALL_MEMORY + 10) {
+            remember_completed_tool_call(&mut state, &format!("toolu_x{index}"));
+        }
+        assert_eq!(
+            state.completed_tool_calls.len(),
+            ACP_COMPLETED_TOOL_CALL_MEMORY
+        );
+        assert!(!is_late_update_for_finished_tool_call(
+            &state,
+            "tool_call_update",
+            &id,
+            &hook
+        ));
+
+        // An id finished again moves to the back, so it outlives the ids
+        // that finished after its first time.
+        remember_completed_tool_call(&mut state, "toolu_x10");
+        assert_eq!(
+            state.completed_tool_calls.back().map(String::as_str),
+            Some("toolu_x10")
+        );
+        remember_completed_tool_call(&mut state, "toolu_new");
+        assert!(
+            state
+                .completed_tool_calls
+                .iter()
+                .any(|completed| completed == "toolu_x10")
+        );
+        assert!(
+            !state
+                .completed_tool_calls
+                .iter()
+                .any(|completed| completed == "toolu_x11")
+        );
+        assert_eq!(
+            state.completed_tool_calls.len(),
+            ACP_COMPLETED_TOOL_CALL_MEMORY
+        );
+    }
+
+    /// A fork carries the same session `_meta` as `session/new`, merged with
+    /// the inclusive-cut extension rather than replacing it.
+    #[test]
+    fn session_fork_params_carry_the_session_meta() {
+        let meta = json!({
+            "claudeCode": { "options": { "env": { "ANTHROPIC_BASE_URL": "https://example.invalid" } } }
+        });
+        let plain = with_fork_session_meta(
+            build_session_fork_params("native-1", Path::new("/work"), &[]),
+            Some(&meta),
+        );
+        assert_eq!(plain["sessionId"], "native-1");
+        assert_eq!(plain["_meta"], meta);
+
+        let cut = with_fork_session_meta(
+            build_inclusive_session_fork_params("native-1", Path::new("/work"), &[], "2:1"),
+            Some(&meta),
+        );
+        assert_eq!(
+            cut["_meta"]["jetbrains"]["air"]["fork"],
+            json!({ "version": 1, "messageId": "2:1" })
+        );
+        assert_eq!(cut["_meta"]["claudeCode"], meta["claudeCode"]);
+
+        let without = with_fork_session_meta(
+            build_session_fork_params("native-1", Path::new("/work"), &[]),
+            None,
+        );
+        assert!(without.get("_meta").is_none());
+    }
+
+    /// Plan approval as `claude-agent-acp` sends it (its own option ids)
+    /// after a bypass session entered plan mode: bypass is listed before
+    /// auto. A kind-only answer must never land on bypass.
+    #[test]
+    fn kind_only_answers_never_pick_a_broader_option() {
+        let plan = parse_permission_options(Some(&json!([
+            { "optionId": "exit-plan-bypass", "kind": "allow_always", "name": "Yes, and bypass permissions" },
+            { "optionId": "exit-plan-auto", "kind": "allow_always", "name": "Yes, and use auto mode" },
+            { "optionId": "exit-plan-default", "kind": "allow_once", "name": "Yes, manually approve edits" },
+            { "optionId": "reject", "kind": "reject_once", "name": "No, keep planning" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(&plan, PermissionResponseKind::Approve, None)
+                .as_deref(),
+            Some("exit-plan-default")
+        );
+        assert_eq!(
+            select_resolution_permission_option(
+                &plan,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            ),
+            None,
+            "auto and bypass are both always-allow; the kind cannot choose"
+        );
+        assert_eq!(
+            select_resolution_permission_option(
+                &plan,
+                PermissionResponseKind::AlwaysAllowForSession,
+                Some("exit-plan-auto"),
+            )
+            .as_deref(),
+            Some("exit-plan-auto")
+        );
+        assert_eq!(
+            select_resolution_permission_option(&plan, PermissionResponseKind::Deny, None)
+                .as_deref(),
+            Some("reject")
+        );
+
+        // A one-time approval never becomes an always-allow.
+        let always_only = parse_permission_options(Some(&json!([
+            { "optionId": "always", "kind": "allow_always", "name": "Always" },
+            { "optionId": "no", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(
+                &always_only,
+                PermissionResponseKind::Approve,
+                None
+            ),
+            None
+        );
+        // An always-allow request on a card without one narrows to once.
+        let once_only = parse_permission_options(Some(&json!([
+            { "optionId": "once", "kind": "allow_once", "name": "Yes" },
+            { "optionId": "no", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(
+                &once_only,
+                PermissionResponseKind::AlwaysAllowForSession,
+                None,
+            )
+            .as_deref(),
+            Some("once")
+        );
+        // A deny prefers the one-time refusal over a persistent one.
+        let denies = parse_permission_options(Some(&json!([
+            { "optionId": "never", "kind": "reject_always", "name": "Never" },
+            { "optionId": "not-now", "kind": "reject_once", "name": "No" }
+        ])));
+        assert_eq!(
+            select_resolution_permission_option(&denies, PermissionResponseKind::Deny, None)
+                .as_deref(),
+            Some("not-now")
         );
     }
 
@@ -36585,6 +40164,22 @@ for line in sys.stdin:
                 &config,
             );
             drop(conn);
+            // Force the managed mock runtime so a host-installed `opencode`
+            // binary on PATH cannot hijack this unit test under `PreferUser`.
+            service
+                .update_agent_config(vibex_core::AgentUpdateConfigRequest {
+                    agent_id: vibex_core::AgentId::parse(OPENCODE_AGENT_ID).unwrap(),
+                    added: None,
+                    enabled: None,
+                    label_override: None,
+                    description_override: None,
+                    order_index: None,
+                    command: None,
+                    env: None,
+                    params: None,
+                    program_preference: Some(vibex_core::AgentProgramPreference::PreferManaged),
+                })
+                .unwrap();
             service
                 .update_acp_profile_config(vibex_core::AcpProviderProfileUpdateRequest {
                     provider_profile_id: self.profile_id.clone(),
@@ -45085,6 +48680,1043 @@ for line in sys.stdin:
                 .map(|model| model.value.as_str()),
             Some("mock/model-2")
         );
+
+        client.close_session(&binding).await.unwrap();
+        fixture.cleanup();
+    }
+
+    /// A ready attachment whose preferred and effective mode are `mode` for
+    /// its current generation.
+    fn pin_attachment_mode(attachment: &AcpAttachmentHandle, mode: &str) -> i64 {
+        let generation = attachment.fence().activation_generation as i64;
+        let payload = attachment.payload();
+        let mut state = payload.runtime_config_state();
+        state.preferred_mode = Some(mode.to_string());
+        state.effective_mode = Some(mode.to_string());
+        state.applied_activation_generation = None;
+        state.mark_generation_if_converged(generation);
+        assert!(state.is_applied_to_generation(generation));
+        payload.set_runtime_config_state(state);
+        payload.state.lock().unwrap().current_mode_id = Some(mode.to_string());
+        generation
+    }
+
+    /// Delivers the Agent's mode report the way the wire does: routed by the
+    /// process through the attachment registry, then recorded the way the
+    /// stdout reader records it.
+    async fn agent_switches_mode(attachment: &AcpAttachmentHandle, mode: &str) {
+        let payload = attachment.payload();
+        let process = payload.process();
+        if let Some(adoption) = process.handle_session_update(&json!({
+            "sessionId": payload.native_session_id,
+            "update": { "sessionUpdate": "current_mode_update", "currentModeId": mode }
+        })) {
+            process.record_agent_mode_adoption(adoption).await;
+        }
+    }
+
+    /// The mode the durable desired selection, effective selection and
+    /// current binding name for the fixture's session.
+    fn durable_session_mode(
+        fixture: &RuntimeSwitchFixture,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let state = AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+            .unwrap()
+            .unwrap();
+        let binding =
+            RuntimeBindingRepository::get(&conn, state.current_binding_id.as_ref().unwrap())
+                .unwrap()
+                .unwrap();
+        (
+            state
+                .desired_runtime_selection
+                .and_then(|selection| selection.mode_id),
+            state
+                .effective_runtime_selection
+                .and_then(|selection| selection.mode_id),
+            binding.session_runtime_config_state.preferred_mode,
+        )
+    }
+
+    /// Whether the fixture session's next fenced turn would pass the turn
+    /// fence against its durable selection.
+    fn turn_fence_passes(fixture: &RuntimeSwitchFixture, attachment: &AcpAttachmentHandle) -> bool {
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let selection =
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                .unwrap()
+                .unwrap()
+                .effective_runtime_selection
+                .unwrap();
+        let identity = ProviderTurnExecutionIdentity {
+            binding_id: attachment.binding_id().clone(),
+            activation_generation: attachment.fence().activation_generation as i64,
+            model_id: attachment.payload().runtime_config_state().effective_model,
+        };
+        fixture
+            .client
+            .validate_fenced_turn_attachment(attachment, &selection, &identity)
+            .is_ok()
+    }
+
+    fn release_runtime_switch_fixture(fixture: RuntimeSwitchFixture) {
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
+    /// Claude Code enters plan mode on its own, and leaves it for the mode the
+    /// user approved the plan with. The change is recorded in the database
+    /// before the attachment adopts it, every listener hears about it, the
+    /// next turn passes the fence, and a rebuilt attachment does not replay
+    /// the old mode over it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_the_agent_switches_to_is_recorded_then_adopted_and_survives_a_reattach() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-change").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+        assert_eq!(
+            durable_session_mode(&fixture),
+            (
+                Some("build".to_string()),
+                Some("build".to_string()),
+                Some("build".to_string())
+            )
+        );
+        // Mid-turn: Vibex's own config changes are refused now, the Agent's
+        // are not.
+        payload.state.lock().unwrap().terminal_creates_in_flight = 1;
+        assert!(!payload.config_is_idle());
+
+        agent_switches_mode(&attachment, "review").await;
+
+        assert_eq!(
+            durable_session_mode(&fixture),
+            (
+                Some("review".to_string()),
+                Some("review".to_string()),
+                Some("review".to_string())
+            )
+        );
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("review"));
+        assert_eq!(state.effective_mode.as_deref(), Some("review"));
+        assert!(state.is_applied_to_generation(generation));
+        assert_eq!(
+            fixture
+                .client
+                .runtime_config_states
+                .lock()
+                .unwrap()
+                .get(attachment.binding_id())
+                .and_then(|stored| stored.preferred_mode.clone())
+                .as_deref(),
+            Some("review")
+        );
+        assert_eq!(changes.try_recv().unwrap(), fixture.session.id);
+        assert!(turn_fence_passes(&fixture, &attachment));
+        // Clients are told through the runtime selection service.
+        let published = fixture
+            .runtime_selection
+            .publish_selection(&fixture.session.id)
+            .unwrap();
+        assert_eq!(published.state.effective.mode_id.as_deref(), Some("review"));
+
+        // Back to the mode the session had: never an escalation.
+        agent_switches_mode(&attachment, "build").await;
+        assert_eq!(
+            durable_session_mode(&fixture).2.as_deref(),
+            Some("build"),
+            "returning to the session's earlier mode is recorded"
+        );
+        assert_eq!(changes.try_recv().unwrap(), fixture.session.id);
+
+        // The next prompt's reattach rebuilds from the stored preference and
+        // replays it. It must not put the session back in another mode.
+        payload.state.lock().unwrap().terminal_creates_in_flight = 0;
+        let replay = fixture
+            .client
+            .replay_attachment_preferred_state(&attachment, AttachmentMutationMode::Current)
+            .await
+            .unwrap();
+        assert_eq!(replay.state.preferred_mode.as_deref(), Some("build"));
+        assert_eq!(
+            logged_request_count(&fixture.fixture.request_log(), "session/set_mode"),
+            0
+        );
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// An escalation the user never consented to is not adopted. The Agent
+    /// runs the mode all the same, so the runtime is left unconverged: the
+    /// turn fence refuses the next prompt until reconciliation puts the
+    /// session's own mode back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_escalation_fails_the_turn_fence_until_reconciled() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-escalation").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+        assert!(turn_fence_passes(&fixture, &attachment));
+
+        for mode in ["bypassPermissions", "agent-full-access", "dontAsk", "auto"] {
+            agent_switches_mode(&attachment, mode).await;
+            let state = payload.runtime_config_state();
+            assert_eq!(state.preferred_mode.as_deref(), Some("build"), "{mode}");
+            assert_eq!(state.effective_mode.as_deref(), Some(mode));
+            assert!(!state.is_applied_to_generation(generation), "{mode}");
+            assert!(!turn_fence_passes(&fixture, &attachment), "{mode}");
+            assert_eq!(
+                fixture
+                    .client
+                    .runtime_config_states
+                    .lock()
+                    .unwrap()
+                    .get(attachment.binding_id())
+                    .and_then(|stored| stored.effective_mode.clone())
+                    .as_deref(),
+                Some(mode),
+                "a rebuilt attachment must see the runtime is not converged"
+            );
+            assert_eq!(
+                durable_session_mode(&fixture).2.as_deref(),
+                Some("build"),
+                "{mode}"
+            );
+        }
+        assert!(changes.try_recv().is_err());
+
+        // Reconciliation puts the session's own mode back.
+        let replay = fixture
+            .client
+            .replay_attachment_preferred_state(&attachment, AttachmentMutationMode::Current)
+            .await
+            .unwrap();
+        assert_eq!(replay.state.effective_mode.as_deref(), Some("build"));
+        assert!(replay.state.is_applied_to_generation(generation));
+        assert!(turn_fence_passes(&fixture, &attachment));
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// Nothing but a rebuild used to replay the preference, so a live session
+    /// whose Agent took a refused escalation failed every later turn. The next
+    /// turn now puts the session's own mode back first, on both the fenced and
+    /// the unfenced path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_next_turn_puts_a_refused_escalation_back_first() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-next-turn").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let selection = {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                .unwrap()
+                .unwrap()
+                .effective_runtime_selection
+                .unwrap()
+        };
+        let binding = test_binding_for(
+            &fixture.session.id,
+            &fixture.fixture.profile_id,
+            &payload.acp_session(),
+        );
+        let request = AcpSendTurnRequest {
+            session_id: fixture.session.id.clone(),
+            message_submission_id: None,
+            required_runtime: Some(selection),
+            text: "next turn".to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.fixture.workspace.display().to_string(),
+            binding: binding.clone(),
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: Some(ProviderTurnExecutionIdentity {
+                binding_id: attachment.binding_id().clone(),
+                activation_generation: generation,
+                model_id: payload.runtime_config_state().effective_model,
+            }),
+            event_sender: None,
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        };
+
+        agent_switches_mode(&attachment, "auto").await;
+        assert!(!turn_fence_passes(&fixture, &attachment));
+        fixture
+            .client
+            .prepare_turn_execution(&request)
+            .await
+            .expect("the fenced turn reconciles before it checks the fence");
+        let state = payload.runtime_config_state();
+        assert_eq!(state.effective_mode.as_deref(), Some("build"));
+        assert!(state.is_applied_to_generation(generation));
+        assert!(turn_fence_passes(&fixture, &attachment));
+
+        agent_switches_mode(&attachment, "bypassPermissions").await;
+        let unfenced = AcpSendTurnRequest {
+            required_runtime: None,
+            execution_identity: None,
+            ..request
+        };
+        fixture
+            .client
+            .prepare_turn_execution(&unfenced)
+            .await
+            .expect("an unfenced turn reuses the attachment");
+        assert_eq!(
+            payload.runtime_config_state().effective_mode.as_deref(),
+            Some("build"),
+            "an unfenced turn must not run in the refused mode"
+        );
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// The database is the authority: a change it does not record, because a
+    /// user change is pending or the session's safety ceiling forbids it, is
+    /// never adopted by the attachment.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_change_the_database_refuses_is_never_adopted() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-refused").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+
+        // The user chose bypass on a plan card, but this session's safety
+        // contract does not allow full access.
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-bypass",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        assert_eq!(
+            payload
+                .state
+                .lock()
+                .unwrap()
+                .agent_mode_consents
+                .get("bypasspermissions"),
+            Some(&vibex_core::AgentModeConsent::PersonChoice)
+        );
+        agent_switches_mode(&attachment, "bypassPermissions").await;
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("build"));
+        assert!(!state.is_applied_to_generation(generation));
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
+        assert!(changes.try_recv().is_err());
+
+        // The user's own change is not applied yet: it wins.
+        agent_switches_mode(&attachment, "build").await;
+        assert!(
+            payload
+                .runtime_config_state()
+                .is_applied_to_generation(generation)
+        );
+        let conn = open_database(&fixture.fixture.db_path).unwrap();
+        let user_choice = SessionRuntimeSelection {
+            mode_id: Some("build".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            ..fixture.selection.clone()
+        };
+        conn.execute(
+            "UPDATE agent_sessions SET desired_runtime_selection_json = ?2 WHERE session_id = ?1",
+            rusqlite::params![
+                fixture.session.id.as_str(),
+                serde_json::to_string(&user_choice).unwrap()
+            ],
+        )
+        .unwrap();
+        agent_switches_mode(&attachment, "review").await;
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("build"));
+        assert_eq!(state.effective_mode.as_deref(), Some("review"));
+        assert!(!state.is_applied_to_generation(generation));
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
+        assert!(changes.try_recv().is_err());
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// In a default `ask_on_risk` session, choosing `auto` or `bypass` on a
+    /// plan approval card exceeds the safety ceiling: instead of leaving the
+    /// session stuck in `plan`, Vibex downgrades it to `acceptEdits`, notifies
+    /// the user why, and reconciles the live adapter to `acceptEdits` before
+    /// the next turn. An unconsented Agent switch still stays in `plan` with a
+    /// warning notice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_plan_card_auto_or_bypass_downgrades_to_accept_edits_with_notice() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-plan-downgrade").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        payload.set_session_event_sender(event_tx);
+        {
+            let mut state = payload.state.lock().unwrap();
+            let config = state
+                .session_config_state
+                .as_mut()
+                .expect("fixture initializes session_config_state");
+            config.modes.push(vibex_core::ProviderSessionConfigValue {
+                value: "acceptEdits".to_string(),
+                label: Some("Accept Edits".to_string()),
+            });
+        }
+        let drain_warnings = |rx: &mut mpsc::UnboundedReceiver<ProviderSessionEvent>| {
+            let mut warnings = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if let ProviderSessionEvent::Event(provider_event) = event
+                    && let vibex_core::TimelinePayload::SystemNotice(notice) =
+                        provider_event.payload
+                    && notice.level == SystemNoticeLevel::Warning
+                {
+                    warnings.push(notice.message);
+                }
+            }
+            warnings
+        };
+
+        let mut changes = fixture.client.subscribe_agent_mode_changes();
+
+        // 1. Move to `plan`, approve with `exit-plan-auto` as Human -> Agent
+        // reports `auto`, which exceeds ask_on_risk and downgrades to
+        // `acceptEdits` with a visible warning.
+        agent_switches_mode(&attachment, "plan").await;
+        assert_eq!(
+            durable_session_mode(&fixture),
+            (
+                Some("plan".to_string()),
+                Some("plan".to_string()),
+                Some("plan".to_string()),
+            )
+        );
+        let _ = drain_warnings(&mut event_rx);
+        while changes.try_recv().is_ok() {}
+
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        agent_switches_mode(&attachment, "auto").await;
+
+        assert_eq!(
+            durable_session_mode(&fixture),
+            (
+                Some("acceptEdits".to_string()),
+                Some("acceptEdits".to_string()),
+                Some("acceptEdits".to_string()),
+            )
+        );
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.effective_mode.as_deref(), Some("auto"));
+        assert!(!state.is_applied_to_generation(generation));
+        assert_eq!(changes.try_recv().unwrap(), fixture.session.id);
+        let warnings = drain_warnings(&mut event_rx);
+        assert!(
+            warnings
+                .iter()
+                .any(|msg| msg.contains("auto") && msg.contains("acceptEdits")),
+            "expected downgrade warning mentioning auto and acceptEdits, got {warnings:?}"
+        );
+
+        // Next fenced turn reconciles the live adapter to `acceptEdits`.
+        let selection = {
+            let conn = open_database(&fixture.fixture.db_path).unwrap();
+            AgentSessionRuntimeRepository::get_runtime_state(&conn, &fixture.session.id)
+                .unwrap()
+                .unwrap()
+                .effective_runtime_selection
+                .unwrap()
+        };
+        assert_eq!(selection.mode_id.as_deref(), Some("acceptEdits"));
+        let binding = test_binding_for(
+            &fixture.session.id,
+            &fixture.fixture.profile_id,
+            &payload.acp_session(),
+        );
+        let request = AcpSendTurnRequest {
+            session_id: fixture.session.id.clone(),
+            message_submission_id: None,
+            required_runtime: Some(selection),
+            text: "continue after downgrade".to_string(),
+            attachments: Vec::new(),
+            workspace_root: fixture.fixture.workspace.display().to_string(),
+            binding,
+            runtime_resources: ProviderRuntimeResources::default(),
+            execution_identity: Some(ProviderTurnExecutionIdentity {
+                binding_id: attachment.binding_id().clone(),
+                activation_generation: generation,
+                model_id: payload.runtime_config_state().effective_model,
+            }),
+            event_sender: None,
+            usage_execution_context: None,
+            usage_counter_origin: AgentUsageCounterOrigin::Unknown,
+            usage_event_sender: None,
+        };
+        fixture
+            .client
+            .prepare_turn_execution(&request)
+            .await
+            .expect("reconciles downgraded acceptEdits before checking the turn fence");
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.effective_mode.as_deref(), Some("acceptEdits"));
+        assert!(state.is_applied_to_generation(generation));
+
+        // Re-ensure `acceptEdits` is advertised after replay's `session/set_mode`.
+        {
+            let mut state = payload.state.lock().unwrap();
+            let config = state
+                .session_config_state
+                .as_mut()
+                .expect("fixture initializes session_config_state");
+            if !config
+                .modes
+                .iter()
+                .any(|mode| mode.value.eq_ignore_ascii_case("acceptEdits"))
+            {
+                config.modes.push(vibex_core::ProviderSessionConfigValue {
+                    value: "acceptEdits".to_string(),
+                    label: Some("Accept Edits".to_string()),
+                });
+            }
+        }
+
+        // 2. Return to `plan` and choose `exit-plan-bypass` -> also downgrades
+        // to `acceptEdits` with a warning notice.
+        agent_switches_mode(&attachment, "plan").await;
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("plan"));
+        let _ = drain_warnings(&mut event_rx);
+        while changes.try_recv().is_ok() {}
+
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-bypass",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        agent_switches_mode(&attachment, "bypassPermissions").await;
+        assert_eq!(
+            durable_session_mode(&fixture).2.as_deref(),
+            Some("acceptEdits")
+        );
+        let state = payload.runtime_config_state();
+        assert_eq!(state.preferred_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(state.effective_mode.as_deref(), Some("bypassPermissions"));
+        assert!(!state.is_applied_to_generation(generation));
+        let warnings = drain_warnings(&mut event_rx);
+        assert!(
+            warnings
+                .iter()
+                .any(|msg| msg.contains("bypassPermissions") && msg.contains("acceptEdits")),
+            "expected downgrade warning mentioning bypassPermissions and acceptEdits, got {warnings:?}"
+        );
+
+        // 3. Without a human plan approval, an unconsented switch to `auto`
+        // from `plan` never upgrades to `acceptEdits` and emits a warning.
+        agent_switches_mode(&attachment, "plan").await;
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("plan"));
+        let _ = drain_warnings(&mut event_rx);
+
+        agent_switches_mode(&attachment, "auto").await;
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("plan"));
+        assert_eq!(
+            payload.runtime_config_state().preferred_mode.as_deref(),
+            Some("plan")
+        );
+        let warnings = drain_warnings(&mut event_rx);
+        assert!(
+            warnings
+                .iter()
+                .any(|msg| msg.contains("auto") && msg.contains("plan")),
+            "expected refusal warning mentioning auto and plan, got {warnings:?}"
+        );
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// The plan approval options `@agentclientprotocol/claude-agent-acp`
+    /// publishes for a session that offers auto and bypass.
+    fn claude_plan_approval_options() -> Vec<PermissionOptionSummary> {
+        [
+            ("exit-plan-auto", "allow_always"),
+            ("exit-plan-bypass", "allow_always"),
+            ("exit-plan-default", "allow_once"),
+            ("reject", "reject_once"),
+        ]
+        .into_iter()
+        .map(|(option_id, kind)| PermissionOptionSummary {
+            option_id: option_id.to_string(),
+            label: option_id.to_string(),
+            kind: kind.to_string(),
+        })
+        .collect()
+    }
+
+    /// Answers a plan approval card on the fixture's session through
+    /// `resolve_permission`, and returns the consents the attachment holds
+    /// afterwards.
+    async fn answer_plan_approval(
+        fixture: &RuntimeSwitchFixture,
+        options: Vec<PermissionOptionSummary>,
+        option_id: &str,
+        response: PermissionResponseKind,
+        responder: Option<vibex_core::ApprovalResponder>,
+    ) -> BTreeMap<String, vibex_core::AgentModeConsent> {
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let request_id = RequestId::new();
+        assert!(payload.insert_pending_permission(
+            &request_id,
+            PendingPermission {
+                rpc_id: json!(9001),
+                options,
+                risk_category: PermissionRiskCategory::CustomTool,
+                title: "ExitPlanMode".to_string(),
+                details: Vec::new(),
+            },
+        ));
+        fixture
+            .client
+            .resolve_permission(AcpPermissionResolution {
+                binding: test_restore_binding(
+                    &fixture.session.id,
+                    &fixture.fixture.profile_id,
+                    &payload.native_session_id,
+                ),
+                resolution: vibex_core::PermissionResolution {
+                    request_id,
+                    session_id: fixture.session.id.clone(),
+                    response,
+                    responder_device_id: None,
+                    provider_resolution_id: Some(option_id.to_string()),
+                    note: None,
+                    responder,
+                    resolved_at_ms: unix_timestamp_ms(),
+                },
+            })
+            .await
+            .unwrap();
+        payload.state.lock().unwrap().agent_mode_consents.clone()
+    }
+
+    #[test]
+    fn every_plan_approval_option_maps_to_its_mode_and_published_kind() {
+        for (option_id, mode, kind) in [
+            ("exit-plan-bypass", "bypassPermissions", "allow_always"),
+            (
+                "exit-plan-clear-bypass",
+                "bypassPermissions",
+                "allow_always",
+            ),
+            ("exit-plan-auto", "auto", "allow_always"),
+            ("exit-plan-clear-auto", "auto", "allow_always"),
+            ("exit-plan-accept-edits", "acceptEdits", "allow_always"),
+            (
+                "exit-plan-clear-accept-edits",
+                "acceptEdits",
+                "allow_always",
+            ),
+            ("exit-plan-default", "default", "allow_once"),
+        ] {
+            assert_eq!(
+                mode_granted_by_permission_option(option_id),
+                Some((mode, kind)),
+                "{option_id}"
+            );
+        }
+        for option_id in [
+            "allow-once",
+            "allow-with-updates",
+            "reject",
+            "bypassPermissions",
+        ] {
+            assert_eq!(
+                mode_granted_by_permission_option(option_id),
+                None,
+                "{option_id}"
+            );
+        }
+    }
+
+    /// A plan approval lets the Agent widen the session only when a person
+    /// chose that mode, with the option kind the adapter publishes for it. A
+    /// narrower later choice takes the broader one back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plan_approval_consents_only_to_a_persons_exact_choice() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-plan-consent").await else {
+            return;
+        };
+        let person = Some(vibex_core::ApprovalResponder::Human);
+        let auto_consent = BTreeMap::from([(
+            "auto".to_string(),
+            vibex_core::AgentModeConsent::PersonChoice,
+        )]);
+
+        // A parent Agent answering its child's card, or a scheduled policy
+        // that names nobody, never lets the Agent widen the session.
+        for responder in [
+            Some(vibex_core::ApprovalResponder::ParentAgent {
+                session_id: VibexSessionId::new(),
+                task_id: vibex_core::AgentDelegationId::new(),
+            }),
+            None,
+        ] {
+            let consents = answer_plan_approval(
+                &fixture,
+                claude_plan_approval_options(),
+                "exit-plan-auto",
+                PermissionResponseKind::AlwaysAllowForSession,
+                responder,
+            )
+            .await;
+            assert!(consents.is_empty(), "{consents:?}");
+        }
+
+        let consents = answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            person.clone(),
+        )
+        .await;
+        assert_eq!(consents, auto_consent);
+
+        // "Yes, manually approve edits" takes the broader choice back.
+        let consents = answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-default",
+            PermissionResponseKind::Approve,
+            person.clone(),
+        )
+        .await;
+        assert_eq!(
+            consents,
+            BTreeMap::from([(
+                "default".to_string(),
+                vibex_core::AgentModeConsent::PersonChoice
+            )])
+        );
+
+        // An option published under another kind than the adapter gives that
+        // choice is not the choice it claims to be.
+        let mut relabelled = claude_plan_approval_options();
+        relabelled[1].kind = "allow_once".to_string();
+        let consents = answer_plan_approval(
+            &fixture,
+            relabelled,
+            "exit-plan-bypass",
+            PermissionResponseKind::Approve,
+            person.clone(),
+        )
+        .await;
+        assert!(consents.is_empty(), "{consents:?}");
+
+        // The clear-context variant grants the same mode.
+        let mut clearing = claude_plan_approval_options();
+        clearing[0].option_id = "exit-plan-clear-auto".to_string();
+        let consents = answer_plan_approval(
+            &fixture,
+            clearing,
+            "exit-plan-clear-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            person,
+        )
+        .await;
+        assert_eq!(consents, auto_consent);
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// The user choosing the session's mode themselves takes back everything
+    /// the Agent was allowed to move into before, including the mode the
+    /// session ran before the Agent last changed it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_users_own_mode_change_revokes_every_agent_consent() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-revoke").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+        let generation = attachment.fence().activation_generation as i64;
+        answer_plan_approval(
+            &fixture,
+            claude_plan_approval_options(),
+            "exit-plan-auto",
+            PermissionResponseKind::AlwaysAllowForSession,
+            Some(vibex_core::ApprovalResponder::Human),
+        )
+        .await;
+        // The Agent leaves `build` on its own: returning to it stays allowed.
+        agent_switches_mode(&attachment, "review").await;
+        assert_eq!(
+            payload
+                .state
+                .lock()
+                .unwrap()
+                .agent_mode_consents
+                .get("build"),
+            Some(&vibex_core::AgentModeConsent::AlreadyHeld)
+        );
+
+        let state = payload.runtime_config_state();
+        let result = fixture
+            .client
+            .apply_runtime_config_mutation(
+                &attachment,
+                SessionRuntimeConfigMutationRequest {
+                    session_id: fixture.session.id.clone(),
+                    expected_revision: state.state_revision,
+                    expected_binding_id: attachment.binding_id().clone(),
+                    expected_activation_generation: generation,
+                    patch: SessionRuntimeConfigPatch {
+                        mode_id: Some("plan".to_string()),
+                        ..Default::default()
+                    },
+                },
+                true,
+                AttachmentMutationMode::Current,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.state.preferred_mode.as_deref(), Some("plan"));
+        assert!(payload.state.lock().unwrap().agent_mode_consents.is_empty());
+
+        for mode in ["auto", "build"] {
+            agent_switches_mode(&attachment, mode).await;
+            assert_eq!(
+                payload.runtime_config_state().preferred_mode.as_deref(),
+                Some("plan"),
+                "{mode}"
+            );
+        }
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mode_report_during_a_vibex_config_change_is_left_to_that_change() {
+        let Some(fixture) = runtime_switch_fixture("agent-mode-in-flight").await else {
+            return;
+        };
+        let attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .unwrap();
+        let payload = attachment.payload();
+
+        {
+            let _in_flight = ConfigMutationInFlight::begin(&payload);
+            agent_switches_mode(&attachment, "review").await;
+            let state = payload.runtime_config_state();
+            assert_eq!(
+                state.preferred_mode.as_deref(),
+                Some("build"),
+                "the mutation on the wire confirms its own answer"
+            );
+            assert_eq!(state.effective_mode.as_deref(), Some("build"));
+        }
+        assert_eq!(payload.state.lock().unwrap().config_mutations_in_flight, 0);
+
+        // A mode replayed from history by `session/load` is not a new change.
+        payload.replay_history(vec![json!({
+            "sessionId": payload.native_session_id,
+            "update": { "sessionUpdate": "current_mode_update", "currentModeId": "review" }
+        })]);
+        assert_eq!(payload.begin_agent_mode_adoption(), None);
+        assert_eq!(
+            payload.runtime_config_state().preferred_mode.as_deref(),
+            Some("build")
+        );
+        assert_eq!(durable_session_mode(&fixture).2.as_deref(), Some("build"));
+
+        release_runtime_switch_fixture(fixture);
+    }
+
+    /// `current_mode_update` keeps the Agent quirks the option update already
+    /// had: ZCode's `auto` reports the concrete mode that handled a turn, and
+    /// Pi's modes are thinking levels.
+    #[tokio::test]
+    async fn a_mode_report_keeps_the_zcode_and_pi_mode_quirks() {
+        for (agent, pinned, reported, effective) in [
+            (
+                crate::registry::ZCODE_AGENT_ID,
+                Some("auto"),
+                "build",
+                Some("auto"),
+            ),
+            (PI_AGENT_ID, None, "high", None),
+            // The routing control: any other Agent does report its mode.
+            (OPENCODE_AGENT_ID, Some("build"), "review", Some("review")),
+        ] {
+            let workspace = tempfile::tempdir().unwrap();
+            let db_path = workspace.path().join("vibex.db");
+            let client = AcpRuntimeClient::new(ProviderConfigService::new(&db_path));
+            let snapshot = lifecycle_spawn_snapshot(ProviderProfileId::new());
+            let process_key = lifecycle_process_key(workspace.path(), &snapshot);
+            let agent_id = AgentId::parse(agent).unwrap();
+            let lease = client
+                .process_registry
+                .acquire_reusable_with_snapshot(
+                    process_key.clone(),
+                    Some(snapshot.clone()),
+                    move |process_instance_id| async move {
+                        Ok(test_process_with_agent_and_projection(
+                            agent_id,
+                            AcpModelIdProjection::default(),
+                            process_instance_id,
+                            None,
+                            None,
+                            None,
+                            Arc::new(DisabledAcpTerminalHost),
+                            false,
+                            false,
+                        ))
+                    },
+                    |_| async { Ok(()) },
+                )
+                .await
+                .unwrap();
+            let session_id = VibexSessionId::new();
+            let attachment = register_lifecycle_attachment(&client, &session_id, lease, 1).await;
+            if let Some(pinned) = pinned {
+                pin_attachment_mode(&attachment, pinned);
+            }
+            let payload = attachment.payload();
+            let before = payload.runtime_config_state();
+
+            // The two passes the process makes when it routes the update.
+            payload.handle_session_update(&json!({
+                "sessionId": payload.native_session_id,
+                "update": { "sessionUpdate": "current_mode_update", "currentModeId": reported }
+            }));
+            let adoption = payload.begin_agent_mode_adoption();
+            let after = payload.runtime_config_state();
+            assert_eq!(after.preferred_mode, before.preferred_mode, "{agent}");
+            assert_eq!(after.effective_mode.as_deref(), effective, "{agent}");
+            if after.effective_mode == before.effective_mode {
+                assert_eq!(adoption, None, "{agent}");
+                assert_eq!(
+                    after.applied_activation_generation, before.applied_activation_generation,
+                    "{agent}"
+                );
+            } else {
+                assert_eq!(
+                    adoption.map(|adoption| adoption.mode).as_deref(),
+                    effective,
+                    "{agent}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mode_report_updates_the_discovered_current_mode() {
+        let Some(fixture) = MockAcpFixture::create("agent-mode-discovery") else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: None,
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        let payload = client.current_attachment(&session_id).unwrap().payload();
+        payload.state.lock().unwrap().session_config_state = Some(ProviderSessionConfigState {
+            provider_kind: ProviderKind::Acp,
+            provider_profile_id: None,
+            native_session_id: None,
+            current_model: None,
+            models: Vec::new(),
+            current_mode: Some(ProviderSessionConfigValue {
+                value: "build".to_string(),
+                label: None,
+            }),
+            modes: Vec::new(),
+            options: Vec::new(),
+            source: "test".to_string(),
+            updated_at_ms: 0,
+            metadata: Vec::new(),
+        });
+
+        payload.handle_session_update(&json!({
+            "sessionId": payload.native_session_id,
+            "update": { "sessionUpdate": "current_mode_update", "currentModeId": "review" }
+        }));
+        {
+            let state = payload.state.lock().unwrap();
+            assert_eq!(state.current_mode_id.as_deref(), Some("review"));
+            assert_eq!(
+                state
+                    .session_config_state
+                    .as_ref()
+                    .and_then(|discovery| discovery.current_mode.as_ref())
+                    .map(|mode| mode.value.as_str()),
+                Some("review")
+            );
+        }
 
         client.close_session(&binding).await.unwrap();
         fixture.cleanup();
@@ -54809,6 +59441,8 @@ for line in sys.stdin:
             opencode_error_bridge_enabled: false,
             attachment_router: Arc::downgrade(&client.attachment_router),
             quota_updates: client.quota_updates.clone(),
+            agent_mode_changes: client.agent_mode_changes.clone(),
+            database_path: None,
             observability: client.observability.clone(),
             log_context: RuntimeLogContext::new("test_v1_bus"),
             lifecycle_events: Mutex::new(Vec::new()),

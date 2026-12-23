@@ -1,6 +1,6 @@
 [package]
 name = "vibex-desktop"
-version = "0.1.17"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,24 +20,35 @@ gpui_tokio.workspace = true
 # syntax list lives here now.
 gpui-component = { workspace = true, features = [
   "gpui-fast",
+  "tree-sitter-astro",
   "tree-sitter-bash",
   "tree-sitter-c",
+  "tree-sitter-cmake",
   "tree-sitter-cpp",
   "tree-sitter-csharp",
   "tree-sitter-css",
   "tree-sitter-diff",
+  "tree-sitter-ejs",
+  "tree-sitter-elixir",
+  "tree-sitter-erb",
   "tree-sitter-go",
+  "tree-sitter-graphql",
   "tree-sitter-html",
   "tree-sitter-java",
   "tree-sitter-javascript",
+  "tree-sitter-jsdoc",
   "tree-sitter-kotlin",
   "tree-sitter-lua",
+  "tree-sitter-make",
   "tree-sitter-markdown",
   "tree-sitter-php",
+  "tree-sitter-proto",
   "tree-sitter-python",
   "tree-sitter-ruby",
   "tree-sitter-rust",
+  "tree-sitter-scala",
   "tree-sitter-sql",
+  "tree-sitter-svelte",
   "tree-sitter-swift",
   "tree-sitter-toml",
   "tree-sitter-tsx",
@@ -88,7 +99,7 @@ rfd = { version = "0.17.2", default-features = false, features = ["wayland", "xd
 reqwest.workspace = true
 vibex-agent = { path = "../../crates/agent" }
 vibex-bot = { path = "../../crates/bot" }
-vibex-speech = { path = "../../crates/speech" }
+vibex-speech = { path = "../../crates/speech", features = ["native-capture"] }
 vibex-browser = { path = "../../crates/browser" }
 vibex-computer = { path = "../../crates/computer" }
 vibex-phone = { path = "../../crates/phone" }
@@ -99,7 +110,7 @@ vibex-config-switch = { path = "../../crates/config-switch", features = ["os-key
 vibex-content = { path = "../../crates/content" }
 vibex-core = { path = "../../crates/core" }
 vibex-desktop-model = { path = "../../crates/desktop-model" }
-vibex-desktop-runtime = { path = "../../crates/desktop-runtime", features = ["os-keychain"] }
+vibex-desktop-runtime = { path = "../../crates/desktop-runtime", features = ["os-keychain", "native-audio"] }
 vibex-backend = { path = "../../crates/vibex-backend", features = ["native"] }
 vibex-client = { path = "../tui" }
 vibex-tui = { path = "../../crates/vibex-tui" }
@@ -119,7 +130,7 @@ vibex-terminal = { path = "../../crates/terminal" }
 vibex-workspace-snapshot = { path = "../../crates/workspace-snapshot" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.23" }
+gpui_wgpu = { package = "gpui-fast-wgpu", version = "=0.1.24" }
 libc.workspace = true
 # Same version gpui-fast already resolves; needed so the Linux `PlatformWindow`
 # wrapper in `platform::bounded_text` can forward `HasWindowHandle` and
@@ -133,17 +144,19 @@ gtk = { version = "0.19" }
 # and would keep the vulnerable glib in the graph on its own.
 tray-icon = { workspace = true, features = ["ksni"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Same version gpui-fast already resolves; needed by `bot_live_overlay` for
+# AppKit NSWindow capture-exclusion and click-through flags.
+raw-window-handle = "0.6"
+
 [target.'cfg(target_os = "windows")'.dependencies]
-# Same versions gpui-fast already resolves; needed so the Windows
-# `PlatformWindow` wrapper in `platform::windows_frame_schedule` can forward
-# `HasWindowHandle`, `HasDisplayHandle`, and `get_raw_handle`, and drive Win32
-# VSync invalidation without adding new crates to the graph.
+# Same versions gpui-fast already resolves; needed by `bot_live_overlay` and
+# `code_workbench::trash` without adding new crates to the graph.
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
-  "Win32_System_Performance",
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell"] }

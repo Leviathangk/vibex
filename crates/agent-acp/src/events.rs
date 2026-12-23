@@ -107,6 +107,20 @@ pub enum CanonicalAgentEvent {
 }
 
 impl CanonicalAgentEvent {
+    /// The tool extension slot of an activity event, to fill or change.
+    pub(crate) fn raw_extension_slot(&mut self) -> Option<&mut Option<AgentEventRawExtension>> {
+        match self {
+            Self::ToolCall(payload) => Some(&mut payload.raw_extension),
+            Self::CommandExecution(payload) => Some(&mut payload.raw_extension),
+            Self::FileOperation(payload) => Some(&mut payload.raw_extension),
+            Self::WebSearch(payload) => Some(&mut payload.raw_extension),
+            Self::ImageGeneration(payload) => Some(&mut payload.raw_extension),
+            Self::Collaboration(payload) => Some(&mut payload.raw_extension),
+            Self::TodoUpdate(payload) => Some(&mut payload.raw_extension),
+            _ => None,
+        }
+    }
+
     pub const fn kind_name(&self) -> &'static str {
         match self {
             Self::AgentMessage(_) => "agent_message",
@@ -1190,6 +1204,13 @@ pub fn parse_event_meta(value: Option<&Value>) -> BTreeMap<String, String> {
             break;
         }
         let normalized = normalized_kind(key);
+        // Claude Code nests its attribution and tool result under
+        // `_meta.claudeCode`; keep a bounded projection of it.
+        if normalized == "claude_code" {
+            crate::claude_meta::ClaudeCodeMeta::from_namespace(value)
+                .write_event_meta(&mut parsed, EVENT_META_LIMIT);
+            continue;
+        }
         // Antigravity carries MCP attribution under `_meta.mcp = {server, tool}`.
         if normalized == "mcp"
             && let Some(mcp) = value.as_object()
@@ -1220,8 +1241,12 @@ pub fn parse_event_meta(value: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 fn allowed_meta_key(key: &str) -> bool {
+    let normalized = normalized_kind(key);
+    if crate::claude_meta::is_claude_event_meta_key(&normalized) {
+        return true;
+    }
     matches!(
-        normalized_kind(key).as_str(),
+        normalized.as_str(),
         "exit_code"
             | "status"
             | "phase"
@@ -1238,14 +1263,39 @@ fn allowed_meta_key(key: &str) -> bool {
     )
 }
 
+/// Keys a crowded metadata map keeps before any other: where the row belongs
+/// and which subagent it launched. Claude Code alone can fill the whole
+/// limit, and alphabetical order would otherwise decide what is dropped.
+const PRIORITY_EVENT_META_KEYS: [&str; 4] = [
+    crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
+    crate::claude_meta::CLAUDE_SUBAGENT_REF_META_KEY,
+    crate::claude_meta::CLAUDE_TOOL_NAME_META_KEY,
+    crate::claude_meta::CLAUDE_SUBAGENT_TYPE_META_KEY,
+];
+
 fn canonical_event_meta(meta: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    meta.iter()
+    let allowed = meta
+        .iter()
         .filter_map(|(key, value)| {
             let key = normalized_kind(key);
             allowed_meta_key(&key).then(|| (key, value.clone()))
         })
-        .take(EVENT_META_LIMIT)
-        .collect()
+        .collect::<BTreeMap<_, _>>();
+    if allowed.len() <= EVENT_META_LIMIT {
+        return allowed;
+    }
+    let mut canonical = PRIORITY_EVENT_META_KEYS
+        .iter()
+        .filter_map(|key| allowed.get_key_value(*key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    for (key, value) in allowed {
+        if canonical.len() >= EVENT_META_LIMIT {
+            break;
+        }
+        canonical.entry(key).or_insert(value);
+    }
+    canonical
 }
 
 fn generic_tool_call(input: &AgentEventInput) -> CanonicalAgentEvent {
@@ -1822,7 +1872,7 @@ fn summary_value(value: &Value) -> String {
     }
 }
 
-fn stable_json_text(value: &Value) -> String {
+pub(crate) fn stable_json_text(value: &Value) -> String {
     serde_json::to_string(&sorted_json_value(value)).unwrap_or_else(|_| "null".to_string())
 }
 
@@ -1968,10 +2018,12 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn canonical_enum_converts_every_variant() {
-        let extension = None;
-        let variants = vec![
+    /// One event of every canonical kind, the activity ones carrying
+    /// `extension`.
+    fn every_canonical_variant(
+        extension: Option<vibex_core::AgentEventRawExtension>,
+    ) -> Vec<CanonicalAgentEvent> {
+        vec![
             CanonicalAgentEvent::AgentMessage(AgentMessagePayload {
                 text: "answer".to_string(),
                 is_final: true,
@@ -2056,12 +2108,67 @@ mod tests {
                 level: vibex_core::SystemNoticeLevel::Info,
                 message: "notice".to_string(),
             }),
-        ];
-        let kinds = variants
+        ]
+    }
+
+    #[test]
+    fn canonical_enum_converts_every_variant() {
+        let kinds = every_canonical_variant(None)
             .into_iter()
             .map(|event| event.into_timeline_payload().kind())
             .collect::<Vec<_>>();
         assert_eq!(kinds.len(), 12);
+    }
+
+    /// Every event that can carry a full detail hands it to storage: the
+    /// payload gives it up, keeps the marker, and a summary of it holds no
+    /// unbounded text.
+    #[test]
+    fn every_slot_that_takes_a_full_detail_gives_it_up_to_storage() {
+        let detail = vibex_core::AgentEventFullDetail::new(
+            None,
+            Some("o".repeat(vibex_core::AgentEventRawExtension::ROW_TEXT_LIMIT * 4)),
+            None,
+            Vec::new(),
+            false,
+        );
+        let extension = vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            Some("{}".to_string()),
+            None,
+            Vec::new(),
+            BTreeMap::new(),
+            false,
+        )
+        .with_full_detail(Some(detail.clone()));
+        let mut slots = 0;
+        for mut event in every_canonical_variant(None) {
+            let kind = event.kind_name();
+            let Some(slot) = event.raw_extension_slot() else {
+                continue;
+            };
+            slots += 1;
+            *slot = Some(extension.clone());
+            let mut payload = event.into_timeline_payload();
+            assert!(payload.raw_extension().is_some(), "{kind}");
+            assert!(payload.carries_tool_detail(), "{kind}");
+            assert!(
+                payload.clone().into_summary().approximate_bytes() < 2_048,
+                "{kind}: a summary drops the full detail"
+            );
+            assert_eq!(payload.take_full_detail(), Some(detail.clone()), "{kind}");
+            let stored = payload.raw_extension().unwrap();
+            assert!(
+                stored.has_full_detail && stored.full_detail.is_none(),
+                "{kind}"
+            );
+            assert!(payload.withholds_full_detail(), "{kind}");
+            assert!(
+                payload.carries_tool_detail(),
+                "{kind}: a row whose detail is stored still has more to open"
+            );
+        }
+        assert_eq!(slots, 7, "every activity kind has a slot");
     }
 
     #[test]
@@ -2935,5 +3042,101 @@ mod tests {
             &normalize_agent_event(AgentEventEnricherKind::StandardCoding, &ambiguous)[0].event,
             CanonicalAgentEvent::ToolCall(_)
         ));
+    }
+
+    /// A crowded map keeps the keys that say where a row belongs and which
+    /// subagent it launched; alphabetical order decides only the rest. Every
+    /// Claude Code key fills the limit on its own, so a key that sorts ahead
+    /// of them must not push the attribution out.
+    #[test]
+    fn crowded_event_meta_keeps_subagent_attribution() {
+        assert_eq!(
+            crate::claude_meta::CLAUDE_EVENT_META_KEYS.len(),
+            EVENT_META_LIMIT
+        );
+        let mut meta = crate::claude_meta::CLAUDE_EVENT_META_KEYS
+            .iter()
+            .map(|key| (key.to_string(), "1".to_string()))
+            .collect::<BTreeMap<_, _>>();
+        meta.insert("agent".into(), "a".into());
+        meta.insert("description".into(), "d".into());
+        meta.insert("kind".into(), "k".into());
+        assert!(meta.len() > EVENT_META_LIMIT);
+        let canonical = canonical_event_meta(&meta);
+        assert_eq!(canonical.len(), EVENT_META_LIMIT);
+        for key in PRIORITY_EVENT_META_KEYS {
+            assert!(canonical.contains_key(key), "{key} was dropped");
+        }
+
+        let small = BTreeMap::from([("kind".to_string(), "k".to_string())]);
+        assert_eq!(canonical_event_meta(&small), small);
+    }
+
+    /// Claude Code's nested `_meta.claudeCode` reaches the event metadata as a
+    /// bounded projection: attribution and markers, never the tool's output.
+    #[test]
+    fn claude_code_meta_is_read_into_bounded_event_meta() {
+        let mut event = input("Read", json!({"file_path": "src/lib.rs"}));
+        event.meta = parse_event_meta(Some(&json!({
+            "claudeCode": {
+                "toolName": "Read",
+                "parentToolUseId": "toolu_agent",
+                "toolResponse": {
+                    "file": {"content": "fn secret_body() {}"},
+                    "backgroundTaskId": "bash_2"
+                }
+            },
+            "status": "completed"
+        })));
+        assert_eq!(
+            event
+                .meta
+                .get(crate::claude_meta::CLAUDE_TOOL_NAME_META_KEY)
+                .map(String::as_str),
+            Some("Read")
+        );
+        assert!(
+            event
+                .meta
+                .values()
+                .all(|value| !value.contains("secret_body"))
+        );
+
+        let extension = event.raw_extension().expect("the event carries metadata");
+        assert_eq!(
+            extension
+                .meta
+                .get(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY)
+                .map(String::as_str),
+            Some("toolu_agent")
+        );
+        assert_eq!(
+            extension
+                .meta
+                .get(crate::claude_meta::CLAUDE_BACKGROUND_TASK_ID_META_KEY)
+                .map(String::as_str),
+            Some("bash_2")
+        );
+        let parsed = crate::claude_meta::ClaudeCodeMeta::from_event_meta(&extension.meta);
+        assert_eq!(parsed.parent_tool_use_id.as_deref(), Some("toolu_agent"));
+
+        // A collapsed row still knows which subagent made it and which tool
+        // it is; the background task id is detail.
+        let summary = extension.into_summary();
+        assert_eq!(
+            summary.meta.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY,
+                crate::claude_meta::CLAUDE_TOOL_NAME_META_KEY,
+            ]
+        );
+        assert!(!summary.carries_tool_detail());
+        assert_eq!(
+            summary
+                .meta
+                .get(crate::claude_meta::CLAUDE_PARENT_TOOL_USE_ID_META_KEY)
+                .map(String::as_str),
+            Some("toolu_agent")
+        );
     }
 }

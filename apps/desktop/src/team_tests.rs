@@ -3547,9 +3547,100 @@ fn apply_loaded_ui_state_evicts_side_chat_sessions_from_sidebar_and_publishes_id
 }
 
 #[gpui::test]
+fn remote_sidebar_organization_evicts_side_chats_and_tracks_parents_without_polluting_local_state(
+    cx: &mut TestAppContext,
+) {
+    let (workbench, cx, _) = fixture(cx, 1);
+    workbench.update(cx, |workbench, _cx| {
+        let main = session(0);
+        let side_with_parent = session(12);
+        let side_id_only = session(13);
+        workbench.sessions = vec![main.clone(), side_with_parent.clone(), side_id_only.clone()];
+        workbench
+            .sidebar_mirrors
+            .upsert(crate::sidebar_mirror::RuntimeSidebarMirror {
+                runtime_id: "remote-dev-home".to_string(),
+                display_name: "dev-home".to_string(),
+                is_live: true,
+                synced_at_ms: Some(1),
+                projects: Vec::new(),
+                workspaces: Vec::new(),
+                sessions: vec![
+                    crate::sidebar_mirror::SidebarSessionMirror::from_session(&main),
+                    crate::sidebar_mirror::SidebarSessionMirror::from_session(&side_with_parent),
+                    crate::sidebar_mirror::SidebarSessionMirror::from_session(&side_id_only),
+                ],
+                session_groups: Vec::new(),
+                organization: None,
+                attention_session_ids: BTreeSet::new(),
+                running_session_count: 0,
+                bot_managed_sessions: BTreeMap::new(),
+                bot_created_session_ids: BTreeSet::new(),
+            });
+
+        let mut snapshot = vibex_core::RemoteSidebarOrganizationSnapshot {
+            revision: 7,
+            ..Default::default()
+        };
+        snapshot
+            .side_chat_session_ids
+            .push(side_id_only.id.as_str().to_string());
+        snapshot.side_chat_parents.insert(
+            side_with_parent.id.as_str().to_string(),
+            main.id.as_str().to_string(),
+        );
+
+        workbench.apply_remote_sidebar_organization_snapshot(&snapshot);
+
+        assert_eq!(
+            workbench
+                .sessions
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            vec![main.id.clone()],
+            "remote side chats advertised by sidebar_organization must be evicted from desktop sessions"
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_with_parent.id.as_str()),
+            Some(&side_with_parent)
+        );
+        assert_eq!(
+            workbench
+                .side_chat_sessions_by_id
+                .get(side_id_only.id.as_str()),
+            Some(&side_id_only)
+        );
+        assert_eq!(
+            workbench.side_chat_session_id_for(main.id.as_str()),
+            Some(side_with_parent.id.as_str().to_string()),
+            "remote parent mapping must resolve existing side chats so desktop reuses them and shows badges"
+        );
+        assert!(
+            workbench.ui_state.session.side_chat_sessions.is_empty(),
+            "remote side-chat links must not pollute local desktop-ui-state.json"
+        );
+        let mirror = workbench
+            .sidebar_mirrors
+            .get("remote-dev-home")
+            .expect("remote mirror should remain registered");
+        assert!(
+            mirror
+                .sessions
+                .iter()
+                .all(|item| item.id != side_with_parent.id && item.id != side_id_only.id),
+            "remote side chats must be stripped from sidebar mirrors"
+        );
+    });
+}
+
+#[gpui::test]
 fn side_chat_companion_is_isolated_from_main_session_companion(cx: &mut TestAppContext) {
     let (workbench, cx, _) = fixture(cx, 1);
     cx.update(|window, cx| {
+        cx.set_reduce_motion(false);
         workbench.update(cx, |workbench, cx| {
             let main = session(0);
             let mut side_chat = session(11);
@@ -3566,15 +3657,17 @@ fn side_chat_companion_is_isolated_from_main_session_companion(cx: &mut TestAppC
             workbench
                 .side_chat_sessions_by_id
                 .insert(side_id.as_str().to_string(), side_chat);
-            let _ = workbench.ui_state.arena.unlock("claude");
+            let _ = workbench.ui_state.arena.unlock("codex");
 
             // Give both main (Idle) and side chat (Running) the same unlocked Agent.
             workbench.borrow_session_view(&main_id);
+            workbench.agent_loading = false;
             workbench.timeline.session_id = Some(main_id.clone());
-            workbench.runtime_selection = Some(selection_state("claude-sonnet"));
+            workbench.runtime_selection = Some(selection_state("gpt-5"));
             workbench.with_session_view(&side_id, |this| {
+                this.agent_loading = false;
                 this.timeline.session_id = Some(side_id.clone());
-                this.runtime_selection = Some(selection_state("claude-sonnet"));
+                this.runtime_selection = Some(selection_state("gpt-5"));
             });
 
             // Simulate repeated alternating frames between main chat (Idle) and
@@ -3744,18 +3837,18 @@ fn sidebar_side_chat_status_reflects_running_needs_input_error_unread_and_idle(
 
 #[gpui::test]
 fn clicking_side_chat_mention_opens_right_panel_and_blocks_nesting(cx: &mut TestAppContext) {
-    let (workbench, cx, _) = fixture(cx, 1);
-    cx.update(|window, cx| {
-        workbench.update(cx, |workbench, cx| {
-            let main_a = session(0);
-            let main_b = session(14);
-            let mut side_chat = session(15);
-            side_chat.title = "侧聊".to_string();
-            let main_a_id = main_a.id.clone();
-            let main_b_id = main_b.id.clone();
-            let side_id = side_chat.id.clone();
+    let main_a = session(0);
+    let main_b = session(14);
+    let mut side_chat = session(15);
+    side_chat.title = "侧聊".to_string();
+    let main_a_id = main_a.id.clone();
+    let main_b_id = main_b.id.clone();
+    let side_id = side_chat.id.clone();
 
-            workbench.sessions = vec![main_a, main_b];
+    let (workbench, vcx, _) = fixture(cx, 1);
+    vcx.update(|window, cx| {
+        workbench.update(cx, |workbench, cx| {
+            workbench.sessions = vec![main_a.clone(), main_b];
             workbench.selected_session_id = Some(main_a_id.clone());
             workbench
                 .ui_state
@@ -3764,7 +3857,7 @@ fn clicking_side_chat_mention_opens_right_panel_and_blocks_nesting(cx: &mut Test
                 .insert(main_a_id.as_str().to_string(), side_id.as_str().to_string());
             workbench
                 .side_chat_sessions_by_id
-                .insert(side_id.as_str().to_string(), side_chat);
+                .insert(side_id.as_str().to_string(), side_chat.clone());
             workbench.ui_state.workbench.preview_visible = false;
 
             // Clicking a `@侧聊` session mention chip inside main_a opens the
@@ -3815,9 +3908,20 @@ fn clicking_side_chat_mention_opens_right_panel_and_blocks_nesting(cx: &mut Test
 
             // Side chats must never join an ad-hoc main split pane.
             assert!(!workbench.session_can_join_ad_hoc_split(side_id.as_str()));
+        });
+    });
 
-            // Restoring a persisted state that accidentally saved the side-chat
-            // id as `selected_session_id` heals back to its parent main session.
+    // Restoring a persisted state that accidentally saved the side-chat
+    // id as `selected_session_id` heals back to its parent main session.
+    // Run on a cold workbench before a runtime workspace is attached to
+    // `code_workbench`.
+    let (restored_workbench, vcx, _) = fixture(cx, 1);
+    vcx.update(|_, cx| {
+        restored_workbench.update(cx, |workbench, cx| {
+            workbench.sessions = vec![main_a];
+            workbench
+                .side_chat_sessions_by_id
+                .insert(side_id.as_str().to_string(), side_chat);
             let mut persisted = DesktopUiStateV1::default();
             persisted.workbench.selected_session_id = Some(side_id.as_str().to_string());
             persisted

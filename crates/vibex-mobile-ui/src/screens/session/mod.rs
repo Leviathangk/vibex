@@ -47,8 +47,8 @@ mod workbench;
 pub(crate) use pager::track_text_selection;
 use pager::{Pager, ShellPage};
 pub use tree::{
-    SidebarCardSlice, SidebarRowKind, SidebarRowView, SidebarSessionFilter, SidebarSessionFilters,
-    SidebarSessionSortMode, SidebarTree,
+    SidebarBotBadge, SidebarCardSlice, SidebarRowKind, SidebarRowView, SidebarSessionFilter,
+    SidebarSessionFilters, SidebarSessionSortMode, SidebarSideChatBadgeState, SidebarTree,
 };
 use workbench::WorkbenchTab;
 
@@ -404,6 +404,9 @@ pub struct QueuedMessageView {
     pub text: String,
     pub attachment_count: usize,
     pub scheduled_at_ms: Option<i64>,
+    /// True while this row is an optimistic local placeholder awaiting the
+    /// desktop authority's assigned `message_id`.
+    pub pending: bool,
 }
 
 /// One prompt already sent, for the composer's history sheet.
@@ -489,8 +492,8 @@ pub enum PermissionChoice {
     Deny,
 }
 
-/// Answers a permission card.
-type PermissionAction = Rc<dyn Fn(&str, PermissionChoice)>;
+/// Answers a permission card with the exact button the user pressed.
+type PermissionAction = Rc<dyn Fn(&str, &PermissionOption)>;
 
 /// One button of a permission card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -498,6 +501,11 @@ pub struct PermissionOption {
     pub id: String,
     pub label: String,
     pub choice: PermissionChoice,
+    /// The provider's own option id, when the request carried one. Sending it
+    /// back applies exactly this button; two buttons can share a `choice`
+    /// (plan approval offers "auto" and "bypass permissions" as two
+    /// always-allow options), so the choice alone is not enough.
+    pub provider_id: Option<String>,
 }
 
 /// A permission the Agent is waiting on.
@@ -601,8 +609,9 @@ type OpenDiff = CollapseAction;
 type SessionMenu = FolderNameAction;
 
 use crate::screens::new_session::{
-    NewSessionFilingChoice, NewSessionFilingTarget, NewSessionHost, ProjectBrowserHost,
-    WorkspaceChoice, new_session as new_session_page, project_browser_sheet as project_browser,
+    NewBotHost, NewBotRoomHost, NewSessionFilingChoice, NewSessionFilingTarget, NewSessionHost,
+    NewSessionMode, ProjectBrowserHost, WorkspaceChoice, new_session as new_session_page,
+    project_browser_sheet as project_browser,
 };
 
 /// A callback with no arguments.
@@ -907,6 +916,12 @@ pub struct SessionHost {
     /// Whether a new session is being written on the conversation page, and
     /// what it can be started with.
     pub new_session_open: Signal<bool>,
+    /// Active mode of the unified creation screen (`Session`, `Bot`, or `Group`).
+    pub new_creation_mode: Signal<NewSessionMode>,
+    /// Optional mobile-native New Bot creator bindings.
+    pub new_bot: Option<NewBotHost>,
+    /// Optional mobile-native New Bot Group Chat creator bindings.
+    pub new_bot_room: Option<NewBotRoomHost>,
     pub new_workspaces: Signal<Vec<WorkspaceChoice>>,
     pub new_workspace: Signal<Option<String>>,
     pub new_filing_choices: Signal<Vec<NewSessionFilingChoice>>,
@@ -1068,15 +1083,35 @@ pub struct VoiceComposerHost {
 /// and global `Needs you` inbox sheet.
 #[derive(Clone)]
 pub struct BotSessionHost {
+    pub feature_enabled: Signal<bool>,
+    pub overview_loading: Signal<bool>,
     pub sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>>,
+    pub sidebar_rooms: Signal<Vec<crate::screens::bot_room::BotRoomSidebarRowView>>,
+    pub pinned_keys: Signal<Vec<String>>,
+    pub on_toggle_pin: Rc<dyn Fn(&str)>,
+    pub on_set_bot_tag: crate::screens::bot_chat::BotTagSetCallback,
+    pub custom_groups: Signal<Vec<crate::screens::bot_chat::BotCustomGroupView>>,
+    pub bot_group_assignments: Signal<std::collections::BTreeMap<String, String>>,
+    pub on_create_bot_group: Rc<dyn Fn(&str)>,
+    pub on_rename_bot_group: crate::screens::bot_chat::BotGroupRenameCallback,
+    pub on_delete_bot_group: Rc<dyn Fn(&str)>,
+    pub on_set_bot_group_collapsed: crate::screens::bot_chat::BotGroupCollapseCallback,
+    pub on_move_bot_group: crate::screens::bot_chat::BotGroupMoveCallback,
+    pub on_assign_bot_group: crate::screens::bot_chat::BotGroupAssignCallback,
     pub needs_you_count: Signal<usize>,
     pub sidebar_collapsed: Signal<bool>,
     pub on_toggle_sidebar_collapsed: Action,
+    pub projects_collapsed: Signal<bool>,
+    pub on_toggle_projects_collapsed: Action,
+    pub expanded_bot_ids: Signal<std::collections::BTreeSet<String>>,
+    pub on_set_bot_topics_expanded: crate::screens::bot_chat::BotTopicsExpandCallback,
     pub render_avatar: Option<crate::screens::bot_chat::BotAvatarRenderer>,
     pub on_select_bot: Rc<dyn Fn(&str)>,
+    pub on_select_room: Rc<dyn Fn(&str)>,
     pub on_reorder_bot: crate::screens::bot_chat::BotReorderCallback,
     pub on_open_needs_you: Action,
     pub chat: crate::screens::bot_chat::BotChatBannerHost,
+    pub room: crate::screens::bot_room::BotRoomHost,
     pub activity: crate::screens::bot_activity::BotActivityHost,
     pub needs_you_inbox: crate::screens::needs_you_inbox::NeedsYouInboxHost,
 }
@@ -1097,15 +1132,135 @@ impl BotSessionHost {
             Rc::new(|_, _, _| {});
         let noop_reorder: crate::screens::bot_chat::BotReorderCallback = Rc::new(|_, _| {});
         let sidebar_collapsed = signal(false);
+        let projects_collapsed = signal(false);
+        let expanded_bot_ids = signal(std::collections::BTreeSet::new());
+        let pinned_keys: Signal<Vec<String>> = signal(Vec::new());
+        let custom_groups: Signal<Vec<crate::screens::bot_chat::BotCustomGroupView>> =
+            signal(Vec::new());
+        let bot_group_assignments: Signal<std::collections::BTreeMap<String, String>> =
+            signal(std::collections::BTreeMap::new());
+        let sidebar_bots: Signal<Vec<crate::screens::bot_chat::BotSidebarRowView>> =
+            signal(Vec::new());
+        let next_group_seq = Rc::new(std::cell::Cell::new(1usize));
         Self {
-            sidebar_bots: signal(Vec::new()),
+            feature_enabled: signal(false),
+            overview_loading: signal(false),
+            sidebar_bots,
+            sidebar_rooms: signal(Vec::new()),
+            pinned_keys,
+            on_toggle_pin: Rc::new(move |key: &str| {
+                pinned_keys.update(|keys| {
+                    if let Some(pos) = keys.iter().position(|existing| existing == key) {
+                        keys.remove(pos);
+                    } else {
+                        keys.push(key.to_owned());
+                    }
+                });
+            }),
+            on_set_bot_tag: Rc::new(move |bot_id: &str, tag: Option<&str>| {
+                let clean = tag
+                    .map(|t| t.trim().chars().take(24).collect::<String>())
+                    .filter(|t| !t.is_empty());
+                sidebar_bots.update(|list| {
+                    if let Some(bot) = list.iter_mut().find(|item| item.bot_id == bot_id) {
+                        bot.tag = clean.clone();
+                    }
+                });
+            }),
+            custom_groups,
+            bot_group_assignments,
+            on_create_bot_group: {
+                let next_group_seq = next_group_seq.clone();
+                Rc::new(move |name: &str| {
+                    let trimmed: String = name.trim().chars().take(48).collect();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let seq = next_group_seq.get();
+                    next_group_seq.set(seq + 1);
+                    custom_groups.update(|groups| {
+                        groups.push(crate::screens::bot_chat::BotCustomGroupView {
+                            id: format!("grp-local-{seq}"),
+                            name: trimmed.clone(),
+                            collapsed: false,
+                        });
+                    });
+                })
+            },
+            on_rename_bot_group: Rc::new(move |group_id: &str, name: &str| {
+                let trimmed: String = name.trim().chars().take(48).collect();
+                if trimmed.is_empty() {
+                    return;
+                }
+                custom_groups.update(|groups| {
+                    if let Some(group) = groups.iter_mut().find(|g| g.id == group_id) {
+                        group.name = trimmed.clone();
+                    }
+                });
+            }),
+            on_delete_bot_group: Rc::new(move |group_id: &str| {
+                custom_groups.update(|groups| groups.retain(|g| g.id != group_id));
+                bot_group_assignments.update(|map| map.retain(|_, gid| gid != group_id));
+            }),
+            on_set_bot_group_collapsed: Rc::new(move |group_id: &str, collapsed: bool| {
+                custom_groups.update(|groups| {
+                    if let Some(group) = groups.iter_mut().find(|g| g.id == group_id) {
+                        group.collapsed = collapsed;
+                    }
+                });
+            }),
+            on_move_bot_group: Rc::new(move |group_id: &str, delta: i32| {
+                custom_groups.update(|groups| {
+                    let Some(idx) = groups.iter().position(|g| g.id == group_id) else {
+                        return;
+                    };
+                    let target = if delta < 0 {
+                        idx.checked_sub(1)
+                    } else if delta > 0 && idx + 1 < groups.len() {
+                        Some(idx + 1)
+                    } else {
+                        None
+                    };
+                    if let Some(next_idx) = target {
+                        groups.swap(idx, next_idx);
+                    }
+                });
+            }),
+            on_assign_bot_group: Rc::new(move |bot_id: &str, group_id: Option<&str>| {
+                bot_group_assignments.update(|map| {
+                    if let Some(gid) = group_id {
+                        map.insert(bot_id.to_owned(), gid.to_owned());
+                    } else {
+                        map.remove(bot_id);
+                    }
+                });
+            }),
             needs_you_count: signal(0),
             sidebar_collapsed,
             on_toggle_sidebar_collapsed: Rc::new(move || {
                 sidebar_collapsed.set(!sidebar_collapsed.get_untracked());
             }),
+            projects_collapsed,
+            on_toggle_projects_collapsed: Rc::new(move || {
+                let next = !projects_collapsed.get_untracked();
+                projects_collapsed.set(next);
+                if next {
+                    sidebar_collapsed.set(false);
+                }
+            }),
+            expanded_bot_ids,
+            on_set_bot_topics_expanded: Rc::new(move |bot_id: &str, expanded: bool| {
+                expanded_bot_ids.update(|set| {
+                    if expanded {
+                        set.insert(bot_id.to_owned());
+                    } else {
+                        set.remove(bot_id);
+                    }
+                });
+            }),
             render_avatar: None,
             on_select_bot: noop_str.clone(),
+            on_select_room: noop_str.clone(),
             on_reorder_bot: noop_reorder,
             on_open_needs_you: noop.clone(),
             chat: crate::screens::bot_chat::BotChatBannerHost {
@@ -1118,11 +1273,13 @@ impl BotSessionHost {
                 on_open_activity: noop_str.clone(),
                 on_open_needs_you: noop.clone(),
                 on_accept_offer: noop_str_str.clone(),
-                on_select_topic: noop_str_str,
+                on_select_topic: noop_str_str.clone(),
                 on_create_topic: noop_create_topic,
                 on_rename_topic: noop_rename_topic,
                 on_archive_topic: noop_archive_topic,
+                on_delete_topic: noop_str_str,
             },
+            room: crate::screens::bot_room::BotRoomHost::inert(),
             activity: crate::screens::bot_activity::BotActivityHost {
                 open: signal(false),
                 bot_id: signal(SharedString::from("")),
@@ -1158,6 +1315,7 @@ impl BotSessionHost {
                 on_start_fresh: noop_str.clone(),
                 on_open_worker_session: noop_str.clone(),
                 on_open_worker_diff: noop_str.clone(),
+                on_open_room: noop_str.clone(),
                 on_dismiss_item: noop_str.clone(),
                 on_cancel_wait: noop_str.clone(),
                 on_start_suggestion: noop_str.clone(),
@@ -1270,6 +1428,16 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         bot_topics: signal(None),
         bot_topic_rename: signal(None),
         bot_topic_rename_draft: signal(String::new()),
+        bot_room_rename: signal(None),
+        bot_room_rename_draft: signal(String::new()),
+        bot_group_create_open: signal(false),
+        bot_group_create_draft: signal(String::new()),
+        bot_group_rename: signal(None),
+        bot_group_rename_draft: signal(String::new()),
+        bot_group_members: signal(None),
+        bot_assign_group: signal(None),
+        bot_tag_edit: signal(None),
+        bot_tag_draft: signal(String::new()),
     };
     let initial_tab = if host.git_open.get_untracked() {
         Some(WorkbenchTab::Changes)
@@ -1293,8 +1461,37 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let bot_activity_close = host.bot.activity.on_close.clone();
     let bot_inbox_open = host.bot.needs_you_inbox.open;
     let bot_inbox_close = host.bot.needs_you_inbox.on_close.clone();
+    let bot_room_settings_open = host.bot.room.settings_open;
     pager.on_pre_back(move || {
         if menu::dismiss(overlays.menu) {
+            return true;
+        }
+        if overlays.bot_room_rename.with_untracked(Option::is_some) {
+            overlays.bot_room_rename.set(None);
+            dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_group_create_open.get_untracked() {
+            overlays.bot_group_create_open.set(false);
+            dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_group_rename.with_untracked(Option::is_some) {
+            overlays.bot_group_rename.set(None);
+            dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_group_members.with_untracked(Option::is_some) {
+            overlays.bot_group_members.set(None);
+            return true;
+        }
+        if overlays.bot_assign_group.with_untracked(Option::is_some) {
+            overlays.bot_assign_group.set(None);
+            return true;
+        }
+        if overlays.bot_tag_edit.with_untracked(Option::is_some) {
+            overlays.bot_tag_edit.set(None);
+            dismiss_keyboard();
             return true;
         }
         if overlays.bot_topic_rename.with_untracked(Option::is_some) {
@@ -1304,6 +1501,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         }
         if overlays.bot_topics.with_untracked(Option::is_some) {
             overlays.bot_topics.set(None);
+            return true;
+        }
+        if bot_room_settings_open.get_untracked() {
+            bot_room_settings_open.set(false);
+            dismiss_keyboard();
             return true;
         }
         if bot_inbox_open.get_untracked() {
@@ -1384,8 +1586,13 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
     let forge_open = host.forge.open;
     let management_open = host.management.open;
     let usage_open = host.usage.open;
+    let bot_room_active = host.bot.room.active_room;
     effect(move || {
-        if (creating.get() || forge_open.get() || management_open.get() || usage_open.get())
+        if (creating.get()
+            || forge_open.get()
+            || management_open.get()
+            || usage_open.get()
+            || bot_room_active.with(Option::is_some))
             && pager.page_untracked() != ShellPage::Home
         {
             pager.close();
@@ -1517,10 +1724,34 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 create_and_close,
                 on_request_rename,
                 host.bot.chat.on_archive_topic.clone(),
+                host.bot.chat.on_delete_topic.clone(),
                 Rc::new(|| {}),
             )
         })
         .child(rename_bot_topic_sheet(&host, overlays))
+        .child(rename_bot_room_sheet(&host, overlays))
+        .child(create_bot_group_sheet(&host, overlays))
+        .child(rename_bot_group_sheet(&host, overlays))
+        .child(edit_bot_tag_sheet(&host, overlays))
+        .child(crate::screens::bot_chat::bot_group_members_sheet(
+            overlays.bot_group_members,
+            host.bot.custom_groups,
+            host.bot.sidebar_bots,
+            host.bot.bot_group_assignments,
+            host.bot.render_avatar.clone(),
+            host.bot.on_assign_bot_group.clone(),
+        ))
+        .child(crate::screens::bot_chat::bot_assign_group_sheet(
+            overlays.bot_assign_group,
+            host.bot.custom_groups,
+            host.bot.sidebar_bots,
+            host.bot.bot_group_assignments,
+            host.bot.on_assign_bot_group.clone(),
+            Rc::new(move || {
+                overlays.bot_group_create_draft.set(String::new());
+                overlays.bot_group_create_open.set(true);
+            }),
+        ))
         .child(project_browser(host.project_browser.clone()))
         .child(menu::menu_layer(overlays.menu))
 }
@@ -1725,18 +1956,17 @@ fn shell(
         })
     };
     let transcript_bounds = signal(None::<(f32, f32)>);
-    let bot_topic_bar_visible =
-        computed(move || bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_topic_bar));
     let bot_topics_error_signal = host.bot.chat.topics_error;
     let bot_notices_visible = computed(move || {
         bot_banner_signal.with(crate::screens::bot_chat::has_bot_chat_notices)
             || bot_topics_error_signal.with(Option::is_some)
     });
-    let strip_above_bot_notices =
-        computed(move || strip_above_bot_banner.get() || bot_topic_bar_visible.get());
     let terminal_strip_above =
-        computed(move || strip_above_bot_notices.get() || bot_notices_visible.get());
+        computed(move || strip_above_bot_banner.get() || bot_notices_visible.get());
     let create_host = NewSessionHost {
+        mode: host.new_creation_mode,
+        bot: host.new_bot.clone(),
+        bot_room: host.new_bot_room.clone(),
         workspaces: host.new_workspaces,
         workspace: host.new_workspace,
         filing_choices: host.new_filing_choices,
@@ -1794,8 +2024,18 @@ fn shell(
             pager.open(ShellPage::Sessions);
         });
     }
-    let aux_page_open =
-        computed(move || repo_hub_open.get() || management_open.get() || usage_open.get());
+    let bot_room_host = host.bot.room.clone();
+    let bot_room_active_sig = bot_room_host.active_room;
+    let bot_room_open =
+        computed(move || !creating.get() && bot_room_active_sig.with(Option::is_some));
+    let aux_page_open = computed(move || {
+        repo_hub_open.get() || management_open.get() || usage_open.get() || bot_room_open.get()
+    });
+    let on_open_sessions_from_room: Action = Rc::new(move || {
+        pager.open(ShellPage::Sessions);
+    });
+    let bot_needs_you_for_room = host.bot.needs_you_count;
+    let on_open_needs_you_from_room = host.bot.on_open_needs_you.clone();
 
     view()
         .flex_1()
@@ -1836,6 +2076,22 @@ fn shell(
         .child(when(
             move || !repo_hub_open.get() && !management_open.get() && usage_open.get(),
             move || crate::screens::usage::usage_page(usage_host.clone()),
+        ))
+        .child(when(
+            move || {
+                !repo_hub_open.get()
+                    && !management_open.get()
+                    && !usage_open.get()
+                    && bot_room_open.get()
+            },
+            move || {
+                crate::screens::bot_room::bot_room_page(
+                    bot_room_host.clone(),
+                    bot_needs_you_for_room,
+                    on_open_sessions_from_room.clone(),
+                    on_open_needs_you_from_room.clone(),
+                )
+            },
         ))
         .child(when(
             move || !aux_page_open.get() && creating.get(),
@@ -1900,34 +2156,6 @@ fn shell(
                 phone_control_above,
                 sibling_strip_above,
             ));
-            let column = column.child(when(move || bot_topic_bar_visible.get(), {
-                let bot_chat_host = bot_chat_host.clone();
-                move || {
-                    let on_open_topics: Rc<dyn Fn()> = Rc::new(move || {
-                        if let Some(bot_id) = bot_banner_signal
-                            .with_untracked(|b| b.as_ref().map(|v| v.bot_id.clone()))
-                        {
-                            dismiss_keyboard();
-                            overlays.bot_topics.set(Some(bot_id));
-                        }
-                    });
-                    view()
-                        .z_index(2)
-                        .w_full()
-                        .flex_shrink_0()
-                        .pt(move || {
-                            if strip_above_bot_banner.get() {
-                                px(0.0)
-                            } else {
-                                px(top_bar_inset_for(bot_chat_active.get()))
-                            }
-                        })
-                        .child(crate::screens::bot_chat::bot_chat_topic_bar(
-                            bot_chat_host.clone(),
-                            on_open_topics,
-                        ))
-                }
-            }));
             let column = column.child(when(
                 move || bot_notices_visible.get(),
                 move || {
@@ -1936,7 +2164,7 @@ fn shell(
                         .w_full()
                         .flex_shrink_0()
                         .pt(move || {
-                            if strip_above_bot_notices.get() {
+                            if strip_above_bot_banner.get() {
                                 px(0.0)
                             } else {
                                 px(top_bar_inset_for(bot_chat_active.get()))
@@ -2243,7 +2471,7 @@ fn header(
                                 },
                             ));
                             let archive_bot_id = banner.bot_id.clone();
-                            let archive_session_id = session_id;
+                            let archive_session_id = session_id.clone();
                             let next_archived = !banner.active_topic_is_archived;
                             let on_archive_topic = host.bot.chat.on_archive_topic.clone();
                             entries.push(MenuEntry::new(
@@ -2265,6 +2493,30 @@ fn header(
                                     )
                                 },
                             ));
+                            if banner.active_topic_is_archived {
+                                let delete_bot_id = banner.bot_id.clone();
+                                let delete_session_id = session_id;
+                                let delete_title = banner.active_topic_title.clone();
+                                let on_delete_topic = host.bot.chat.on_delete_topic.clone();
+                                entries.push(
+                                    MenuEntry::new(
+                                        icon!("trash-2"),
+                                        copy::text("Delete topic", "删除旁聊", "刪除旁聊"),
+                                        move || {
+                                            let on_delete = on_delete_topic.clone();
+                                            let delete_bot_id = delete_bot_id.clone();
+                                            let delete_session_id = delete_session_id.clone();
+                                            crate::screens::bot_chat::confirm_delete_archived_topic(
+                                                delete_title.clone(),
+                                                move || {
+                                                    on_delete(&delete_bot_id, &delete_session_id)
+                                                },
+                                            );
+                                        },
+                                    )
+                                    .danger(),
+                                );
+                            }
                         }
                     }
                     let detail_id = banner.bot_id.clone();
@@ -2353,6 +2605,17 @@ fn standard_header(
     let auto_continue = host.auto_continue_sessions;
     let on_stop_creating = host.on_close_new_session.clone();
     let has_menu = move || !creating.get() && session.with(Option::is_some);
+    let new_creation_mode = host.new_creation_mode;
+    let new_bot_enabled = host.new_bot.as_ref().map(|b| b.enabled);
+    let new_room_enabled = host.new_bot_room.as_ref().map(|r| r.enabled);
+    let new_room_bots = host.new_bot_room.as_ref().map(|r| r.available_bots);
+    let bot_creation_available = move || new_bot_enabled.is_some_and(|enabled| enabled.get());
+    let room_creation_available = move || {
+        new_room_enabled.is_some_and(|enabled| enabled.get())
+            && new_room_bots.is_some_and(|bots| bots.with(|list| !list.is_empty()))
+    };
+    let show_creation_switcher =
+        move || creating.get() && (bot_creation_available() || room_creation_available());
     let title = computed(move || {
         if creating.get() {
             copy::text("New session", "新建会话", "新增工作階段").to_owned()
@@ -2500,91 +2763,107 @@ fn standard_header(
                 )
                 .child(
                     view().flex_1().min_w(px(0.0)).items_center().child(
-                        button()
-                            .max_w(relative(1.0))
-                            .h(px(theme::COMPACT_CONTROL + 2.0))
-                            .pl(px(theme::SPACING_MD))
-                            .pr(px(theme::SPACING_MD))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .rounded_full()
-                            .bg(theme::header_pane)
-                            .shadow(theme::floating_pane_shadow())
-                            .active(|style| style.opacity(0.6))
-                            .accessibility_label(move || {
-                                SharedString::from(if has_menu() {
-                                    format!(
-                                        "{}: {}",
-                                        copy::text("Conversation menu", "会话菜单", "工作階段選單"),
-                                        title.get()
-                                    )
-                                } else {
-                                    title.get()
-                                })
-                            })
-                            .disabled(move || !has_menu())
-                            .on_press(open_menu)
-                            .child(dynamic(move || {
-                                let state = if creating.get() {
-                                    None
-                                } else {
-                                    session.with(|session| {
-                                        session.as_ref().map(|session| session.state)
-                                    })
-                                };
-                                match state {
-                                    Some(SessionState::Running) => {
-                                        let continues = session.with(|session| {
-                                            session.as_ref().is_some_and(|session| {
-                                                auto_continue.with(|continuing| {
-                                                    continuing.iter().any(|id| id == &session.id)
-                                                })
-                                            })
-                                        });
-                                        crate::ui::activity::activity_ring(
-                                            activity,
-                                            if continues {
-                                                theme::accent_green
-                                            } else {
-                                                theme::primary
-                                            },
-                                        )
-                                        .into_element()
-                                    }
-                                    // The desktop answers this state with its
-                                    // question-mark icon everywhere it reports it,
-                                    // so the header draws the same mark as the row
-                                    // instead of a dot that reads as one more
-                                    // status.
-                                    Some(SessionState::Waiting) => {
-                                        svg(icon!("circle-question-mark"))
-                                            .size(px(theme::SIDEBAR_META_ICON))
-                                            .text_color(theme::accent_yellow)
-                                            .into_element()
-                                    }
-                                    Some(SessionState::Failed) => {
-                                        surface::status_dot(theme::accent_red).into_element()
-                                    }
-                                    _ => view().into_element(),
-                                }
-                            }))
-                            .child(
-                                text(move || title.get())
-                                    .truncate()
-                                    .min_w(px(0.0))
-                                    .flex_shrink(1.0)
-                                    .text_size(px(theme::font_detail()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::foreground),
+                        when(show_creation_switcher, move || {
+                            crate::screens::new_session::creation_mode_switcher(
+                                new_creation_mode,
+                                bot_creation_available,
+                                room_creation_available,
                             )
-                            .child(
-                                svg(icon!("chevron-down"))
-                                    .size(px(12.0))
-                                    .flex_shrink_0()
-                                    .text_color(theme::text_muted)
-                                    .style_when(move || !has_menu(), |style| style.hidden()),
-                            ),
+                        })
+                        .otherwise(move || {
+                            let open_menu = open_menu.clone();
+                            button()
+                                .max_w(relative(1.0))
+                                .h(px(theme::COMPACT_CONTROL + 2.0))
+                                .pl(px(theme::SPACING_MD))
+                                .pr(px(theme::SPACING_MD))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .rounded_full()
+                                .bg(theme::header_pane)
+                                .shadow(theme::floating_pane_shadow())
+                                .active(|style| style.opacity(0.6))
+                                .accessibility_label(move || {
+                                    SharedString::from(if has_menu() {
+                                        format!(
+                                            "{}: {}",
+                                            copy::text(
+                                                "Conversation menu",
+                                                "会话菜单",
+                                                "工作階段選單",
+                                            ),
+                                            title.get()
+                                        )
+                                    } else {
+                                        title.get()
+                                    })
+                                })
+                                .disabled(move || !has_menu())
+                                .on_press(open_menu)
+                                .child(dynamic(move || {
+                                    let state = if creating.get() {
+                                        None
+                                    } else {
+                                        session.with(|session| {
+                                            session.as_ref().map(|session| session.state)
+                                        })
+                                    };
+                                    match state {
+                                        Some(SessionState::Running) => {
+                                            let continues = session.with(|session| {
+                                                session.as_ref().is_some_and(|session| {
+                                                    auto_continue.with(|continuing| {
+                                                        continuing
+                                                            .iter()
+                                                            .any(|id| id == &session.id)
+                                                    })
+                                                })
+                                            });
+                                            crate::ui::activity::activity_ring(
+                                                activity,
+                                                if continues {
+                                                    theme::accent_green
+                                                } else {
+                                                    theme::primary
+                                                },
+                                            )
+                                            .into_element()
+                                        }
+                                        // The desktop answers this state with its
+                                        // question-mark icon everywhere it reports it,
+                                        // so the header draws the same mark as the row
+                                        // instead of a dot that reads as one more
+                                        // status.
+                                        Some(SessionState::Waiting) => {
+                                            svg(icon!("circle-question-mark"))
+                                                .size(px(theme::SIDEBAR_META_ICON))
+                                                .text_color(theme::accent_yellow)
+                                                .into_element()
+                                        }
+                                        Some(SessionState::Failed) => {
+                                            surface::status_dot(theme::accent_red).into_element()
+                                        }
+                                        _ => view().into_element(),
+                                    }
+                                }))
+                                .child(
+                                    text(move || title.get())
+                                        .truncate()
+                                        .min_w(px(0.0))
+                                        .flex_shrink(1.0)
+                                        .text_size(px(theme::font_detail()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::foreground),
+                                )
+                                .child(
+                                    svg(icon!("chevron-down"))
+                                        .size(px(12.0))
+                                        .flex_shrink_0()
+                                        .text_color(theme::text_muted)
+                                        .style_when(move || !has_menu(), |style| style.hidden()),
+                                )
+                        }),
                     ),
                 )
                 .child(
@@ -3199,71 +3478,209 @@ fn timeline_view(
         bot_chat_active,
     };
     let list_ref = element_ref();
-    effect(move || {
-        if let Some(id) = reveal.get()
-            && position_for(&|entry| entry.id == id).is_some()
-        {
-            set_timeout(std::time::Duration::from_millis(16), move || {
-                if reveal.get_untracked().as_ref() == Some(&id)
-                    && let Some(index) = position_for(&|entry| entry.id == id)
-                {
-                    reveal.set(None);
-                    // A find's match is aimed at, not centred: a row taller
-                    // than the viewport cannot be shown whole, and the word
-                    // the reader typed may sit anywhere inside it. Placing the
-                    // match a quarter down the page puts it in view even in a
-                    // long answer, which is the case the bar exists for.
-                    let aim = find_query.with_untracked(|query| {
-                        source.with_untracked(|entries| {
-                            entries
-                                .iter()
-                                .find(|entry| entry.id == id)
-                                .map_or(0.0, |entry| {
-                                    find::match_aim(&searchable_text(entry), query)
-                                })
-                        })
-                    });
-                    let row_height = 72.0;
-                    let view = window().height.0;
-                    let offset = -(aim * row_height - view * 0.25).max(0.0);
+    let away_from_end = signal(false);
+    // Keep bottom-anchoring synchronous while a newly opened session measures
+    // its initial rows, settles post-cache authoritative reloads, and settles
+    // async composer/header chrome so `follow_end_animated` cannot leave an
+    // animated pin mid-flight above the bottom.
+    const SESSION_OPEN_SETTLE_MS: u64 = 800;
+    let opening_settle = signal(true);
+    let user_interacted_scroll: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let open_settle_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+    let list_reload_epoch = signal(0u64);
+    let platform_scrolled_node: Rc<Cell<Option<nsh_core::NodeId>>> = Rc::new(Cell::new(None));
+    #[derive(Clone, Copy)]
+    struct ScrollMetrics {
+        node: nsh_core::NodeId,
+        offset_y: f32,
+        content_height: f32,
+        viewport_height: f32,
+    }
+    let last_scroll_metrics: Rc<Cell<Option<ScrollMetrics>>> = Rc::new(Cell::new(None));
+    let last_open_snap: Rc<Cell<Option<(nsh_core::NodeId, i32, i32)>>> = Rc::new(Cell::new(None));
+    let open_bottom_rev = signal(0u64);
+    let has_visible_rows = computed(move || !visible.with(Vec::is_empty));
+    // Key the transcript virtual list by `(active_session, reload_epoch)` so
+    // switching between cached sessions (or applying a disjoint full-window
+    // reload before the reader scrolls) mounts a fresh `List` with
+    // `anchored_end = NaN` instead of inheriting the prior session's scroll
+    // offset and measured `anchored_end`.
+    let list_session_key = computed(move || {
+        if !has_visible_rows.get() {
+            Vec::new()
+        } else {
+            vec![(active.get().unwrap_or_default(), list_reload_epoch.get())]
+        }
+    });
+    {
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        effect(move || {
+            if let Some(id) = reveal.get()
+                && position_for(&|entry| entry.id == id).is_some()
+            {
+                let user_interacted_scroll = user_interacted_scroll.clone();
+                let open_settle_gen = open_settle_gen.clone();
+                set_timeout(std::time::Duration::from_millis(16), move || {
+                    if reveal.get_untracked().as_ref() == Some(&id)
+                        && let Some(index) = position_for(&|entry| entry.id == id)
+                    {
+                        reveal.set(None);
+                        user_interacted_scroll.set(true);
+                        opening_settle.set(false);
+                        open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
+                        // A find's match is aimed at, not centred: a row taller
+                        // than the viewport cannot be shown whole, and the word
+                        // the reader typed may sit anywhere inside it. Placing the
+                        // match a quarter down the page puts it in view even in a
+                        // long answer, which is the case the bar exists for.
+                        let aim = find_query.with_untracked(|query| {
+                            source.with_untracked(|entries| {
+                                entries
+                                    .iter()
+                                    .find(|entry| entry.id == id)
+                                    .map_or(0.0, |entry| {
+                                        find::match_aim(&searchable_text(entry), query)
+                                    })
+                            })
+                        });
+                        let row_height = 72.0;
+                        let view = window().height.0;
+                        let offset = -(aim * row_height - view * 0.25).max(0.0);
+                        list_ref.scroll_to_index(
+                            index as u32,
+                            Percentage(0.5),
+                            px(offset),
+                            !crate::motion::reduce_motion(),
+                        );
+                    }
+                });
+            }
+        });
+    }
+    {
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        effect(move || {
+            if let Some(sequence) = jump_to_message.get() {
+                if let Some(index) = position_for(&|entry| {
+                    entry.kind == EntryKind::User && entry.last_sequence == sequence
+                }) {
+                    user_interacted_scroll.set(true);
+                    opening_settle.set(false);
+                    open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
                     list_ref.scroll_to_index(
                         index as u32,
-                        Percentage(0.5),
-                        px(offset),
+                        Percentage(0.0),
+                        px(0.0),
                         !crate::motion::reduce_motion(),
                     );
                 }
-            });
-        }
-    });
-    effect(move || {
-        if let Some(sequence) = jump_to_message.get() {
-            if let Some(index) = position_for(&|entry| {
-                entry.kind == EntryKind::User && entry.last_sequence == sequence
-            }) {
-                list_ref.scroll_to_index(
-                    index as u32,
-                    Percentage(0.0),
-                    px(0.0),
-                    !crate::motion::reduce_motion(),
-                );
+                jump_to_message.set(None);
             }
-            jump_to_message.set(None);
-        }
-    });
+        });
+    }
     effect(move || {
         if !find_open.get() {
             find_query.set(String::new());
             find_cursor.set(0);
         }
     });
-    effect(move || {
-        active.get();
-        find_query.set(String::new());
-        find_cursor.set(0);
-        reveal.set(None);
-    });
-    let away_from_end = signal(false);
+    {
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        let platform_scrolled_node = platform_scrolled_node.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let last_open_snap = last_open_snap.clone();
+        effect(move || {
+            active.get();
+            find_query.set(String::new());
+            find_cursor.set(0);
+            reveal.set(None);
+            away_from_end.set(false);
+            user_interacted_scroll.set(false);
+            platform_scrolled_node.set(None);
+            last_scroll_metrics.set(None);
+            last_open_snap.set(None);
+            opening_settle.set(true);
+            open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
+        });
+    }
+    {
+        let prev_session_keys: Rc<RefCell<(Option<String>, std::collections::HashSet<String>)>> =
+            Rc::new(RefCell::new((None, std::collections::HashSet::new())));
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let open_settle_gen = open_settle_gen.clone();
+        let platform_scrolled_node = platform_scrolled_node.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let last_open_snap = last_open_snap.clone();
+        effect(move || {
+            let current_active = active.get();
+            let current_keys: std::collections::HashSet<String> = visible.with(|indices| {
+                source.with(|entries| {
+                    indices
+                        .iter()
+                        .filter_map(|&index| entries.get(index))
+                        .map(|entry| {
+                            entry
+                                .render_key
+                                .as_deref()
+                                .unwrap_or(entry.id.as_str())
+                                .to_owned()
+                        })
+                        .collect()
+                })
+            });
+            let mut prev = prev_session_keys.borrow_mut();
+            let same_session = prev.0 == current_active;
+            let disjoint_replacement = same_session
+                && !prev.1.is_empty()
+                && !current_keys.is_empty()
+                && prev.1.is_disjoint(&current_keys);
+            prev.0 = current_active;
+            prev.1 = current_keys;
+            drop(prev);
+            if disjoint_replacement
+                && !user_interacted_scroll.get()
+                && !away_from_end.get_untracked()
+            {
+                platform_scrolled_node.set(None);
+                last_scroll_metrics.set(None);
+                last_open_snap.set(None);
+                opening_settle.set(true);
+                open_settle_gen.set(open_settle_gen.get().wrapping_add(1));
+                list_reload_epoch.update(|epoch| *epoch = epoch.wrapping_add(1));
+            }
+        });
+    }
+    {
+        let open_settle_gen = open_settle_gen.clone();
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        effect(move || {
+            let _active_id = active.get();
+            let _epoch = list_reload_epoch.get();
+            let ready = matches!(status.get(), ConversationState::Ready);
+            let has_rows = has_visible_rows.get();
+            if !opening_settle.get_untracked() || user_interacted_scroll.get() {
+                return;
+            }
+            let generation = open_settle_gen.get().wrapping_add(1);
+            open_settle_gen.set(generation);
+            if !ready || !has_rows {
+                return;
+            }
+            let open_settle_gen = open_settle_gen.clone();
+            let user_interacted_scroll = user_interacted_scroll.clone();
+            set_timeout(
+                std::time::Duration::from_millis(SESSION_OPEN_SETTLE_MS),
+                move || {
+                    if open_settle_gen.get() == generation && !user_interacted_scroll.get() {
+                        opening_settle.set(false);
+                    }
+                },
+            );
+        });
+    }
     effect(move || {
         let rev = scroll_to_end_rev.get();
         if rev == 0 {
@@ -3305,20 +3722,110 @@ fn timeline_view(
     let scroll_watch_rev = signal(0u64);
     {
         let last_scroll_unscrollable = last_scroll_unscrollable.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let user_interacted_scroll = user_interacted_scroll.clone();
         watch_scroll(
             move || list_ref.node(),
             move |event: &ScrollEvent| {
                 let Some(node) = list_ref.node() else {
                     return;
                 };
+                let overflow = (event.content_size.height.0 - event.size.height.0).max(0.0);
+                let gap = overflow - event.offset.y.0;
+                last_scroll_metrics.set(Some(ScrollMetrics {
+                    node,
+                    offset_y: event.offset.y.0,
+                    content_height: event.content_size.height.0,
+                    viewport_height: event.size.height.0,
+                }));
+                if overflow <= 120.0 || gap <= 120.0 {
+                    away_from_end.set(false);
+                }
                 let unscrollable = event.size.height.0 > 0.0
                     && event.content_size.height.0 - event.size.height.0 <= 1.0;
                 if last_scroll_unscrollable.get() != Some((node, unscrollable)) {
                     last_scroll_unscrollable.set(Some((node, unscrollable)));
                     scroll_watch_rev.update(|rev| *rev = rev.wrapping_add(1));
                 }
+                if opening_settle.get_untracked()
+                    && !user_interacted_scroll.get()
+                    && event.size.height.0 > 0.0
+                    && overflow > 0.0
+                    && gap > 2.0
+                {
+                    open_bottom_rev.update(|rev| *rev = rev.wrapping_add(1));
+                }
             },
         );
+    }
+    // Safety net during session-open settle: if an overlapping authoritative
+    // reload or multi-pass measurement still leaves the platform scroll offset
+    // short of `overflow` after layout settles (and the reader has not touched
+    // the list), issue one non-animated `scroll_to_end(false)` to close the gap.
+    {
+        let open_bottom_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+        let user_interacted_scroll = user_interacted_scroll.clone();
+        let platform_scrolled_node = platform_scrolled_node.clone();
+        let last_scroll_metrics = last_scroll_metrics.clone();
+        let last_open_snap = last_open_snap.clone();
+        effect(move || {
+            let _rev = open_bottom_rev.get();
+            if !opening_settle.get() || user_interacted_scroll.get() {
+                open_bottom_gen.set(open_bottom_gen.get().wrapping_add(1));
+                return;
+            }
+            let Some(node_at_schedule) = list_ref.node() else {
+                return;
+            };
+            if platform_scrolled_node.get() != Some(node_at_schedule) {
+                return;
+            }
+            let generation = open_bottom_gen.get().wrapping_add(1);
+            open_bottom_gen.set(generation);
+            let open_bottom_gen = open_bottom_gen.clone();
+            let user_interacted_scroll = user_interacted_scroll.clone();
+            let last_scroll_metrics = last_scroll_metrics.clone();
+            let last_open_snap = last_open_snap.clone();
+            spawn(async move {
+                if list_ref.measure().await.is_none() {
+                    return;
+                }
+                if open_bottom_gen.get() != generation
+                    || !opening_settle.get_untracked()
+                    || user_interacted_scroll.get()
+                {
+                    return;
+                }
+                let Some(current_node) = list_ref.node() else {
+                    return;
+                };
+                if current_node != node_at_schedule {
+                    return;
+                }
+                let Some(metrics) = last_scroll_metrics.get() else {
+                    return;
+                };
+                if metrics.node != current_node || metrics.viewport_height <= 0.0 {
+                    return;
+                }
+                let overflow = (metrics.content_height - metrics.viewport_height).max(0.0);
+                let gap = overflow - metrics.offset_y;
+                if overflow <= 0.0 || gap <= 2.0 {
+                    return;
+                }
+                let snap_key = (
+                    current_node,
+                    overflow.round() as i32,
+                    metrics.offset_y.round() as i32,
+                );
+                if last_open_snap.get() == Some(snap_key) {
+                    return;
+                }
+                last_open_snap.set(Some(snap_key));
+                list_ref.scroll_to_end(false);
+                away_from_end.set(false);
+            });
+        });
     }
     let last_auto_older_snapshot: AutoOlderSnapshot = Rc::new(RefCell::new(None));
     let auto_older_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
@@ -3434,12 +3941,9 @@ fn timeline_view(
                 dynamic({
                     let on_refresh = on_refresh.clone();
                     move || match status.get() {
-                        ConversationState::Loading => empty_hint(copy::text(
-                            "Loading conversation…",
-                            "正在加载会话…",
-                            "正在載入工作階段…",
-                        ))
-                        .into_element(),
+                        ConversationState::Loading => {
+                            conversation_loading_skeleton().into_element()
+                        }
                         ConversationState::Ready if bot_chat_active.get() => {
                             // Rendered by `bot_chat_identity_overlay` so the centered
                             // Bot hero can spring smoothly into the top floating header.
@@ -3548,22 +4052,40 @@ fn timeline_view(
                     // are prepended above it.
                     .child({
                         let actions = row_actions.clone();
+                        let entrance_tracker = entrance_tracker.clone();
+                        let on_load_older = on_load_older.clone();
+                        let platform_scrolled_node = platform_scrolled_node.clone();
+                        let user_interacted_scroll = user_interacted_scroll.clone();
+                        let open_settle_gen = open_settle_gen.clone();
                         view()
                             .relative()
                             .flex_1()
                             .min_h(px(0.0))
-                            .child(
-                                list(
-                                    move || visible.with(Vec::len),
-                                    move |at: Position| entry_row(at, actions.clone()),
-                                )
-                                .header(when(
-                                    move || show_older_row.get(),
-                                    move || older_history_row(loading_older),
-                                ))
-                                .keys({
+                            .child(each(
+                                list_session_key,
+                                |key| key.clone(),
+                                move |_, _| {
+                                    let actions = actions.clone();
                                     let entrance_tracker = entrance_tracker.clone();
-                                    move || {
+                                    let on_load_older_start = on_load_older.clone();
+                                    let on_load_older_prefetch = on_load_older.clone();
+                                    let on_load_older_scroll = on_load_older.clone();
+                                    let on_load_older_drag = on_load_older.clone();
+                                    let platform_scrolled_node = platform_scrolled_node.clone();
+                                    let user_interacted_scroll_scroll =
+                                        user_interacted_scroll.clone();
+                                    let user_interacted_scroll_drag =
+                                        user_interacted_scroll.clone();
+                                    let open_settle_gen = open_settle_gen.clone();
+                                    list(
+                                        move || visible.with(Vec::len),
+                                        move |at: Position| entry_row(at, actions.clone()),
+                                    )
+                                    .header(when(
+                                        move || show_older_row.get(),
+                                        move || older_history_row(loading_older),
+                                    ))
+                                    .keys(move || {
                                         let active_id = active.get_untracked();
                                         visible.with(|indices| {
                                             source.with(|entries| {
@@ -3595,42 +4117,39 @@ fn timeline_view(
                                                 keys
                                             })
                                         })
-                                    }
-                                })
-                                .estimated_item_size(px(72.0))
-                                .element_ref(&list_ref)
-                                .test_id("transcript")
-                                .alignment(ListAlignment::Bottom)
-                                .follow_end(px(120.0))
-                                .follow_end_animated(move || !crate::motion::reduce_motion())
-                                .load_more_at_start_threshold(0.35)
-                                .on_load_more_at_start({
-                                    let on_load_older = on_load_older.clone();
-                                    move || {
+                                    })
+                                    .estimated_item_size(px(72.0))
+                                    .element_ref(&list_ref)
+                                    .test_id("transcript")
+                                    .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+                                    .alignment(ListAlignment::Bottom)
+                                    .follow_end(px(120.0))
+                                    .follow_end_animated(move || {
+                                        !crate::motion::reduce_motion() && !opening_settle.get()
+                                    })
+                                    .load_more_at_start_threshold(0.35)
+                                    .on_load_more_at_start(move || {
                                         if has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_start();
                                         }
-                                    }
-                                })
-                                // Proactive lookahead (`nsh 0.10.0`): while the
-                                // reader scrolls upward toward older history,
-                                // `on_prefetch` reports rows past the top of
-                                // the render window. Reaching index `0` only
-                                // occurs when traveling upward (`lead < 0`), so
-                                // starting the older-page fetch here loads the
-                                // next page before reaching `OLDER_TRIGGER`,
-                                // and upcoming remote Markdown images warm at
-                                // lowest priority before scrolling into view.
-                                .on_prefetch({
-                                    let on_load_older = on_load_older.clone();
-                                    move |range: &std::ops::RangeInclusive<usize>| {
+                                    })
+                                    // Proactive lookahead (`nsh 0.10.0`): while the
+                                    // reader scrolls upward toward older history,
+                                    // `on_prefetch` reports rows past the top of
+                                    // the render window. Reaching index `0` only
+                                    // occurs when traveling upward (`lead < 0`), so
+                                    // starting the older-page fetch here loads the
+                                    // next page before reaching `OLDER_TRIGGER`,
+                                    // and upcoming remote Markdown images warm at
+                                    // lowest priority before scrolling into view.
+                                    .on_prefetch(move |range: &std::ops::RangeInclusive<usize>| {
                                         if *range.start() == 0
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_prefetch();
                                         }
                                         visible.with_untracked(|indices| {
                                             source.with_untracked(|entries| {
@@ -3660,27 +4179,43 @@ fn timeline_view(
                                                 }
                                             });
                                         });
-                                    }
-                                })
-                                // The bar floats over the list rather than
-                                // sitting above it, so its height is the
-                                // list's own leading space: the first row
-                                // still clears the bar, while a message
-                                // scrolled up travels on under it. When the
-                                // group tabs or the connection strip are
-                                // shown they have taken that room already,
-                                // and the list starts under them.
-                                .content_padding_top(move || {
-                                    if strip_above.get() {
-                                        px(0.0)
-                                    } else {
-                                        px(top_bar_inset_for(bot_chat_active.get()))
-                                    }
-                                })
-                                .content_padding_bottom(px(theme::SPACING_SM))
-                                .on_scroll({
-                                    let on_load_older = on_load_older.clone();
-                                    move |event: &ScrollEvent| {
+                                    })
+                                    // The bar floats over the list rather than
+                                    // sitting above it, so its height is the
+                                    // list's own leading space: the first row
+                                    // still clears the bar, while a message
+                                    // scrolled up travels on under it. When the
+                                    // group tabs or the connection strip are
+                                    // shown they have taken that room already,
+                                    // and the list starts under them.
+                                    .content_padding_top(move || {
+                                        if strip_above.get() {
+                                            px(0.0)
+                                        } else {
+                                            px(top_bar_inset_for(bot_chat_active.get()))
+                                        }
+                                    })
+                                    .content_padding_bottom(px(theme::SPACING_SM))
+                                    .on_scroll(move |event: &ScrollEvent| {
+                                        let overflow = (event.content_size.height.0
+                                            - event.size.height.0)
+                                            .max(0.0);
+                                        let gap = overflow - event.offset.y.0;
+                                        if let Some(node) = list_ref.node() {
+                                            let first_for_node = platform_scrolled_node
+                                                .replace(Some(node))
+                                                != Some(node);
+                                            if first_for_node
+                                                && opening_settle.get_untracked()
+                                                && !user_interacted_scroll_scroll.get()
+                                                && event.size.height.0 > 0.0
+                                                && overflow > 0.0
+                                                && gap > 2.0
+                                            {
+                                                open_bottom_rev
+                                                    .update(|rev| *rev = rev.wrapping_add(1));
+                                            }
+                                        }
                                         // Only a transcript with somewhere to go
                                         // offers the way back to its end. A page
                                         // holding one short message has no scroll
@@ -3688,11 +4223,7 @@ fn timeline_view(
                                         // can make the arithmetic below come out
                                         // positive — which put a "jump to latest"
                                         // button on a page that was already at it.
-                                        let overflow =
-                                            event.content_size.height.0 - event.size.height.0;
-                                        away_from_end.set(
-                                            overflow > 120.0 && overflow - event.offset.y.0 > 120.0,
-                                        );
+                                        away_from_end.set(overflow > 120.0 && gap > 120.0);
                                         // Reading near the top is the ask: fetch the
                                         // next page then, not when a button is
                                         // pressed. `loading_older` is the guard, so
@@ -3702,23 +4233,26 @@ fn timeline_view(
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_scroll();
                                         }
-                                    }
-                                })
-                                .on_scroll_drag_start({
-                                    let on_load_older = on_load_older.clone();
-                                    move |offset: &Point<Points>| {
+                                    })
+                                    .on_scroll_drag_start(move |offset: &Point<Points>| {
+                                        user_interacted_scroll_drag.set(true);
+                                        if opening_settle.get_untracked() {
+                                            opening_settle.set(false);
+                                            open_settle_gen
+                                                .set(open_settle_gen.get().wrapping_add(1));
+                                        }
                                         if offset.y.0 <= OLDER_TRIGGER
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
                                         {
-                                            on_load_older();
+                                            on_load_older_drag();
                                         }
-                                    }
-                                })
-                                .flex_1(),
-                            )
+                                    })
+                                    .flex_1()
+                                },
+                            ))
                             // The transcript runs out under the prompt card
                             // rather than being cut by it. The top needs no
                             // strip of its own: the glass over the page does
@@ -3969,6 +4503,151 @@ pub(super) fn empty_hint(message: &'static str) -> impl IntoElement {
             .text_size(px(theme::font_detail()))
             .text_color(theme::text_muted),
     )
+}
+
+/// Calm native conversation skeleton shown while a cold session's transcript
+/// is loading, driven purely on the platform animation clock.
+fn conversation_loading_skeleton() -> impl IntoElement {
+    use nsh_core::element::{Animation, Timing};
+
+    const PULSE_LAP_MS: f32 = 1400.0;
+    const PULSE_STOPS: usize = 24;
+
+    let moving = !crate::motion::reduce_motion();
+    let phase = animated_value(0.0);
+    if moving {
+        Animation::timing(&phase, 1.0, Timing::new(PULSE_LAP_MS, Easing::Linear))
+            .looped(None)
+            .start();
+    }
+    let stops: Vec<f32> = (0..=PULSE_STOPS)
+        .map(|step| step as f32 / PULSE_STOPS as f32)
+        .collect();
+    let shimmer_bar = move |bar: View, offset: f32| -> View {
+        if moving {
+            let levels: Vec<f32> = stops
+                .iter()
+                .map(|&stop| {
+                    let p = (stop - offset).rem_euclid(1.0);
+                    let wave = 0.5 + 0.5 * (p * std::f32::consts::TAU).cos();
+                    0.38 + 0.46 * wave
+                })
+                .collect();
+            bar.bind_opacity(&phase.interpolate(&stops, &levels))
+        } else {
+            bar.opacity(0.6)
+        }
+    };
+
+    view()
+        .test_id("conversation-loading-skeleton")
+        .flex_1()
+        .w_full()
+        .px(px(theme::SPACING_LG))
+        .pt(px(84.0))
+        .pb(px(theme::SPACING_XL))
+        .flex_col()
+        .justify_between()
+        .child(
+            view()
+                .w_full()
+                .flex_col()
+                .gap(px(theme::SPACING_LG))
+                .child(
+                    view().w_full().flex_row().justify_end().child(shimmer_bar(
+                        view()
+                            .w(px(176.0))
+                            .h(px(34.0))
+                            .rounded(px(16.0))
+                            .bg(theme::fill),
+                        0.0,
+                    )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(theme::SPACING_SM))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(96.0))
+                                .h(px(14.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.12,
+                        ))
+                        .child(shimmer_bar(
+                            view().w_full().h(px(12.0)).rounded_full().bg(theme::fill),
+                            0.24,
+                        ))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(236.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.36,
+                        ))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(168.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.48,
+                        )),
+                )
+                .child(
+                    view().w_full().flex_row().justify_end().child(shimmer_bar(
+                        view()
+                            .w(px(132.0))
+                            .h(px(30.0))
+                            .rounded(px(16.0))
+                            .bg(theme::fill),
+                        0.60,
+                    )),
+                )
+                .child(
+                    view()
+                        .w_full()
+                        .flex_col()
+                        .gap(px(theme::SPACING_SM))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(210.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.72,
+                        ))
+                        .child(shimmer_bar(
+                            view()
+                                .w(px(144.0))
+                                .h(px(12.0))
+                                .rounded_full()
+                                .bg(theme::fill),
+                            0.84,
+                        )),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(theme::SPACING_SM))
+                .child(crate::ui::activity::spinner(14.0, theme::text_muted))
+                .child(
+                    text(copy::text(
+                        "Loading conversation…",
+                        "正在加载会话…",
+                        "正在載入工作階段…",
+                    ))
+                    .text_size(px(theme::font_detail()))
+                    .text_color(theme::text_muted),
+                ),
+        )
 }
 
 fn known_inline_entities(
@@ -4916,7 +5595,6 @@ fn entry_element(
                         prompt,
                         jump,
                         conclusion,
-                        clock,
                         on_fork.clone(),
                         find.query,
                         find_active,
@@ -4935,7 +5613,6 @@ fn entry_element(
                         row_id,
                         body,
                         streaming,
-                        clock,
                         bot_group.same_as_prev,
                         bot_group.same_as_next,
                         find.query,
@@ -5090,6 +5767,11 @@ fn user_bubble(
     // edge region does.
     let has_edge_marks =
         computed(move || reaction.with(Option::is_some) || delivery.with(Option::is_some));
+    let show_text_bubble = computed(move || {
+        !body.with(|text| text.trim().is_empty())
+            || attachments.with(Vec::is_empty)
+            || has_edge_marks.get()
+    });
     view()
         .w_full()
         .flex_col()
@@ -5105,82 +5787,101 @@ fn user_bubble(
                     .text_color(theme::text_muted)
             },
         ))
-        .child(
-            // The bubble and the marks it earned: both are anchored to the
-            // bubble's own lower corner rather than stacked under it, so they
-            // read as belonging to this message the way the desktop's do, and
-            // the row does not grow a second surface.
-            view()
-                .max_w(relative(0.86))
-                .relative()
-                .child(
-                    view()
-                        .rounded(px(theme::RADIUS_BUBBLE))
-                        .rounded_br(px(theme::RADIUS_BUBBLE_TAIL))
-                        .bg(theme::bubble)
-                        .px(px(surface::ROW_INSET))
-                        .py(px(10.0))
-                        .child(find::marked_user_message_view(
-                            body,
-                            query,
-                            active,
-                            known_entities,
-                            on_activate_inline_token,
-                        )),
-                )
-                .child(when(
-                    move || has_edge_marks.get(),
-                    move || {
-                        view()
-                            .absolute()
-                            .bottom(px(-REACTION_HANG))
-                            .right(px(theme::SPACING_XS))
-                            .h(px(REACTION_SIZE))
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .px(px(theme::SPACING_SM))
-                            .rounded_full()
-                            .bg(theme::block_surface)
-                            .border_1()
-                            .border_color(theme::hairline)
-                            .child(when(
-                                move || reaction.with(Option::is_some),
-                                move || {
-                                    text(move || {
-                                        reaction
-                                            .with(|reaction| reaction.clone())
-                                            .unwrap_or_default()
-                                    })
-                                    .text_size(px(theme::font_caption()))
-                                },
-                            ))
-                            .child(when(
-                                move || delivery.with(Option::is_some),
-                                move || {
-                                    // The glyph the desktop uses for the same
-                                    // fact: a message that went into a turn that
-                                    // was already running, or one that cut it off
-                                    // and took over. `icon!` takes a literal, so
-                                    // each case names its own file.
-                                    if delivery.get() == Some(MessageDelivery::Resend) {
-                                        svg(icon!("rotate-ccw"))
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme::accent_yellow())
-                                    } else {
-                                        svg(icon!("corner-down-right"))
-                                            .size(px(13.0))
-                                            .flex_shrink_0()
-                                            .text_color(theme::accent_success())
-                                    }
-                                },
-                            ))
-                    },
-                )),
-        )
         .child(when(
-            move || !attachments.with(|items| items.is_empty()),
+            move || attachments.with(|items| has_thumbnail_attachments(items)),
+            {
+                let on_open_attachment = on_open_attachment.clone();
+                move || message_image_thumbnails(attachments, on_open_attachment.clone())
+            },
+        ))
+        .child(when(move || show_text_bubble.get(), {
+            let on_activate_inline_token = on_activate_inline_token.clone();
+            move || {
+                // The bubble and the marks it earned: both are anchored to the
+                // bubble's own lower corner rather than stacked under it, so they
+                // read as belonging to this message the way the desktop's do, and
+                // the row does not grow a second surface.
+                view()
+                    .max_w(relative(0.86))
+                    .relative()
+                    .mb(move || {
+                        if has_edge_marks.get()
+                            && attachments.with(|items| has_chip_attachments(items))
+                        {
+                            px(REACTION_HANG)
+                        } else {
+                            px(0.0)
+                        }
+                    })
+                    .child(
+                        view()
+                            .rounded(px(theme::RADIUS_BUBBLE))
+                            .rounded_br(px(theme::RADIUS_BUBBLE_TAIL))
+                            .bg(theme::bubble)
+                            .px(px(surface::ROW_INSET))
+                            .py(px(10.0))
+                            .child(find::marked_user_message_view(
+                                body,
+                                query,
+                                active,
+                                known_entities,
+                                on_activate_inline_token.clone(),
+                            )),
+                    )
+                    .child(when(
+                        move || has_edge_marks.get(),
+                        move || {
+                            view()
+                                .absolute()
+                                .bottom(px(-REACTION_HANG))
+                                .right(px(theme::SPACING_XS))
+                                .h(px(REACTION_SIZE))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(2.0))
+                                .px(px(theme::SPACING_SM))
+                                .rounded_full()
+                                .bg(theme::block_surface)
+                                .border_1()
+                                .border_color(theme::hairline)
+                                .child(when(
+                                    move || reaction.with(Option::is_some),
+                                    move || {
+                                        text(move || {
+                                            reaction
+                                                .with(|reaction| reaction.clone())
+                                                .unwrap_or_default()
+                                        })
+                                        .text_size(px(theme::font_caption()))
+                                    },
+                                ))
+                                .child(when(
+                                    move || delivery.with(Option::is_some),
+                                    move || {
+                                        // The glyph the desktop uses for the same
+                                        // fact: a message that went into a turn that
+                                        // was already running, or one that cut it off
+                                        // and took over. `icon!` takes a literal, so
+                                        // each case names its own file.
+                                        if delivery.get() == Some(MessageDelivery::Resend) {
+                                            svg(icon!("rotate-ccw"))
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::accent_yellow())
+                                        } else {
+                                            svg(icon!("corner-down-right"))
+                                                .size(px(13.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme::accent_success())
+                                        }
+                                    },
+                                ))
+                        },
+                    ))
+            }
+        }))
+        .child(when(
+            move || attachments.with(|items| has_chip_attachments(items)),
             move || message_attachments(attachments, on_open_attachment.clone()),
         ))
         .child(
@@ -5206,6 +5907,159 @@ fn user_bubble(
         )
 }
 
+/// Square size of each image thumbnail tile rendered above a user bubble
+/// (desktop uses `64px`; mobile uses `68px` for comfortable touch targets while
+/// fitting 4 tiles cleanly across a 390pt viewport).
+const USER_MESSAGE_IMAGE_TILE_PX: f32 = 68.0;
+const USER_MESSAGE_IMAGE_TILE_RADIUS_PX: f32 = 12.0;
+const USER_MESSAGE_IMAGE_TILE_GAP_PX: f32 = 8.0;
+const INLINE_ATTACHMENT_URI_PREFIX: &str = "vibex-inline-attachment://";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AttachmentThumbnailState {
+    Ready,
+    Hydrating,
+    None,
+}
+
+pub(crate) fn is_renderable_image_uri(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:image/") {
+        return trimmed
+            .split_once(',')
+            .is_some_and(|(_, payload)| !payload.trim().is_empty());
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let rest = trimmed.split_once("://").map_or("", |(_, tail)| tail);
+        return !rest.trim().is_empty();
+    }
+    false
+}
+
+pub(crate) fn attachment_thumbnail_state(item: &AttachmentItem) -> AttachmentThumbnailState {
+    let kind =
+        crate::ui::inline_token::classify_attachment_item(&item.mime_type, &item.label, &item.uri);
+    if kind != crate::ui::inline_token::InlineTokenKind::Image {
+        return AttachmentThumbnailState::None;
+    }
+    let uri = item.uri.trim();
+    if uri.starts_with(INLINE_ATTACHMENT_URI_PREFIX) {
+        return AttachmentThumbnailState::Hydrating;
+    }
+    if is_renderable_image_uri(uri) {
+        return AttachmentThumbnailState::Ready;
+    }
+    AttachmentThumbnailState::None
+}
+
+pub(crate) fn has_thumbnail_attachments(items: &[AttachmentItem]) -> bool {
+    items
+        .iter()
+        .any(|item| attachment_thumbnail_state(item) != AttachmentThumbnailState::None)
+}
+
+/// Returns attachments that should render as pill chips below the user bubble.
+///
+/// Image attachments already rendered in the thumbnail strip above the bubble
+/// (`Ready` or `Hydrating`) omit redundant filename pills below so the bubble
+/// stays clean and never collides with hanging reactions; non-image files and
+/// unpreviewable images remain visible as chips.
+pub(crate) fn chip_attachments(items: &[AttachmentItem]) -> Vec<AttachmentItem> {
+    items
+        .iter()
+        .filter(|item| attachment_thumbnail_state(item) == AttachmentThumbnailState::None)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn has_chip_attachments(items: &[AttachmentItem]) -> bool {
+    items
+        .iter()
+        .any(|item| attachment_thumbnail_state(item) == AttachmentThumbnailState::None)
+}
+
+/// Right-aligned strip of rounded image thumbnails rendered above a user
+/// message bubble, aligned with Desktop's project & Bot chat UX. Tapping any
+/// thumbnail opens the full attachment preview sheet.
+pub(crate) fn message_image_thumbnails(
+    attachments: Memo<Vec<AttachmentItem>>,
+    on_open: OpenAttachment,
+) -> impl IntoElement {
+    view()
+        .test_id("user-message-image-thumbnails")
+        .w_full()
+        .flex_row()
+        .flex_wrap()
+        .justify_end()
+        .gap(px(USER_MESSAGE_IMAGE_TILE_GAP_PX))
+        .child(each(
+            move || {
+                attachments.with(|items| {
+                    items
+                        .iter()
+                        .filter(|item| {
+                            attachment_thumbnail_state(item) != AttachmentThumbnailState::None
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+            },
+            |item| item.id.clone(),
+            move |item, _| {
+                let on_open = on_open.clone();
+                let accessibility_label = item.with_untracked(|entry| entry.label.clone());
+                let tile_test_id =
+                    item.with_untracked(|entry| format!("user-message-image-tile:{}", entry.id));
+                button()
+                    .test_id(&tile_test_id)
+                    .accessibility_label(accessibility_label)
+                    .on_press(move || {
+                        let entry = item.get_untracked();
+                        on_open(&entry);
+                    })
+                    .size(px(USER_MESSAGE_IMAGE_TILE_PX))
+                    .flex_shrink_0()
+                    .rounded(px(USER_MESSAGE_IMAGE_TILE_RADIUS_PX))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(theme::hairline)
+                    .bg(theme::fill)
+                    .items_center()
+                    .justify_center()
+                    .active(|style| style.opacity(0.75))
+                    .child(when(
+                        move || {
+                            item.with(|entry| {
+                                attachment_thumbnail_state(entry) == AttachmentThumbnailState::Ready
+                            })
+                        },
+                        move || {
+                            image(move || ImageSrc::from(item.with(|entry| entry.uri.clone())))
+                                .size_full()
+                                .object_fit(nsh_core::ResizeMode::Cover)
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            item.with(|entry| {
+                                attachment_thumbnail_state(entry)
+                                    == AttachmentThumbnailState::Hydrating
+                            })
+                        },
+                        move || {
+                            svg(icon!("image"))
+                                .size(px(20.0))
+                                .text_color(theme::text_muted)
+                        },
+                    ))
+            },
+        ))
+}
+
 pub(crate) fn message_attachments(
     attachments: Memo<Vec<AttachmentItem>>,
     on_open: OpenAttachment,
@@ -5217,7 +6071,7 @@ pub(crate) fn message_attachments(
         .justify_end()
         .gap(px(theme::SPACING_XS))
         .child(each(
-            move || attachments.get(),
+            move || attachments.with(|items| chip_attachments(items)),
             |item| item.id.clone(),
             move |item, _| {
                 let on_open = on_open.clone();
@@ -5383,7 +6237,6 @@ fn agent_prose(
     prompt: Memo<Option<i64>>,
     jump: Signal<Option<i64>>,
     conclusion: Memo<bool>,
-    clock: crate::ui::activity::ActivityClock,
     on_fork: Rc<dyn Fn(i64)>,
     query: Signal<String>,
     active: Memo<bool>,
@@ -5413,16 +6266,7 @@ fn agent_prose(
             streaming,
             known_entities,
             on_activate_inline_token,
-            move |view| {
-                view.selectable(true).streaming_caret(when(
-                    move || {
-                        streaming.get()
-                            && !crate::motion::reduce_motion()
-                            && !paced_body.with(String::is_empty)
-                    },
-                    move || crate::ui::activity::streaming_caret(clock, theme::primary),
-                ))
-            },
+            |view| view.selectable(true),
         ))
         .child(when(
             move || images.with(|images| !images.is_empty()),
@@ -5613,24 +6457,11 @@ fn reasoning_row(
                         query,
                         active,
                         streaming,
-                        move |view| {
+                        |view| {
                             view.flex_shrink_0()
                                 .selectable(true)
                                 .text_size(px(theme::font_detail()))
                                 .text_color(theme::text_muted)
-                                .streaming_caret(when(
-                                    move || {
-                                        streaming.get()
-                                            && !crate::motion::reduce_motion()
-                                            && !paced_body.with(String::is_empty)
-                                    },
-                                    move || {
-                                        crate::ui::activity::streaming_caret(
-                                            clock,
-                                            theme::text_muted,
-                                        )
-                                    },
-                                ))
                         },
                     ))
             },
@@ -6617,11 +7448,13 @@ fn permission_card(
         move |option| {
             let id = request_id.clone();
             let choice = option.choice;
+            let label = option.label.clone();
             let on_permission = on_permission.clone();
+            let answer = move || on_permission(&id, &option);
             let button = if choice == PermissionChoice::Allow {
-                action::solid(option.label, move || on_permission(&id, choice))
+                action::solid(label, answer)
             } else {
-                action::tonal(option.label, move || on_permission(&id, choice))
+                action::tonal(label, answer)
             };
             let button = if paired {
                 button.flex_1().min_w(px(0.0))
@@ -6631,19 +7464,33 @@ fn permission_card(
             button.disabled(move || resolving.get())
         }
     });
+    let (headline, full_title) = permission_headline(&request.title);
+    let caption = |line: String| {
+        text(line)
+            .text_size(px(theme::font_caption()))
+            .line_height(theme::line_height_for(theme::font_caption()))
+            .text_color(theme::text_secondary)
+    };
     view()
         .w_full()
         .flex_shrink_0()
         .px(px(theme::SPACING_MD))
         .pb(px(theme::SPACING_XS))
         .child(
-            waiting_card(request.title)
-                .children(request.details.into_iter().map(|detail| {
-                    text(detail)
-                        .text_size(px(theme::font_caption()))
-                        .line_height(theme::line_height_for(theme::font_caption()))
-                        .text_color(theme::text_secondary)
-                }))
+            waiting_card(headline)
+                // A command, plan or diff can run to thousands of lines. It
+                // scrolls in a bounded box, so the answers under it stay on
+                // screen however long it is.
+                .child(
+                    scroll().max_h(px(280.0)).w_full().child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(theme::SPACING_XS))
+                            .children(full_title.into_iter().map(caption))
+                            .children(request.details.into_iter().map(caption)),
+                    ),
+                )
                 .child(
                     view()
                         .w_full()
@@ -6654,6 +7501,28 @@ fn permission_card(
                         .children(buttons),
                 ),
         )
+}
+
+/// How much of a permission title the card's heading shows.
+const PERMISSION_HEADLINE_CHARS: usize = 160;
+
+/// A permission title as a heading: its first line, cut to
+/// [`PERMISSION_HEADLINE_CHARS`]. When that cuts anything, the whole title
+/// comes back too, to be shown in the card's scrolling body.
+fn permission_headline(title: &str) -> (String, Option<String>) {
+    let title = title.trim();
+    let mut headline: String = title
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(PERMISSION_HEADLINE_CHARS)
+        .collect();
+    if headline.len() == title.len() {
+        return (headline, None);
+    }
+    headline.push('…');
+    (headline, Some(title.to_string()))
 }
 
 /// The question card, above the composer.
@@ -8520,11 +9389,18 @@ fn queue_card(
                     .border_t_1()
                     .border_color(theme::hairline)
                     .style_when(move || dragging.get(), |style| style.bg(theme::fill()))
-                    .on_long_press(move || dragging.set(true))
+                    .on_long_press(move || {
+                        if !message.with_untracked(|item| item.pending) {
+                            dragging.set(true);
+                        }
+                    })
                     .on_pan_end({
                         let on_move = on_move.clone();
                         move |event: &PanEvent| {
-                            if !dragging.get_untracked() {
+                            if !dragging.get_untracked()
+                                || message.with_untracked(|item| item.pending)
+                            {
+                                dragging.set(false);
                                 return;
                             }
                             dragging.set(false);
@@ -8537,7 +9413,13 @@ fn queue_card(
                     })
                     .child(
                         button()
-                            .on_press(move || edit_text(message.get_untracked()))
+                            .disabled(move || message.with(|item| item.pending))
+                            .on_press(move || {
+                                let current = message.get_untracked();
+                                if !current.pending {
+                                    edit_text(current);
+                                }
+                            })
                             .w_full()
                             .min_w(px(0.0))
                             .pr(px(theme::SPACING_SM))
@@ -8569,6 +9451,30 @@ fn queue_card(
                             .w_full()
                             .flex_row()
                             .items_center()
+                            .gap(px(4.0))
+                            .child(when(
+                                move || message.with(|message| message.pending),
+                                move || {
+                                    view()
+                                        .test_id(&format!("queued-syncing-badge-{id}"))
+                                        .h(px(22.0))
+                                        .px(px(theme::SPACING_SM))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::fill)
+                                        .child(crate::ui::activity::spinner(
+                                            10.0,
+                                            theme::text_muted,
+                                        ))
+                                        .child(
+                                            text(copy::text("Syncing…", "同步中…", "同步中…"))
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(theme::text_muted),
+                                        )
+                                },
+                            ))
                             .child(when(
                                 move || message.with(|message| message.scheduled_at_ms.is_some()),
                                 move || {
@@ -8580,8 +9486,12 @@ fn queue_card(
                                             "修改定时",
                                             "修改定時",
                                         ))
+                                        .disabled(move || message.with(|item| item.pending))
                                         .on_press(move || {
-                                            schedule_badge(message.get_untracked());
+                                            let current = message.get_untracked();
+                                            if !current.pending {
+                                                schedule_badge(current);
+                                            }
                                         })
                                         .h(px(22.0))
                                         .px(px(theme::SPACING_SM))
@@ -8619,7 +9529,17 @@ fn queue_card(
                                 row_action(
                                     icon!("pencil"),
                                     copy::text("Edit", "编辑", "編輯"),
-                                    move || edit_button(message.get_untracked()),
+                                    move || {
+                                        let current = message.get_untracked();
+                                        if !current.pending {
+                                            edit_button(current);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
                                 )
                                 .test_id(&format!("queued-edit-{id}")),
                             )
@@ -8627,7 +9547,17 @@ fn queue_card(
                                 button()
                                     .test_id(&format!("queued-schedule-{id}"))
                                     .accessibility_label(copy::text("Schedule", "定时", "定時"))
-                                    .on_press(move || schedule_button(message.get_untracked()))
+                                    .disabled(move || message.with(|item| item.pending))
+                                    .style_when(
+                                        move || message.with(|item| item.pending),
+                                        |style| style.opacity(0.35),
+                                    )
+                                    .on_press(move || {
+                                        let current = message.get_untracked();
+                                        if !current.pending {
+                                            schedule_button(current);
+                                        }
+                                    })
                                     .size(px(theme::CHIP_HEIGHT))
                                     .flex_shrink_0()
                                     .rounded_full()
@@ -8650,7 +9580,16 @@ fn queue_card(
                                 row_action(
                                     icon!("chevron-up"),
                                     copy::text("Move up", "上移", "上移"),
-                                    move || on_move(id, -1),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            on_move(id, -1);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
                                 )
                             })
                             .child({
@@ -8658,19 +9597,50 @@ fn queue_card(
                                 row_action(
                                     icon!("chevron-down"),
                                     copy::text("Move down", "下移", "下移"),
-                                    move || on_move(id, 1),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            on_move(id, 1);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
                                 )
                             })
-                            .child(row_action(
-                                icon!("send"),
-                                copy::text("Send now", "立即发送", "立即傳送"),
-                                move || send(id),
-                            ))
-                            .child(row_action(
-                                icon!("x"),
-                                copy::text("Remove", "移除", "移除"),
-                                move || remove(id),
-                            )),
+                            .child(
+                                row_action(
+                                    icon!("send"),
+                                    copy::text("Send now", "立即发送", "立即傳送"),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            send(id);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
+                                ),
+                            )
+                            .child(
+                                row_action(
+                                    icon!("x"),
+                                    copy::text("Remove", "移除", "移除"),
+                                    move || {
+                                        if !message.with_untracked(|item| item.pending) {
+                                            remove(id);
+                                        }
+                                    },
+                                )
+                                .disabled(move || message.with(|item| item.pending))
+                                .style_when(
+                                    move || message.with(|item| item.pending),
+                                    |style| style.opacity(0.35),
+                                ),
+                            ),
                     )
             },
         ))
@@ -10193,6 +11163,26 @@ struct Overlays {
     bot_topic_rename: Signal<Option<(String, String)>>,
     /// Draft title for the Bot direct-topic rename sheet.
     bot_topic_rename_draft: Signal<String>,
+    /// Bot group room `room_id` currently being renamed from sidebar context menu.
+    bot_room_rename: Signal<Option<String>>,
+    /// Draft title for the Bot group room rename sheet.
+    bot_room_rename_draft: Signal<String>,
+    /// Whether the "New Bot group" creation sheet is open.
+    bot_group_create_open: Signal<bool>,
+    /// Draft name for the "New Bot group" creation sheet.
+    bot_group_create_draft: Signal<String>,
+    /// Custom Bot group `group_id` currently being renamed.
+    bot_group_rename: Signal<Option<String>>,
+    /// Draft name for renaming a custom Bot group.
+    bot_group_rename_draft: Signal<String>,
+    /// Custom Bot group `group_id` whose Bot membership sheet is open.
+    bot_group_members: Signal<Option<String>>,
+    /// Bot `bot_id` whose "Move to group" picker sheet is open.
+    bot_assign_group: Signal<Option<String>>,
+    /// Bot `bot_id` whose custom short tag is being edited.
+    bot_tag_edit: Signal<Option<String>>,
+    /// Draft text for editing a Bot's short custom tag.
+    bot_tag_draft: Signal<String>,
 }
 
 /// The sheets a folder's or a group's menu leads to.
@@ -10868,6 +11858,227 @@ fn rename_bot_topic_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoEl
     )
 }
 
+/// Renames the Bot group room stored in `overlays.bot_room_rename`.
+fn rename_bot_room_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    let busy = host.bot.room.sending;
+    let on_rename_room = host.bot.room.on_rename.clone();
+    name_sheet(
+        move || overlays.bot_room_rename.with(Option::is_some),
+        copy::text("Rename group chat", "重命名群聊", "重新命名群聊"),
+        copy::text("Group name", "群聊名称", "群聊名稱"),
+        overlays.bot_room_rename_draft,
+        copy::text("Save", "保存", "儲存"),
+        move || busy.get(),
+        move || {
+            let Some(room_id) = overlays.bot_room_rename.get_untracked() else {
+                return;
+            };
+            let title = overlays
+                .bot_room_rename_draft
+                .with_untracked(|draft| draft.trim().to_owned());
+            if title.is_empty() {
+                return;
+            }
+            overlays.bot_room_rename.set(None);
+            on_rename_room(&room_id, &title);
+        },
+        move || {
+            overlays.bot_room_rename.set(None);
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bot_group_name_sheet(
+    sheet_test_id: &'static str,
+    input_test_id: &'static str,
+    submit_test_id: &'static str,
+    open: impl Fn() -> bool + 'static,
+    title: &'static str,
+    placeholder: &'static str,
+    name: Signal<String>,
+    action_label: &'static str,
+    on_submit: impl Fn() + 'static,
+    on_close: impl Fn() + Clone + 'static,
+) -> impl IntoElement {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_header};
+    bottom_sheet(
+        open,
+        on_close.clone(),
+        view()
+            .test_id(sheet_test_id)
+            .w_full()
+            .child(sheet_header(title, move || {
+                dismiss_keyboard();
+                on_close();
+            }))
+            .child(
+                sheet_body()
+                    .child(field::text_field_well(name, placeholder).test_id(input_test_id))
+                    .child(
+                        action::solid(action_label, move || {
+                            dismiss_keyboard();
+                            on_submit();
+                        })
+                        .test_id(submit_test_id)
+                        .w_full()
+                        .disabled(move || name.with(|draft| draft.trim().is_empty())),
+                    ),
+            ),
+    )
+}
+
+/// Creates a new custom Bot sidebar group from `overlays.bot_group_create_open`.
+fn create_bot_group_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    let on_create = host.bot.on_create_bot_group.clone();
+    bot_group_name_sheet(
+        "mobile-bot-group-create-sheet",
+        "mobile-bot-group-create-input",
+        "mobile-bot-group-create-submit",
+        move || overlays.bot_group_create_open.get(),
+        copy::text("New Bot group", "新建 Bot 分组", "新增 Bot 分組"),
+        copy::text("Group name", "分组名称", "分組名稱"),
+        overlays.bot_group_create_draft,
+        copy::text("Create", "创建", "建立"),
+        move || {
+            let name = overlays
+                .bot_group_create_draft
+                .with_untracked(|draft| draft.trim().to_owned());
+            if name.is_empty() {
+                return;
+            }
+            overlays.bot_group_create_open.set(false);
+            overlays.bot_group_create_draft.set(String::new());
+            on_create(&name);
+        },
+        move || {
+            overlays.bot_group_create_open.set(false);
+        },
+    )
+}
+
+/// Renames the custom Bot sidebar group stored in `overlays.bot_group_rename`.
+fn rename_bot_group_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    let on_rename = host.bot.on_rename_bot_group.clone();
+    bot_group_name_sheet(
+        "mobile-bot-group-rename-sheet",
+        "mobile-bot-group-rename-input",
+        "mobile-bot-group-rename-submit",
+        move || overlays.bot_group_rename.with(Option::is_some),
+        copy::text("Rename group", "重命名分组", "重新命名分組"),
+        copy::text("Group name", "分组名称", "分組名稱"),
+        overlays.bot_group_rename_draft,
+        copy::text("Save", "保存", "儲存"),
+        move || {
+            let Some(group_id) = overlays.bot_group_rename.get_untracked() else {
+                return;
+            };
+            let name = overlays
+                .bot_group_rename_draft
+                .with_untracked(|draft| draft.trim().to_owned());
+            if name.is_empty() {
+                return;
+            }
+            overlays.bot_group_rename.set(None);
+            on_rename(&group_id, &name);
+        },
+        move || {
+            overlays.bot_group_rename.set(None);
+        },
+    )
+}
+
+/// Sets or clears a Bot's short custom display tag (max 24 chars), aligned with
+/// Desktop `ui_state.bot_sidebar.bot_tags`.
+fn edit_bot_tag_sheet(host: &SessionHost, overlays: Overlays) -> impl IntoElement + use<> {
+    use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_header};
+    let bots_sig = host.bot.sidebar_bots;
+    let on_set_tag = host.bot.on_set_bot_tag.clone();
+    let on_clear_tag = host.bot.on_set_bot_tag.clone();
+    let close = move || {
+        dismiss_keyboard();
+        overlays.bot_tag_edit.set(None);
+    };
+    let has_existing_tag = computed(move || {
+        overlays.bot_tag_edit.with(|editing| {
+            let Some(bot_id) = editing.as_deref() else {
+                return false;
+            };
+            bots_sig.with(|list| {
+                list.iter()
+                    .find(|b| b.bot_id == bot_id)
+                    .and_then(|b| b.tag.as_deref())
+                    .is_some_and(|t| !t.trim().is_empty())
+            })
+        })
+    });
+
+    bottom_sheet(
+        move || overlays.bot_tag_edit.with(Option::is_some),
+        close,
+        view()
+            .test_id("mobile-bot-tag-sheet")
+            .w_full()
+            .child(sheet_header(
+                copy::text("Bot tag", "Bot 短标签", "Bot 短標籤"),
+                close,
+            ))
+            .child(
+                sheet_body()
+                    .child(
+                        field::text_field_well(
+                            overlays.bot_tag_draft,
+                            copy::text(
+                                "Short label (e.g. Ops, Frontend)",
+                                "短标签（如 研发、运维、产品）",
+                                "短標籤（如 研發、維運、產品）",
+                            ),
+                        )
+                        .test_id("mobile-bot-tag-input"),
+                    )
+                    .child(
+                        action::solid(copy::text("Save", "保存", "儲存"), move || {
+                            dismiss_keyboard();
+                            let Some(bot_id) = overlays.bot_tag_edit.get_untracked() else {
+                                return;
+                            };
+                            let clean: String = overlays
+                                .bot_tag_draft
+                                .with_untracked(|d| d.trim().chars().take(24).collect());
+                            overlays.bot_tag_edit.set(None);
+                            if clean.is_empty() {
+                                on_set_tag(&bot_id, None);
+                            } else {
+                                on_set_tag(&bot_id, Some(&clean));
+                            }
+                        })
+                        .test_id("mobile-bot-tag-submit")
+                        .w_full(),
+                    )
+                    .child(when(
+                        move || has_existing_tag.get(),
+                        move || {
+                            let on_clear = on_clear_tag.clone();
+                            action::tonal(
+                                copy::text("Clear tag", "清除标签", "清除標籤"),
+                                move || {
+                                    dismiss_keyboard();
+                                    let Some(bot_id) = overlays.bot_tag_edit.get_untracked() else {
+                                        return;
+                                    };
+                                    overlays.bot_tag_edit.set(None);
+                                    overlays.bot_tag_draft.set(String::new());
+                                    on_clear(&bot_id, None);
+                                },
+                            )
+                            .test_id("mobile-bot-tag-clear")
+                            .w_full()
+                        },
+                    )),
+            ),
+    )
+}
+
 /// The three hours a message can be held until, as both the composer's
 /// schedule and a held send's new deadline ask them: a deadline is a deadline
 /// whichever side of the conversation set it.
@@ -11009,11 +12220,18 @@ fn attachment_preview_sheet(
     close: Action,
 ) -> impl IntoElement {
     use crate::ui::sheet::{bottom_sheet, sheet_body, sheet_header};
-    let image_shown = move || {
+    let image_ready = move || {
         preview.with(|preview| {
-            preview
-                .as_ref()
-                .is_some_and(|preview| preview.mime_type.starts_with("image/"))
+            preview.as_ref().is_some_and(|item| {
+                attachment_thumbnail_state(item) == AttachmentThumbnailState::Ready
+            })
+        })
+    };
+    let image_hydrating = move || {
+        preview.with(|preview| {
+            preview.as_ref().is_some_and(|item| {
+                attachment_thumbnail_state(item) == AttachmentThumbnailState::Hydrating
+            })
         })
     };
     bottom_sheet(
@@ -11032,7 +12250,7 @@ fn attachment_preview_sheet(
             ))
             .child(
                 sheet_body()
-                    .child(when(image_shown, move || {
+                    .child(when(image_ready, move || {
                         image(move || {
                             ImageSrc::from(preview.with(|preview| {
                                 preview
@@ -11042,8 +12260,33 @@ fn attachment_preview_sheet(
                             }))
                         })
                         .w_full()
+                        .max_h(move || px(window().height.0 * 0.56))
                         .rounded(px(theme::RADIUS_GROUP))
                         .object_fit(nsh_core::ResizeMode::Contain)
+                    }))
+                    .child(when(image_hydrating, move || {
+                        view()
+                            .w_full()
+                            .h(px(180.0))
+                            .rounded(px(theme::RADIUS_GROUP))
+                            .bg(theme::fill)
+                            .items_center()
+                            .justify_center()
+                            .gap(px(theme::SPACING_SM))
+                            .child(
+                                svg(icon!("image"))
+                                    .size(px(28.0))
+                                    .text_color(theme::text_muted),
+                            )
+                            .child(
+                                text(copy::text(
+                                    "Loading image…",
+                                    "正在加载图片…",
+                                    "正在載入圖片…",
+                                ))
+                                .text_size(px(theme::font_caption()))
+                                .text_color(theme::text_muted),
+                            )
                     }))
                     .child(
                         surface::card().child(
@@ -11362,11 +12605,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
     let session_filters = host.sidebar.session_filters;
     let session_sort = host.sidebar.session_sort;
     let filter_open = signal(false);
+    let bot_filter_open = signal(false);
+    let bot_filters = signal(crate::screens::bot_chat::BotSidebarFilters::default());
     let query = signal(String::new());
     let select_mode = signal(false);
     let selected = signal(Vec::<String>::new());
     pager.on_sessions_back(move || {
-        if filter_open.get_untracked() {
+        if bot_filter_open.get_untracked() {
+            bot_filter_open.set(false);
+        } else if filter_open.get_untracked() {
             filter_open.set(false);
         } else if !query.with_untracked(String::is_empty) {
             query.set(String::new());
@@ -11408,9 +12655,11 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             to_writing();
         })
     };
+    let new_creation_mode = host.new_creation_mode;
     let on_new_session_in: Rc<dyn Fn(&SidebarRowView)> = {
         let open = host.sidebar.on_new_session.clone();
         Rc::new(move |row| {
+            new_creation_mode.set(NewSessionMode::Session);
             open(row);
             to_writing();
         })
@@ -11574,6 +12823,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let close_management = host.management.on_close.clone();
             let usage_open = host.usage.open;
             let close_usage = host.usage.on_close.clone();
+            let close_room = host.bot.room.on_close.clone();
             Rc::new(move |row| {
                 // Opening a session puts away any active auxiliary surface.
                 if creating.get_untracked() {
@@ -11588,6 +12838,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 if usage_open.get_untracked() {
                     close_usage();
                 }
+                close_room();
                 select(&row.id)
             })
         },
@@ -11906,16 +13157,15 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     let close_management = host.management.on_close.clone();
                     let usage_open = host.usage.open;
                     let close_usage = host.usage.on_close.clone();
-                    // A speech bubble taking a plus, not a bare plus: the
-                    // button makes a conversation, and the drawer's other plus
-                    // makes a project — two marks that said the same thing sat
-                    // three rows apart. The mark is the button: drawn at the
-                    // size of the round controls beside it, with no disc behind
-                    // it and in a softer ink so the bubble and plus sit gently
-                    // next to the search pill. The ink is the duotone one: the
-                    // bubble carries its own quarter-opacity wash, which the
-                    // light page shows as a grey plate under a glyph that is
-                    // meant to be quiet.
+                    let projects_collapsed_sig = host.bot.projects_collapsed;
+                    let sidebar_bots_for_create = host.bot.sidebar_bots;
+                    let bot_feature_enabled = host.bot.feature_enabled;
+                    let new_bot_enabled = host.new_bot.as_ref().map(|b| b.enabled);
+                    // A speech bubble taking a plus, not a bare plus: defaults
+                    // to New Bot when Projects are collapsed into Full Bot Mode
+                    // (and Bots are enabled), or New Session when Projects are
+                    // expanded. Both modes remain freely switchable inside the
+                    // creation screen.
                     surface::bare_icon_button(
                         icon!("chat-alt-add"),
                         copy::text("New session", "新建会话", "新增工作階段"),
@@ -11929,16 +13179,53 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             if usage_open.get_untracked() {
                                 close_usage();
                             }
+                            let in_full_bot_mode = projects_collapsed_sig.get_untracked()
+                                && (sidebar_bots_for_create
+                                    .with_untracked(|list| !list.is_empty())
+                                    || bot_feature_enabled.get_untracked());
+                            let can_create_bot = bot_feature_enabled.get_untracked()
+                                && new_bot_enabled
+                                    .is_some_and(|enabled| enabled.get_untracked());
+                            new_creation_mode.set(if in_full_bot_mode && can_create_bot {
+                                NewSessionMode::Bot
+                            } else {
+                                NewSessionMode::Session
+                            });
                             on_new_session();
                         },
                         theme::ROUND_CONTROL,
                         theme::sidebar_duotone_ink,
                     )
+                    .test_id("mobile-sidebar-new-creation")
                 }),
         )
-        // Persistent Vibex Bots above the project tree (hidden when none exist).
+        // Persistent Vibex Bots + Projects area:
+        // - Default split mode: collapsible horizontal Bots strip above Projects tree
+        // - Full Bot mode (when Projects is collapsed & Bots exist): Desktop-inspired
+        //   full-height vertical Bots list with Projects docked neatly at the bottom
         .child({
+            let sidebar_bots_sig = host.bot.sidebar_bots;
+            let sidebar_rooms_sig = host.bot.sidebar_rooms;
+            let bot_feature_enabled = host.bot.feature_enabled;
+            let bot_overview_loading = host.bot.overview_loading;
+            let raw_projects_collapsed = host.bot.projects_collapsed;
+            let on_toggle_projects = host.bot.on_toggle_projects_collapsed.clone();
+            let has_bots = computed(move || {
+                sidebar_bots_sig.with(|items| !items.is_empty())
+                    || sidebar_rooms_sig.with(|items| !items.is_empty())
+            });
+            // Keep Full Bot Mode active immediately on cold start whenever the
+            // user left with Projects collapsed and Vibex Bot is enabled —
+            // never flash Projects while Bots hydrate or sync.
+            let projects_collapsed = computed(move || {
+                raw_projects_collapsed.get() && (has_bots.get() || bot_feature_enabled.get())
+            });
+
             let on_select_bot = host.bot.on_select_bot.clone();
+            let on_select_room = host.bot.on_select_room.clone();
+            let on_close_room = host.bot.room.on_close.clone();
+            let creating_for_room = host.new_session_open;
+            let stop_creating_for_room = host.on_close_new_session.clone();
             let forge_open_bot = host.forge.open;
             let close_forge_bot = host.forge.on_close.clone();
             let management_open_bot = host.management.open;
@@ -11958,17 +13245,42 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             });
             let select_and_close: Rc<dyn Fn(&str)> = {
                 let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
                 Rc::new(move |bot_id: &str| {
                     close_aux();
+                    on_close_room();
                     on_select_bot(bot_id);
                     pager.close();
+                })
+            };
+            let select_room_and_close: Rc<dyn Fn(&str)> = {
+                let close_aux = close_aux_pages.clone();
+                let on_select_room = on_select_room.clone();
+                Rc::new(move |room_id: &str| {
+                    if creating_for_room.get_untracked() {
+                        stop_creating_for_room();
+                    }
+                    close_aux();
+                    on_select_room(room_id);
+                    pager.close();
+                })
+            };
+            let on_new_room_creation: Action = {
+                let on_new_session = on_new_session.clone();
+                let close_aux = close_aux_pages.clone();
+                Rc::new(move || {
+                    close_aux();
+                    new_creation_mode.set(NewSessionMode::Group);
+                    on_new_session();
                 })
             };
             let on_select_topic = host.bot.chat.on_select_topic.clone();
             let select_topic_and_close: crate::screens::bot_chat::BotSelectTopicCallback = {
                 let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
                 Rc::new(move |bot_id: &str, session_id: &str| {
                     close_aux();
+                    on_close_room();
                     on_select_topic(bot_id, session_id);
                     pager.close();
                 })
@@ -11976,11 +13288,117 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             let on_create_topic = host.bot.chat.on_create_topic.clone();
             let create_topic_and_close: crate::screens::bot_chat::BotCreateTopicCallback = {
                 let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
                 Rc::new(move |bot_id: &str, title: Option<String>| {
                     close_aux();
+                    on_close_room();
                     on_create_topic(bot_id, title);
                     pager.close();
                 })
+            };
+            let on_long_press_room: crate::screens::bot_room::BotRoomSidebarLongPressCallback = {
+                let render_avatar = host.bot.render_avatar.clone();
+                let on_select_room = select_room_and_close.clone();
+                let room_settings_open = host.bot.room.settings_open;
+                let on_delete_room = host.bot.room.on_delete.clone();
+                let pinned_keys_sig = host.bot.pinned_keys;
+                let on_toggle_pin = host.bot.on_toggle_pin.clone();
+                Rc::new(
+                    move |row: &crate::screens::bot_room::BotRoomSidebarRowView, anchor_y: f32| {
+                        dismiss_keyboard();
+                        let room_id = row.room_id.clone();
+                        let open_id = room_id.clone();
+                        let pin_key = format!("room:{room_id}");
+                        let is_pinned = pinned_keys_sig
+                            .with_untracked(|keys| keys.iter().any(|k| k == &pin_key));
+                        let settings_id = room_id.clone();
+                        let rename_id = room_id.clone();
+                        let delete_id = room_id.clone();
+                        let title = row.title.clone();
+                        let rename_title = title.clone();
+                        let delete_title = title.clone();
+                        let members = row.members.clone();
+                        let render_avatar = render_avatar.clone();
+                        let on_select = on_select_room.clone();
+                        let on_open_settings = on_select_room.clone();
+                        let on_delete = on_delete_room.clone();
+                        let on_toggle_pin = on_toggle_pin.clone();
+
+                        let raised = menu::MenuRow {
+                            key: format!("room:{room_id}"),
+                            top: (anchor_y - 28.0).max(safe_area().top.0),
+                            height: theme::HEADER_HEIGHT,
+                            mark: None,
+                            custom_mark: Some(Rc::new(move || {
+                                crate::screens::bot_room::render_bot_room_avatar(
+                                    &render_avatar,
+                                    &members,
+                                    30.0,
+                                    theme::background_card(),
+                                )
+                            })),
+                            title: title.into(),
+                            title_size: theme::font_detail(),
+                            trailing: copy::fill(
+                                "{count} Bots",
+                                "{count} 位 Bot",
+                                "{count} 位 Bot",
+                                &[("count", row.members.len().to_string())],
+                            )
+                            .into(),
+                        };
+
+                        let menu = Menu::at(anchor_y)
+                            .side(MenuSide::Leading)
+                            .from_row(raised)
+                            .entry(MenuEntry::new(
+                                icon!("message-square"),
+                                copy::text("Open group chat", "打开群聊", "開啟群聊"),
+                                move || on_select(&open_id),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pin"),
+                                if is_pinned {
+                                    copy::text("Unpin from top", "取消置顶", "取消置頂")
+                                } else {
+                                    copy::text("Pin to top", "收藏置顶", "收藏置頂")
+                                },
+                                move || on_toggle_pin(&pin_key),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("sliders-horizontal"),
+                                copy::text("Group settings", "群聊设置与成员", "群聊設定與成員"),
+                                move || {
+                                    on_open_settings(&settings_id);
+                                    room_settings_open.set(true);
+                                },
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pencil"),
+                                copy::text("Rename group", "重命名群聊", "重新命名群聊"),
+                                move || {
+                                    overlays.bot_room_rename_draft.set(rename_title.clone());
+                                    overlays.bot_room_rename.set(Some(rename_id.clone()));
+                                },
+                            ))
+                            .entry(
+                                MenuEntry::new(
+                                    icon!("trash-2"),
+                                    copy::text("Delete group", "删除群聊", "刪除群聊"),
+                                    move || {
+                                        let on_delete = on_delete.clone();
+                                        let delete_id = delete_id.clone();
+                                        crate::screens::bot_room::confirm_delete_bot_room(
+                                            delete_title.clone(),
+                                            move || on_delete(&delete_id),
+                                        );
+                                    },
+                                )
+                                .danger(),
+                            );
+                        overlays.menu.set(Some(menu));
+                    },
+                )
             };
             let armed_menu_key: Rc<dyn Fn() -> Option<String>> = Rc::new(move || {
                 overlays.menu.with_untracked(|menu| {
@@ -11994,6 +13412,8 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             });
             let on_long_press_bot: crate::screens::bot_chat::BotSidebarLongPressCallback = {
                 let bots_sig = host.bot.sidebar_bots;
+                let pinned_keys_sig = host.bot.pinned_keys;
+                let on_toggle_pin = host.bot.on_toggle_pin.clone();
                 let render_avatar = host.bot.chat.render_avatar.clone();
                 let on_select = select_and_close.clone();
                 let on_create_topic = create_topic_and_close.clone();
@@ -12004,6 +13424,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 Rc::new(
                     move |row: &crate::screens::bot_chat::BotSidebarRowView, anchor_y: f32| {
                         dismiss_keyboard();
+                        let vertical_mode = projects_collapsed.get_untracked();
                         let (index, total) = bots_sig.with_untracked(|list| {
                             let idx = list
                                 .iter()
@@ -12013,25 +13434,33 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         });
                         let bot_id = row.bot_id.clone();
                         let open_id = bot_id.clone();
+                        let pin_key = format!("bot:{bot_id}");
+                        let is_pinned = pinned_keys_sig
+                            .with_untracked(|keys| keys.iter().any(|k| k == &pin_key));
+                        let group_bot_id = bot_id.clone();
+                        let tag_bot_id = bot_id.clone();
+                        let current_tag = row.tag.clone().unwrap_or_default();
+                        let has_tag = !current_tag.trim().is_empty();
                         let topics_id = bot_id.clone();
                         let new_topic_id = bot_id.clone();
                         let detail_id = bot_id.clone();
                         let pause_id = bot_id.clone();
                         let fresh_id = bot_id.clone();
-                        let left_id = bot_id.clone();
-                        let right_id = bot_id.clone();
+                        let prev_id = bot_id.clone();
+                        let next_id = bot_id.clone();
                         let avatar_bot_id = bot_id.clone();
                         let avatar_svg = row.avatar_svg.clone();
                         let render_avatar = render_avatar.clone();
                         let next_paused = !row.is_paused;
 
                         let on_select = on_select.clone();
+                        let on_toggle_pin = on_toggle_pin.clone();
                         let on_create_topic = on_create_topic.clone();
                         let on_open_activity = on_open_activity.clone();
                         let on_toggle_pause = on_toggle_pause.clone();
                         let on_start_fresh = on_start_fresh.clone();
-                        let on_reorder_left = on_reorder.clone();
-                        let on_reorder_right = on_reorder.clone();
+                        let on_reorder_prev = on_reorder.clone();
+                        let on_reorder_next = on_reorder.clone();
 
                         let raised = menu::MenuRow {
                             key: format!("bot:{bot_id}"),
@@ -12059,6 +13488,32 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                 icon!("message-square"),
                                 copy::text("Open chat", "打开对话", "開啟對話"),
                                 move || on_select(&open_id),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("pin"),
+                                if is_pinned {
+                                    copy::text("Unpin from top", "取消置顶", "取消置頂")
+                                } else {
+                                    copy::text("Pin to top", "收藏置顶", "收藏置頂")
+                                },
+                                move || on_toggle_pin(&pin_key),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("folder"),
+                                copy::text("Move to group", "移动分组", "移動分組"),
+                                move || overlays.bot_assign_group.set(Some(group_bot_id.clone())),
+                            ))
+                            .entry(MenuEntry::new(
+                                icon!("hash"),
+                                if has_tag {
+                                    copy::text("Edit tag", "编辑标签", "編輯標籤")
+                                } else {
+                                    copy::text("Set tag", "设置标签", "設定標籤")
+                                },
+                                move || {
+                                    overlays.bot_tag_draft.set(current_tag.clone());
+                                    overlays.bot_tag_edit.set(Some(tag_bot_id.clone()));
+                                },
                             ))
                             .entry_if(row.topics_supported, move || {
                                 MenuEntry::new(
@@ -12101,16 +13556,32 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                             ))
                             .entry_if(index > 0, move || {
                                 MenuEntry::new(
-                                    icon!("chevron-left"),
-                                    copy::text("Move left", "向左移", "向左移"),
-                                    move || on_reorder_left(&left_id, -1),
+                                    if vertical_mode {
+                                        icon!("chevron-up")
+                                    } else {
+                                        icon!("chevron-left")
+                                    },
+                                    if vertical_mode {
+                                        copy::text("Move up", "上移", "上移")
+                                    } else {
+                                        copy::text("Move left", "向左移", "向左移")
+                                    },
+                                    move || on_reorder_prev(&prev_id, -1),
                                 )
                             })
                             .entry_if(index + 1 < total, move || {
                                 MenuEntry::new(
-                                    icon!("chevron-right"),
-                                    copy::text("Move right", "向右移", "向右移"),
-                                    move || on_reorder_right(&right_id, 1),
+                                    if vertical_mode {
+                                        icon!("chevron-down")
+                                    } else {
+                                        icon!("chevron-right")
+                                    },
+                                    if vertical_mode {
+                                        copy::text("Move down", "下移", "下移")
+                                    } else {
+                                        copy::text("Move right", "向右移", "向右移")
+                                    },
+                                    move || on_reorder_next(&next_id, 1),
                                 )
                             });
                         overlays.menu.set(Some(menu));
@@ -12121,6 +13592,7 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                 let on_select = select_topic_and_close.clone();
                 let on_create = create_topic_and_close.clone();
                 let on_archive = host.bot.chat.on_archive_topic.clone();
+                let on_delete = host.bot.chat.on_delete_topic.clone();
                 Rc::new(
                     move |topic: &crate::screens::bot_chat::BotDirectTopicView, anchor_y: f32| {
                         dismiss_keyboard();
@@ -12133,12 +13605,16 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                         let current_title = topic.title.clone();
                         let archive_bot_id = bot_id.clone();
                         let archive_session_id = session_id.clone();
+                        let delete_bot_id = bot_id.clone();
+                        let delete_session_id = session_id.clone();
+                        let delete_title = crate::screens::bot_chat::bot_topic_display_title(topic);
                         let new_topic_bot_id = bot_id.clone();
                         let next_archived = !topic.is_archived;
 
                         let on_select = on_select.clone();
                         let on_create = on_create.clone();
                         let on_archive = on_archive.clone();
+                        let on_delete = on_delete.clone();
 
                         let raised = menu::MenuRow {
                             key: format!("bot-topic:{session_id}"),
@@ -12207,6 +13683,22 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                                     },
                                 )
                             })
+                            .entry_if(!topic.is_home && topic.is_archived, move || {
+                                MenuEntry::new(
+                                    icon!("trash-2"),
+                                    copy::text("Delete topic", "删除旁聊", "刪除旁聊"),
+                                    move || {
+                                        let on_delete = on_delete.clone();
+                                        let delete_bot_id = delete_bot_id.clone();
+                                        let delete_session_id = delete_session_id.clone();
+                                        crate::screens::bot_chat::confirm_delete_archived_topic(
+                                            delete_title.clone(),
+                                            move || on_delete(&delete_bot_id, &delete_session_id),
+                                        );
+                                    },
+                                )
+                                .danger()
+                            })
                             .entry(MenuEntry::new(
                                 icon!("plus"),
                                 copy::text("New topic", "新建旁聊", "新增旁聊"),
@@ -12216,219 +13708,730 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
                     },
                 )
             };
-            crate::screens::bot_chat::bot_sidebar_section(
-                host.bot.sidebar_bots,
-                host.bot.needs_you_count,
-                host.bot.sidebar_collapsed,
-                host.bot.on_toggle_sidebar_collapsed.clone(),
-                host.bot.render_avatar.clone(),
-                armed_menu_key,
-                on_dismiss_menu,
-                select_and_close,
-                on_long_press_bot,
-                host.bot.on_reorder_bot.clone(),
-                host.bot.on_open_needs_you.clone(),
-                select_topic_and_close,
-                create_topic_and_close,
-                on_long_press_topic,
-            )
-        })
-        // The tree's name, and the way to add to its top level.
-        .child({
-            let projects_row_y = signal(safe_area().top.0 + 160.0);
-            let root_menu_btn = root_menu.clone();
-            view()
-                .flex_shrink_0()
-                .pl(px(theme::SPACING_XL + theme::SPACING_XS))
-                .pr(px(theme::SIDEBAR_LIST_PADDING))
-                .pt(px(theme::SPACING_SM))
-                .pb(px(2.0))
-                .flex_row()
-                .items_center()
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    let y = bounds.origin.y.0;
-                    if y.is_finite() && y > 0.0 {
-                        projects_row_y.set(y);
-                    }
-                })
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .h(px(32.0))
-                        .justify_center()
-                        .on_long_press({
-                            let root_menu = root_menu.clone();
-                            move |event: &PressEvent| {
-                                crate::motion::tick();
-                                root_menu(event.page_position.y.0, MenuSide::Leading)
-                            }
-                        })
-                        .child(
-                            text(copy::text("Projects", "项目", "專案"))
-                                .truncate()
-                                .text_size(px(theme::font_caption()))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::sidebar_text_muted),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(theme::SPACING_XS))
-                        .child({
-                            let reveal = host.sidebar.on_reveal_active.clone();
-                            button()
-                                .test_id("sidebar-locate-session")
-                                .accessibility_label(copy::text(
-                                    "Locate current session",
-                                    "定位当前会话",
-                                    "定位目前工作階段",
-                                ))
-                                .h(px(32.0))
-                                .min_w(px(32.0))
-                                .px(px(theme::SPACING_SM))
-                                .flex_shrink_0()
-                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .active(|style| style.bg(theme::row_pressed_bg()))
-                                .disabled(move || active.with(Option::is_none))
-                                .disabled_style(|style| style.opacity(0.4))
-                                .on_press(move || {
-                                    dismiss_keyboard();
-                                    query.set(String::new());
-                                    locate.set(active.get_untracked());
-                                    reveal();
-                                })
-                                .child(
-                                    svg(icon!("crosshair"))
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .text_color(theme::text_secondary),
-                                )
-                        })
-                        .child(
-                            button()
-                                .test_id("sidebar-session-filter")
-                                .accessibility_label(copy::text(
-                                    "Filter sessions",
-                                    "筛选会话",
-                                    "篩選會話",
-                                ))
-                                .h(px(32.0))
-                                .min_w(px(32.0))
-                                .px(px(theme::SPACING_SM))
-                                .flex_shrink_0()
-                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .bg(move || {
-                                    if session_filters.get().narrowed() {
-                                        theme::tint(theme::primary())
+
+            let bot_render_avatar = host.bot.render_avatar.clone();
+            let bot_needs_you = host.bot.needs_you_count;
+            let bot_collapsed = host.bot.sidebar_collapsed;
+            let bot_toggle_collapsed = host.bot.on_toggle_sidebar_collapsed.clone();
+            let bot_expanded_ids = host.bot.expanded_bot_ids;
+            let bot_pinned_keys = host.bot.pinned_keys;
+            let bot_custom_groups_host = {
+                let groups_sig = host.bot.custom_groups;
+                let on_set_collapsed = host.bot.on_set_bot_group_collapsed.clone();
+                let on_move_group = host.bot.on_move_bot_group.clone();
+                let on_delete_group = host.bot.on_delete_bot_group.clone();
+                let on_open_menu: crate::screens::bot_chat::BotGroupMenuCallback = {
+                    let on_set_collapsed = on_set_collapsed.clone();
+                    Rc::new(
+                        move |group: &crate::screens::bot_chat::BotCustomGroupView,
+                              anchor_y: f32| {
+                            dismiss_keyboard();
+                            let (idx, total) = groups_sig.with_untracked(|list| {
+                                let pos =
+                                    list.iter().position(|g| g.id == group.id).unwrap_or(0);
+                                (pos, list.len())
+                            });
+                            let gid = group.id.clone();
+                            let toggle_gid = gid.clone();
+                            let members_gid = gid.clone();
+                            let rename_gid = gid.clone();
+                            let rename_name = group.name.clone();
+                            let up_gid = gid.clone();
+                            let down_gid = gid.clone();
+                            let delete_gid = gid.clone();
+                            let delete_name = group.name.clone();
+                            let is_collapsed = group.collapsed;
+                            let on_toggle = on_set_collapsed.clone();
+                            let on_move_up = on_move_group.clone();
+                            let on_move_down = on_move_group.clone();
+                            let on_delete = on_delete_group.clone();
+
+                            let raised = menu::MenuRow {
+                                key: format!("bot-group:{gid}"),
+                                top: (anchor_y - 28.0).max(safe_area().top.0),
+                                height: theme::HEADER_HEIGHT,
+                                mark: Some(icon!("folder")),
+                                custom_mark: None,
+                                title: group.name.clone().into(),
+                                title_size: theme::font_detail(),
+                                trailing: SharedString::from(""),
+                            };
+
+                            let menu = Menu::at(anchor_y)
+                                .side(MenuSide::Leading)
+                                .from_row(raised)
+                                .entry(MenuEntry::new(
+                                    if is_collapsed {
+                                        icon!("chevron-down")
                                     } else {
-                                        theme::primary().opacity(0.0)
-                                    }
-                                })
-                                .active(|style| style.bg(theme::row_pressed_bg()))
-                                .on_press(move || {
-                                    dismiss_keyboard();
-                                    filter_open.set(true);
-                                })
-                                .child(
-                                    svg(icon!("funnel"))
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .text_color(move || {
-                                            if session_filters.get().narrowed() {
-                                                theme::primary()
-                                            } else {
-                                                theme::text_secondary()
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            button()
-                                .test_id("sidebar-more-options")
-                                .accessibility_label(copy::text(
-                                    "Sidebar options",
-                                    "侧栏选项",
-                                    "側欄選項",
+                                        icon!("chevron-right")
+                                    },
+                                    if is_collapsed {
+                                        copy::text("Expand group", "展开分组", "展開分組")
+                                    } else {
+                                        copy::text("Collapse group", "折叠分组", "摺疊分組")
+                                    },
+                                    move || on_toggle(&toggle_gid, !is_collapsed),
                                 ))
-                                .h(px(32.0))
-                                .min_w(px(32.0))
-                                .px(px(theme::SPACING_SM))
-                                .flex_shrink_0()
-                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .active(|style| style.bg(theme::row_pressed_bg()))
-                                .on_press(move || {
-                                    dismiss_keyboard();
-                                    root_menu_btn(
-                                        projects_row_y.get_untracked(),
-                                        MenuSide::Trailing,
-                                    );
+                                .entry(MenuEntry::new(
+                                    icon!("plus"),
+                                    copy::text("Manage Bots", "管理组内 Bot", "管理組內 Bot"),
+                                    move || {
+                                        overlays.bot_group_members.set(Some(members_gid.clone()))
+                                    },
+                                ))
+                                .entry(MenuEntry::new(
+                                    icon!("pencil"),
+                                    copy::text("Rename group", "重命名分组", "重新命名分組"),
+                                    move || {
+                                        overlays.bot_group_rename_draft.set(rename_name.clone());
+                                        overlays.bot_group_rename.set(Some(rename_gid.clone()));
+                                    },
+                                ))
+                                .entry_if(idx > 0, move || {
+                                    MenuEntry::new(
+                                        icon!("chevron-up"),
+                                        copy::text("Move up", "上移分组", "上移分組"),
+                                        move || on_move_up(&up_gid, -1),
+                                    )
                                 })
-                                .child(
-                                    svg(icon!("ellipsis"))
-                                        .w(px(15.0))
-                                        .h(px(15.0))
-                                        .text_color(theme::text_secondary),
-                                ),
-                        )
-                        .child({
-                            let new_project = host.on_new_project.clone();
-                            drawer_text_action(
-                                Some(icon!("plus")),
-                                copy::text("New project", "新建项目", "新增專案"),
-                                move || new_project(),
-                            )
-                            .accessibility_label(copy::text("New project", "新建项目", "新增專案"))
-                        }),
-                )
-        })
-        // The rows run out under the foot rather than being cut by a rule, the
-        // way the transcript runs out under the conversation's header.
-        .child(
+                                .entry_if(idx + 1 < total, move || {
+                                    MenuEntry::new(
+                                        icon!("chevron-down"),
+                                        copy::text("Move down", "下移分组", "下移分組"),
+                                        move || on_move_down(&down_gid, 1),
+                                    )
+                                })
+                                .entry(
+                                    MenuEntry::new(
+                                        icon!("trash-2"),
+                                        copy::text("Delete group", "删除分组", "刪除分組"),
+                                        move || {
+                                            let on_delete = on_delete.clone();
+                                            let delete_gid = delete_gid.clone();
+                                            crate::screens::bot_chat::confirm_delete_bot_group(
+                                                delete_name.clone(),
+                                                move || on_delete(&delete_gid),
+                                            );
+                                        },
+                                    )
+                                    .danger(),
+                                );
+                            overlays.menu.set(Some(menu));
+                        },
+                    )
+                };
+                crate::screens::bot_chat::BotSidebarCustomGroupsHost {
+                    groups: groups_sig,
+                    assignments: host.bot.bot_group_assignments,
+                    on_new_group: Rc::new(move || {
+                        overlays.bot_group_create_draft.set(String::new());
+                        overlays.bot_group_create_open.set(true);
+                    }),
+                    on_set_collapsed,
+                    on_open_menu,
+                    on_manage_members: Rc::new(move |gid: &str| {
+                        overlays.bot_group_members.set(Some(gid.to_owned()));
+                    }),
+                }
+            };
+            let bot_set_topics_expanded = host.bot.on_set_bot_topics_expanded.clone();
+            let bot_reorder = host.bot.on_reorder_bot.clone();
+            let bot_open_needs_you = host.bot.on_open_needs_you.clone();
+            let select_project_session_and_close: Rc<dyn Fn(&str)> = {
+                let select = host.on_select.clone();
+                let creating = host.new_session_open;
+                let stop_creating = host.on_close_new_session.clone();
+                let close_aux = close_aux_pages.clone();
+                let on_close_room = on_close_room.clone();
+                Rc::new(move |session_id: &str| {
+                    if creating.get_untracked() {
+                        stop_creating();
+                    }
+                    close_aux();
+                    on_close_room();
+                    select(session_id);
+                    pager.close();
+                })
+            };
+            let projects_sessions_sig = host.sessions;
+            let reveal_active_fn = host.sidebar.on_reveal_active.clone();
+            let new_project_split = host.on_new_project.clone();
+            let new_project_dock = host.on_new_project.clone();
+            let root_menu_split = root_menu.clone();
+            let bot_layout_transition = signal(crate::screens::bot_chat::BotSidebarMorph::None);
+            let toggle_projects_with_morph: Action = {
+                let on_toggle_projects = on_toggle_projects.clone();
+                Rc::new(move || {
+                    let collapsing_projects = !projects_collapsed.get_untracked();
+                    let from_horizontal = !bot_collapsed.get_untracked();
+                    bot_layout_transition.set(if crate::motion::reduce_motion() {
+                        crate::screens::bot_chat::BotSidebarMorph::None
+                    } else if collapsing_projects {
+                        crate::screens::bot_chat::BotSidebarMorph::ToVertical { from_horizontal }
+                    } else {
+                        crate::screens::bot_chat::BotSidebarMorph::ToHorizontal
+                    });
+                    on_toggle_projects();
+                })
+            };
+            let toggle_projects_dock = toggle_projects_with_morph.clone();
+            let toggle_projects_split = toggle_projects_with_morph;
+
             view()
                 .flex_1()
                 .min_h(px(0.0))
+                .w_full()
                 .flex_col()
-                .relative()
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    list.set(Some((bounds.origin.y.0, bounds.size.height.0)));
-                })
-                .child(tree::list(
-                    tree::TreeState {
-                        pager,
-                        rows,
-                        query,
-                        filters: session_filters,
-                        select_mode,
-                        selected,
-                        locate,
-                        drag,
-                        drag_collapse,
-                        menu: overlays.menu,
-                        shifts,
-                        list,
-                        list_offset,
-                        scroll_travel,
-                        auto_scroll,
-                        list_ref,
-                    },
-                    tree_actions,
-                ))
-                .child(edge_fade_between(
-                    false,
-                    theme::SPACING_LG,
-                    theme::page_adaptive,
-                    theme::page_clear_adaptive,
-                )),
-        )
+                .child(
+                    when(move || projects_collapsed.get(), {
+                        let bot_render_avatar = bot_render_avatar.clone();
+                        let bot_custom_groups_host = bot_custom_groups_host.clone();
+                        let bot_set_topics_expanded = bot_set_topics_expanded.clone();
+                        let select_project_session_and_close =
+                            select_project_session_and_close.clone();
+                        let select_and_close = select_and_close.clone();
+                        let on_long_press_bot = on_long_press_bot.clone();
+                        let select_room_and_close = select_room_and_close.clone();
+                        let on_long_press_room = on_long_press_room.clone();
+                        let on_new_room_creation = on_new_room_creation.clone();
+                        let bot_open_needs_you = bot_open_needs_you.clone();
+                        let select_topic_and_close = select_topic_and_close.clone();
+                        let create_topic_and_close = create_topic_and_close.clone();
+                        let on_long_press_topic = on_long_press_topic.clone();
+                        let toggle_projects_dock = toggle_projects_dock.clone();
+                        let new_project_dock = new_project_dock.clone();
+                        move || {
+                            let bot_render_avatar = bot_render_avatar.clone();
+                            let bot_custom_groups_host = bot_custom_groups_host.clone();
+                            let bot_set_topics_expanded = bot_set_topics_expanded.clone();
+                            let select_project_session_and_close =
+                                select_project_session_and_close.clone();
+                            let select_and_close = select_and_close.clone();
+                            let on_long_press_bot = on_long_press_bot.clone();
+                            let select_room_and_close = select_room_and_close.clone();
+                            let on_long_press_room = on_long_press_room.clone();
+                            let on_new_room_creation = on_new_room_creation.clone();
+                            let bot_open_needs_you = bot_open_needs_you.clone();
+                            let select_topic_and_close = select_topic_and_close.clone();
+                            let create_topic_and_close = create_topic_and_close.clone();
+                            let on_long_press_topic = on_long_press_topic.clone();
+                            let toggle_projects_dock = toggle_projects_dock.clone();
+                            let new_project_dock = new_project_dock.clone();
+                            let animate_dock = matches!(
+                                bot_layout_transition.get_untracked(),
+                                crate::screens::bot_chat::BotSidebarMorph::ToVertical { .. }
+                            );
+                            let dock_bar = view()
+                                .test_id("mobile-sidebar-projects-dock")
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(theme::SIDEBAR_LIST_PADDING))
+                                .pt(px(theme::SPACING_XS))
+                                .pb(px(theme::SPACING_XS))
+                                .child(
+                                    view()
+                                        .w_full()
+                                        .h(px(44.0))
+                                        .pl(px(theme::SPACING_MD))
+                                        .pr(px(theme::SPACING_XS))
+                                        .rounded(px(14.0))
+                                        .bg(theme::block_surface)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(theme::SPACING_XS))
+                                        .child(
+                                            button()
+                                                .test_id("mobile-sidebar-projects-toggle")
+                                                .accessibility_label(copy::text(
+                                                    "Expand Projects",
+                                                    "展开项目栏",
+                                                    "展開專案欄",
+                                                ))
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .h_full()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(theme::SPACING_SM))
+                                                .active(|style| style.opacity(0.68))
+                                                .on_press(move || {
+                                                    dismiss_keyboard();
+                                                    crate::motion::tick();
+                                                    toggle_projects_dock();
+                                                })
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap(px(theme::SPACING_SM))
+                                                        .child(
+                                                            svg(icon!("folder"))
+                                                                .size(px(15.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme::text_secondary),
+                                                        )
+                                                        .child(
+                                                            text(copy::text(
+                                                                "Projects",
+                                                                "项目",
+                                                                "專案",
+                                                            ))
+                                                            .text_size(px(theme::font_caption()))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme::foreground),
+                                                        )
+                                                        .child(
+                                                            text(move || {
+                                                                let project_count = rows.with(
+                                                                    |list| {
+                                                                        list.iter()
+                                                                            .filter(|row| {
+                                                                                row.kind
+                                                                                    == SidebarRowKind::Project
+                                                                            })
+                                                                            .count()
+                                                                    },
+                                                                );
+                                                                let session_count =
+                                                                    projects_sessions_sig
+                                                                        .with(Vec::len);
+                                                                if project_count > 0 {
+                                                                    format!(
+                                                                        "{project_count} · {session_count}"
+                                                                    )
+                                                                } else {
+                                                                    session_count.to_string()
+                                                                }
+                                                            })
+                                                            .truncate()
+                                                            .text_size(px(theme::font_micro()))
+                                                            .text_color(theme::text_muted),
+                                                        )
+                                                        .child(when(
+                                                            move || {
+                                                                projects_sessions_sig.with(|list| {
+                                                                    list.iter().any(|s| {
+                                                                        s.state
+                                                                            == SessionState::Running
+                                                                    })
+                                                                })
+                                                            },
+                                                            move || {
+                                                                view()
+                                                                    .size(px(7.0))
+                                                                    .rounded_full()
+                                                                    .bg(theme::accent_green)
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    svg(icon!("chevron-up"))
+                                                        .size(px(14.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme::text_secondary),
+                                                ),
+                                        )
+                                        .child(
+                                            button()
+                                                .test_id("mobile-sidebar-projects-dock-new")
+                                                .accessibility_label(copy::text(
+                                                    "New project",
+                                                    "新建项目",
+                                                    "新增專案",
+                                                ))
+                                                .size(px(32.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                .items_center()
+                                                .justify_center()
+                                                .active(|style| style.bg(theme::row_pressed_bg()))
+                                                .on_press(move || {
+                                                    dismiss_keyboard();
+                                                    crate::motion::tick();
+                                                    new_project_dock();
+                                                })
+                                                .child(
+                                                    svg(icon!("plus"))
+                                                        .size(px(15.0))
+                                                        .text_color(theme::text_secondary),
+                                                ),
+                                        ),
+                                );
+                            let dock_bar = if animate_dock {
+                                crate::motion::bind_fade_rise(dock_bar, 260.0, 24.0)
+                            } else {
+                                dock_bar
+                            };
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .flex_col()
+                                // Full-height Desktop-style Bots list
+                                .child(
+                                    view()
+                                        .flex_1()
+                                        .min_h(px(0.0))
+                                        .w_full()
+                                        .flex_col()
+                                        .relative()
+                                        .child(crate::screens::bot_chat::bot_sidebar_full_section(
+                                            sidebar_bots_sig,
+                                            sidebar_rooms_sig,
+                                            bot_overview_loading,
+                                            bot_pinned_keys,
+                                            bot_custom_groups_host,
+                                            bot_needs_you,
+                                            query,
+                                            bot_expanded_ids,
+                                            bot_set_topics_expanded,
+                                            bot_filters,
+                                            bot_filter_open,
+                                            rows,
+                                            select_project_session_and_close,
+                                            bot_layout_transition,
+                                            bot_render_avatar,
+                                            select_and_close,
+                                            on_long_press_bot,
+                                            select_room_and_close,
+                                            on_long_press_room,
+                                            on_new_room_creation,
+                                            bot_open_needs_you,
+                                            select_topic_and_close,
+                                            create_topic_and_close,
+                                            on_long_press_topic,
+                                        ))
+                                        .child(edge_fade_between(
+                                            false,
+                                            theme::SPACING_MD,
+                                            theme::page_adaptive,
+                                            theme::page_clear_adaptive,
+                                        )),
+                                )
+                                // Collapsed Projects bar docked cleanly to the bottom of the left screen
+                                .child(dock_bar)
+                        }
+                    })
+                    .otherwise({
+                        let bot_render_avatar = bot_render_avatar.clone();
+                        let armed_menu_key = armed_menu_key.clone();
+                        let on_dismiss_menu = on_dismiss_menu.clone();
+                        let select_and_close = select_and_close.clone();
+                        let select_topic_and_close = select_topic_and_close.clone();
+                        let on_long_press_bot = on_long_press_bot.clone();
+                        let select_room_and_close = select_room_and_close.clone();
+                        let on_long_press_room = on_long_press_room.clone();
+                        let bot_reorder = bot_reorder.clone();
+                        let bot_open_needs_you = bot_open_needs_you.clone();
+                        let bot_toggle_collapsed = bot_toggle_collapsed.clone();
+                        let reveal_active_fn = reveal_active_fn.clone();
+                        let new_project_split = new_project_split.clone();
+                        let root_menu_split = root_menu_split.clone();
+                        let toggle_projects_split = toggle_projects_split.clone();
+                        let tree_actions = tree_actions.clone();
+                        move || {
+                            let projects_row_y = signal(safe_area().top.0 + 160.0);
+                            let root_menu_btn = root_menu_split.clone();
+                            let root_menu_label = root_menu_split.clone();
+                            let reveal = reveal_active_fn.clone();
+                            let new_project = new_project_split.clone();
+                            let toggle_projects = toggle_projects_split.clone();
+                            let animate_projects_in = matches!(
+                                bot_layout_transition.get_untracked(),
+                                crate::screens::bot_chat::BotSidebarMorph::ToHorizontal
+                            );
+                            let projects_tree_body = view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .flex_col()
+                                .relative()
+                                .on_layout(move |bounds: &Bounds<Points>| {
+                                    list.set(Some((bounds.origin.y.0, bounds.size.height.0)));
+                                })
+                                .child(tree::list(
+                                    tree::TreeState {
+                                        pager,
+                                        rows,
+                                        query,
+                                        filters: session_filters,
+                                        select_mode,
+                                        selected,
+                                        locate,
+                                        drag,
+                                        drag_collapse,
+                                        menu: overlays.menu,
+                                        shifts,
+                                        list,
+                                        list_offset,
+                                        scroll_travel,
+                                        auto_scroll,
+                                        list_ref,
+                                    },
+                                    tree_actions.clone(),
+                                ))
+                                .child(edge_fade_between(
+                                    false,
+                                    theme::SPACING_LG,
+                                    theme::page_adaptive,
+                                    theme::page_clear_adaptive,
+                                ));
+                            let projects_tree_body = if animate_projects_in {
+                                crate::motion::bind_fade_rise(projects_tree_body, 260.0, 32.0)
+                            } else {
+                                projects_tree_body
+                            };
+                            view()
+                                .flex_1()
+                                .min_h(px(0.0))
+                                .w_full()
+                                .flex_col()
+                                // Compact horizontal Bots & Group Rooms strip above Projects
+                                .child(crate::screens::bot_chat::bot_sidebar_section(
+                                    sidebar_bots_sig,
+                                    sidebar_rooms_sig,
+                                    bot_needs_you,
+                                    query,
+                                    bot_collapsed,
+                                    bot_toggle_collapsed.clone(),
+                                    bot_layout_transition,
+                                    bot_render_avatar.clone(),
+                                    armed_menu_key.clone(),
+                                    on_dismiss_menu.clone(),
+                                    select_and_close.clone(),
+                                    select_topic_and_close.clone(),
+                                    on_long_press_bot.clone(),
+                                    bot_reorder.clone(),
+                                    select_room_and_close.clone(),
+                                    on_long_press_room.clone(),
+                                    bot_open_needs_you.clone(),
+                                ))
+                                // Projects section header with optional collapse toggle when Bots exist
+                                .child(
+                                    view()
+                                        .flex_shrink_0()
+                                        .pl(px(theme::SPACING_XL + theme::SPACING_XS))
+                                        .pr(px(theme::SIDEBAR_LIST_PADDING))
+                                        .pt(px(theme::SPACING_SM))
+                                        .pb(px(2.0))
+                                        .flex_row()
+                                        .items_center()
+                                        .on_layout(move |bounds: &Bounds<Points>| {
+                                            let y = bounds.origin.y.0;
+                                            if y.is_finite() && y > 0.0 {
+                                                projects_row_y.set(y);
+                                            }
+                                        })
+                                        .child(
+                                            view()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .h(px(32.0))
+                                                .justify_center()
+                                                .on_long_press(move |event: &PressEvent| {
+                                                    crate::motion::tick();
+                                                    root_menu_label(
+                                                        event.page_position.y.0,
+                                                        MenuSide::Leading,
+                                                    )
+                                                })
+                                                .child(
+                                                    text(copy::text("Projects", "项目", "專案"))
+                                                        .truncate()
+                                                        .text_size(px(theme::font_caption()))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme::sidebar_text_muted),
+                                                ),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(theme::SPACING_XS))
+                                                .child(
+                                                    button()
+                                                        .test_id("sidebar-locate-session")
+                                                        .accessibility_label(copy::text(
+                                                            "Locate current session",
+                                                            "定位当前会话",
+                                                            "定位目前工作階段",
+                                                        ))
+                                                        .h(px(32.0))
+                                                        .min_w(px(32.0))
+                                                        .px(px(theme::SPACING_SM))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .active(|style| {
+                                                            style.bg(theme::row_pressed_bg())
+                                                        })
+                                                        .disabled(move || active.with(Option::is_none))
+                                                        .disabled_style(|style| style.opacity(0.4))
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            query.set(String::new());
+                                                            locate.set(active.get_untracked());
+                                                            reveal();
+                                                        })
+                                                        .child(
+                                                            svg(icon!("crosshair"))
+                                                                .w(px(14.0))
+                                                                .h(px(14.0))
+                                                                .text_color(theme::text_secondary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .test_id("sidebar-session-filter")
+                                                        .accessibility_label(copy::text(
+                                                            "Filter sessions",
+                                                            "筛选会话",
+                                                            "篩選會話",
+                                                        ))
+                                                        .h(px(32.0))
+                                                        .min_w(px(32.0))
+                                                        .px(px(theme::SPACING_SM))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(move || {
+                                                            if session_filters.get().narrowed() {
+                                                                theme::tint(theme::primary())
+                                                            } else {
+                                                                theme::primary().opacity(0.0)
+                                                            }
+                                                        })
+                                                        .active(|style| {
+                                                            style.bg(theme::row_pressed_bg())
+                                                        })
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            filter_open.set(true);
+                                                        })
+                                                        .child(
+                                                            svg(icon!("funnel"))
+                                                                .w(px(14.0))
+                                                                .h(px(14.0))
+                                                                .text_color(move || {
+                                                                    if session_filters
+                                                                        .get()
+                                                                        .narrowed()
+                                                                    {
+                                                                        theme::primary()
+                                                                    } else {
+                                                                        theme::text_secondary()
+                                                                    }
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    button()
+                                                        .test_id("sidebar-more-options")
+                                                        .accessibility_label(copy::text(
+                                                            "Sidebar options",
+                                                            "侧栏选项",
+                                                            "側欄選項",
+                                                        ))
+                                                        .h(px(32.0))
+                                                        .min_w(px(32.0))
+                                                        .px(px(theme::SPACING_SM))
+                                                        .flex_shrink_0()
+                                                        .rounded(px(theme::SIDEBAR_ROW_RADIUS))
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .active(|style| {
+                                                            style.bg(theme::row_pressed_bg())
+                                                        })
+                                                        .on_press(move || {
+                                                            dismiss_keyboard();
+                                                            root_menu_btn(
+                                                                projects_row_y.get_untracked(),
+                                                                MenuSide::Trailing,
+                                                            );
+                                                        })
+                                                        .child(
+                                                            svg(icon!("ellipsis"))
+                                                                .w(px(15.0))
+                                                                .h(px(15.0))
+                                                                .text_color(theme::text_secondary),
+                                                        ),
+                                                )
+                                                .child(
+                                                    drawer_text_action(
+                                                        Some(icon!("plus")),
+                                                        copy::text(
+                                                            "New project",
+                                                            "新建项目",
+                                                            "新增專案",
+                                                        ),
+                                                        move || new_project(),
+                                                    )
+                                                    .accessibility_label(copy::text(
+                                                        "New project",
+                                                        "新建项目",
+                                                        "新增專案",
+                                                    )),
+                                                )
+                                                .child(when(
+                                                    move || has_bots.get(),
+                                                    {
+                                                        let toggle_projects =
+                                                            toggle_projects.clone();
+                                                        move || {
+                                                            let toggle_projects =
+                                                                toggle_projects.clone();
+                                                            button()
+                                                                .test_id(
+                                                                    "mobile-sidebar-projects-toggle",
+                                                                )
+                                                                .accessibility_label(copy::text(
+                                                                    "Collapse Projects",
+                                                                    "收起项目栏",
+                                                                    "收起專案欄",
+                                                                ))
+                                                                .h(px(30.0))
+                                                                .min_w(px(30.0))
+                                                                .px(px(6.0))
+                                                                .flex_shrink_0()
+                                                                .rounded(px(
+                                                                    theme::SIDEBAR_ROW_RADIUS,
+                                                                ))
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .active(|style| {
+                                                                    style.bg(
+                                                                        theme::row_pressed_bg(),
+                                                                    )
+                                                                })
+                                                                .on_press(move || {
+                                                                    dismiss_keyboard();
+                                                                    crate::motion::tick();
+                                                                    toggle_projects();
+                                                                })
+                                                                .child(
+                                                                    svg(icon!("chevron-down"))
+                                                                        .w(px(14.0))
+                                                                        .h(px(14.0))
+                                                                        .text_color(
+                                                                            theme::text_secondary,
+                                                                        ),
+                                                                )
+                                                        }
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                // Projects & sessions tree
+                                .child(projects_tree_body)
+                        }
+                    }),
+                )
+        })
         // The foot: what the page is bound to, or what to do with the sessions
         // being selected.
         .child(
@@ -12791,6 +14794,10 @@ fn drawer(host: SessionHost, pager: Pager, overlays: Overlays) -> impl IntoEleme
             host.sidebar.on_toggle_filter.clone(),
             host.sidebar.on_clear_filters.clone(),
             host.sidebar.on_set_sort.clone(),
+        ))
+        .child(crate::screens::bot_chat::bot_sidebar_filter_sheet(
+            bot_filter_open,
+            bot_filters,
         ))
 }
 
@@ -13281,6 +15288,27 @@ fn icon(markup: &'static str) -> ImageSrc {
 
 #[cfg(test)]
 mod tests {
+    /// A long title is a short heading over the whole text, so the card's
+    /// answers are never pushed down by it.
+    #[test]
+    fn a_long_permission_title_becomes_a_heading_and_a_body() {
+        assert_eq!(
+            super::permission_headline("  Run tests  "),
+            ("Run tests".to_string(), None)
+        );
+        let plan = format!("Ready to code?\n{}", "Step.\n".repeat(2_000));
+        let (headline, body) = super::permission_headline(&plan);
+        assert_eq!(headline, "Ready to code?…");
+        assert_eq!(body.as_deref(), Some(plan.trim()));
+        let command = "x".repeat(10_000);
+        let (headline, body) = super::permission_headline(&command);
+        assert_eq!(
+            headline.chars().count(),
+            super::PERMISSION_HEADLINE_CHARS + 1
+        );
+        assert_eq!(body.as_deref(), Some(command.as_str()));
+    }
+
     /// The composer's chip wears the selected model's own brand mark.
     ///
     /// It used to fall back to the generic sparkle for every model, because
@@ -13541,5 +15569,83 @@ mod tests {
             &unbound,
             Some("session_phone")
         ));
+    }
+
+    #[test]
+    fn attachment_thumbnail_state_classifies_ready_hydrating_and_non_image_items() {
+        use super::{
+            AttachmentItem, AttachmentThumbnailState, attachment_thumbnail_state, chip_attachments,
+            has_chip_attachments, has_thumbnail_attachments,
+        };
+
+        let ready = AttachmentItem {
+            id: "a1".to_owned(),
+            label: "粘贴的图片.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&ready),
+            AttachmentThumbnailState::Ready
+        );
+
+        let empty_data = AttachmentItem {
+            id: "a2".to_owned(),
+            label: "photo.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            uri: "data:image/jpeg;base64,".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&empty_data),
+            AttachmentThumbnailState::None
+        );
+
+        let hydrating = AttachmentItem {
+            id: "a3".to_owned(),
+            label: "粘贴的图片.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: "vibex-inline-attachment://0".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&hydrating),
+            AttachmentThumbnailState::Hydrating
+        );
+
+        let failed_cleared = AttachmentItem {
+            id: "a4".to_owned(),
+            label: "粘贴的图片.png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            uri: String::new(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&failed_cleared),
+            AttachmentThumbnailState::None
+        );
+
+        let pdf = AttachmentItem {
+            id: "a5".to_owned(),
+            label: "spec.pdf".to_owned(),
+            mime_type: "application/pdf".to_owned(),
+            uri: "file:///repo/spec.pdf".to_owned(),
+        };
+        assert_eq!(
+            attachment_thumbnail_state(&pdf),
+            AttachmentThumbnailState::None
+        );
+
+        // Ready & hydrating images render in the top thumbnail strip and omit redundant chips below.
+        let image_only = vec![ready.clone(), hydrating.clone()];
+        assert!(has_thumbnail_attachments(&image_only));
+        assert!(!has_chip_attachments(&image_only));
+        assert!(chip_attachments(&image_only).is_empty());
+
+        // Non-image files & failed images stay visible as chips below the bubble.
+        let mixed = vec![ready, hydrating, failed_cleared, pdf];
+        assert!(has_thumbnail_attachments(&mixed));
+        assert!(has_chip_attachments(&mixed));
+        let chips = chip_attachments(&mixed);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].id, "a4");
+        assert_eq!(chips[1].id, "a5");
     }
 }

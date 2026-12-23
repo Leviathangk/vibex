@@ -2113,16 +2113,127 @@ pub struct ComposerQueueCommand {
     pub prompt_id: Option<PromptId>,
 }
 
+/// Authority-scoped composer runtime preferences parked per runtime instance.
+///
+/// Auth context ids, provider profile ids, and model route ids are generated
+/// independently in each instance's SQLite database, so keeping these
+/// preferences isolated per authority prevents switching between local and
+/// remote instances from overwriting each other with foreign identifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ComposerAuthorityRuntimePreferences {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_selections_by_agent: BTreeMap<AgentId, SessionRuntimeSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtime_selections_by_model: Vec<SessionRuntimeSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_runtime_selection: Option<SessionRuntimeSelection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorite_runtime_models: Vec<RuntimeModelFavorite>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtime_selection_usage: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_group_order: BTreeMap<String, i64>,
+}
+
+impl ComposerAuthorityRuntimePreferences {
+    pub fn is_empty(&self) -> bool {
+        self.runtime_selections_by_agent.is_empty()
+            && self.runtime_selections_by_model.is_empty()
+            && self.default_runtime_selection.is_none()
+            && self.favorite_runtime_models.is_empty()
+            && self.runtime_selection_usage.is_empty()
+            && self.route_group_order.is_empty()
+    }
+
+    pub fn normalize(&mut self) {
+        self.runtime_selections_by_agent = std::mem::take(&mut self.runtime_selections_by_agent)
+            .into_iter()
+            .filter_map(|(agent_id, mut selection)| {
+                if selection.agent_id != agent_id || !normalize_runtime_selection(&mut selection) {
+                    return None;
+                }
+                Some((agent_id, selection))
+            })
+            .take(64)
+            .collect();
+        let legacy_runtime_selections = self
+            .runtime_selections_by_agent
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut runtime_selections_by_model = normalize_runtime_selection_preferences(
+            std::mem::take(&mut self.runtime_selections_by_model),
+        );
+        for selection in legacy_runtime_selections {
+            if runtime_selections_by_model
+                .iter()
+                .any(|existing| runtime_selection_identity_matches(existing, &selection))
+            {
+                continue;
+            }
+            if runtime_selections_by_model.len() >= RUNTIME_SELECTION_PREFERENCE_LIMIT {
+                break;
+            }
+            runtime_selections_by_model.push(selection);
+        }
+        self.runtime_selections_by_model = runtime_selections_by_model;
+        // A star is an Agent + source + model triple now. A legacy entry has no
+        // source and can never match a row, so it is discarded instead of
+        // silently starring the same model under every Provider.
+        let mut seen_favorites = BTreeSet::new();
+        self.favorite_runtime_models = std::mem::take(&mut self.favorite_runtime_models)
+            .into_iter()
+            .filter(|favorite| {
+                favorite.auth_source.is_some()
+                    && !favorite.model_key.is_empty()
+                    && favorite.model_key.len() <= 256
+            })
+            .filter(|favorite| {
+                seen_favorites.insert((
+                    favorite.agent_id.clone(),
+                    favorite.auth_source.clone(),
+                    favorite.model_key.clone(),
+                ))
+            })
+            .take(RUNTIME_MODEL_FAVORITE_LIMIT)
+            .collect();
+        self.runtime_selection_usage = std::mem::take(&mut self.runtime_selection_usage)
+            .into_iter()
+            .filter(|(key, count)| !key.is_empty() && key.len() <= 512 && *count > 0)
+            .take(RUNTIME_SELECTION_USAGE_LIMIT)
+            .collect();
+        self.default_runtime_selection =
+            self.default_runtime_selection
+                .take()
+                .and_then(|mut selection| {
+                    normalize_runtime_selection(&mut selection).then_some(selection)
+                });
+        self.route_group_order = std::mem::take(&mut self.route_group_order)
+            .into_iter()
+            .filter_map(|(key, order)| bounded_required(&key, 256).map(|key| (key, order)))
+            .take(256)
+            .collect();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ComposerUiState {
     pub terminal_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_preferences_authority: Option<String>,
     #[serde(default)]
     pub runtime_selections_by_agent: BTreeMap<AgentId, SessionRuntimeSelection>,
     #[serde(default)]
     pub runtime_selections_by_model: Vec<SessionRuntimeSelection>,
     #[serde(default)]
     pub default_runtime_selection: Option<SessionRuntimeSelection>,
+    /// Most recently chosen selection across all authorities, used only as a
+    /// semantic fallback when an unvisited authority has no preference of its
+    /// own yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_runtime_selection: Option<SessionRuntimeSelection>,
     /// Starred Agent + auth source + model triples, oldest first. Order is the
     /// tie-break inside the favorites view, so it is preserved rather than
     /// sorted.
@@ -2148,9 +2259,153 @@ pub struct ComposerUiState {
     /// surfaces cannot disagree about which route group comes first.
     #[serde(default)]
     pub route_group_order: BTreeMap<String, i64>,
+    /// Parked per-authority runtime preferences for authorities other than
+    /// [`Self::active_runtime_preferences_authority`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authority_runtime_preferences: BTreeMap<String, ComposerAuthorityRuntimePreferences>,
 }
 
 impl ComposerUiState {
+    /// Authority whose runtime preferences are currently loaded into the live fields.
+    pub fn active_runtime_preferences_authority(&self) -> &str {
+        self.runtime_preferences_authority
+            .as_deref()
+            .unwrap_or(SidebarUiState::LOCAL_AUTHORITY)
+    }
+
+    /// Snapshot of the currently active authority's runtime preferences.
+    pub fn live_runtime_preferences(&self) -> ComposerAuthorityRuntimePreferences {
+        ComposerAuthorityRuntimePreferences {
+            runtime_selections_by_agent: self.runtime_selections_by_agent.clone(),
+            runtime_selections_by_model: self.runtime_selections_by_model.clone(),
+            default_runtime_selection: self.default_runtime_selection.clone(),
+            favorite_runtime_models: self.favorite_runtime_models.clone(),
+            runtime_selection_usage: self.runtime_selection_usage.clone(),
+            route_group_order: self.route_group_order.clone(),
+        }
+    }
+
+    /// Replaces the currently active authority's live runtime preference fields.
+    pub fn set_live_runtime_preferences(&mut self, prefs: ComposerAuthorityRuntimePreferences) {
+        self.runtime_selections_by_agent = prefs.runtime_selections_by_agent;
+        self.runtime_selections_by_model = prefs.runtime_selections_by_model;
+        self.default_runtime_selection = prefs.default_runtime_selection;
+        self.favorite_runtime_models = prefs.favorite_runtime_models;
+        self.runtime_selection_usage = prefs.runtime_selection_usage;
+        self.route_group_order = prefs.route_group_order;
+    }
+
+    /// Parks the live runtime preferences under the outgoing authority and loads
+    /// the isolated preferences remembered for `authority`.
+    pub fn switch_authority(&mut self, authority: &str) {
+        let authority = authority.trim();
+        if authority.is_empty() || self.active_runtime_preferences_authority() == authority {
+            return;
+        }
+        let previous = self.active_runtime_preferences_authority().to_string();
+        let mut live = self.live_runtime_preferences();
+        live.normalize();
+        if self.last_used_runtime_selection.is_none()
+            && let Some(selection) = live.default_runtime_selection.as_ref()
+        {
+            self.last_used_runtime_selection = Some(selection.clone());
+        }
+        if live.is_empty() {
+            self.authority_runtime_preferences.remove(&previous);
+        } else {
+            self.authority_runtime_preferences.insert(previous, live);
+        }
+        let next = self
+            .authority_runtime_preferences
+            .remove(authority)
+            .unwrap_or_default();
+        self.set_live_runtime_preferences(next);
+        self.runtime_preferences_authority = Some(authority.to_string());
+        self.normalize_runtime_preferences();
+    }
+
+    /// Returns the runtime preferences remembered for `authority` (live when
+    /// `authority` is active, parked otherwise).
+    pub fn runtime_preferences_for(&self, authority: &str) -> ComposerAuthorityRuntimePreferences {
+        let authority = authority.trim();
+        if authority.is_empty() || self.active_runtime_preferences_authority() == authority {
+            return self.live_runtime_preferences();
+        }
+        self.authority_runtime_preferences
+            .get(authority)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Best default selection to seed a new session: the active authority's own
+    /// default first, falling back to the cross-authority `last_used_runtime_selection`.
+    pub fn fallback_default_runtime_selection(&self) -> Option<&SessionRuntimeSelection> {
+        self.default_runtime_selection
+            .as_ref()
+            .or(self.last_used_runtime_selection.as_ref())
+    }
+
+    /// Cross-authority fallback selection for `agent_id` when the active
+    /// authority has no remembered preference of its own for that Agent yet.
+    pub fn fallback_runtime_selection_for_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> Option<&SessionRuntimeSelection> {
+        self.last_used_runtime_selection
+            .as_ref()
+            .filter(|selection| &selection.agent_id == agent_id)
+            .or_else(|| {
+                self.authority_runtime_preferences
+                    .get(SidebarUiState::LOCAL_AUTHORITY)
+                    .and_then(|prefs| {
+                        prefs
+                            .default_runtime_selection
+                            .as_ref()
+                            .filter(|selection| &selection.agent_id == agent_id)
+                            .or_else(|| prefs.runtime_selections_by_agent.get(agent_id))
+                    })
+            })
+            .or_else(|| {
+                self.authority_runtime_preferences
+                    .values()
+                    .find_map(|prefs| {
+                        prefs
+                            .default_runtime_selection
+                            .as_ref()
+                            .filter(|selection| &selection.agent_id == agent_id)
+                            .or_else(|| prefs.runtime_selections_by_agent.get(agent_id))
+                    })
+            })
+    }
+
+    pub fn normalize_runtime_preferences(&mut self) {
+        self.runtime_preferences_authority =
+            bounded_optional(self.runtime_preferences_authority.take(), 128);
+        let mut live = self.live_runtime_preferences();
+        live.normalize();
+        self.set_live_runtime_preferences(live);
+        self.last_used_runtime_selection =
+            self.last_used_runtime_selection
+                .take()
+                .and_then(|mut selection| {
+                    normalize_runtime_selection(&mut selection).then_some(selection)
+                });
+        let active_authority = self.active_runtime_preferences_authority().to_string();
+        self.authority_runtime_preferences =
+            std::mem::take(&mut self.authority_runtime_preferences)
+                .into_iter()
+                .filter_map(|(authority, mut prefs)| {
+                    let authority = bounded_required(&authority, 128)?;
+                    if authority == active_authority {
+                        return None;
+                    }
+                    prefs.normalize();
+                    (!prefs.is_empty()).then_some((authority, prefs))
+                })
+                .take(SidebarUiState::AUTHORITY_ARRANGEMENT_LIMIT)
+                .collect();
+    }
+
     pub fn is_runtime_model_favorite(
         &self,
         agent_id: &AgentId,
@@ -2650,16 +2905,15 @@ pub struct BotCustomGroupState {
     pub collapsed: bool,
 }
 
-/// Persisted organization preferences for the Bots sidebar (workspace enable
-/// switch, pinned favorites, custom Bot groups, per-Bot group assignment, short
-/// Bot tags, unread badge visibility, and right inspector drawer width).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Per-authority Bot sidebar organization state (pinned favorites, custom
+/// collapsible Bot groups, Bot-to-group assignments, and short Bot display tags).
+///
+/// Strictly isolated per runtime authority (`local`, `server:<id>`, etc.) so
+/// switching between instances never leaks or overwrites another instance's
+/// Bot groups, pins, or tags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct BotSidebarUiState {
-    /// Whether Bot workspace mode and sidebar switcher are enabled (while the
-    /// Developer Bot beta flag is active).
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub enabled: bool,
+pub struct BotSidebarAuthorityState {
     #[serde(default)]
     pub pinned_keys: Vec<String>,
     #[serde(default)]
@@ -2668,29 +2922,16 @@ pub struct BotSidebarUiState {
     pub bot_group_assignments: BTreeMap<String, String>,
     #[serde(default)]
     pub bot_tags: BTreeMap<String, String>,
-    #[serde(default)]
-    pub inspector_width: Option<u32>,
-    /// Whether the `Projects | Bots` sidebar switcher shows unread count badges
-    /// on the Bots tab.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub show_unread_badge: bool,
 }
 
-impl Default for BotSidebarUiState {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            pinned_keys: Vec::new(),
-            groups: Vec::new(),
-            bot_group_assignments: BTreeMap::new(),
-            bot_tags: BTreeMap::new(),
-            inspector_width: None,
-            show_unread_badge: true,
-        }
+impl BotSidebarAuthorityState {
+    pub fn is_empty(&self) -> bool {
+        self.pinned_keys.is_empty()
+            && self.groups.is_empty()
+            && self.bot_group_assignments.is_empty()
+            && self.bot_tags.is_empty()
     }
-}
 
-impl BotSidebarUiState {
     pub fn normalize(&mut self) {
         let mut seen_pins = BTreeSet::new();
         self.pinned_keys.retain_mut(|key| {
@@ -2721,7 +2962,7 @@ impl BotSidebarUiState {
             seen_group_ids = self.groups.iter().map(|g| g.id.clone()).collect();
         }
 
-        let normalized_assignments: BTreeMap<String, String> = self
+        self.bot_group_assignments = self
             .bot_group_assignments
             .iter()
             .filter_map(|(bot_id, group_id)| {
@@ -2734,9 +2975,8 @@ impl BotSidebarUiState {
                 }
             })
             .collect();
-        self.bot_group_assignments = normalized_assignments;
 
-        let normalized_tags: BTreeMap<String, String> = self
+        self.bot_tags = self
             .bot_tags
             .iter()
             .filter_map(|(bot_id, tag)| {
@@ -2750,8 +2990,169 @@ impl BotSidebarUiState {
             })
             .take(512)
             .collect();
-        self.bot_tags = normalized_tags;
+    }
+}
 
+/// Persisted organization preferences for the Bots sidebar (workspace enable
+/// switch, per-authority pinned favorites / custom Bot groups / assignments /
+/// short Bot tags, unread badge visibility, and right inspector drawer width).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotSidebarUiState {
+    /// Whether Bot workspace mode and sidebar switcher are enabled (while the
+    /// Developer Bot beta flag is active).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// Runtime authority currently loaded into the live `pinned_keys`, `groups`,
+    /// `bot_group_assignments`, and `bot_tags` fields. `None` means
+    /// [`SidebarUiState::LOCAL_AUTHORITY`] for backward compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrangement_authority: Option<String>,
+    #[serde(default)]
+    pub pinned_keys: Vec<String>,
+    #[serde(default)]
+    pub groups: Vec<BotCustomGroupState>,
+    #[serde(default)]
+    pub bot_group_assignments: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bot_tags: BTreeMap<String, String>,
+    /// Parked per-authority Bot sidebar states for authorities other than
+    /// [`Self::active_authority`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authority_states: BTreeMap<String, BotSidebarAuthorityState>,
+    #[serde(default)]
+    pub inspector_width: Option<u32>,
+    /// Whether the `Projects | Bots` sidebar switcher shows unread count badges
+    /// on the Bots tab.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_unread_badge: bool,
+}
+
+impl Default for BotSidebarUiState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            arrangement_authority: None,
+            pinned_keys: Vec::new(),
+            groups: Vec::new(),
+            bot_group_assignments: BTreeMap::new(),
+            bot_tags: BTreeMap::new(),
+            authority_states: BTreeMap::new(),
+            inspector_width: None,
+            show_unread_badge: true,
+        }
+    }
+}
+
+impl BotSidebarUiState {
+    /// Authority whose Bot organization is currently loaded into the live fields.
+    pub fn active_authority(&self) -> &str {
+        self.arrangement_authority
+            .as_deref()
+            .unwrap_or(SidebarUiState::LOCAL_AUTHORITY)
+    }
+
+    /// Snapshot of the currently active authority's Bot sidebar organization.
+    pub fn live_state(&self) -> BotSidebarAuthorityState {
+        BotSidebarAuthorityState {
+            pinned_keys: self.pinned_keys.clone(),
+            groups: self.groups.clone(),
+            bot_group_assignments: self.bot_group_assignments.clone(),
+            bot_tags: self.bot_tags.clone(),
+        }
+    }
+
+    /// Replaces the currently active authority's live Bot sidebar fields.
+    pub fn set_live_state(&mut self, state: BotSidebarAuthorityState) {
+        self.pinned_keys = state.pinned_keys;
+        self.groups = state.groups;
+        self.bot_group_assignments = state.bot_group_assignments;
+        self.bot_tags = state.bot_tags;
+    }
+
+    /// Parks the live Bot sidebar state under the outgoing authority and loads
+    /// the isolated state remembered for `authority`.
+    pub fn switch_authority(&mut self, authority: &str) {
+        let authority = authority.trim();
+        if authority.is_empty() || self.active_authority() == authority {
+            return;
+        }
+        let previous = self.active_authority().to_string();
+        let mut live = self.live_state();
+        live.normalize();
+        if live.is_empty() {
+            self.authority_states.remove(&previous);
+        } else {
+            self.authority_states.insert(previous, live);
+        }
+        let next = self.authority_states.remove(authority).unwrap_or_default();
+        self.set_live_state(next);
+        self.arrangement_authority = Some(authority.to_string());
+        self.normalize();
+    }
+
+    /// Returns the Bot sidebar organization remembered for `authority` (live
+    /// when `authority` is active, parked otherwise).
+    pub fn state_for(&self, authority: &str) -> BotSidebarAuthorityState {
+        let authority = authority.trim();
+        if authority.is_empty() || self.active_authority() == authority {
+            return self.live_state();
+        }
+        self.authority_states
+            .get(authority)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Mutates the Bot sidebar organization owned by `authority` without
+    /// touching any other authority's state.
+    pub fn mutate_state_for(
+        &mut self,
+        authority: &str,
+        mutate: impl FnOnce(&mut BotSidebarAuthorityState),
+    ) {
+        let authority = authority.trim();
+        if authority.is_empty() {
+            return;
+        }
+        if self.active_authority() == authority {
+            let mut state = self.live_state();
+            mutate(&mut state);
+            state.normalize();
+            self.set_live_state(state);
+            return;
+        }
+        let mut state = self.authority_states.remove(authority).unwrap_or_default();
+        mutate(&mut state);
+        state.normalize();
+        if !state.is_empty() {
+            self.authority_states.insert(authority.to_string(), state);
+        }
+        self.normalize_authority_states();
+    }
+
+    fn normalize_authority_states(&mut self) {
+        let active_authority = self.active_authority().to_string();
+        self.authority_states = std::mem::take(&mut self.authority_states)
+            .into_iter()
+            .filter_map(|(authority, mut state)| {
+                let authority = bounded_required(&authority, 128)?;
+                if authority == active_authority {
+                    return None;
+                }
+                state.normalize();
+                (!state.is_empty()).then_some((authority, state))
+            })
+            .take(SidebarUiState::AUTHORITY_ARRANGEMENT_LIMIT)
+            .collect();
+    }
+
+    pub fn normalize(&mut self) {
+        self.arrangement_authority = bounded_optional(self.arrangement_authority.take(), 128);
+        let mut live = self.live_state();
+        live.normalize();
+        self.set_live_state(live);
+        self.normalize_authority_states();
         self.inspector_width = self.inspector_width.map(|w| w.clamp(280, 560));
     }
 }
@@ -3016,75 +3417,7 @@ impl DesktopUiStateV1 {
                 .into_iter()
                 .take(64)
                 .collect();
-        self.composer.runtime_selections_by_agent =
-            std::mem::take(&mut self.composer.runtime_selections_by_agent)
-                .into_iter()
-                .filter_map(|(agent_id, mut selection)| {
-                    if selection.agent_id != agent_id
-                        || !normalize_runtime_selection(&mut selection)
-                    {
-                        return None;
-                    }
-                    Some((agent_id, selection))
-                })
-                .take(64)
-                .collect();
-        let legacy_runtime_selections = self
-            .composer
-            .runtime_selections_by_agent
-            .values()
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut runtime_selections_by_model = normalize_runtime_selection_preferences(
-            std::mem::take(&mut self.composer.runtime_selections_by_model),
-        );
-        for selection in legacy_runtime_selections {
-            if runtime_selections_by_model
-                .iter()
-                .any(|existing| runtime_selection_identity_matches(existing, &selection))
-            {
-                continue;
-            }
-            if runtime_selections_by_model.len() >= RUNTIME_SELECTION_PREFERENCE_LIMIT {
-                break;
-            }
-            runtime_selections_by_model.push(selection);
-        }
-        self.composer.runtime_selections_by_model = runtime_selections_by_model;
-        // A star is an Agent + source + model triple now. A legacy entry has no
-        // source and can never match a row, so it is discarded instead of
-        // silently starring the same model under every Provider.
-        let mut seen_favorites = BTreeSet::new();
-        self.composer.favorite_runtime_models =
-            std::mem::take(&mut self.composer.favorite_runtime_models)
-                .into_iter()
-                .filter(|favorite| {
-                    favorite.auth_source.is_some()
-                        && !favorite.model_key.is_empty()
-                        && favorite.model_key.len() <= 256
-                })
-                .filter(|favorite| {
-                    seen_favorites.insert((
-                        favorite.agent_id.clone(),
-                        favorite.auth_source.clone(),
-                        favorite.model_key.clone(),
-                    ))
-                })
-                .take(RUNTIME_MODEL_FAVORITE_LIMIT)
-                .collect();
-        self.composer.runtime_selection_usage =
-            std::mem::take(&mut self.composer.runtime_selection_usage)
-                .into_iter()
-                .filter(|(key, count)| !key.is_empty() && key.len() <= 512 && *count > 0)
-                .take(RUNTIME_SELECTION_USAGE_LIMIT)
-                .collect();
-        self.composer.default_runtime_selection = self
-            .composer
-            .default_runtime_selection
-            .take()
-            .and_then(|mut selection| {
-                normalize_runtime_selection(&mut selection).then_some(selection)
-            });
+        self.composer.normalize_runtime_preferences();
         self.keyboard.shortcuts = std::mem::take(&mut self.keyboard.shortcuts)
             .into_iter()
             .filter_map(|(action, keystroke)| {
@@ -5872,6 +6205,113 @@ mod tests {
     }
 
     #[test]
+    fn composer_runtime_preferences_isolate_per_authority_and_provide_cross_authority_fallback() {
+        let antigravity = AgentId::parse("antigravity").unwrap();
+        let local_ctx = vibex_core::AgentAuthContextId::new();
+        let remote_ctx = vibex_core::AgentAuthContextId::new();
+        let local_selection = SessionRuntimeSelection {
+            model: vibex_core::RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("xhigh".into()),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), local_ctx.clone())
+        };
+        let remote_selection = SessionRuntimeSelection {
+            model: vibex_core::RuntimeModelSelection::explicit("gemini-4-neon"),
+            reasoning_effort: Some("high".into()),
+            ..SessionRuntimeSelection::agent_default(antigravity.clone(), remote_ctx.clone())
+        };
+
+        let mut state = DesktopUiStateV1::default();
+        state.composer.default_runtime_selection = Some(local_selection.clone());
+        state
+            .composer
+            .runtime_selections_by_agent
+            .insert(antigravity.clone(), local_selection.clone());
+        state
+            .composer
+            .runtime_selections_by_model
+            .push(local_selection.clone());
+        state
+            .composer
+            .record_runtime_selection_use(&local_selection);
+
+        // Switching to an unvisited remote authority parks local preferences
+        // and exposes the previous default as a cross-authority fallback hint.
+        state.composer.switch_authority("server:dev");
+        assert_eq!(
+            state.composer.active_runtime_preferences_authority(),
+            "server:dev"
+        );
+        assert_eq!(state.composer.default_runtime_selection, None);
+        assert!(state.composer.runtime_selections_by_agent.is_empty());
+        assert_eq!(
+            state.composer.fallback_default_runtime_selection(),
+            Some(&local_selection)
+        );
+        assert_eq!(
+            state
+                .composer
+                .fallback_runtime_selection_for_agent(&antigravity),
+            Some(&local_selection)
+        );
+        assert_eq!(
+            state
+                .composer
+                .runtime_preferences_for(SidebarUiState::LOCAL_AUTHORITY)
+                .default_runtime_selection,
+            Some(local_selection.clone())
+        );
+
+        // Recording a choice on the remote authority keeps local preferences intact.
+        state.composer.default_runtime_selection = Some(remote_selection.clone());
+        state.composer.last_used_runtime_selection = Some(remote_selection.clone());
+        state
+            .composer
+            .runtime_selections_by_agent
+            .insert(antigravity.clone(), remote_selection.clone());
+
+        let encoded = serde_json::to_vec(&state).unwrap();
+        let mut decoded = decode_and_migrate(&encoded).unwrap();
+        assert_eq!(
+            decoded.composer.active_runtime_preferences_authority(),
+            "server:dev"
+        );
+        assert_eq!(
+            decoded.composer.default_runtime_selection,
+            Some(remote_selection.clone())
+        );
+        assert_eq!(
+            decoded
+                .composer
+                .runtime_preferences_for(SidebarUiState::LOCAL_AUTHORITY)
+                .default_runtime_selection,
+            Some(local_selection.clone())
+        );
+
+        // Switching back to local restores local's own auth_context_id untouched.
+        decoded
+            .composer
+            .switch_authority(SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(
+            decoded.composer.default_runtime_selection,
+            Some(local_selection.clone())
+        );
+        assert_eq!(
+            decoded
+                .composer
+                .runtime_selections_by_agent
+                .get(&antigravity),
+            Some(&local_selection)
+        );
+        assert_eq!(
+            decoded
+                .composer
+                .runtime_preferences_for("server:dev")
+                .default_runtime_selection,
+            Some(remote_selection)
+        );
+    }
+
+    #[test]
     fn read_only_load_reports_corruption_without_mutating_the_home() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("desktop-ui-state.json");
@@ -6764,6 +7204,99 @@ mod tests {
         assert_eq!(sb.inspector_width, Some(560));
     }
 
+    #[test]
+    fn bot_sidebar_ui_state_isolates_groups_pins_and_tags_per_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("desktop-ui-state.json");
+        let store = UiStateStore::new(&path);
+
+        let mut state = DesktopUiStateV1::default();
+        assert_eq!(
+            state.bot_sidebar.active_authority(),
+            SidebarUiState::LOCAL_AUTHORITY
+        );
+
+        // Local instance creates a group, pin, and tag.
+        state.bot_sidebar.groups.push(BotCustomGroupState {
+            id: "grp-local".to_string(),
+            name: "Local Team".to_string(),
+            collapsed: false,
+        });
+        state
+            .bot_sidebar
+            .pinned_keys
+            .push("bot:local-1".to_string());
+        state
+            .bot_sidebar
+            .bot_group_assignments
+            .insert("local-1".to_string(), "grp-local".to_string());
+        state
+            .bot_sidebar
+            .bot_tags
+            .insert("local-1".to_string(), "LocalTag".to_string());
+
+        // Switching to remote instance B starts clean (zero bleed from local).
+        state.bot_sidebar.switch_authority("server:remote-b");
+        assert!(state.bot_sidebar.groups.is_empty());
+        assert!(state.bot_sidebar.pinned_keys.is_empty());
+        assert!(state.bot_sidebar.bot_group_assignments.is_empty());
+        assert!(state.bot_sidebar.bot_tags.is_empty());
+
+        // Creating and then deleting a group on remote B must never touch local.
+        state.bot_sidebar.groups.push(BotCustomGroupState {
+            id: "grp-remote".to_string(),
+            name: "Remote Ops".to_string(),
+            collapsed: false,
+        });
+        state
+            .bot_sidebar
+            .pinned_keys
+            .push("bot:remote-1".to_string());
+        state.bot_sidebar.groups.clear();
+
+        // Parked local state remains completely intact.
+        let local_parked = state.bot_sidebar.state_for(SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(local_parked.groups.len(), 1);
+        assert_eq!(local_parked.groups[0].id, "grp-local");
+        assert_eq!(local_parked.pinned_keys, vec!["bot:local-1"]);
+        assert_eq!(
+            local_parked.bot_tags.get("local-1").map(String::as_str),
+            Some("LocalTag")
+        );
+
+        // Mutating parked local state must not touch active remote B.
+        state
+            .bot_sidebar
+            .mutate_state_for(SidebarUiState::LOCAL_AUTHORITY, |local| {
+                local.pinned_keys.push("room:local-room".to_string());
+            });
+        assert_eq!(state.bot_sidebar.pinned_keys, vec!["bot:remote-1"]);
+
+        // Persist and reload: switching back to local restores everything cleanly.
+        store.save(&state).unwrap();
+        let mut reloaded = store.load_or_default(3_000).unwrap().state;
+        assert_eq!(reloaded.bot_sidebar.active_authority(), "server:remote-b");
+        assert_eq!(reloaded.bot_sidebar.pinned_keys, vec!["bot:remote-1"]);
+
+        reloaded
+            .bot_sidebar
+            .switch_authority(SidebarUiState::LOCAL_AUTHORITY);
+        assert_eq!(reloaded.bot_sidebar.groups.len(), 1);
+        assert_eq!(reloaded.bot_sidebar.groups[0].name, "Local Team");
+        assert_eq!(
+            reloaded.bot_sidebar.pinned_keys,
+            vec!["bot:local-1", "room:local-room"]
+        );
+        assert_eq!(
+            reloaded
+                .bot_sidebar
+                .bot_group_assignments
+                .get("local-1")
+                .map(String::as_str),
+            Some("grp-local")
+        );
+    }
+
     /// A group's split workspace moved into `PaneLayout`, flattened into the
     /// group. The saved document must not notice: the same bytes load and
     /// save back unchanged, in the same key order.
@@ -7076,6 +7609,7 @@ mod tests {
             default_capture_scope: vibex_core::BotLiveCaptureScope::VirtualDesktop,
             speak_replies: false,
             pointer_copilot_enabled: true,
+            show_subtitles: false,
             idle_timeout_secs: 99_999, // exceeds max; must clamp
             ..Default::default()
         };
@@ -7104,6 +7638,7 @@ mod tests {
             vibex_core::BotLiveCaptureScope::VirtualDesktop
         );
         assert!(!saved.speak_replies);
+        assert!(!saved.show_subtitles);
         assert!(matches!(
             saved.backend,
             Some(vibex_core::BotLiveBackendSelection::Composed { .. })

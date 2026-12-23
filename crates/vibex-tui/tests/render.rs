@@ -4538,6 +4538,8 @@ fn the_plan_band_reports_progress_from_the_timeline() {
         failed: false,
         runtime_attribution: None,
         file_path: None,
+        subagent_parent_ref: None,
+        subagent_ref: None,
     }];
     assert_eq!(app.todo_done_count(), 1);
     assert_eq!(app.todo_total_count(), 3);
@@ -7308,6 +7310,9 @@ fn a_changed_line_arrives_in_characters_rather_than_being_swapped() {
     use vibex_tui::settings::SettingRow;
     let mut app = app(110, 30);
     app.live = vibex_tui::app::LiveState::Ready;
+    // Pin an explicit initial workspace so the transition delta does not depend
+    // on the CI runner's working directory path across Linux/macOS/Windows.
+    app.workspace_path = Some("/home/dev/initial".to_string());
     app.perform(Intent::NewSession);
     // The first frame records what the page shows: a page that has just been
     // opened has nothing to carry.
@@ -9445,7 +9450,9 @@ fn the_turn_band_walks_the_sidebar_ring_in_its_own_colour() {
         },
     );
 
-    // One step per animation tick, so a lap is the ring's own frames in order.
+    // One step per `ACTIVITY_RING_TICKS_PER_FRAME` animation ticks, so a lap is
+    // the ring's own frames in order.
+    let ticks_per_frame = vibex_tui::glyphs::ACTIVITY_RING_TICKS_PER_FRAME;
     app.animation_phase = 0;
     let mut seen = Vec::new();
     for _ in 0..frames.len() {
@@ -9456,10 +9463,12 @@ fn the_turn_band_walks_the_sidebar_ring_in_its_own_colour() {
             "a working session's mark is not the theme's primary: {glyph}"
         );
         seen.push(glyph);
-        assert!(
-            app.advance_transcript_animation(),
-            "the client stopped animating mid-turn"
-        );
+        for _ in 0..ticks_per_frame {
+            assert!(
+                app.advance_transcript_animation(),
+                "the client stopped animating mid-turn"
+            );
+        }
     }
     assert_eq!(seen, frames, "the ring does not walk one frame per tick");
     // The lap closes rather than sticking on its last frame.
@@ -10275,6 +10284,7 @@ fn the_session_list_draws_the_arrangement_the_desktop_published() {
         repo_hub_enabled: false,
         side_chat_session_ids: Vec::new(),
         side_chat_parents: std::collections::BTreeMap::new(),
+        ..Default::default()
     };
 
     let mut app = app(110, 24);
@@ -11295,6 +11305,7 @@ fn a_delegated_row_under_a_folder_nested_session_hangs_from_its_elbow() {
         repo_hub_enabled: false,
         side_chat_session_ids: Vec::new(),
         side_chat_parents: std::collections::BTreeMap::new(),
+        ..Default::default()
     };
 
     let mut app = app(120, 40);
@@ -11766,6 +11777,7 @@ fn a_folder_rows_action_button_offers_what_a_folder_can_do() {
         repo_hub_enabled: false,
         side_chat_session_ids: Vec::new(),
         side_chat_parents: std::collections::BTreeMap::new(),
+        ..Default::default()
     };
     assert!(app.apply_sidebar_organization(&snapshot));
     let folder = app

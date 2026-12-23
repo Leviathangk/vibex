@@ -4,7 +4,7 @@
 //! - Strict status slot separation (avatar badge = abnormal/attention only;
 //!   working = trailing pulsing dot; paused = muted row opacity + leading pause icon)
 //! - 5-tier second-line priority summary (NeedsYou -> Active Work -> Pending Wait -> Preview -> Description)
-//! - `+ New topic` revealed on hover or active selection; dedicated right-edge fold toggle
+//! - Hover-only trailing overlay (`+ New topic` + fold chevron) so rows stay full-width and uniform
 
 use std::{
     collections::{HashMap, HashSet},
@@ -31,7 +31,7 @@ use crate::{
 
 use super::{
     BotDragPayload, BotSidebarSignals, SidebarContextMenuState, SidebarContextTarget,
-    bot_activity_timestamp_ms, drag_payload_bot_ids,
+    SidebarHoveredRow, bot_activity_timestamp_ms, drag_payload_bot_ids,
     hover_card::{clear_hover_immediately, schedule_hover_clear, schedule_hover_preview},
     is_bot_topics_expanded, render_inline_tag_pill, section_bot_activity_timestamp_ms,
     select_bot_range, toggle_bot_selection,
@@ -147,7 +147,10 @@ pub fn resolve_bot_second_line_summary(
             if trimmed.is_empty() {
                 None
             } else {
-                Some(trimmed.to_string())
+                Some(crate::controls::resolved_bot_description(
+                    &status.bot,
+                    locale,
+                ))
             }
         })
         .unwrap_or_else(|| {
@@ -156,6 +159,17 @@ pub fn resolve_bot_second_line_summary(
                 .to_string()
         });
     (text, BotSecondLineTone::Muted)
+}
+
+fn render_inline_pin_star(theme: SpaceTheme, online: bool) -> impl IntoElement {
+    svg(icons::star(true))
+        .size(px(10.5))
+        .flex_shrink_0()
+        .text_color(if online {
+            theme.warning
+        } else {
+            with_alpha(theme.warning, 0.65)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,6 +182,7 @@ pub(crate) fn render_bot_row(
     multi_select_active: bool,
     selected_set: &HashSet<&BotId>,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -190,9 +205,9 @@ pub(crate) fn render_bot_row(
 
         return view()
             .w_full()
-            .px(px(8.0))
-            .py(px(5.5))
-            .rounded(px(10.0))
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(12.0))
             .bg(theme.surface_card)
             .border_1()
             .border_color(theme.primary)
@@ -203,7 +218,7 @@ pub(crate) fn render_bot_row(
                 s.bot.id.as_str(),
                 &s.bot.avatar,
                 s.expression,
-                30.0,
+                34.0,
                 theme.dark,
                 false,
                 avatar_clock,
@@ -326,7 +341,7 @@ pub(crate) fn render_bot_row(
             s.bot.id.as_str(),
             &s.bot.avatar,
             s.expression,
-            34.0,
+            38.0,
             theme.dark,
             false,
             avatar_clock,
@@ -362,26 +377,19 @@ pub(crate) fn render_bot_row(
             &expanded_bots,
             &collapsed_bots,
         );
-    let has_subtopics = topics.iter().any(|t| !t.is_home);
-    let has_active_work = !s.active_workers.is_empty()
-        || s.managed_sessions.iter().any(|ms| {
-            ms.custody_state == BotManagedSessionState::Controlled
-                || matches!(
-                    ms.session_state,
-                    AgentSessionState::Running | AgentSessionState::Initializing
-                )
-        });
-    let active_subtopic_count = topics
-        .iter()
-        .filter(|t| !t.is_home && t.archived_at_ms.is_none())
-        .count();
     let collapsed_status = if !topics_expanded {
         collapsed_subtopics_status(topics, true, |sid| snap.is_sending_session(sid))
     } else {
         CollapsedSubtopicStatus::None
     };
 
-    let row_hovered = signal(false);
+    let hover_key = SidebarHoveredRow::Bot(s.bot.id.clone());
+    let hover_key_memo = hover_key.clone();
+    let hover_key_enter = hover_key.clone();
+    let hover_key_move = hover_key.clone();
+    let hover_key_leave = hover_key;
+    let row_hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
+    let row_height = signal(54.0_f32);
     let bot_id_press = s.bot.id.clone();
     let bot_id_down = s.bot.id.clone();
     let bot_id_hover = s.bot.id.clone();
@@ -406,17 +414,28 @@ pub(crate) fn render_bot_row(
         .collect();
 
     let mut row = view()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0;
+            if h > 1.0 && (row_height.get_untracked() - h).abs() > 0.5 {
+                row_height.set(h);
+            }
+        })
         .on_mouse_enter(move |ev: &MouseEvent| {
-            row_hovered.set(true);
+            signals.set_hovered_row(hover_key_enter.clone());
+            let row_center_y =
+                ev.page_position.y.0 - ev.position.y.0 + row_height.get_untracked() * 0.5;
             schedule_hover_preview(
                 signals,
                 &b_hover_enter,
                 SidebarHoverTarget::Bot(bot_id_hover.clone()),
-                ev.page_position.y.0,
+                row_center_y,
             );
         })
+        .on_mouse_move(move |_ev: &MouseEvent| {
+            signals.set_hovered_row(hover_key_move.clone());
+        })
         .on_mouse_leave(move |_ev: &MouseEvent| {
-            row_hovered.set(false);
+            signals.clear_hovered_row_if(&hover_key_leave);
             schedule_hover_clear(signals, &b_hover_leave);
         })
         .on_context_menu(move |ev: &ContextMenuEvent| {
@@ -432,10 +451,11 @@ pub(crate) fn render_bot_row(
                 delete_armed: false,
             }));
         })
+        .relative()
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(move || {
             let is_ctx = signals.context_menu.with(|m| {
@@ -451,6 +471,8 @@ pub(crate) fn render_bot_row(
                 with_alpha(theme.primary, 0.45)
             } else if is_ctx {
                 with_alpha(theme.fg, 0.16)
+            } else if is_highlighted {
+                theme.border_subtle
             } else {
                 Hsla::transparent_black()
             }
@@ -467,7 +489,7 @@ pub(crate) fn render_bot_row(
             });
             if is_highlighted {
                 row_bg
-            } else if is_search_highlighted || is_ctx {
+            } else if is_search_highlighted || is_ctx || row_hovered.get() {
                 theme.surface_hover
             } else {
                 Hsla::transparent_black()
@@ -597,6 +619,10 @@ pub(crate) fn render_bot_row(
                 .truncate(),
         );
 
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, true));
+    }
+
     if let Some(tag) = tag_label {
         name_cluster = name_cluster.child(render_inline_tag_pill(&tag, theme, true));
     }
@@ -609,7 +635,7 @@ pub(crate) fn render_bot_row(
         .gap(px(6.0))
         .child(name_cluster)
         .child(when(
-            move || has_ts,
+            move || has_ts && (multi_select_active || !row_hovered.get()),
             move || {
                 text(ts_label.clone())
                     .flex_shrink_0()
@@ -666,42 +692,61 @@ pub(crate) fn render_bot_row(
         .gap(px(5.0))
         .child(preview_lead);
 
-    // Working slot in trailing preview edge (keeps avatar badge reserved for attention/error).
-    if is_working {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .size(px(6.5))
-                .rounded_full()
-                .bg(accent_col)
-                .animate_pulse(),
-        );
-    }
-
-    if unread > 0 {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .min_w(px(16.0))
-                .h(px(16.0))
-                .px(px(4.5))
-                .rounded_full()
-                .bg(theme.success)
-                .items_center()
-                .justify_center()
-                .child(
-                    text(unread.to_string())
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(contrast_fg(theme.success)),
-                ),
-        );
+    // Working slot + unread badge in trailing preview edge (yields cleanly under the hover actions).
+    if is_working || unread > 0 {
+        preview_row = preview_row.child(when(
+            move || multi_select_active || !row_hovered.get(),
+            move || {
+                let mut trailing_status = view()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0));
+                if is_working {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .size(px(6.5))
+                            .rounded_full()
+                            .bg(accent_col)
+                            .animate_pulse(),
+                    );
+                }
+                if unread > 0 {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .min_w(px(16.0))
+                            .h(px(16.0))
+                            .px(px(4.5))
+                            .rounded_full()
+                            .bg(theme.success)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(unread.to_string())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(contrast_fg(theme.success)),
+                            ),
+                    );
+                }
+                trailing_status
+            },
+        ));
     }
 
     main_hit = main_hit.child(av_box).child(
         view()
             .flex_1()
             .min_w(px(0.0))
+            .pr(move || {
+                if !multi_select_active && row_hovered.get() {
+                    px(54.0)
+                } else {
+                    px(0.0)
+                }
+            })
             .gap(px(1.5))
             .child(title_row)
             .child(preview_row),
@@ -712,96 +757,91 @@ pub(crate) fn render_bot_row(
         let bid_new_topic = s.bot.id.clone();
         let b_new_topic = bridge.clone();
         let bid_toggle = s.bot.id.clone();
-        let mut actions = view()
-            .flex_shrink_0()
-            .flex_row()
-            .items_center()
-            .gap(px(1.5))
-            .child(when(
-                move || row_hovered.get() || is_active_chat,
-                move || {
-                    let bid = bid_new_topic.clone();
-                    let b = b_new_topic.clone();
-                    icon_btn(
+        let btn_hover_bg = theme.surface_hover;
+        row = row.child(when(
+            move || row_hovered.get(),
+            move || {
+                let bid_new = bid_new_topic.clone();
+                let b_new = b_new_topic.clone();
+                let bid_fold = bid_toggle.clone();
+                let mut fold_btn = button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        signals.toggle_bot_topics(&bid_fold, topics_expanded);
+                    })
+                    .h(px(24.0))
+                    .min_w(px(24.0))
+                    .px(px(4.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(btn_hover_bg));
+
+                if !topics_expanded {
+                    match collapsed_status {
+                        CollapsedSubtopicStatus::NeedsYou => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.warning)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::Running => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(accent_col)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::None => {}
+                    }
+                }
+
+                fold_btn = fold_btn.child(
+                    svg(if topics_expanded {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    })
+                    .size(px(12.5))
+                    .text_color(theme.fg_secondary),
+                );
+
+                view()
+                    .absolute()
+                    .z_index(2)
+                    .right(px(8.0))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(icon_btn(
                         icons::plus(),
-                        20.0,
-                        11.0,
-                        theme.fg_muted,
-                        theme.surface_hover,
+                        24.0,
+                        12.5,
+                        theme.fg_secondary,
+                        btn_hover_bg,
                         None,
                         move || {
                             signals.close_menus();
-                            signals.expand_bot_topics(&bid);
-                            b.send(BotSpaceCommand::CreateDirectTopic {
-                                bot_id: bid.clone(),
+                            signals.expand_bot_topics(&bid_new);
+                            b_new.send(BotSpaceCommand::CreateDirectTopic {
+                                bot_id: bid_new.clone(),
                                 title: None,
                             });
                         },
-                    )
-                },
-            ));
-
-        if has_subtopics || has_active_work || is_active_chat || topics_expanded {
-            let mut fold_btn = button()
-                .on_press(move || {
-                    signals.close_menus();
-                    signals.toggle_bot_topics(&bid_toggle, topics_expanded);
-                })
-                .h(px(26.0))
-                .min_w(px(20.0))
-                .px(px(3.0))
-                .rounded(px(6.0))
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(3.0))
-                .cursor_pointer()
-                .hover(move |st| st.bg(theme.surface_hover));
-
-            if !topics_expanded {
-                match collapsed_status {
-                    CollapsedSubtopicStatus::NeedsYou => {
-                        fold_btn = fold_btn.child(
-                            view()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(theme.warning)
-                                .animate_pulse(),
-                        );
-                    }
-                    CollapsedSubtopicStatus::Running => {
-                        fold_btn = fold_btn.child(
-                            view()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(accent_col)
-                                .animate_pulse(),
-                        );
-                    }
-                    CollapsedSubtopicStatus::None => {}
-                }
-                if active_subtopic_count > 0 {
-                    fold_btn = fold_btn.child(
-                        text(active_subtopic_count.to_string())
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg_muted),
-                    );
-                }
-            }
-
-            fold_btn = fold_btn.child(
-                svg(if topics_expanded {
-                    icons::chevron_down()
-                } else {
-                    icons::chevron_right()
-                })
-                .size(px(11.0))
-                .text_color(theme.fg_muted),
-            );
-            actions = actions.child(fold_btn);
-        }
-        row = row.child(actions);
+                    ))
+                    .child(fold_btn)
+            },
+        ));
     }
 
     let mut container = view().w_full().gap(px(1.5)).child(row);
@@ -830,6 +870,7 @@ pub(crate) fn render_room_row(
     now_ms: i64,
     status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -852,9 +893,9 @@ pub(crate) fn render_room_row(
 
         return view()
             .w_full()
-            .px(px(8.0))
-            .py(px(5.5))
-            .rounded(px(10.0))
+            .px(px(9.0))
+            .py(px(7.0))
+            .rounded(px(12.0))
             .bg(theme.surface_card)
             .border_1()
             .border_color(theme.primary)
@@ -863,7 +904,7 @@ pub(crate) fn render_room_row(
             .gap(px(8.0))
             .child(view().flex_shrink_0().child(bot_group_avatar(
                 &members,
-                30.0,
+                34.0,
                 theme.surface_card,
                 theme.dark,
             )))
@@ -982,13 +1023,23 @@ pub(crate) fn render_room_row(
     let b_hover_leave = bridge.clone();
     let b_ctx = bridge.clone();
 
+    let room_row_height = signal(54.0_f32);
     let mut row = view()
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let h = bounds.size.height.0;
+            if h > 1.0 && (room_row_height.get_untracked() - h).abs() > 0.5 {
+                room_row_height.set(h);
+            }
+        })
         .on_mouse_enter(move |ev: &MouseEvent| {
+            signals.clear_hovered_row();
+            let row_center_y =
+                ev.page_position.y.0 - ev.position.y.0 + room_row_height.get_untracked() * 0.5;
             schedule_hover_preview(
                 signals,
                 &b_hover_enter,
                 SidebarHoverTarget::Room(room_id_hover.clone()),
-                ev.page_position.y.0,
+                row_center_y,
             );
         })
         .on_mouse_leave(move |_ev: &MouseEvent| {
@@ -1013,9 +1064,9 @@ pub(crate) fn render_room_row(
             }));
         })
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(move || {
             let is_ctx = signals.context_menu.with(|m| {
@@ -1031,6 +1082,8 @@ pub(crate) fn render_room_row(
                 with_alpha(theme.primary, 0.45)
             } else if is_ctx {
                 with_alpha(theme.fg, 0.16)
+            } else if is_selected {
+                theme.border_subtle
             } else {
                 Hsla::transparent_black()
             }
@@ -1066,21 +1119,32 @@ pub(crate) fn render_room_row(
         row = row.hover(move |s| s.bg(theme.surface_hover));
     }
 
+    let mut name_cluster = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            text(r.title.clone())
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        );
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, true));
+    }
+
     let title_row = view()
         .w_full()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(6.0))
-        .child(
-            text(r.title.clone())
-                .flex_1()
-                .min_w(px(0.0))
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.fg)
-                .truncate(),
-        )
+        .child(name_cluster)
         .child(when(
             move || has_ts,
             move || {
@@ -1129,7 +1193,7 @@ pub(crate) fn render_room_row(
     row.child(
         view()
             .flex_shrink_0()
-            .child(bot_group_avatar(&members, 34.0, row_bg, theme.dark)),
+            .child(bot_group_avatar(&members, 38.0, row_bg, theme.dark)),
     )
     .child(
         view()
@@ -1148,6 +1212,7 @@ pub(crate) fn render_mirrored_bot_row(
     section: &BotRuntimeSectionSnapshot,
     now_ms: i64,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -1164,6 +1229,7 @@ pub(crate) fn render_mirrored_bot_row(
     let is_paused = s.bot.paused;
     let unread = if section.is_online { s.unread_count } else { 0 };
     let accent_col = pal.accent;
+    let tag_label = section.bot_tags.get(&s.bot.id).cloned();
 
     let mut av_box = view()
         .relative()
@@ -1176,7 +1242,7 @@ pub(crate) fn render_mirrored_bot_row(
             } else {
                 BotExpressionState::Idle
             },
-            34.0,
+            38.0,
             theme.dark,
             false,
             avatar_clock,
@@ -1223,26 +1289,30 @@ pub(crate) fn render_mirrored_bot_row(
         &expanded_bots,
         &collapsed_bots,
     );
-    let has_subtopics = topics.iter().any(|t| !t.is_home);
-    let active_subtopic_count = topics
-        .iter()
-        .filter(|t| !t.is_home && t.archived_at_ms.is_none())
-        .count();
     let collapsed_status = if !topics_expanded {
         collapsed_subtopics_status(topics, section.is_online, |_| false)
     } else {
         CollapsedSubtopicStatus::None
     };
+    let hover_key = SidebarHoveredRow::MirroredBot {
+        runtime_id: runtime_id.to_string(),
+        bot_id: s.bot.id.clone(),
+    };
+    let hover_key_memo = hover_key.clone();
+    let hover_key_enter = hover_key.clone();
+    let hover_key_move = hover_key.clone();
+    let hover_key_leave = hover_key;
+    let row_hovered = computed(move || signals.is_row_hovered(&hover_key_memo));
 
-    let title_row = view()
-        .w_full()
+    let mut name_cluster = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .child(
             text(s.bot.name.clone())
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1252,9 +1322,23 @@ pub(crate) fn render_mirrored_bot_row(
                     with_alpha(theme.fg, 0.72)
                 })
                 .truncate(),
-        )
+        );
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, section.is_online));
+    }
+    if let Some(tag) = tag_label {
+        name_cluster = name_cluster.child(render_inline_tag_pill(&tag, theme, true));
+    }
+
+    let title_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(name_cluster)
         .child(when(
-            move || has_ts,
+            move || has_ts && !row_hovered.get(),
             move || {
                 text(ts_label.clone())
                     .flex_shrink_0()
@@ -1308,34 +1392,47 @@ pub(crate) fn render_mirrored_bot_row(
         .justify_between()
         .gap(px(5.0))
         .child(preview_lead);
-    if is_working {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .size(px(6.5))
-                .rounded_full()
-                .bg(accent_col)
-                .animate_pulse(),
-        );
-    }
-    if unread > 0 {
-        preview_row = preview_row.child(
-            view()
-                .flex_shrink_0()
-                .min_w(px(16.0))
-                .h(px(16.0))
-                .px(px(4.5))
-                .rounded_full()
-                .bg(theme.success)
-                .items_center()
-                .justify_center()
-                .child(
-                    text(unread.to_string())
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(contrast_fg(theme.success)),
-                ),
-        );
+    if is_working || unread > 0 {
+        preview_row = preview_row.child(when(
+            move || !row_hovered.get(),
+            move || {
+                let mut trailing_status = view()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0));
+                if is_working {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .size(px(6.5))
+                            .rounded_full()
+                            .bg(accent_col)
+                            .animate_pulse(),
+                    );
+                }
+                if unread > 0 {
+                    trailing_status = trailing_status.child(
+                        view()
+                            .flex_shrink_0()
+                            .min_w(px(16.0))
+                            .h(px(16.0))
+                            .px(px(4.5))
+                            .rounded_full()
+                            .bg(theme.success)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(unread.to_string())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(contrast_fg(theme.success)),
+                            ),
+                    );
+                }
+                trailing_status
+            },
+        ));
     }
 
     let rt_select = runtime_id.to_string();
@@ -1361,26 +1458,35 @@ pub(crate) fn render_mirrored_bot_row(
             view()
                 .flex_1()
                 .min_w(px(0.0))
+                .pr(move || if row_hovered.get() { px(30.0) } else { px(0.0) })
                 .gap(px(1.5))
                 .child(title_row)
                 .child(preview_row),
         );
 
+    let bid_toggle = s.bot.id.clone();
+    let btn_hover_bg = theme.surface_hover;
     let mut row = view()
+        .relative()
+        .on_mouse_enter(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_enter.clone()))
+        .on_mouse_move(move |_ev: &MouseEvent| signals.set_hovered_row(hover_key_move.clone()))
+        .on_mouse_leave(move |_ev: &MouseEvent| signals.clear_hovered_row_if(&hover_key_leave))
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(if is_search_highlighted {
             with_alpha(theme.primary, 0.45)
         } else {
             Hsla::transparent_black()
         })
-        .bg(if is_search_highlighted {
-            theme.surface_hover
-        } else {
-            Hsla::transparent_black()
+        .bg(move || {
+            if is_search_highlighted || row_hovered.get() {
+                theme.surface_hover
+            } else {
+                Hsla::transparent_black()
+            }
         })
         .flex_row()
         .items_center()
@@ -1389,72 +1495,75 @@ pub(crate) fn render_mirrored_bot_row(
         .duration(130.0)
         .ease_out()
         .hover(move |st| st.bg(theme.surface_hover))
-        .child(main_hit);
+        .child(main_hit)
+        .child(when(
+            move || row_hovered.get(),
+            move || {
+                let bid_fold = bid_toggle.clone();
+                let mut fold_btn = button()
+                    .on_press(move || {
+                        signals.close_menus();
+                        signals.toggle_bot_topics(&bid_fold, topics_expanded);
+                    })
+                    .h(px(24.0))
+                    .min_w(px(24.0))
+                    .px(px(4.0))
+                    .rounded(px(6.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(btn_hover_bg));
+
+                if !topics_expanded {
+                    match collapsed_status {
+                        CollapsedSubtopicStatus::NeedsYou => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(theme.warning)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::Running => {
+                            fold_btn = fold_btn.child(
+                                view()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(accent_col)
+                                    .animate_pulse(),
+                            );
+                        }
+                        CollapsedSubtopicStatus::None => {}
+                    }
+                }
+
+                fold_btn = fold_btn.child(
+                    svg(if topics_expanded {
+                        icons::chevron_down()
+                    } else {
+                        icons::chevron_right()
+                    })
+                    .size(px(12.5))
+                    .text_color(theme.fg_secondary),
+                );
+
+                view()
+                    .absolute()
+                    .z_index(2)
+                    .right(px(8.0))
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .flex_row()
+                    .items_center()
+                    .child(fold_btn)
+            },
+        ));
 
     if is_paused {
         row = row.opacity(0.62);
-    }
-
-    if has_subtopics || topics_expanded {
-        let bid_toggle = s.bot.id.clone();
-        let mut fold_btn = button()
-            .on_press(move || {
-                signals.close_menus();
-                signals.toggle_bot_topics(&bid_toggle, topics_expanded);
-            })
-            .h(px(26.0))
-            .min_w(px(20.0))
-            .px(px(3.0))
-            .rounded(px(6.0))
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .gap(px(3.0))
-            .cursor_pointer()
-            .hover(move |st| st.bg(theme.surface_hover));
-
-        if !topics_expanded {
-            match collapsed_status {
-                CollapsedSubtopicStatus::NeedsYou => {
-                    fold_btn = fold_btn.child(
-                        view()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(theme.warning)
-                            .animate_pulse(),
-                    );
-                }
-                CollapsedSubtopicStatus::Running => {
-                    fold_btn = fold_btn.child(
-                        view()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(accent_col)
-                            .animate_pulse(),
-                    );
-                }
-                CollapsedSubtopicStatus::None => {}
-            }
-            if active_subtopic_count > 0 {
-                fold_btn = fold_btn.child(
-                    text(active_subtopic_count.to_string())
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg_muted),
-                );
-            }
-        }
-
-        fold_btn = fold_btn.child(
-            svg(if topics_expanded {
-                icons::chevron_down()
-            } else {
-                icons::chevron_right()
-            })
-            .size(px(11.0))
-            .text_color(theme.fg_muted),
-        );
-        row = row.child(fold_btn);
     }
 
     let mut container = view().w_full().gap(px(1.5)).child(row);
@@ -1485,6 +1594,7 @@ pub(crate) fn render_mirrored_room_row(
     now_ms: i64,
     status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
     is_search_highlighted: bool,
+    show_pin_badge: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
     bridge: Arc<BotSpaceBridge>,
@@ -1519,15 +1629,15 @@ pub(crate) fn render_mirrored_room_row(
     let rt_select = runtime_id.to_string();
     let room_id = r.id.clone();
 
-    let title_row = view()
-        .w_full()
+    let mut name_cluster = view()
+        .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
+        .gap(px(5.0))
         .child(
             text(r.title.clone())
-                .flex_1()
+                .flex_shrink(1.0)
                 .min_w(px(0.0))
                 .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1537,7 +1647,18 @@ pub(crate) fn render_mirrored_room_row(
                     with_alpha(theme.fg, 0.72)
                 })
                 .truncate(),
-        )
+        );
+    if show_pin_badge {
+        name_cluster = name_cluster.child(render_inline_pin_star(theme, section.is_online));
+    }
+
+    let title_row = view()
+        .w_full()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .child(name_cluster)
         .child(when(
             move || has_ts,
             move || {
@@ -1591,9 +1712,9 @@ pub(crate) fn render_mirrored_room_row(
             });
         })
         .w_full()
-        .px(px(8.0))
-        .py(px(5.5))
-        .rounded(px(10.0))
+        .px(px(9.0))
+        .py(px(7.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(if is_search_highlighted {
             with_alpha(theme.primary, 0.45)
@@ -1616,7 +1737,7 @@ pub(crate) fn render_mirrored_room_row(
         .active(|s| s.scale(0.985))
         .child(bot_group_avatar(
             &members,
-            34.0,
+            38.0,
             theme.sidebar_bg,
             theme.dark,
         ))

@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::StreamExt as _;
 use nsh_base::{button, input};
 use nsh_core::{LineHeight, prelude::*};
 use vibex_bot::{
@@ -18,7 +19,7 @@ use vibex_core::{
     AgentMessagePhase, BotAvatar, BotAvatarColor, BotAvatarKind, BotBtwResponse,
     BotExpressionState, BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotLiveCoPilotMode,
     BotLiveSummary, BotManagedSessionState, BotNeedsYouEntry, BotOfferCard, BotRoomMessage,
-    BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
+    BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
     BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, CommandStatus,
     ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
     PlanStepPayload, PlanStepStatus, ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus,
@@ -38,7 +39,8 @@ use vibex_ui::{
 use crate::{
     avatar::{
         AvatarLiveClock, bot_avatar_circle, bot_avatar_live_passive,
-        bot_avatar_live_passive_motion, bot_group_avatar,
+        bot_avatar_live_passive_motion, bot_avatar_live_passive_reactive_behavior,
+        bot_avatar_live_passive_reactive_motion, bot_group_avatar,
     },
     bridge::{
         BotBrandIcon, BotComposerQueueItem, BotDeviceAttentionState, BotLiveDeviceControl,
@@ -73,9 +75,9 @@ use crate::{
         trim_message_preserving_inline_offsets,
     },
     runtime_picker::{
-        BotRuntimePickerSignals, BotRuntimeSummary, render_brand_icon, render_runtime_popover_card,
-        resolve_effective_selection, resolve_runtime_summary_icon, runtime_status_badge,
-        summarize_runtime,
+        BotRuntimePickerSignals, BotRuntimeSummary, RuntimePickerViewInput, render_brand_icon,
+        render_reactive_runtime_popover_card, resolve_effective_selection,
+        resolve_runtime_summary_icon, runtime_status_badge, summarize_runtime,
     },
     sidebar::clamp_menu_position,
     theme::{BotPalette, SpaceTheme, avatar_color_label, bot_palette, contrast_fg, with_alpha},
@@ -2993,6 +2995,32 @@ impl PendingOutgoingState {
                 || action_error != self.baseline_error.as_deref())
     }
 
+    fn effective_direct_keyed(
+        &self,
+        persisted_user_count: usize,
+        persisted_reply_count: usize,
+        has_active_streaming: bool,
+        backend_busy: bool,
+        action_error: Option<&str>,
+        action_error_revision: u64,
+    ) -> (Vec<(usize, OptimisticUserMessage)>, bool) {
+        let mut next = self.clone();
+        next.reconcile_direct(
+            persisted_user_count,
+            persisted_reply_count,
+            has_active_streaming,
+            backend_busy,
+            action_error,
+            action_error_revision,
+        );
+        let keyed = next
+            .pending_messages
+            .into_iter()
+            .map(|(msg, expected)| (expected, msg))
+            .collect();
+        (keyed, next.awaiting_reply)
+    }
+
     fn effective_direct(
         &self,
         persisted_user_count: usize,
@@ -3065,6 +3093,37 @@ impl PendingOutgoingState {
             changed: *self != before,
             rejected_messages,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn effective_room_keyed(
+        &self,
+        persisted_user_count: usize,
+        persisted_reply_count: usize,
+        latest_user_routed_empty: bool,
+        has_active_streaming: bool,
+        working_count: usize,
+        is_sending: bool,
+        action_error: Option<&str>,
+        action_error_revision: u64,
+    ) -> (Vec<(usize, OptimisticUserMessage)>, bool) {
+        let mut next = self.clone();
+        next.reconcile_room(
+            persisted_user_count,
+            persisted_reply_count,
+            latest_user_routed_empty,
+            has_active_streaming,
+            working_count,
+            is_sending,
+            action_error,
+            action_error_revision,
+        );
+        let keyed = next
+            .pending_messages
+            .into_iter()
+            .map(|(msg, expected)| (expected, msg))
+            .collect();
+        (keyed, next.awaiting_reply)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3247,7 +3306,17 @@ fn direct_timeline_counts(timeline: &[TimelineItem]) -> (usize, usize) {
     (user_count, reply_count)
 }
 
-fn room_message_counts(messages: &[BotRoomMessage]) -> (usize, usize, bool) {
+fn room_messages_for_room<'a>(
+    messages: &'a [BotRoomMessage],
+    room_id: &str,
+) -> Vec<&'a BotRoomMessage> {
+    messages
+        .iter()
+        .filter(|msg| msg.room_id == room_id)
+        .collect()
+}
+
+fn room_message_counts_refs(messages: &[&BotRoomMessage]) -> (usize, usize, bool) {
     let mut user_count = 0usize;
     let mut bot_count = 0usize;
     let mut latest_user_routed_empty = false;
@@ -3311,10 +3380,14 @@ fn render_typing_dots_canvas(dot_color: Hsla, avatar_clock: AvatarLiveClock) -> 
     .h(px(10.0))
 }
 
-/// Compact left-aligned rounded Bot bubble with 3 neutral gray pulsing dots,
-/// rendered immediately after sending a message while waiting for the first
-/// streamed token or final reply.
-fn render_typing_indicator(theme: SpaceTheme, avatar_clock: AvatarLiveClock) -> impl IntoElement {
+/// Compact left-aligned rounded Bot bubble with 3 pulsing dots and a subtle
+/// accent hairline, rendered immediately after sending a message while waiting
+/// for the first streamed token or final reply.
+fn render_typing_indicator(
+    accent: Hsla,
+    theme: SpaceTheme,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
     view()
         .w_full()
         .pt(px(10.0))
@@ -3327,9 +3400,14 @@ fn render_typing_indicator(theme: SpaceTheme, avatar_clock: AvatarLiveClock) -> 
                 .rounded(px(19.0))
                 .rounded_bl(px(5.0))
                 .bg(theme.bot_bubble_bg)
+                .border(px(1.0))
+                .border_color(with_alpha(accent, 0.16))
                 .items_center()
                 .justify_center()
-                .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock)),
+                .child(render_typing_dots_canvas(
+                    with_alpha(accent, 0.82),
+                    avatar_clock,
+                )),
         )
 }
 
@@ -3349,7 +3427,7 @@ fn render_optimistic_user_row(
     same_as_next: bool,
     user_max_w: Length,
     theme: SpaceTheme,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let mut bubble = view()
         .min_w(px(0.0))
         .max_w(relative(1.0))
@@ -3733,6 +3811,8 @@ enum DirectStreamEntry {
         ts_ms: i64,
     },
     BotBubble {
+        item_id: String,
+        bubble_idx: usize,
         text: String,
         ts_ms: i64,
     },
@@ -3745,6 +3825,7 @@ enum DirectStreamEntry {
         ts_ms: i64,
     },
     BotEvent {
+        item_id: String,
         event: BotTimelineEventPayload,
         target_visual: Option<BotVisualRef>,
         ts_ms: i64,
@@ -3766,12 +3847,37 @@ enum DirectStreamEntry {
         ts_ms: i64,
     },
     Error {
+        item_id: String,
         message: String,
         ts_ms: i64,
     },
 }
 
 impl DirectStreamEntry {
+    fn stable_key(&self, fallback_idx: usize) -> String {
+        match self {
+            Self::UserMessage { item_id, .. } => format!("user:{item_id}"),
+            Self::AgentMessage { item_id, .. } => format!("agent:{item_id}"),
+            Self::BotBubble {
+                item_id,
+                bubble_idx,
+                ..
+            } => format!("bubble:{item_id}:{bubble_idx}"),
+            Self::StreamingBot { ts_ms, .. } => format!("orphan-stream:{ts_ms}:{fallback_idx}"),
+            Self::UiSurface { surface, .. } => {
+                format!("surface:{}", surface.payload.surface_id.as_str())
+            }
+            Self::BotEvent { item_id, .. } => format!("event:{item_id}"),
+            Self::AvatarUpdated { item_id, .. } => format!("avatar:{item_id}"),
+            Self::LiveCoPilotSummary { item_id, .. } => format!("live:{item_id}"),
+            Self::Elicitation { request, .. } => format!("elicit:{}", request.id),
+            Self::Error { item_id, .. } => format!("err:{item_id}"),
+        }
+    }
+
+    fn is_bot_reply(&self) -> bool {
+        matches!(self, Self::AgentMessage { .. } | Self::BotBubble { .. })
+    }
     fn kind(&self) -> DirectEntryKind {
         match self {
             Self::UserMessage { .. } => DirectEntryKind::User,
@@ -3996,9 +4102,14 @@ struct DirectStreamMemo {
     can_undo_pending_reset: bool,
     show_typing: bool,
     show_proactive_greeting_chips: bool,
+    is_loading: bool,
     empty_hero: Option<DirectEmptyHeroMemo>,
     known_entities: Vec<KnownInlineEntity>,
     bot_visuals: Vec<BotTokenVisual>,
+    persisted_known_entities: Vec<KnownInlineEntity>,
+    persisted_bot_visuals: Vec<BotTokenVisual>,
+    streaming_known_entities: Vec<KnownInlineEntity>,
+    streaming_bot_visuals: Vec<BotTokenVisual>,
     ui_surface_snapshots: BTreeMap<String, BotUiSurfaceSnapshotState>,
     ui_surface_inline_states: BTreeMap<String, BotUiSurfaceInlineState>,
     inline_canvas_capable: bool,
@@ -4062,6 +4173,7 @@ fn direct_stream_memo(
     let has_blocking_form = has_pending_elicitation || has_blocking_ui_surface;
 
     let mut entries = Vec::with_capacity(visible_entries.len());
+    let mut bubble_counts: HashMap<usize, usize> = HashMap::new();
     for entry in visible_entries {
         match entry {
             DirectRenderEntry::UiSurface { surface_id, ts_ms } => {
@@ -4075,8 +4187,23 @@ fn direct_stream_memo(
             DirectRenderEntry::StreamingBot { text, ts_ms } => {
                 entries.push(DirectStreamEntry::StreamingBot { text, ts_ms });
             }
-            DirectRenderEntry::BotBubble { text, ts_ms, .. } => {
-                entries.push(DirectStreamEntry::BotBubble { text, ts_ms });
+            DirectRenderEntry::BotBubble {
+                orig_idx,
+                text,
+                ts_ms,
+            } => {
+                let bubble_idx = {
+                    let next = bubble_counts.entry(orig_idx).or_insert(0);
+                    let cur = *next;
+                    *next += 1;
+                    cur
+                };
+                entries.push(DirectStreamEntry::BotBubble {
+                    item_id: snap.direct_timeline[orig_idx].id.as_str().to_string(),
+                    bubble_idx,
+                    text,
+                    ts_ms,
+                });
             }
             DirectRenderEntry::TimelineItem {
                 orig_idx, ts_ms, ..
@@ -4127,6 +4254,7 @@ fn direct_stream_memo(
                                 });
                             } else {
                                 entries.push(DirectStreamEntry::BotEvent {
+                                    item_id: item.id.as_str().to_string(),
                                     event,
                                     target_visual,
                                     ts_ms,
@@ -4154,6 +4282,7 @@ fn direct_stream_memo(
                     }
                     TimelinePayload::Error(err) => {
                         entries.push(DirectStreamEntry::Error {
+                            item_id: item.id.as_str().to_string(),
                             message: err.message.clone(),
                             ts_ms,
                         });
@@ -4222,17 +4351,40 @@ fn direct_stream_memo(
         && !has_direct_topic_needs_you
         && !has_blocking_form;
 
-    let is_initial_empty = entries.is_empty()
+    let is_empty_stream = entries.is_empty()
         && effective_pending.optimistic_messages.is_empty()
         && !has_direct_topic_needs_you
         && !show_typing
         && !show_pending_reset_divider;
+    let is_loading = is_empty_stream && snap.direct_timeline_loading;
+    let is_initial_empty = is_empty_stream && !is_loading;
     let empty_hero = is_initial_empty.then(|| DirectEmptyHeroMemo {
         avatar: bot.avatar.clone(),
         expression: status.expression,
-        description: bot.description.clone(),
+        description: crate::controls::resolved_bot_description(bot, snap.locale),
     });
 
+    let trailing_stream_start = direct_trailing_streaming_start(&entries);
+    let persisted_slice = &entries[..trailing_stream_start];
+    let streaming_slice = &entries[trailing_stream_start..];
+
+    let (persisted_known_entities, persisted_bot_visuals) = build_referenced_inline_context(
+        snap,
+        persisted_slice.iter().filter_map(|entry| match entry {
+            DirectStreamEntry::UserMessage { text, .. }
+            | DirectStreamEntry::AgentMessage { text, .. }
+            | DirectStreamEntry::BotBubble { text, .. }
+            | DirectStreamEntry::StreamingBot { text, .. } => Some(text.as_str()),
+            _ => None,
+        }),
+    );
+    let (streaming_known_entities, streaming_bot_visuals) = build_referenced_inline_context(
+        snap,
+        streaming_slice.iter().filter_map(|entry| match entry {
+            DirectStreamEntry::StreamingBot { text, .. } => Some(text.as_str()),
+            _ => None,
+        }),
+    );
     let (known_entities, bot_visuals) = build_referenced_inline_context(
         snap,
         entries
@@ -4291,9 +4443,14 @@ fn direct_stream_memo(
         can_undo_pending_reset,
         show_typing,
         show_proactive_greeting_chips,
+        is_loading,
         empty_hero,
         known_entities,
         bot_visuals,
+        persisted_known_entities,
+        persisted_bot_visuals,
+        streaming_known_entities,
+        streaming_bot_visuals,
         ui_surface_snapshots,
         ui_surface_inline_states,
         inline_canvas_capable: snap.inline_canvas_capable,
@@ -4302,6 +4459,346 @@ fn direct_stream_memo(
         locale: snap.locale,
         theme,
     })
+}
+
+/// Returns the starting index of the trailing active `StreamingBot` run in
+/// `entries`, or `entries.len()` if the conversation is not actively streaming.
+fn direct_trailing_streaming_start(entries: &[DirectStreamEntry]) -> usize {
+    let mut start = entries.len();
+    while start > 0 && matches!(entries[start - 1], DirectStreamEntry::StreamingBot { .. }) {
+        start -= 1;
+    }
+    start
+}
+
+/// Keyed persisted entry in a Direct Bot chat stream, isolated from trailing
+/// streaming token deltas so historical bubbles, text selections, images, and
+/// interactive cards never unmount while the Bot is replying.
+#[derive(Clone, PartialEq)]
+struct DirectPersistedItem {
+    key: String,
+    entry: DirectStreamEntry,
+    show_time: bool,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    active_session_id: Option<VibexSessionId>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    ui_surface_snapshot: Option<BotUiSurfaceSnapshotState>,
+    ui_surface_inline_state: Option<BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
+    is_canvas_active: bool,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Immutable body projection of [`DirectPersistedItem`] (excluding
+/// `same_as_next`) so even the final persisted row updates only its bottom
+/// corner radius reactively when a follow-up message arrives.
+#[derive(Clone, PartialEq)]
+struct DirectPersistedBodyKey {
+    entry: DirectStreamEntry,
+    show_time: bool,
+    same_as_prev: bool,
+    top_gap_px: f32,
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    active_session_id: Option<VibexSessionId>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    ui_surface_snapshot: Option<BotUiSurfaceSnapshotState>,
+    ui_surface_inline_state: Option<BotUiSurfaceInlineState>,
+    inline_canvas_capable: bool,
+    is_canvas_active: bool,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+impl DirectPersistedItem {
+    fn body_key(&self) -> DirectPersistedBodyKey {
+        DirectPersistedBodyKey {
+            entry: self.entry.clone(),
+            show_time: self.show_time,
+            same_as_prev: self.same_as_prev,
+            top_gap_px: self.top_gap_px,
+            bot_id: self.bot_id.clone(),
+            bot_name: self.bot_name.clone(),
+            tile_color: self.tile_color,
+            active_session_id: self.active_session_id.clone(),
+            known_entities: self.known_entities.clone(),
+            bot_visuals: self.bot_visuals.clone(),
+            ui_surface_snapshot: self.ui_surface_snapshot.clone(),
+            ui_surface_inline_state: self.ui_surface_inline_state.clone(),
+            inline_canvas_capable: self.inline_canvas_capable,
+            is_canvas_active: self.is_canvas_active,
+            appearance: self.appearance.clone(),
+            locale: self.locale,
+            theme: self.theme,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectOptimisticItem {
+    send_key: usize,
+    msg: OptimisticUserMessage,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+enum DirectLiveTurnPhase {
+    Thinking,
+    Streaming {
+        bubbles: Vec<String>,
+        known_entities: Vec<KnownInlineEntity>,
+        bot_visuals: Vec<BotTokenVisual>,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectLiveTurnMemo {
+    phase: DirectLiveTurnPhase,
+    same_as_prev: bool,
+    top_gap_px: f32,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    appearance: BotSpaceAppearance,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectResetDividerMemo {
+    show: bool,
+    can_undo: bool,
+    bot_id: BotId,
+    active_session_id: Option<VibexSessionId>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct DirectFooterMemo {
+    bot_id: BotId,
+    bot_name: String,
+    tile_color: BotAvatarColor,
+    btw: Option<BotBtwResponse>,
+    show_proactive_greeting_chips: bool,
+    is_loading: bool,
+    empty_hero: Option<DirectEmptyHeroMemo>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Narrow identity projection for the Direct Bot floating top capsule so
+/// typing gaze, motion state, sidebar toggles, and background worker counts
+/// never destroy and remount the 68px live volumetric Bot avatar canvas.
+#[derive(Clone, PartialEq)]
+struct DirectCapsuleIdentityMemo {
+    bot_id: BotId,
+    name: String,
+    avatar: BotAvatar,
+    dark: bool,
+    surface_elevated: Hsla,
+    fg: Hsla,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DirectCapsuleStatusMemo {
+    is_busy: bool,
+    has_active_workers: bool,
+    has_soul_drift: bool,
+    accent: Hsla,
+    warning: Hsla,
+}
+
+#[derive(Default)]
+struct DirectEntranceState {
+    session_key: Option<VibexSessionId>,
+    seeded: bool,
+    seen_keys: HashSet<String>,
+    pending_entrances: HashSet<String>,
+    currently_streaming: bool,
+    recent_stream_handoff: bool,
+    consumed_handoff_before_stream_exit: bool,
+}
+
+/// Session-scoped tracker deciding which newly arriving Direct Bot transcript
+/// rows receive a one-shot fade+rise entrance while suppressing initial loads,
+/// topic switches, bulk syncs (`> 4` rows), streaming-to-final handoffs, and
+/// reduced-motion sessions.
+#[derive(Clone, Default)]
+struct DirectEntranceTracker {
+    inner: Rc<RefCell<DirectEntranceState>>,
+}
+
+impl DirectEntranceTracker {
+    fn reset_if_session_changed(
+        st: &mut DirectEntranceState,
+        session_key: &Option<VibexSessionId>,
+    ) {
+        if st.session_key != *session_key {
+            st.session_key = session_key.clone();
+            st.seeded = false;
+            st.seen_keys.clear();
+            st.pending_entrances.clear();
+            st.currently_streaming = false;
+            st.recent_stream_handoff = false;
+            st.consumed_handoff_before_stream_exit = false;
+        }
+    }
+
+    fn observe_persisted(
+        &self,
+        session_key: &Option<VibexSessionId>,
+        items: &[DirectPersistedItem],
+        is_loading: bool,
+        reduced_motion: bool,
+    ) {
+        let mut st = self.inner.borrow_mut();
+        Self::reset_if_session_changed(&mut st, session_key);
+        if is_loading && items.is_empty() {
+            return;
+        }
+        if !st.seeded {
+            for item in items {
+                st.seen_keys.insert(item.key.clone());
+            }
+            st.seeded = true;
+            st.pending_entrances.clear();
+            st.recent_stream_handoff = false;
+            st.consumed_handoff_before_stream_exit = false;
+            return;
+        }
+
+        let unseen: Vec<&DirectPersistedItem> = items
+            .iter()
+            .filter(|item| !st.seen_keys.contains(&item.key))
+            .collect();
+        if unseen.is_empty() {
+            return;
+        }
+
+        let animate_batch = !reduced_motion && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
+        let mut consumed_recent = false;
+        let mut consumed_active = false;
+        let mut saw_user = false;
+        for item in unseen {
+            st.seen_keys.insert(item.key.clone());
+            if matches!(item.entry, DirectStreamEntry::UserMessage { .. }) {
+                saw_user = true;
+            }
+            if !animate_batch {
+                continue;
+            }
+            let is_handoff =
+                item.entry.is_bot_reply() && (st.currently_streaming || st.recent_stream_handoff);
+            if is_handoff {
+                if st.recent_stream_handoff {
+                    consumed_recent = true;
+                }
+                if st.currently_streaming {
+                    consumed_active = true;
+                }
+            } else {
+                st.pending_entrances.insert(item.key.clone());
+            }
+        }
+        if consumed_recent {
+            st.recent_stream_handoff = false;
+        }
+        if consumed_active {
+            st.consumed_handoff_before_stream_exit = true;
+        }
+        if saw_user {
+            st.recent_stream_handoff = false;
+        }
+    }
+
+    fn observe_streaming(&self, session_key: &Option<VibexSessionId>, is_streaming: bool) {
+        let mut st = self.inner.borrow_mut();
+        Self::reset_if_session_changed(&mut st, session_key);
+        if st.currently_streaming && !is_streaming {
+            if st.consumed_handoff_before_stream_exit {
+                st.consumed_handoff_before_stream_exit = false;
+            } else {
+                st.recent_stream_handoff = true;
+            }
+        } else if is_streaming {
+            st.recent_stream_handoff = false;
+            st.consumed_handoff_before_stream_exit = false;
+        }
+        st.currently_streaming = is_streaming;
+    }
+
+    fn take_entrance(&self, key: &str) -> bool {
+        self.inner.borrow_mut().pending_entrances.remove(key)
+    }
+}
+
+/// Subtle skeleton bubbles shown while switching to an uncached Direct Bot
+/// topic/session so the 96px Empty Hero never flashes before history arrives.
+fn render_direct_loading_skeleton(
+    theme: SpaceTheme,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let rows: &[(bool, f32, f32)] = &[
+        (false, 224.0, 42.0),
+        (true, 164.0, 36.0),
+        (false, 256.0, 52.0),
+    ];
+    let mut stack = view().w_full().min_w(px(0.0)).pt(px(12.0)).gap(px(12.0));
+    for (idx, &(is_user, bubble_w, bubble_h)) in rows.iter().enumerate() {
+        let phase_offset = (idx as f32) * 0.75;
+        let pulse_opacity = move || {
+            if crate::effective_reduce_motion() {
+                0.55_f32
+            } else {
+                let t = avatar_clock.time_secs();
+                0.42 + 0.26 * (0.5 + 0.5 * (t * 2.3 + phase_offset).sin())
+            }
+        };
+        let mut row = view()
+            .w_full()
+            .flex_row()
+            .items_center()
+            .opacity(pulse_opacity);
+        if is_user {
+            row = row.justify_end().child(
+                view()
+                    .w(px(bubble_w))
+                    .h(px(bubble_h))
+                    .rounded(px(19.0))
+                    .rounded_br(px(5.0))
+                    .bg(with_alpha(theme.user_bubble_bg, 0.35)),
+            );
+        } else {
+            row = row.justify_start().child(
+                view()
+                    .w(px(bubble_w))
+                    .h(px(bubble_h))
+                    .rounded(px(19.0))
+                    .rounded_bl(px(5.0))
+                    .bg(theme.bot_bubble_bg),
+            );
+        }
+        stack = stack.child(row);
+    }
+    stack
 }
 
 #[derive(Clone, PartialEq)]
@@ -4452,6 +4949,7 @@ fn direct_runtime_chip_memo(
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, PartialEq)]
 struct RoomStreamMemo {
     messages: Vec<BotRoomMessage>,
@@ -4468,6 +4966,7 @@ struct RoomStreamMemo {
     theme: SpaceTheme,
 }
 
+#[allow(dead_code)]
 fn room_stream_memo(
     snap: &BotSpaceSnapshot,
     room_id: &str,
@@ -4494,8 +4993,9 @@ fn room_stream_memo(
         .cloned()
         .collect();
 
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
     let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
-        room_message_counts(&snap.room_messages);
+        room_message_counts_refs(&room_msgs);
     let is_sending_room = snap.is_sending_room(&room.id);
     let effective_pending = pending.effective_room(
         persisted_user_count,
@@ -4508,16 +5008,18 @@ fn room_stream_memo(
         snap.action_error_revision,
     );
 
+    let is_loading = snap.room_messages_loading_id.as_deref() == Some(room.id.as_str());
     let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
         && streaming.is_empty();
-    let empty_room_title = (snap.room_messages.is_empty()
+    let empty_room_title = (!is_loading
+        && room_msgs.is_empty()
         && effective_pending.optimistic_messages.is_empty()
         && streaming.is_empty()
         && !show_typing)
         .then(|| room.title.clone());
 
     let mut bot_visuals_by_id = HashMap::new();
-    for msg in &snap.room_messages {
+    for msg in &room_msgs {
         if let Some(bid) = msg.sender_bot_id.as_ref()
             && !bot_visuals_by_id.contains_key(bid)
             && let Some(st) = status_by_id.get(bid)
@@ -4547,7 +5049,7 @@ fn room_stream_memo(
 
     let (known_entities, bot_visuals) = build_referenced_inline_context(
         snap,
-        snap.room_messages
+        room_msgs
             .iter()
             .filter(|msg| msg.sender_kind != BotRoomSenderKind::System)
             .map(|msg| msg.text.as_str())
@@ -4561,7 +5063,7 @@ fn room_stream_memo(
     );
 
     Some(RoomStreamMemo {
-        messages: snap.room_messages.clone(),
+        messages: room_msgs.into_iter().cloned().collect(),
         optimistic_messages: effective_pending.optimistic_messages,
         streaming,
         bot_visuals_by_id,
@@ -4578,6 +5080,1048 @@ fn room_stream_memo(
         locale: snap.locale,
         theme,
     })
+}
+
+/// Keyed persisted room message entry isolated from live streaming updates so
+/// streaming token deltas never rebuild historical message rows or avatars.
+#[derive(Clone, PartialEq)]
+struct RoomPersistedMessageItem {
+    msg: BotRoomMessage,
+    show_time: bool,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    sender_visual: Option<BotVisualRef>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Static content portion of a persisted message row (everything except
+/// `same_as_next`), allowing the last row's corner radius to update reactively
+/// without remounting its avatar or Markdown body when a follow-up arrives.
+#[derive(Clone, PartialEq)]
+struct RoomPersistedMessageBodyKey {
+    msg: BotRoomMessage,
+    show_time: bool,
+    same_as_prev: bool,
+    top_gap_px: f32,
+    sender_visual: Option<BotVisualRef>,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+impl RoomPersistedMessageItem {
+    fn body_key(&self) -> RoomPersistedMessageBodyKey {
+        RoomPersistedMessageBodyKey {
+            msg: self.msg.clone(),
+            show_time: self.show_time,
+            same_as_prev: self.same_as_prev,
+            top_gap_px: self.top_gap_px,
+            sender_visual: self.sender_visual.clone(),
+            known_entities: self.known_entities.clone(),
+            bot_visuals: self.bot_visuals.clone(),
+            appearance: self.appearance.clone(),
+            locale: self.locale,
+            theme: self.theme,
+        }
+    }
+}
+
+/// Keyed optimistic outgoing user message rendered immediately on Send.
+#[derive(Clone, PartialEq)]
+struct RoomOptimisticMessageItem {
+    send_key: usize,
+    msg: OptimisticUserMessage,
+    same_as_prev: bool,
+    same_as_next: bool,
+    top_gap_px: f32,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+/// Stable domain identity for an active pre-stream or streaming Group Room row.
+///
+/// Sharing `RoomLiveRowKey::Bot(bot_id)` between the immediate pre-stream
+/// `Thinking` placeholder and subsequent `RoomReplyStreaming` deltas keeps the
+/// live volumetric Bot avatar canvas and sender nameplate continuously mounted
+/// across `Send -> Thinking -> Streaming`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum RoomLiveRowKey {
+    Bot(BotId),
+    GroupWaiting,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomLivePhase {
+    Thinking,
+    Streaming,
+}
+
+#[derive(Clone, PartialEq)]
+enum RoomLiveAvatarSpec {
+    Bot {
+        bot_id: BotId,
+        avatar: Option<BotAvatar>,
+        sender_label: String,
+    },
+    Group {
+        members: Vec<(BotAvatar, BotExpressionState)>,
+    },
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveAvatarKey {
+    avatar_spec: RoomLiveAvatarSpec,
+    accent: Hsla,
+    canvas_bg: Hsla,
+    dark: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveHeaderKey {
+    sender_label: String,
+    accent: Hsla,
+    phase: RoomLivePhase,
+    locale: BotSpaceLocale,
+    fg_muted: Hsla,
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveBubbleKey {
+    bot_id: Option<BotId>,
+    sender_label: String,
+    accent: Hsla,
+    phase: RoomLivePhase,
+    text: String,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    theme: SpaceTheme,
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomLiveRowItem {
+    key: RoomLiveRowKey,
+    avatar_spec: RoomLiveAvatarSpec,
+    sender_label: String,
+    accent: Hsla,
+    phase: RoomLivePhase,
+    text: String,
+    known_entities: Vec<KnownInlineEntity>,
+    bot_visuals: Vec<BotTokenVisual>,
+    appearance: BotSpaceAppearance,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+impl RoomLiveRowItem {
+    fn avatar_key(&self) -> RoomLiveAvatarKey {
+        RoomLiveAvatarKey {
+            avatar_spec: self.avatar_spec.clone(),
+            accent: self.accent,
+            canvas_bg: self.theme.canvas_bg,
+            dark: self.theme.dark,
+        }
+    }
+
+    fn header_key(&self) -> RoomLiveHeaderKey {
+        RoomLiveHeaderKey {
+            sender_label: self.sender_label.clone(),
+            accent: self.accent,
+            phase: self.phase,
+            locale: self.locale,
+            fg_muted: self.theme.fg_muted,
+        }
+    }
+
+    fn bubble_key(&self) -> RoomLiveBubbleKey {
+        let bot_id = match &self.key {
+            RoomLiveRowKey::Bot(id) => Some(id.clone()),
+            RoomLiveRowKey::GroupWaiting => None,
+        };
+        RoomLiveBubbleKey {
+            bot_id,
+            sender_label: self.sender_label.clone(),
+            accent: self.accent,
+            phase: self.phase,
+            text: self.text.clone(),
+            known_entities: self.known_entities.clone(),
+            bot_visuals: self.bot_visuals.clone(),
+            appearance: self.appearance.clone(),
+            theme: self.theme,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct RoomFooterStatusMemo {
+    unreachable_members: Vec<QualifiedBotRef>,
+    is_loading: bool,
+    empty_room_title: Option<String>,
+    locale: BotSpaceLocale,
+    theme: SpaceTheme,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum RoomPendingResponders {
+    Single {
+        bot_id: BotId,
+        sender_label: String,
+        avatar: BotAvatar,
+    },
+    Group {
+        members: Vec<(BotAvatar, BotExpressionState)>,
+        member_names: Vec<String>,
+    },
+    Fallback,
+}
+
+/// Predicts which Bot(s) are currently waking or targeted to respond in a Group
+/// Room before the first `RoomReplyStreaming` event arrives so the user sees a
+/// real Bot avatar (or compact group avatar) aligned on the message spine on
+/// Frame 0 instead of an unattributed flush-left dot bubble.
+fn resolve_room_pending_responders(
+    room: &BotRoomRecord,
+    status_by_id: &HashMap<&BotId, &BotStatusSnapshot>,
+    room_msgs: &[&BotRoomMessage],
+    optimistic_messages: &[OptimisticUserMessage],
+) -> RoomPendingResponders {
+    let working: Vec<&BotStatusSnapshot> = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .collect();
+    if working.len() == 1 {
+        let st = working[0];
+        return RoomPendingResponders::Single {
+            bot_id: st.bot.id.clone(),
+            sender_label: st.bot.name.clone(),
+            avatar: st.bot.avatar.clone(),
+        };
+    }
+    if working.len() > 1 {
+        return RoomPendingResponders::Group {
+            members: working
+                .iter()
+                .take(3)
+                .map(|s| (s.bot.avatar.clone(), BotExpressionState::Working))
+                .collect(),
+            member_names: working.iter().map(|s| s.bot.name.clone()).collect(),
+        };
+    }
+
+    let room_members: Vec<BotRoomMember> = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .map(|st| BotRoomMember {
+            bot_id: st.bot.id.clone(),
+            slug: st.bot.slug.clone(),
+            name: st.bot.name.clone(),
+        })
+        .collect();
+
+    let candidate_ids: Vec<BotId> = if let Some(last_opt) = optimistic_messages.last() {
+        match preview_room_draft_audience(room, &room_members, &last_opt.text) {
+            BotRoomDraftAudience::AllMembers { bot_ids, .. }
+            | BotRoomDraftAudience::Mentioned { bot_ids }
+            | BotRoomDraftAudience::Others { bot_ids } => bot_ids,
+            BotRoomDraftAudience::DefaultTarget { bot_id, .. } => vec![bot_id],
+            BotRoomDraftAudience::SilentMentionsOnly | BotRoomDraftAudience::None => Vec::new(),
+        }
+    } else if let Some(last_user) = room_msgs
+        .iter()
+        .rev()
+        .find(|m| m.sender_kind == BotRoomSenderKind::User)
+    {
+        last_user.routed_bot_ids.clone()
+    } else {
+        vec![room.lead_bot_id.clone()]
+    };
+
+    let resolved: Vec<&BotStatusSnapshot> = candidate_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .collect();
+
+    if resolved.len() == 1 {
+        let st = resolved[0];
+        return RoomPendingResponders::Single {
+            bot_id: st.bot.id.clone(),
+            sender_label: st.bot.name.clone(),
+            avatar: st.bot.avatar.clone(),
+        };
+    }
+    if resolved.len() > 1 {
+        return RoomPendingResponders::Group {
+            members: resolved
+                .iter()
+                .take(3)
+                .map(|s| (s.bot.avatar.clone(), BotExpressionState::Working))
+                .collect(),
+            member_names: resolved.iter().map(|s| s.bot.name.clone()).collect(),
+        };
+    }
+
+    let fallback_members: Vec<&BotStatusSnapshot> = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id).copied())
+        .take(3)
+        .collect();
+    if fallback_members.len() == 1 {
+        let st = fallback_members[0];
+        RoomPendingResponders::Single {
+            bot_id: st.bot.id.clone(),
+            sender_label: st.bot.name.clone(),
+            avatar: st.bot.avatar.clone(),
+        }
+    } else if fallback_members.len() > 1 {
+        RoomPendingResponders::Group {
+            members: fallback_members
+                .iter()
+                .map(|s| (s.bot.avatar.clone(), BotExpressionState::Working))
+                .collect(),
+            member_names: fallback_members
+                .iter()
+                .map(|s| s.bot.name.clone())
+                .collect(),
+        }
+    } else {
+        RoomPendingResponders::Fallback
+    }
+}
+
+fn room_persisted_items_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    optimistic_len: usize,
+    theme: SpaceTheme,
+) -> Option<Vec<RoomPersistedMessageItem>> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        room_msgs
+            .iter()
+            .filter(|msg| msg.sender_kind != BotRoomSenderKind::System)
+            .map(|msg| msg.text.as_str()),
+    );
+
+    let total_msgs = room_msgs.len();
+    let mut items = Vec::with_capacity(total_msgs);
+    let mut last_ts: Option<i64> = None;
+
+    for idx in 0..total_msgs {
+        let msg = room_msgs[idx];
+        let show_time = match last_ts {
+            None => msg.sender_kind != BotRoomSenderKind::System,
+            Some(prev) => msg.created_at_ms.saturating_sub(prev) > 15 * 60 * 1_000,
+        };
+        if msg.sender_kind != BotRoomSenderKind::System {
+            last_ts = Some(msg.created_at_ms);
+        }
+
+        let same_as_prev = !show_time && idx > 0 && same_room_sender(room_msgs[idx - 1], msg);
+        let next_has_time_break = idx + 1 < total_msgs
+            && room_msgs[idx + 1]
+                .created_at_ms
+                .saturating_sub(msg.created_at_ms)
+                > 15 * 60 * 1_000;
+        let same_as_next = if idx + 1 < total_msgs {
+            !next_has_time_break && same_room_sender(msg, room_msgs[idx + 1])
+        } else {
+            msg.sender_kind == BotRoomSenderKind::User && optimistic_len > 0
+        };
+        let top_gap_px = if show_time || idx == 0 {
+            4.0
+        } else if same_as_prev {
+            3.0
+        } else {
+            13.0
+        };
+
+        let sender_visual = msg
+            .sender_bot_id
+            .as_ref()
+            .and_then(|bid| status_by_id.get(bid))
+            .map(|st| BotVisualRef {
+                name: st.bot.name.clone(),
+                avatar: st.bot.avatar.clone(),
+            });
+
+        items.push(RoomPersistedMessageItem {
+            msg: msg.clone(),
+            show_time,
+            same_as_prev,
+            same_as_next,
+            top_gap_px,
+            sender_visual,
+            known_entities: known_entities.clone(),
+            bot_visuals: bot_visuals.clone(),
+            appearance: snap.appearance.clone(),
+            locale: snap.locale,
+            theme,
+        });
+    }
+
+    Some(items)
+}
+
+fn room_optimistic_items_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<Vec<RoomOptimisticMessageItem>> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
+        room_message_counts_refs(&room_msgs);
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let working_count = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id))
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .count();
+    let has_active_streaming = snap
+        .room_streaming_replies
+        .iter()
+        .any(|r| r.room_id == room.id);
+    let is_sending_room = snap.is_sending_room(&room.id);
+    let (keyed_optimistic, _) = pending.effective_room_keyed(
+        persisted_user_count,
+        persisted_reply_count,
+        latest_user_routed_empty,
+        has_active_streaming,
+        working_count,
+        is_sending_room,
+        snap.action_error.as_deref(),
+        snap.action_error_revision,
+    );
+    if keyed_optimistic.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let (known_entities, bot_visuals) = build_referenced_inline_context(
+        snap,
+        keyed_optimistic.iter().map(|(_, msg)| msg.text.as_str()),
+    );
+    let total_msgs = room_msgs.len();
+    let last_persisted_is_user = room_msgs
+        .last()
+        .is_some_and(|m| m.sender_kind == BotRoomSenderKind::User);
+    let optimistic_len = keyed_optimistic.len();
+
+    let items = keyed_optimistic
+        .into_iter()
+        .enumerate()
+        .map(|(opt_idx, (send_key, msg))| {
+            let same_as_prev = if opt_idx == 0 {
+                last_persisted_is_user
+            } else {
+                true
+            };
+            let same_as_next = opt_idx + 1 < optimistic_len;
+            let top_gap_px = if total_msgs == 0 && opt_idx == 0 {
+                4.0
+            } else if same_as_prev {
+                3.0
+            } else {
+                13.0
+            };
+            RoomOptimisticMessageItem {
+                send_key,
+                msg,
+                same_as_prev,
+                same_as_next,
+                top_gap_px,
+                known_entities: known_entities.clone(),
+                bot_visuals: bot_visuals.clone(),
+                appearance: snap.appearance.clone(),
+                locale: snap.locale,
+                theme,
+            }
+        })
+        .collect();
+    Some(items)
+}
+
+fn room_live_rows_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<Vec<RoomLiveRowItem>> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let working_count = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id))
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .count();
+
+    let streaming: Vec<&BotRoomStreamingReply> = snap
+        .room_streaming_replies
+        .iter()
+        .filter(|r| r.room_id == room.id)
+        .collect();
+
+    let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
+        room_message_counts_refs(&room_msgs);
+    let is_sending_room = snap.is_sending_room(&room.id);
+    let effective_pending = pending.effective_room(
+        persisted_user_count,
+        persisted_reply_count,
+        latest_user_routed_empty,
+        !streaming.is_empty(),
+        working_count,
+        is_sending_room,
+        snap.action_error.as_deref(),
+        snap.action_error_revision,
+    );
+
+    let (known_entities, bot_visuals) =
+        build_referenced_inline_context(snap, streaming.iter().map(|reply| reply.text.as_str()));
+
+    let mut rows = Vec::new();
+    for reply in &streaming {
+        let is_thinking_placeholder = reply.text.trim().is_empty();
+        if !is_thinking_placeholder
+            && (is_bot_quiet_reply(&reply.text) || is_potential_bot_quiet_prefix(&reply.text))
+        {
+            continue;
+        }
+        if !is_thinking_placeholder && split_bot_message_bubbles_streaming(&reply.text).is_empty() {
+            continue;
+        }
+        let sender_avatar = status_by_id
+            .get(&reply.bot_id)
+            .map(|st| st.bot.avatar.clone());
+        let accent = sender_avatar
+            .as_ref()
+            .map(|av| bot_palette(av.tile_color, theme.dark).accent)
+            .unwrap_or(theme.primary);
+        let phase = if is_thinking_placeholder {
+            RoomLivePhase::Thinking
+        } else {
+            RoomLivePhase::Streaming
+        };
+        rows.push(RoomLiveRowItem {
+            key: RoomLiveRowKey::Bot(reply.bot_id.clone()),
+            avatar_spec: RoomLiveAvatarSpec::Bot {
+                bot_id: reply.bot_id.clone(),
+                avatar: sender_avatar,
+                sender_label: reply.sender_label.clone(),
+            },
+            sender_label: reply.sender_label.clone(),
+            accent,
+            phase,
+            text: reply.text.clone(),
+            known_entities: known_entities.clone(),
+            bot_visuals: bot_visuals.clone(),
+            appearance: snap.appearance.clone(),
+            locale: snap.locale,
+            theme,
+        });
+    }
+
+    let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
+        && streaming.is_empty();
+    if show_typing {
+        match resolve_room_pending_responders(
+            room,
+            &status_by_id,
+            &room_msgs,
+            &effective_pending.optimistic_messages,
+        ) {
+            RoomPendingResponders::Single {
+                bot_id,
+                sender_label,
+                avatar,
+            } => {
+                let accent = bot_palette(avatar.tile_color, theme.dark).accent;
+                rows.push(RoomLiveRowItem {
+                    key: RoomLiveRowKey::Bot(bot_id.clone()),
+                    avatar_spec: RoomLiveAvatarSpec::Bot {
+                        bot_id,
+                        avatar: Some(avatar),
+                        sender_label: sender_label.clone(),
+                    },
+                    sender_label,
+                    accent,
+                    phase: RoomLivePhase::Thinking,
+                    text: String::new(),
+                    known_entities: Vec::new(),
+                    bot_visuals: Vec::new(),
+                    appearance: snap.appearance.clone(),
+                    locale: snap.locale,
+                    theme,
+                });
+            }
+            RoomPendingResponders::Group {
+                members,
+                member_names,
+            } => {
+                let label = if member_names.len() == 2 {
+                    format!("{} · {}", member_names[0], member_names[1])
+                } else {
+                    snap.locale.tr("Team", "群成员", "群成員").to_string()
+                };
+                rows.push(RoomLiveRowItem {
+                    key: RoomLiveRowKey::GroupWaiting,
+                    avatar_spec: RoomLiveAvatarSpec::Group { members },
+                    sender_label: label,
+                    accent: theme.primary,
+                    phase: RoomLivePhase::Thinking,
+                    text: String::new(),
+                    known_entities: Vec::new(),
+                    bot_visuals: Vec::new(),
+                    appearance: snap.appearance.clone(),
+                    locale: snap.locale,
+                    theme,
+                });
+            }
+            RoomPendingResponders::Fallback => {
+                rows.push(RoomLiveRowItem {
+                    key: RoomLiveRowKey::GroupWaiting,
+                    avatar_spec: RoomLiveAvatarSpec::Group {
+                        members: Vec::new(),
+                    },
+                    sender_label: room.title.clone(),
+                    accent: theme.primary,
+                    phase: RoomLivePhase::Thinking,
+                    text: String::new(),
+                    known_entities: Vec::new(),
+                    bot_visuals: Vec::new(),
+                    appearance: snap.appearance.clone(),
+                    locale: snap.locale,
+                    theme,
+                });
+            }
+        }
+    }
+
+    Some(rows)
+}
+
+fn room_footer_status_memo(
+    snap: &BotSpaceSnapshot,
+    room_id: &str,
+    pending: &PendingOutgoingState,
+    theme: SpaceTheme,
+) -> Option<RoomFooterStatusMemo> {
+    let room = snap.rooms.iter().find(|r| r.id == room_id)?;
+    let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
+    let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+        snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
+    let working_count = room
+        .member_bot_ids
+        .iter()
+        .filter_map(|id| status_by_id.get(id))
+        .filter(|s| {
+            matches!(s.expression, BotExpressionState::Working) || !s.active_workers.is_empty()
+        })
+        .count();
+    let has_streaming = snap
+        .room_streaming_replies
+        .iter()
+        .any(|r| r.room_id == room.id);
+    let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
+        room_message_counts_refs(&room_msgs);
+    let is_sending_room = snap.is_sending_room(&room.id);
+    let effective_pending = pending.effective_room(
+        persisted_user_count,
+        persisted_reply_count,
+        latest_user_routed_empty,
+        has_streaming,
+        working_count,
+        is_sending_room,
+        snap.action_error.as_deref(),
+        snap.action_error_revision,
+    );
+    let show_typing = (working_count > 0 || is_sending_room || effective_pending.awaiting_reply)
+        && !has_streaming;
+    let is_empty_stream = room_msgs.is_empty()
+        && effective_pending.optimistic_messages.is_empty()
+        && !has_streaming
+        && !show_typing;
+    let is_loading =
+        is_empty_stream && snap.room_messages_loading_id.as_deref() == Some(room.id.as_str());
+    let empty_room_title = (is_empty_stream && !is_loading).then(|| room.title.clone());
+
+    Some(RoomFooterStatusMemo {
+        unreachable_members: snap
+            .room_unreachable_members
+            .get(&room.id)
+            .cloned()
+            .unwrap_or_default(),
+        is_loading,
+        empty_room_title,
+        locale: snap.locale,
+        theme,
+    })
+}
+
+/// Maximum number of newly arriving persisted messages in a single snapshot
+/// that qualify for one-shot entrance motion; larger batches are treated as
+/// history syncs and appear immediately without cascading.
+const MAX_ROOM_ENTRANCE_BATCH: usize = 4;
+
+#[derive(Default)]
+struct RoomEntranceState {
+    seeded_persisted: bool,
+    seeded_live: bool,
+    seen_persisted_ids: HashSet<String>,
+    pending_persisted_entrances: HashSet<String>,
+    current_live_keys: HashSet<RoomLiveRowKey>,
+    pending_live_entrances: HashSet<RoomLiveRowKey>,
+    current_live_bot_ids: HashSet<BotId>,
+    recent_handoff_bot_ids: HashSet<BotId>,
+    /// Bots whose persisted handoff was already observed before `observe_live`
+    /// processed their exit from `current_live_bot_ids` on the same update.
+    consumed_handoff_before_live_exit: HashSet<BotId>,
+}
+
+/// Room-scoped tracker that decides which newly arriving messages deserve a
+/// one-shot native fade+rise entrance while guaranteeing:
+/// - initial history loads, room switches, and bulk syncs never cascade;
+/// - streaming-to-persisted Bot reply handoffs never replay an entrance flash;
+/// - reduced-motion always disables entrance animations.
+#[derive(Clone, Default)]
+struct RoomEntranceTracker {
+    inner: Rc<RefCell<RoomEntranceState>>,
+}
+
+impl RoomEntranceTracker {
+    fn observe_persisted(
+        &self,
+        items: &[RoomPersistedMessageItem],
+        is_loading: bool,
+        reduced_motion: bool,
+    ) {
+        let mut st = self.inner.borrow_mut();
+        if is_loading && items.is_empty() {
+            return;
+        }
+        if !st.seeded_persisted {
+            for item in items {
+                st.seen_persisted_ids.insert(item.msg.id.clone());
+            }
+            st.seeded_persisted = true;
+            st.pending_persisted_entrances.clear();
+            st.recent_handoff_bot_ids.clear();
+            st.consumed_handoff_before_live_exit.clear();
+            return;
+        }
+
+        let unseen: Vec<&RoomPersistedMessageItem> = items
+            .iter()
+            .filter(|item| !st.seen_persisted_ids.contains(&item.msg.id))
+            .collect();
+        if unseen.is_empty() {
+            return;
+        }
+
+        let animate_batch = !reduced_motion && unseen.len() <= MAX_ROOM_ENTRANCE_BATCH;
+        let mut consumed_recent_handoffs = Vec::new();
+        let mut consumed_active_handoffs = Vec::new();
+        let mut saw_user_message = false;
+        for item in unseen {
+            st.seen_persisted_ids.insert(item.msg.id.clone());
+            if item.msg.sender_kind == BotRoomSenderKind::User {
+                saw_user_message = true;
+            }
+            if !animate_batch {
+                continue;
+            }
+            let from_active_live = item.msg.sender_kind == BotRoomSenderKind::Bot
+                && item
+                    .msg
+                    .sender_bot_id
+                    .as_ref()
+                    .is_some_and(|bid| st.current_live_bot_ids.contains(bid));
+            let from_recent_handoff = item.msg.sender_kind == BotRoomSenderKind::Bot
+                && item
+                    .msg
+                    .sender_bot_id
+                    .as_ref()
+                    .is_some_and(|bid| st.recent_handoff_bot_ids.contains(bid));
+            if from_active_live || from_recent_handoff {
+                if let Some(bid) = item.msg.sender_bot_id.as_ref() {
+                    if from_recent_handoff {
+                        consumed_recent_handoffs.push(bid.clone());
+                    }
+                    if from_active_live {
+                        consumed_active_handoffs.push(bid.clone());
+                    }
+                }
+            } else {
+                st.pending_persisted_entrances.insert(item.msg.id.clone());
+            }
+        }
+        for bid in consumed_recent_handoffs {
+            st.recent_handoff_bot_ids.remove(&bid);
+        }
+        for bid in consumed_active_handoffs {
+            st.consumed_handoff_before_live_exit.insert(bid);
+        }
+        if saw_user_message {
+            st.recent_handoff_bot_ids.clear();
+        }
+    }
+
+    fn observe_live(&self, rows: &[RoomLiveRowItem], is_loading: bool, reduced_motion: bool) {
+        let mut st = self.inner.borrow_mut();
+        let next_keys: HashSet<RoomLiveRowKey> = rows.iter().map(|r| r.key.clone()).collect();
+        let next_bot_ids: HashSet<BotId> = rows
+            .iter()
+            .filter_map(|r| match &r.key {
+                RoomLiveRowKey::Bot(id) => Some(id.clone()),
+                RoomLiveRowKey::GroupWaiting => None,
+            })
+            .collect();
+
+        let exiting_bots: Vec<BotId> = st
+            .current_live_bot_ids
+            .iter()
+            .filter(|prev_bot| !next_bot_ids.contains(*prev_bot))
+            .cloned()
+            .collect();
+        for prev_bot in exiting_bots {
+            if !st.consumed_handoff_before_live_exit.remove(&prev_bot) {
+                st.recent_handoff_bot_ids.insert(prev_bot);
+            }
+        }
+        for active_bot in &next_bot_ids {
+            st.recent_handoff_bot_ids.remove(active_bot);
+            st.consumed_handoff_before_live_exit.remove(active_bot);
+        }
+
+        if !st.seeded_live {
+            if !is_loading || !rows.is_empty() {
+                st.seeded_live = true;
+            }
+            st.current_live_keys = next_keys;
+            st.current_live_bot_ids = next_bot_ids;
+            st.pending_live_entrances.clear();
+            return;
+        }
+
+        if !reduced_motion {
+            for key in &next_keys {
+                if !st.current_live_keys.contains(key) {
+                    st.pending_live_entrances.insert(key.clone());
+                }
+            }
+        }
+        st.current_live_keys = next_keys;
+        st.current_live_bot_ids = next_bot_ids;
+    }
+
+    fn take_persisted_entrance(&self, msg_id: &str) -> bool {
+        self.inner
+            .borrow_mut()
+            .pending_persisted_entrances
+            .remove(msg_id)
+    }
+
+    fn take_live_entrance(&self, key: &RoomLiveRowKey) -> bool {
+        self.inner.borrow_mut().pending_live_entrances.remove(key)
+    }
+}
+
+/// Binds a one-shot native compositor fade+rise entrance (`offset_pt -> 0`) onto
+/// `target`. Under reduced motion this is a zero-allocation no-op.
+fn bind_room_fade_rise(target: View, duration_ms: f32, offset_pt: f32) -> View {
+    if crate::effective_reduce_motion() {
+        return target;
+    }
+    let reveal = animated_value(0.0);
+    let _ = reveal.timing(1.0, duration_ms, Easing::EaseOut);
+    let rise = reveal.interpolate(&[0.0, 1.0], &[offset_pt, 0.0]);
+    target.bind_opacity(&reveal).bind_translate_y(&rise)
+}
+
+/// Binds a subtle one-shot opacity crossfade (`from_opacity -> 1.0`) when a
+/// live row transitions from its 3-dot thinking pill to streaming prose.
+fn bind_room_soft_reveal(target: View, from_opacity: f32, duration_ms: f32) -> View {
+    if crate::effective_reduce_motion() {
+        return target;
+    }
+    let reveal = animated_value(from_opacity);
+    let _ = reveal.timing(1.0, duration_ms, Easing::EaseOut);
+    target.bind_opacity(&reveal)
+}
+
+/// Smooth canvas-painted breathing status dot synced to `avatar_clock` so
+/// active Bot status indicators breathe gently without snapping or restarting
+/// on streaming token chunks.
+fn render_live_status_dot_canvas(
+    dot_color: Hsla,
+    is_streaming: bool,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    canvas(move || {
+        let reduced = crate::effective_reduce_motion();
+        let t = avatar_clock.time_secs();
+        let wave = if reduced {
+            0.5
+        } else {
+            let speed = if is_streaming { 3.6 } else { 2.4 };
+            0.5 + 0.5 * (t * speed).sin()
+        };
+        let cx = 5.0_f32;
+        let cy = 5.0_f32;
+        let halo_r = 3.2 + wave * 1.4;
+        let core_r = 2.4 + wave * 0.35;
+        Painter::new()
+            .begin_path()
+            .arc(cx, cy, halo_r, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .fill_style(with_alpha(dot_color, 0.14 + wave * 0.16))
+            .fill()
+            .begin_path()
+            .arc(cx, cy, core_r, 0.0, std::f32::consts::TAU)
+            .close_path()
+            .fill_style(with_alpha(dot_color, 0.72 + wave * 0.28))
+            .fill()
+    })
+    .size(px(10.0))
+}
+
+/// Subtle canvas-painted breathing halo ring used behind monogram or group
+/// waiting avatars so every waking/streaming group chat avatar shares one
+/// cohesive visual language.
+fn render_avatar_soft_halo_canvas(
+    accent: Hsla,
+    size_px: f32,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let halo_pad = 4.0_f32;
+    let halo_size = size_px + halo_pad * 2.0;
+    view()
+        .absolute()
+        .inset(px(-halo_pad))
+        .size(px(halo_size))
+        .pointer_events(PointerEvents::None)
+        .child(
+            canvas(move || {
+                let reduced = crate::effective_reduce_motion();
+                let t = avatar_clock.time_secs();
+                let wave = if reduced {
+                    0.5
+                } else {
+                    0.5 + 0.5 * (t * 2.4).sin()
+                };
+                let center = halo_size * 0.5;
+                let base_r = size_px * 0.5 + 1.0;
+                Painter::new()
+                    .begin_path()
+                    .arc(
+                        center,
+                        center,
+                        base_r + 1.2 + wave * 1.5,
+                        0.0,
+                        std::f32::consts::TAU,
+                    )
+                    .close_path()
+                    .stroke_color(with_alpha(accent, 0.10 + wave * 0.14))
+                    .line_width(2.2)
+                    .stroke()
+                    .begin_path()
+                    .arc(center, center, base_r + 0.5, 0.0, std::f32::consts::TAU)
+                    .close_path()
+                    .stroke_color(with_alpha(accent, 0.24 + wave * 0.24))
+                    .line_width(1.2)
+                    .stroke()
+            })
+            .size(px(halo_size)),
+        )
+}
+
+/// Subtle group-chat message skeleton aligned on the exact `30px avatar + 10px`
+/// message spine while an uncached room loads its initial message history.
+fn render_room_loading_skeleton(
+    theme: SpaceTheme,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement {
+    let rows: &[(f32, f32, f32)] = &[(78.0, 220.0, 44.0), (64.0, 176.0, 36.0)];
+    let mut stack = view().w_full().min_w(px(0.0)).pt(px(8.0)).gap(px(14.0));
+    for (idx, &(name_w, bubble_w, bubble_h)) in rows.iter().enumerate() {
+        let phase_offset = (idx as f32) * 0.85;
+        let pulse_opacity = move || {
+            if crate::effective_reduce_motion() {
+                0.55_f32
+            } else {
+                let t = avatar_clock.time_secs();
+                0.42 + 0.26 * (0.5 + 0.5 * (t * 2.3 + phase_offset).sin())
+            }
+        };
+        stack = stack.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .opacity(pulse_opacity)
+                .child(
+                    view()
+                        .size(px(ROOM_BOT_AVATAR_SIZE))
+                        .mt(px(2.0))
+                        .rounded_full()
+                        .bg(theme.surface_subtle)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .ml(px(4.0))
+                                .w(px(name_w))
+                                .h(px(11.0))
+                                .rounded_full()
+                                .bg(theme.surface_subtle),
+                        )
+                        .child(
+                            view()
+                                .w(px(bubble_w))
+                                .h(px(bubble_h))
+                                .rounded(px(18.0))
+                                .rounded_bl(px(5.0))
+                                .bg(theme.bot_bubble_bg),
+                        ),
+                ),
+        );
+    }
+    stack
 }
 
 #[derive(Clone, PartialEq)]
@@ -4709,6 +6253,627 @@ fn room_composer_top_memo(
     })
 }
 
+/// Returns true when the Direct Chat stage is narrow enough (`< 780px` while
+/// the Right Inspector is closed) that top-right floating pills should compact
+/// to icon-only badges so the centered 3D Bot floating capsule never collides.
+pub fn should_compact_chat_top_actions(inspector_open: bool, stage_width_px: f32) -> bool {
+    !inspector_open && stage_width_px > 0.0 && stage_width_px < 780.0
+}
+
+/// Renders a single keyed persisted Direct Bot transcript row with reactive
+/// bottom corner rounding (`same_as_next_memo`) so appending a subsequent
+/// message never remounts the previous row's Markdown, images, or interactive
+/// widgets.
+#[allow(clippy::too_many_arguments)]
+fn render_direct_persisted_row(
+    body: &DirectPersistedBodyKey,
+    same_as_next_memo: Memo<bool>,
+    bridge: Arc<BotSpaceBridge>,
+    reply_quote: Signal<Option<(String, String)>>,
+    hovered_msg_key: Signal<Option<String>>,
+    bubble_selections: Stored<HashMap<String, String>>,
+    bubble_context_menu: Signal<Option<BubbleContextMenuState>>,
+    ui_surface_forms: Signal<HashMap<String, UiSurfaceFormState>>,
+    elicitation_drafts: Signal<HashMap<String, ElicitationFormDraft>>,
+    elicitation_errors: Signal<HashMap<String, String>>,
+    live_summary_collapsed: Signal<HashSet<String>>,
+    inspector_open: Signal<bool>,
+    inspector_tab: Signal<usize>,
+    avatar_clock: AvatarLiveClock,
+) -> impl IntoElement + use<> {
+    let theme = body.theme;
+    let locale = body.locale;
+    let pal = bot_palette(body.tile_color, theme.dark);
+    let bot_max_w = bot_bubble_max_w_length(&body.appearance);
+    let user_max_w = user_bubble_max_w_length(&body.appearance);
+    let top_gap = px(body.top_gap_px);
+    let same_as_prev = body.same_as_prev;
+    let known_entities = &body.known_entities;
+    let bot_visuals = &body.bot_visuals;
+
+    let mut wrapper = view().w_full().min_w(px(0.0));
+    if body.show_time {
+        wrapper = wrapper.child(render_time_divider(body.entry.ts_ms(), theme));
+    }
+
+    let content: AnyElement = match &body.entry {
+        DirectStreamEntry::UiSurface { surface, .. } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(top_gap)
+            .flex_row()
+            .justify_start()
+            .child(render_bot_ui_surface_card(
+                surface,
+                body.active_session_id.clone(),
+                body.bot_id.clone(),
+                pal,
+                theme,
+                &body.appearance,
+                locale,
+                bot_max_w,
+                bridge,
+                ui_surface_forms,
+                reply_quote,
+                body.ui_surface_snapshot.as_ref(),
+                body.ui_surface_inline_state.as_ref(),
+                body.inline_canvas_capable,
+                body.is_canvas_active,
+            ))
+            .into_element(),
+        DirectStreamEntry::StreamingBot {
+            text: live_text,
+            ts_ms,
+        } => {
+            let md_view = render_bot_markdown_with_tokens(
+                live_text,
+                true,
+                known_entities,
+                bot_visuals,
+                theme,
+                &body.appearance,
+                bridge.clone(),
+            );
+            let mut bubble = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(bot_max_w)
+                .overflow_hidden()
+                .px(px(15.0))
+                .py(px(10.0))
+                .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.bot_bubble_bg)
+                .child(md_view);
+            if same_as_prev {
+                bubble = bubble.rounded_tl(px(7.0));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                format!("direct:orphan-stream:{ts_ms}"),
+                body.bot_name.clone(),
+                String::new(),
+                live_text.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge,
+            );
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(bubble)
+                .into_element()
+        }
+        DirectStreamEntry::BotBubble {
+            item_id,
+            bubble_idx,
+            text: bubble_text,
+            ..
+        } => {
+            let msg_key = format!("direct:bot:{item_id}:{bubble_idx}");
+            let copy_txt = bubble_text.clone();
+            let quote_excerpt = make_quote_excerpt(bubble_text);
+            let sender_name = body.bot_name.clone();
+            let b_copy = bridge.clone();
+            let md_view = render_bot_markdown_with_tokens(
+                bubble_text,
+                false,
+                known_entities,
+                bot_visuals,
+                theme,
+                &body.appearance,
+                bridge.clone(),
+            );
+            let mut bubble = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(bot_max_w)
+                .overflow_hidden()
+                .px(px(15.0))
+                .py(px(10.0))
+                .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.bot_bubble_bg)
+                .child(md_view);
+            if same_as_prev {
+                bubble = bubble.rounded_tl(px(7.0));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                msg_key.clone(),
+                sender_name.clone(),
+                quote_excerpt.clone(),
+                copy_txt.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge,
+            );
+            let key_enter = msg_key.clone();
+            let key_leave = msg_key.clone();
+            let key_op = msg_key.clone();
+            let key_pe = msg_key;
+            let actions = view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .opacity(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
+                        0.85_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .transition_all()
+                .duration(130.0)
+                .hover(|s| s.opacity(1.0))
+                .child(icon_btn(
+                    icons::reply(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || reply_quote.set(Some((sender_name.clone(), quote_excerpt.clone()))),
+                ))
+                .child(icon_btn(
+                    icons::copy(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
+                ));
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    hovered_msg_key.set(Some(key_enter.clone()));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    if hovered_msg_key.with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
+                    {
+                        hovered_msg_key.set(None);
+                    }
+                })
+                .child(bubble)
+                .child(actions)
+                .into_element()
+        }
+        DirectStreamEntry::UserMessage {
+            item_id,
+            text: msg_text,
+            attachments,
+            reaction,
+            ..
+        } => {
+            let msg_key = format!("direct:user:{item_id}");
+            let excerpt = if !msg_text.trim().is_empty() {
+                make_quote_excerpt(msg_text)
+            } else {
+                attachments
+                    .first()
+                    .map(|a| format!("[{}]", a.label))
+                    .unwrap_or_default()
+            };
+            let you_label = locale.tr("You", "你", "你").to_string();
+            let mut bubble = view()
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
+                .overflow_hidden()
+                .px(px(14.0))
+                .py(px(9.5))
+                .rounded(px(19.0))
+                .rounded_br(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.user_bubble_bg)
+                .gap(px(6.0));
+            if same_as_prev {
+                bubble = bubble.rounded_tr(px(7.0));
+            }
+            if !msg_text.trim().is_empty() || !attachments.is_empty() {
+                bubble = bubble.child(render_user_message_with_tokens_and_attachments(
+                    msg_text,
+                    attachments,
+                    known_entities,
+                    bot_visuals,
+                    locale,
+                    theme,
+                    &body.appearance,
+                    bridge.clone(),
+                ));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                msg_key.clone(),
+                you_label.clone(),
+                excerpt.clone(),
+                msg_text.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge.clone(),
+            );
+            let mut bubble_wrap = view()
+                .relative()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(user_max_w)
+                .child(bubble);
+            let has_reaction = reaction.is_some();
+            if let Some(emoji) = reaction.as_ref() {
+                bubble_wrap = bubble_wrap.child(
+                    view()
+                        .absolute()
+                        .bottom(px(-10.0))
+                        .right(px(8.0))
+                        .h(px(22.0))
+                        .min_w(px(22.0))
+                        .px(px(6.0))
+                        .rounded_full()
+                        .bg(theme.surface_elevated)
+                        .shadow_2xs()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(text(emoji.clone()).text_size(px(12.5))),
+                );
+            }
+            let key_enter = msg_key.clone();
+            let key_leave = msg_key.clone();
+            let mut row = view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    hovered_msg_key.set(Some(key_enter.clone()));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    if hovered_msg_key.with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
+                    {
+                        hovered_msg_key.set(None);
+                    }
+                });
+            if !excerpt.is_empty() {
+                let key_op = msg_key.clone();
+                let key_pe = msg_key;
+                row = row.child(
+                    view()
+                        .flex_shrink_0()
+                        .opacity(move || {
+                            if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
+                                0.85_f32
+                            } else {
+                                0.0_f32
+                            }
+                        })
+                        .pointer_events(move || {
+                            if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
+                                PointerEvents::Auto
+                            } else {
+                                PointerEvents::None
+                            }
+                        })
+                        .transition_all()
+                        .duration(130.0)
+                        .hover(|s| s.opacity(1.0))
+                        .child(icon_btn(
+                            icons::reply(),
+                            24.0,
+                            12.0,
+                            theme.fg_muted,
+                            theme.surface_hover,
+                            None,
+                            move || reply_quote.set(Some((you_label.clone(), excerpt.clone()))),
+                        )),
+                );
+            }
+            let mut block = view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .pb(if has_reaction { px(12.0) } else { px(0.0) })
+                .flex_col()
+                .items_end();
+            if let Some(strip) =
+                render_user_message_thumbnail_strip(msg_text, attachments, theme, bridge)
+            {
+                block = block.child(view().max_w(user_max_w).child(strip));
+            }
+            block.child(row.child(bubble_wrap)).into_element()
+        }
+        DirectStreamEntry::AgentMessage {
+            item_id,
+            text: msg_text,
+            ..
+        } => {
+            let msg_key = format!("direct:agent:{item_id}");
+            let copy_txt = msg_text.clone();
+            let quote_excerpt = make_quote_excerpt(msg_text);
+            let sender_name = body.bot_name.clone();
+            let b_copy = bridge.clone();
+            let md_view = render_bot_markdown_with_tokens(
+                msg_text,
+                false,
+                known_entities,
+                bot_visuals,
+                theme,
+                &body.appearance,
+                bridge.clone(),
+            );
+            let mut bubble = view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .max_w(bot_max_w)
+                .overflow_hidden()
+                .px(px(15.0))
+                .py(px(10.0))
+                .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
+                .bg(theme.bot_bubble_bg)
+                .child(md_view);
+            if same_as_prev {
+                bubble = bubble.rounded_tl(px(7.0));
+            }
+            bubble = attach_bubble_context_menu(
+                bubble,
+                msg_key.clone(),
+                sender_name.clone(),
+                quote_excerpt.clone(),
+                copy_txt.clone(),
+                bubble_selections,
+                bubble_context_menu,
+                bridge,
+            );
+            let key_enter = msg_key.clone();
+            let key_leave = msg_key.clone();
+            let key_op = msg_key.clone();
+            let key_pe = msg_key;
+            let actions = view()
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .opacity(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
+                        0.85_f32
+                    } else {
+                        0.0_f32
+                    }
+                })
+                .pointer_events(move || {
+                    if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
+                        PointerEvents::Auto
+                    } else {
+                        PointerEvents::None
+                    }
+                })
+                .transition_all()
+                .duration(130.0)
+                .hover(|s| s.opacity(1.0))
+                .child(icon_btn(
+                    icons::reply(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || reply_quote.set(Some((sender_name.clone(), quote_excerpt.clone()))),
+                ))
+                .child(icon_btn(
+                    icons::copy(),
+                    24.0,
+                    12.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
+                ));
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .pt(top_gap)
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    hovered_msg_key.set(Some(key_enter.clone()));
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    if hovered_msg_key.with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
+                    {
+                        hovered_msg_key.set(None);
+                    }
+                })
+                .child(bubble)
+                .child(actions)
+                .into_element()
+        }
+        DirectStreamEntry::AvatarUpdated {
+            item_id,
+            event,
+            target_visual,
+            ..
+        } => view()
+            .w_full()
+            .pt(px(10.0))
+            .child(render_inline_avatar_updated_card(
+                item_id,
+                event,
+                &body.bot_id,
+                target_visual.as_ref(),
+                locale,
+                theme,
+                bridge,
+                inspector_open,
+                inspector_tab,
+                avatar_clock,
+            ))
+            .into_element(),
+        DirectStreamEntry::LiveCoPilotSummary {
+            item_id, summary, ..
+        } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(px(10.0))
+            .child(render_live_copilot_summary_card(
+                item_id,
+                summary,
+                &body.bot_id,
+                pal,
+                bot_max_w,
+                locale,
+                theme,
+                bridge,
+                live_summary_collapsed,
+            ))
+            .into_element(),
+        DirectStreamEntry::BotEvent {
+            event,
+            target_visual,
+            ..
+        } => {
+            if event.kind == BotTimelineEventKind::ContextReset {
+                render_context_reset_divider(false, None, locale, theme).into_element()
+            } else {
+                view()
+                    .w_full()
+                    .pt(px(8.0))
+                    .child(render_inline_bot_event_pill(
+                        event,
+                        target_visual.as_ref(),
+                        locale,
+                        theme,
+                        bridge,
+                        inspector_open,
+                        inspector_tab,
+                    ))
+                    .into_element()
+            }
+        }
+        DirectStreamEntry::Elicitation {
+            request,
+            resolution,
+            ..
+        } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(top_gap)
+            .flex_row()
+            .justify_start()
+            .child(render_bot_elicitation_card(
+                request,
+                resolution.as_ref(),
+                body.bot_id.clone(),
+                &body.bot_name,
+                pal,
+                theme,
+                locale,
+                bot_max_w,
+                bridge,
+                elicitation_drafts,
+                elicitation_errors,
+            ))
+            .into_element(),
+        DirectStreamEntry::Error { message, .. } => view()
+            .w_full()
+            .min_w(px(0.0))
+            .pt(px(10.0))
+            .flex_row()
+            .justify_center()
+            .child(
+                view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(relative(1.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(14.0))
+                    .bg(with_alpha(theme.danger, 0.10))
+                    .child(
+                        svg(icons::alert_triangle())
+                            .size(px(13.0))
+                            .flex_shrink_0()
+                            .text_color(theme.danger),
+                    )
+                    .child(
+                        text(message.clone())
+                            .flex_shrink(1.0)
+                            .min_w(px(0.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.danger),
+                    ),
+            )
+            .into_element(),
+    };
+
+    wrapper.child(content)
+}
+
 /// Renders the Direct Bot IM conversation stage with a persistent `scroll()`
 /// container and composer `input()` that stay mounted across snapshot updates.
 #[allow(clippy::too_many_arguments)]
@@ -4730,6 +6895,7 @@ pub fn render_direct_chat_stage(
     avatar_clock: AvatarLiveClock,
 ) -> impl IntoElement {
     let scroll_ref = element_ref();
+    let stage_width_px = signal(0.0_f32);
     let auto_scroll = bind_chat_autoscroll(scroll_ref);
     let pending_outgoing = signal(PendingOutgoingState::default());
     let hovered_msg_key = signal(Option::<String>::None);
@@ -4762,6 +6928,18 @@ pub fn render_direct_chat_stage(
     let composer_input_scroll_y = signal(0.0f32);
     let composer_input_viewport = signal((0.0f32, 0.0f32));
     let composer_input_ref = element_ref();
+    {
+        let mut prefill_rx = bridge.subscribe_prefill_composer();
+        let bid_prefill = bot_id.clone();
+        spawn(async move {
+            while let Some(req) = prefill_rx.next().await {
+                if req.bot_id == bid_prefill {
+                    composer_text.set(req.draft);
+                    composer_input_ref.focus();
+                }
+            }
+        });
+    }
     watch_scroll(
         move || composer_input_ref.node(),
         move |ev: &ScrollEvent| {
@@ -5206,7 +7384,9 @@ pub fn render_direct_chat_stage(
                         if active_topic_is_home {
                             snap.locale.tr("Main", "主话题", "主話題").to_string()
                         } else {
-                            snap.locale.tr("New Topic", "新话题", "新話題").to_string()
+                            snap.locale
+                                .tr("New session", "新会话", "新會話")
+                                .to_string()
                         }
                     });
                 let active_topic_raw_title = active_topic
@@ -5327,7 +7507,8 @@ pub fn render_direct_chat_stage(
                 let has_pending_context_reset = snap
                     .pending_context_reset_at_ms_for(&bot_id, active_session_id.as_ref())
                     .is_some();
-                visible_entries.is_empty()
+                !snap.direct_timeline_loading
+                    && visible_entries.is_empty()
                     && effective_pending.optimistic_messages.is_empty()
                     && status.needs_you.is_empty()
                     && !show_typing
@@ -5385,6 +7566,43 @@ pub fn render_direct_chat_stage(
         });
     }
 
+    let capsule_identity_memo = computed(move || {
+        header_memo.with(|maybe| {
+            let hdr = maybe.as_ref()?;
+            Some(DirectCapsuleIdentityMemo {
+                bot_id: hdr.bot_id.clone(),
+                name: hdr.name.clone(),
+                avatar: hdr.avatar.clone(),
+                dark: hdr.theme.dark,
+                surface_elevated: hdr.theme.surface_elevated,
+                fg: hdr.theme.fg,
+            })
+        })
+    });
+    let capsule_behavior_memo = computed(move || {
+        header_memo.with(|maybe| {
+            maybe
+                .as_ref()
+                .map(|hdr| (hdr.motion_state, hdr.base_mood, hdr.gaze))
+                .unwrap_or((AvatarMotionState::Idle, AvatarMood::Neutral, None))
+        })
+    });
+    let capsule_status_memo = computed(move || {
+        header_memo.with(|maybe| {
+            let hdr = maybe.as_ref()?;
+            let pal = bot_palette(hdr.avatar.tile_color, hdr.theme.dark);
+            Some(DirectCapsuleStatusMemo {
+                is_busy: hdr.is_busy,
+                has_active_workers: hdr.has_active_workers,
+                has_soul_drift: hdr.has_soul_drift,
+                accent: pal.accent,
+                warning: hdr.theme.warning,
+            })
+        })
+    });
+    let capsule_unmounted_memo =
+        computed(move || is_initial_empty_memo.get() || live_detached_here_memo.get());
+
     let floating_capsule = view()
         .absolute()
         .top(px(8.0))
@@ -5424,17 +7642,12 @@ pub fn render_direct_chat_stage(
             // active or flying back for this Bot so inner `canvas` elements
             // disappear immediately (parent `ViewStyle.opacity` alone does not
             // hide nested GPUI canvases).
-            if is_initial_empty_memo.get() || live_detached_here_memo.get() {
+            if capsule_unmounted_memo.get() {
                 return view().into_element();
             }
-            let Some(hdr) = header_memo.get() else {
+            let Some(id) = capsule_identity_memo.get() else {
                 return view().into_element();
             };
-            let theme = hdr.theme;
-            let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
-            let is_busy = hdr.is_busy;
-            let has_active_workers = hdr.has_active_workers;
-            let has_soul_drift = hdr.has_soul_drift;
             button()
                 .on_press(move || {
                     if !inspector_open.get()
@@ -5463,15 +7676,12 @@ pub fn render_direct_chat_stage(
                 .ease_out()
                 .hover(|s| s.scale(1.035))
                 .active(|s| s.scale(0.96))
-                .child(bot_avatar_live_passive_motion(
-                    hdr.bot_id.as_str(),
-                    &hdr.avatar,
-                    hdr.expression,
-                    hdr.motion_state,
-                    hdr.base_mood,
-                    hdr.gaze,
+                .child(bot_avatar_live_passive_reactive_behavior(
+                    id.bot_id.as_str(),
+                    &id.avatar,
+                    move || capsule_behavior_memo.get(),
                     68.0,
-                    theme.dark,
+                    id.dark,
                     false,
                     avatar_clock,
                 ))
@@ -5483,33 +7693,36 @@ pub fn render_direct_chat_stage(
                         .max_w(px(240.0))
                         .px(px(13.0))
                         .rounded_full()
-                        .bg(with_alpha(theme.surface_elevated, 0.96))
+                        .bg(with_alpha(id.surface_elevated, 0.96))
                         .shadow_md()
                         .flex_row()
                         .items_center()
                         .justify_center()
                         .gap(px(6.0))
                         .child(
-                            text(hdr.name)
+                            text(id.name)
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
+                                .text_color(id.fg)
                                 .truncate(),
                         )
-                        .child(when(
-                            move || is_busy || has_active_workers,
-                            move || {
+                        .child(dynamic(move || {
+                            let Some(st) = capsule_status_memo.get() else {
+                                return view().into_element();
+                            };
+                            if st.is_busy || st.has_active_workers {
+                                render_live_status_dot_canvas(st.accent, st.is_busy, avatar_clock)
+                                    .into_element()
+                            } else if st.has_soul_drift {
                                 view()
-                                    .size(px(6.0))
+                                    .size(px(5.5))
                                     .rounded_full()
-                                    .bg(pal.accent)
-                                    .animate_pulse()
-                            },
-                        ))
-                        .child(when(
-                            move || !is_busy && !has_active_workers && has_soul_drift,
-                            move || view().size(px(5.5)).rounded_full().bg(theme.warning),
-                        )),
+                                    .bg(st.warning)
+                                    .into_element()
+                            } else {
+                                view().into_element()
+                            }
+                        })),
                 )
                 .into_element()
         }));
@@ -5609,10 +7822,12 @@ pub fn render_direct_chat_stage(
                         .into_element();
                 }
 
+                let compact_top =
+                    should_compact_chat_top_actions(inspector_open.get(), stage_width_px.get());
                 let mut pill = view()
                     .pointer_events(PointerEvents::Auto)
                     .h(px(28.0))
-                    .max_w(px(260.0))
+                    .max_w(px(if compact_top { 156.0 } else { 260.0 }))
                     .px(px(10.0))
                     .rounded_full()
                     .bg(with_alpha(theme.surface_elevated, 0.94))
@@ -5641,7 +7856,7 @@ pub fn render_direct_chat_stage(
                             .truncate(),
                     );
 
-                if hdr.active_topic_is_home {
+                if hdr.active_topic_is_home && !compact_top {
                     pill = pill.child(badge_pill(
                         hdr.locale.tr("Main", "主话题", "主話題"),
                         theme.surface_subtle,
@@ -5692,6 +7907,8 @@ pub fn render_direct_chat_stage(
                 };
                 let theme = hdr.theme;
                 let pal = bot_palette(hdr.avatar.tile_color, theme.dark);
+                let compact_top =
+                    should_compact_chat_top_actions(inspector_open.get(), stage_width_px.get());
                 let mut row = view()
                     .flex_row()
                     .items_center()
@@ -5705,7 +7922,9 @@ pub fn render_direct_chat_stage(
                     } else {
                         theme.warning
                     };
-                    let label = if hdr.managed_count == 1 {
+                    let label = if compact_top {
+                        hdr.managed_count.to_string()
+                    } else if hdr.managed_count == 1 {
                         hdr.locale.tr_fmt(
                             "{count} managed session",
                             "{count} 个托管会话",
@@ -5752,7 +7971,7 @@ pub fn render_direct_chat_stage(
                                 }
                             })
                             .h(px(28.0))
-                            .px(px(11.0))
+                            .px(px(if compact_top { 8.0 } else { 11.0 }))
                             .rounded_full()
                             .bg(pill_bg)
                             .border_1()
@@ -5760,7 +7979,7 @@ pub fn render_direct_chat_stage(
                             .shadow_sm()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
                             .cursor_pointer()
                             .transition_all()
                             .duration(130.0)
@@ -5820,7 +8039,7 @@ pub fn render_direct_chat_stage(
                         });
                     })
                     .h(px(28.0))
-                    .px(px(10.0))
+                    .px(px(if compact_top { 8.0 } else { 10.0 }))
                     .rounded_full()
                     .bg(live_pill_bg)
                     .border_1()
@@ -5828,6 +8047,7 @@ pub fn render_direct_chat_stage(
                     .shadow_sm()
                     .flex_row()
                     .items_center()
+                    .justify_center()
                     .gap(px(5.0))
                     .cursor_pointer()
                     .transition_all()
@@ -5847,58 +8067,61 @@ pub fn render_direct_chat_stage(
                     }
                     live_btn = live_btn.child(live_dot);
                 }
-                row = row.child(
-                    live_btn
-                        .child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg))
-                        .child(
-                            text(live_label)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(live_pill_fg),
-                        ),
-                );
+                live_btn =
+                    live_btn.child(svg(icons::mic()).size(px(12.0)).text_color(live_pill_fg));
+                if !compact_top {
+                    live_btn = live_btn.child(
+                        text(live_label)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(live_pill_fg),
+                    );
+                }
+                row = row.child(live_btn);
 
                 let bridge_new_topic = bridge_top_right.clone();
                 let bid_new_topic = bid_top_right.clone();
-                row = row.child(
-                    button()
-                        .pointer_events(PointerEvents::Auto)
-                        .on_press(move || {
-                            history_menu_open.set(false);
-                            quick_menu_open.set(false);
-                            runtime_menu_open.set(false);
-                            bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
-                                bot_id: bid_new_topic.clone(),
-                                title: None,
-                            });
-                        })
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded_full()
-                        .bg(with_alpha(theme.surface_elevated, 0.94))
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .shadow_sm()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.5))
-                        .cursor_pointer()
-                        .transition_all()
-                        .duration(130.0)
-                        .hover(move |s| s.bg(theme.surface_hover))
-                        .active(|s| s.scale(0.97))
-                        .child(
-                            svg(icons::plus())
-                                .size(px(12.0))
-                                .text_color(theme.fg_secondary),
-                        )
-                        .child(
-                            text(hdr.locale.tr("New topic", "新话题", "新話題"))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.fg_secondary),
-                        ),
-                );
+                let mut new_topic_btn = button()
+                    .pointer_events(PointerEvents::Auto)
+                    .on_press(move || {
+                        history_menu_open.set(false);
+                        quick_menu_open.set(false);
+                        runtime_menu_open.set(false);
+                        bridge_new_topic.send(BotSpaceCommand::CreateDirectTopic {
+                            bot_id: bid_new_topic.clone(),
+                            title: None,
+                        });
+                    })
+                    .h(px(28.0))
+                    .px(px(if compact_top { 8.0 } else { 10.0 }))
+                    .rounded_full()
+                    .bg(with_alpha(theme.surface_elevated, 0.94))
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .shadow_sm()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.5))
+                    .cursor_pointer()
+                    .transition_all()
+                    .duration(130.0)
+                    .hover(move |s| s.bg(theme.surface_hover))
+                    .active(|s| s.scale(0.97))
+                    .child(
+                        svg(icons::plus())
+                            .size(px(12.0))
+                            .text_color(theme.fg_secondary),
+                    );
+                if !compact_top {
+                    new_topic_btn = new_topic_btn.child(
+                        text(hdr.locale.tr("New topic", "新话题", "新話題"))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary),
+                    );
+                }
+                row = row.child(new_topic_btn);
 
                 if !hdr.left_sidebar_visible {
                     let is_history_open = history_menu_open.get();
@@ -6567,13 +8790,11 @@ pub fn render_direct_chat_stage(
                             .bg(pal.soft_tint)
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.85))
-                            .child(
-                                view()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(pal.accent)
-                                    .animate_pulse(),
-                            )
+                            .child(render_live_status_dot_canvas(
+                                pal.accent,
+                                true,
+                                avatar_clock,
+                            ))
                             .child(svg(icons::terminal()).size(px(12.0)).text_color(pal.accent))
                             .child(
                                 text(title.clone())
@@ -6605,120 +8826,446 @@ pub fn render_direct_chat_stage(
         })
     };
 
-    let stream_view = {
+    // Keyed, non-destructive Direct Bot conversation stream:
+    // - Persisted transcript entries are keyed by stable domain identity (`each`)
+    //   and insulated from trailing `StreamingBot` text deltas so historical
+    //   bubbles, text selections, images, `UiSurface` cards, and forms never
+    //   unmount while the Bot is streaming.
+    // - Optimistic outgoing user messages are keyed by monotonic `send_key`.
+    // - The active turn (`Thinking` 3-dot wave -> `Streaming` prose) updates in
+    //   its own isolated slot with a smooth crossfade on first token arrival.
+    let direct_entrance_tracker = DirectEntranceTracker::default();
+    let direct_appearance_memo = computed(move || snapshot.with(|snap| snap.appearance.clone()));
+
+    let direct_persisted_memo_sig = {
+        let tracker = direct_entrance_tracker.clone();
+        computed(move || {
+            let (session_key, items, is_loading) = direct_stream_memo_sig.with(|maybe| {
+                let Some(memo) = maybe.as_ref() else {
+                    return (None, Vec::new(), false);
+                };
+                let trailing_start = direct_trailing_streaming_start(&memo.entries);
+                let persisted = &memo.entries[..trailing_start];
+                let has_trailing_streaming = trailing_start < memo.entries.len();
+                let mut out = Vec::with_capacity(persisted.len());
+                let mut last_ts: Option<i64> = None;
+
+                for pos in 0..persisted.len() {
+                    let entry = &persisted[pos];
+                    let kind = entry.kind();
+                    let ts_ms = entry.ts_ms();
+                    let show_time = match last_ts {
+                        None => kind != DirectEntryKind::System,
+                        Some(prev) => ts_ms.saturating_sub(prev) > 15 * 60 * 1_000,
+                    };
+                    let same_as_prev = !show_time
+                        && pos > 0
+                        && persisted[pos - 1].kind() == kind
+                        && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form);
+                    let next_has_time_break = pos + 1 < persisted.len()
+                        && persisted[pos + 1].ts_ms().saturating_sub(ts_ms) > 15 * 60 * 1_000;
+                    let same_as_next = if pos + 1 < persisted.len() {
+                        !next_has_time_break
+                            && persisted[pos + 1].kind() == kind
+                            && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form)
+                    } else if has_trailing_streaming {
+                        let stream_ts = memo.entries[trailing_start].ts_ms();
+                        let stream_time_break = stream_ts.saturating_sub(ts_ms) > 15 * 60 * 1_000;
+                        !stream_time_break && kind == DirectEntryKind::Bot
+                    } else {
+                        !memo.show_pending_reset_divider
+                            && kind == DirectEntryKind::User
+                            && !memo.optimistic_messages.is_empty()
+                    };
+
+                    if kind != DirectEntryKind::System {
+                        last_ts = Some(ts_ms);
+                    }
+                    let top_gap_px = if show_time || pos == 0 {
+                        4.0
+                    } else if same_as_prev {
+                        3.0
+                    } else {
+                        13.0
+                    };
+
+                    let (ui_surface_snapshot, ui_surface_inline_state, is_canvas_active) =
+                        if let DirectStreamEntry::UiSurface { surface, .. } = entry {
+                            let sid = surface.payload.surface_id.as_str();
+                            let snap_key = format!("{sid}:{}", surface.payload.revision);
+                            (
+                                memo.ui_surface_snapshots.get(&snap_key).cloned(),
+                                memo.ui_surface_inline_states.get(sid).cloned(),
+                                memo.active_canvas_surface_id.as_deref() == Some(sid),
+                            )
+                        } else {
+                            (None, None, false)
+                        };
+
+                    out.push(DirectPersistedItem {
+                        key: entry.stable_key(pos),
+                        entry: entry.clone(),
+                        show_time,
+                        same_as_prev,
+                        same_as_next,
+                        top_gap_px,
+                        bot_id: memo.bot_id.clone(),
+                        bot_name: memo.bot_name.clone(),
+                        tile_color: memo.tile_color,
+                        active_session_id: memo.active_session_id.clone(),
+                        known_entities: memo.persisted_known_entities.clone(),
+                        bot_visuals: memo.persisted_bot_visuals.clone(),
+                        ui_surface_snapshot,
+                        ui_surface_inline_state,
+                        inline_canvas_capable: memo.inline_canvas_capable,
+                        is_canvas_active,
+                        appearance: memo.appearance.clone(),
+                        locale: memo.locale,
+                        theme: memo.theme,
+                    });
+                }
+                (memo.active_session_id.clone(), out, memo.is_loading)
+            });
+            tracker.observe_persisted(
+                &session_key,
+                &items,
+                is_loading,
+                crate::effective_reduce_motion(),
+            );
+            items
+        })
+    };
+
+    let direct_reset_divider_memo_sig = computed(move || {
+        direct_stream_memo_sig.with(|maybe| {
+            let memo = maybe.as_ref()?;
+            Some(DirectResetDividerMemo {
+                show: memo.show_pending_reset_divider,
+                can_undo: memo.can_undo_pending_reset,
+                bot_id: memo.bot_id.clone(),
+                active_session_id: memo.active_session_id.clone(),
+                locale: memo.locale,
+                theme: memo.theme,
+            })
+        })
+    });
+
+    let direct_optimistic_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let pending = pending_outgoing.get();
+            snapshot.with(|snap| {
+                let Some(status) = snap.statuses.iter().find(|s| s.bot.id == bot_id) else {
+                    return Vec::new();
+                };
+                let active_session_id = snap.active_session_id_for(&bot_id);
+                let is_working =
+                    snap.is_direct_session_generating(&bot_id, active_session_id.as_ref(), status);
+                let (visible_entries, has_active_streaming) =
+                    collect_direct_chat_entries(&snap.direct_timeline);
+                let (persisted_user_count, persisted_reply_count) =
+                    direct_timeline_counts(&snap.direct_timeline);
+                let (keyed_optimistic, _) = pending.effective_direct_keyed(
+                    persisted_user_count,
+                    persisted_reply_count,
+                    has_active_streaming,
+                    is_working,
+                    snap.action_error.as_deref(),
+                    snap.action_error_revision,
+                );
+                if keyed_optimistic.is_empty() {
+                    return Vec::new();
+                }
+
+                let (known_entities, bot_visuals) = build_referenced_inline_context(
+                    snap,
+                    keyed_optimistic.iter().map(|(_, msg)| msg.text.as_str()),
+                );
+                let pending_reset = snap
+                    .pending_context_reset_at_ms_for(&bot_id, active_session_id.as_ref())
+                    .is_some();
+                let rendered_count = visible_entries.len();
+                let last_persisted_is_user = !pending_reset
+                    && visible_entries.last().is_some_and(|e| {
+                        matches!(
+                            e,
+                            DirectRenderEntry::TimelineItem {
+                                kind: DirectEntryKind::User,
+                                ..
+                            }
+                        )
+                    });
+                let optimistic_len = keyed_optimistic.len();
+                keyed_optimistic
+                    .into_iter()
+                    .enumerate()
+                    .map(|(opt_idx, (send_key, msg))| {
+                        let same_as_prev = if opt_idx == 0 {
+                            last_persisted_is_user
+                        } else {
+                            true
+                        };
+                        let same_as_next = opt_idx + 1 < optimistic_len;
+                        let top_gap_px = if rendered_count == 0 && opt_idx == 0 {
+                            4.0
+                        } else if same_as_prev {
+                            3.0
+                        } else {
+                            13.0
+                        };
+                        DirectOptimisticItem {
+                            send_key,
+                            msg,
+                            same_as_prev,
+                            same_as_next,
+                            top_gap_px,
+                            known_entities: known_entities.clone(),
+                            bot_visuals: bot_visuals.clone(),
+                            appearance: snap.appearance.clone(),
+                            locale: snap.locale,
+                            theme,
+                        }
+                    })
+                    .collect()
+            })
+        })
+    };
+
+    let direct_live_turn_memo_sig = {
+        let tracker = direct_entrance_tracker.clone();
+        computed(move || {
+            let (session_key, live_turn, is_streaming) = direct_stream_memo_sig.with(|maybe| {
+                let Some(memo) = maybe.as_ref() else {
+                    return (None, None, false);
+                };
+                let trailing_start = direct_trailing_streaming_start(&memo.entries);
+                let streaming_entries = &memo.entries[trailing_start..];
+                if !streaming_entries.is_empty() {
+                    let prev_entry = trailing_start.checked_sub(1).map(|i| &memo.entries[i]);
+                    let first_ts = streaming_entries[0].ts_ms();
+                    let show_time = prev_entry.is_some_and(|prev| {
+                        prev.kind() != DirectEntryKind::System
+                            && first_ts.saturating_sub(prev.ts_ms()) > 15 * 60 * 1_000
+                    });
+                    let same_as_prev = !show_time
+                        && !memo.show_pending_reset_divider
+                        && memo.optimistic_messages.is_empty()
+                        && prev_entry.is_some_and(|p| p.kind() == DirectEntryKind::Bot);
+                    let top_gap_px = if trailing_start == 0 {
+                        4.0
+                    } else if same_as_prev {
+                        3.0
+                    } else {
+                        13.0
+                    };
+                    let bubbles: Vec<String> = streaming_entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            DirectStreamEntry::StreamingBot { text, .. } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    return (
+                        memo.active_session_id.clone(),
+                        Some(DirectLiveTurnMemo {
+                            phase: DirectLiveTurnPhase::Streaming {
+                                bubbles,
+                                known_entities: memo.streaming_known_entities.clone(),
+                                bot_visuals: memo.streaming_bot_visuals.clone(),
+                            },
+                            same_as_prev,
+                            top_gap_px,
+                            bot_name: memo.bot_name.clone(),
+                            tile_color: memo.tile_color,
+                            appearance: memo.appearance.clone(),
+                            theme: memo.theme,
+                        }),
+                        true,
+                    );
+                }
+                if memo.show_typing {
+                    return (
+                        memo.active_session_id.clone(),
+                        Some(DirectLiveTurnMemo {
+                            phase: DirectLiveTurnPhase::Thinking,
+                            same_as_prev: false,
+                            top_gap_px: 10.0,
+                            bot_name: memo.bot_name.clone(),
+                            tile_color: memo.tile_color,
+                            appearance: memo.appearance.clone(),
+                            theme: memo.theme,
+                        }),
+                        false,
+                    );
+                }
+                (memo.active_session_id.clone(), None, false)
+            });
+            tracker.observe_streaming(&session_key, is_streaming);
+            live_turn
+        })
+    };
+
+    let direct_footer_memo_sig = computed(move || {
+        direct_stream_memo_sig.with(|maybe| {
+            let memo = maybe.as_ref()?;
+            Some(DirectFooterMemo {
+                bot_id: memo.bot_id.clone(),
+                bot_name: memo.bot_name.clone(),
+                tile_color: memo.tile_color,
+                btw: memo.btw.clone(),
+                show_proactive_greeting_chips: memo.show_proactive_greeting_chips,
+                is_loading: memo.is_loading,
+                empty_hero: memo.empty_hero.clone(),
+                appearance: memo.appearance.clone(),
+                locale: memo.locale,
+                theme: memo.theme,
+            })
+        })
+    });
+
+    let persisted_entries_view = {
         let bridge = bridge.clone();
-        let dispatch_starter = dispatch_direct_send.clone();
+        let tracker = direct_entrance_tracker.clone();
+        each(
+            direct_persisted_memo_sig,
+            |item: &DirectPersistedItem| item.key.clone(),
+            move |item_sig: ReadSignal<DirectPersistedItem>, _| {
+                let key = item_sig.with_untracked(|i| i.key.clone());
+                let animate = tracker.take_entrance(&key);
+                let body_memo = computed(move || item_sig.with(DirectPersistedItem::body_key));
+                let same_as_next_memo = computed(move || item_sig.with(|i| i.same_as_next));
+                let bridge = bridge.clone();
+
+                let inner = dynamic(move || {
+                    let body = body_memo.get();
+                    render_direct_persisted_row(
+                        &body,
+                        same_as_next_memo,
+                        bridge.clone(),
+                        reply_quote,
+                        hovered_msg_key,
+                        bubble_selections,
+                        bubble_context_menu,
+                        ui_surface_forms,
+                        elicitation_drafts,
+                        elicitation_errors,
+                        live_summary_collapsed,
+                        inspector_open,
+                        inspector_tab,
+                        avatar_clock,
+                    )
+                });
+
+                let row = view().w_full().min_w(px(0.0)).child(inner);
+                if animate {
+                    bind_room_fade_rise(row, 180.0, 6.0)
+                } else {
+                    row
+                }
+            },
+        )
+    };
+
+    let reset_divider_view = {
+        let bridge = bridge.clone();
         dynamic(move || {
-            let Some(memo) = direct_stream_memo_sig.get() else {
+            let Some(memo) = direct_reset_divider_memo_sig.get() else {
                 return view().into_element();
             };
+            if !memo.show {
+                return view().into_element();
+            }
+            let on_undo = if memo.can_undo {
+                memo.active_session_id.clone().map(|sid| {
+                    let b_undo = bridge.clone();
+                    let bid_undo = memo.bot_id.clone();
+                    Rc::new(move || {
+                        b_undo.send(BotSpaceCommand::CancelDirectContextReset {
+                            bot_id: bid_undo.clone(),
+                            session_id: sid.clone(),
+                        });
+                    }) as Rc<dyn Fn()>
+                })
+            } else {
+                None
+            };
+            render_context_reset_divider(true, on_undo, memo.locale, memo.theme).into_element()
+        })
+    };
 
-            let theme = memo.theme;
-            let locale = memo.locale;
-            let pal = bot_palette(memo.tile_color, theme.dark);
-            let active_session_id = &memo.active_session_id;
+    let optimistic_entries_view = {
+        let bridge = bridge.clone();
+        each(
+            direct_optimistic_memo_sig,
+            |item: &DirectOptimisticItem| item.send_key,
+            move |item_sig: ReadSignal<DirectOptimisticItem>, _| {
+                let bridge = bridge.clone();
+                let inner = dynamic(move || {
+                    let item = item_sig.get();
+                    let user_max_w = user_bubble_max_w_length(&item.appearance);
+                    render_optimistic_user_row(
+                        &item.msg,
+                        &item.known_entities,
+                        &item.bot_visuals,
+                        item.locale,
+                        &item.appearance,
+                        bridge.clone(),
+                        px(item.top_gap_px),
+                        item.same_as_prev,
+                        item.same_as_next,
+                        user_max_w,
+                        item.theme,
+                    )
+                });
+                bind_room_fade_rise(view().w_full().min_w(px(0.0)).child(inner), 150.0, 5.0)
+            },
+        )
+    };
 
-            let content_max_w = content_max_w_length(&memo.appearance);
-            let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
-            let user_max_w = user_bubble_max_w_length(&memo.appearance);
+    let has_live_turn_memo = computed(move || direct_live_turn_memo_sig.with(Option::is_some));
+    let live_turn_is_streaming_memo = computed(move || {
+        direct_live_turn_memo_sig.with(|m| {
+            matches!(
+                m.as_ref().map(|t| &t.phase),
+                Some(DirectLiveTurnPhase::Streaming { .. })
+            )
+        })
+    });
 
-            let mut stream = view()
-                .w_full()
-                .min_w(px(0.0))
-                .max_w(content_max_w)
-                .px(px(24.0));
-
-            let rendered_count = memo.entries.len();
-            let known_entities = &memo.known_entities;
-            let bot_visuals = &memo.bot_visuals;
-            let mut last_ts: Option<i64> = None;
-
-            for pos in 0..memo.entries.len() {
-                let entry = &memo.entries[pos];
-                let kind = entry.kind();
-                let ts_ms = entry.ts_ms();
-
-                let show_time = match last_ts {
-                    None => kind != DirectEntryKind::System,
-                    Some(prev) => ts_ms.saturating_sub(prev) > 15 * 60 * 1_000,
-                };
-
-                let same_as_prev = !show_time
-                    && pos > 0
-                    && memo.entries[pos - 1].kind() == kind
-                    && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form);
-                let next_has_time_break = pos + 1 < memo.entries.len()
-                    && memo.entries[pos + 1].ts_ms().saturating_sub(ts_ms) > 15 * 60 * 1_000;
-                let same_as_next = if pos + 1 < memo.entries.len() {
-                    !next_has_time_break
-                        && memo.entries[pos + 1].kind() == kind
-                        && !matches!(kind, DirectEntryKind::System | DirectEntryKind::Form)
-                } else {
-                    kind == DirectEntryKind::User && !memo.optimistic_messages.is_empty()
-                };
-
-                if show_time {
-                    stream = stream.child(render_time_divider(ts_ms, theme));
-                }
-                if kind != DirectEntryKind::System {
-                    last_ts = Some(ts_ms);
-                }
-
-                let top_gap = if show_time || pos == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-
-                match entry {
-                    DirectStreamEntry::UiSurface { surface, .. } => {
-                        let sid = surface.payload.surface_id.as_str();
-                        let snap_key = format!("{sid}:{}", surface.payload.revision);
-                        let snapshot_state = memo.ui_surface_snapshots.get(&snap_key);
-                        let inline_state = memo.ui_surface_inline_states.get(sid);
-                        let is_canvas_active =
-                            memo.active_canvas_surface_id.as_deref() == Some(sid);
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .justify_start()
-                                .child(render_bot_ui_surface_card(
-                                    surface,
-                                    active_session_id.clone(),
-                                    memo.bot_id.clone(),
-                                    pal,
-                                    theme,
-                                    &memo.appearance,
-                                    locale,
-                                    bot_max_w,
-                                    bridge.clone(),
-                                    ui_surface_forms,
-                                    reply_quote,
-                                    snapshot_state,
-                                    inline_state,
-                                    memo.inline_canvas_capable,
-                                    is_canvas_active,
-                                )),
-                        );
-                    }
-                    DirectStreamEntry::StreamingBot {
-                        text: live_text, ..
-                    } => {
+    let live_turn_view = {
+        let bridge = bridge.clone();
+        when(has_live_turn_memo, move || {
+            let bridge = bridge.clone();
+            let body = when(live_turn_is_streaming_memo, move || {
+                let bridge = bridge.clone();
+                let stream_bubbles = dynamic(move || {
+                    let Some(turn) = direct_live_turn_memo_sig.get() else {
+                        return view().into_element();
+                    };
+                    let DirectLiveTurnPhase::Streaming {
+                        bubbles,
+                        known_entities,
+                        bot_visuals,
+                    } = turn.phase
+                    else {
+                        return view().into_element();
+                    };
+                    let theme = turn.theme;
+                    let pal = bot_palette(turn.tile_color, theme.dark);
+                    let bot_max_w = bot_bubble_max_w_length(&turn.appearance);
+                    let total = bubbles.len();
+                    let mut stack = view().w_full().min_w(px(0.0)).pt(px(turn.top_gap_px));
+                    for (b_idx, live_text) in bubbles.into_iter().enumerate() {
                         let md_view = render_bot_markdown_with_tokens(
-                            live_text,
+                            &live_text,
                             true,
-                            known_entities,
-                            bot_visuals,
+                            &known_entities,
+                            &bot_visuals,
                             theme,
-                            &memo.appearance,
+                            &turn.appearance,
                             bridge.clone(),
                         );
-
                         let mut bubble = view()
                             .flex_shrink(1.0)
                             .min_w(px(0.0))
@@ -6728,619 +9275,71 @@ pub fn render_direct_chat_stage(
                             .py(px(10.0))
                             .rounded(px(19.0))
                             .bg(theme.bot_bubble_bg)
+                            .border(px(1.0))
+                            .border_color(with_alpha(pal.accent, 0.20))
                             .child(md_view);
-                        if same_as_prev {
+                        if b_idx > 0 || turn.same_as_prev {
                             bubble = bubble.rounded_tl(px(7.0));
                         }
-                        if same_as_next {
+                        if b_idx + 1 < total {
                             bubble = bubble.rounded_bl(px(7.0));
                         } else {
                             bubble = bubble.rounded_bl(px(5.0));
                         }
                         bubble = attach_bubble_context_menu(
                             bubble,
-                            format!("direct:stream:{pos}"),
-                            memo.bot_name.clone(),
+                            format!("direct:stream:{b_idx}"),
+                            turn.bot_name.clone(),
                             String::new(),
-                            live_text.clone(),
+                            live_text,
                             bubble_selections,
                             bubble_context_menu,
                             bridge.clone(),
                         );
-
-                        stream = stream.child(
+                        stack = stack.child(
                             view()
                                 .w_full()
                                 .min_w(px(0.0))
-                                .pt(top_gap)
+                                .pt(if b_idx == 0 { px(0.0) } else { px(3.0) })
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(bubble),
                         );
                     }
-                    DirectStreamEntry::BotBubble {
-                        text: bubble_text, ..
-                    } => {
-                        let msg_key = format!("direct:bot:{pos}");
-                        let copy_txt = bubble_text.clone();
-                        let quote_excerpt = make_quote_excerpt(bubble_text);
-                        let sender_name = memo.bot_name.clone();
-                        let b_copy = bridge.clone();
-                        let md_view = render_bot_markdown_with_tokens(
-                            bubble_text,
-                            false,
-                            known_entities,
-                            bot_visuals,
-                            theme,
-                            &memo.appearance,
-                            bridge.clone(),
-                        );
+                    stack.into_element()
+                });
+                bind_room_soft_reveal(
+                    view().w_full().min_w(px(0.0)).child(stream_bubbles),
+                    0.72,
+                    140.0,
+                )
+            })
+            .otherwise(move || {
+                dynamic(move || {
+                    let Some(turn) = direct_live_turn_memo_sig.get() else {
+                        return view().into_element();
+                    };
+                    let pal = bot_palette(turn.tile_color, turn.theme.dark);
+                    render_typing_indicator(pal.accent, turn.theme, avatar_clock).into_element()
+                })
+            });
+            bind_room_fade_rise(view().w_full().min_w(px(0.0)).child(body), 180.0, 6.0)
+        })
+    };
 
-                        let mut bubble = view()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(bot_max_w)
-                            .overflow_hidden()
-                            .px(px(15.0))
-                            .py(px(10.0))
-                            .rounded(px(19.0))
-                            .bg(theme.bot_bubble_bg)
-                            .child(md_view);
-                        if same_as_prev {
-                            bubble = bubble.rounded_tl(px(7.0));
-                        }
-                        if same_as_next {
-                            bubble = bubble.rounded_bl(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_bl(px(5.0));
-                        }
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            msg_key.clone(),
-                            sender_name.clone(),
-                            quote_excerpt.clone(),
-                            copy_txt.clone(),
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-
-                        let key_enter = msg_key.clone();
-                        let key_leave = msg_key.clone();
-                        let key_op = msg_key.clone();
-                        let key_pe = msg_key;
-                        let actions = view()
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .opacity(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
-                                    0.85_f32
-                                } else {
-                                    0.0_f32
-                                }
-                            })
-                            .pointer_events(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
-                                    PointerEvents::Auto
-                                } else {
-                                    PointerEvents::None
-                                }
-                            })
-                            .transition_all()
-                            .duration(130.0)
-                            .hover(|s| s.opacity(1.0))
-                            .child(icon_btn(
-                                icons::reply(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || {
-                                    reply_quote
-                                        .set(Some((sender_name.clone(), quote_excerpt.clone())))
-                                },
-                            ))
-                            .child(icon_btn(
-                                icons::copy(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
-                            ));
-
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .on_mouse_enter(move |_ev: &MouseEvent| {
-                                    hovered_msg_key.set(Some(key_enter.clone()));
-                                })
-                                .on_mouse_leave(move |_ev: &MouseEvent| {
-                                    if hovered_msg_key.with_untracked(|k| {
-                                        k.as_deref() == Some(key_leave.as_str())
-                                    }) {
-                                        hovered_msg_key.set(None);
-                                    }
-                                })
-                                .child(bubble)
-                                .child(actions),
-                        );
-                    }
-                    DirectStreamEntry::UserMessage {
-                        item_id,
-                        text: msg_text,
-                        attachments,
-                        reaction,
-                        ..
-                    } => {
-                        let msg_key = format!("direct:user:{item_id}");
-                        let excerpt = if !msg_text.trim().is_empty() {
-                            make_quote_excerpt(msg_text)
-                        } else {
-                            attachments
-                                .first()
-                                .map(|a| format!("[{}]", a.label))
-                                .unwrap_or_default()
-                        };
-                        let you_label = locale.tr("You", "你", "你").to_string();
-                        let mut bubble = view()
-                            .min_w(px(0.0))
-                            .max_w(relative(1.0))
-                            .overflow_hidden()
-                            .px(px(14.0))
-                            .py(px(9.5))
-                            .rounded(px(19.0))
-                            .bg(theme.user_bubble_bg)
-                            .gap(px(6.0));
-                        if same_as_prev {
-                            bubble = bubble.rounded_tr(px(7.0));
-                        }
-                        if same_as_next {
-                            bubble = bubble.rounded_br(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_br(px(5.0));
-                        }
-
-                        if !msg_text.trim().is_empty() || !attachments.is_empty() {
-                            bubble = bubble.child(render_user_message_with_tokens_and_attachments(
-                                msg_text,
-                                attachments,
-                                known_entities,
-                                bot_visuals,
-                                locale,
-                                theme,
-                                &memo.appearance,
-                                bridge.clone(),
-                            ));
-                        }
-
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            msg_key.clone(),
-                            you_label.clone(),
-                            excerpt.clone(),
-                            msg_text.clone(),
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-
-                        let mut bubble_wrap = view()
-                            .relative()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(user_max_w)
-                            .child(bubble);
-
-                        let has_reaction = reaction.is_some();
-                        if let Some(emoji) = reaction.as_ref() {
-                            bubble_wrap = bubble_wrap.child(
-                                view()
-                                    .absolute()
-                                    .bottom(px(-10.0))
-                                    .right(px(8.0))
-                                    .h(px(22.0))
-                                    .min_w(px(22.0))
-                                    .px(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.surface_elevated)
-                                    .shadow_2xs()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(text(emoji.clone()).text_size(px(12.5))),
-                            );
-                        }
-
-                        let key_enter = msg_key.clone();
-                        let key_leave = msg_key.clone();
-                        let mut row = view()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.0))
-                            .on_mouse_enter(move |_ev: &MouseEvent| {
-                                hovered_msg_key.set(Some(key_enter.clone()));
-                            })
-                            .on_mouse_leave(move |_ev: &MouseEvent| {
-                                if hovered_msg_key
-                                    .with_untracked(|k| k.as_deref() == Some(key_leave.as_str()))
-                                {
-                                    hovered_msg_key.set(None);
-                                }
-                            });
-
-                        if !excerpt.is_empty() {
-                            let key_op = msg_key.clone();
-                            let key_pe = msg_key;
-                            row = row.child(
-                                view()
-                                    .flex_shrink_0()
-                                    .opacity(move || {
-                                        if hovered_msg_key
-                                            .with(|k| k.as_deref() == Some(key_op.as_str()))
-                                        {
-                                            0.85_f32
-                                        } else {
-                                            0.0_f32
-                                        }
-                                    })
-                                    .pointer_events(move || {
-                                        if hovered_msg_key
-                                            .with(|k| k.as_deref() == Some(key_pe.as_str()))
-                                        {
-                                            PointerEvents::Auto
-                                        } else {
-                                            PointerEvents::None
-                                        }
-                                    })
-                                    .transition_all()
-                                    .duration(130.0)
-                                    .hover(|s| s.opacity(1.0))
-                                    .child(icon_btn(
-                                        icons::reply(),
-                                        24.0,
-                                        12.0,
-                                        theme.fg_muted,
-                                        theme.surface_hover,
-                                        None,
-                                        move || {
-                                            reply_quote
-                                                .set(Some((you_label.clone(), excerpt.clone())))
-                                        },
-                                    )),
-                            );
-                        }
-
-                        let mut block = view()
-                            .w_full()
-                            .min_w(px(0.0))
-                            .pt(top_gap)
-                            .pb(if has_reaction { px(12.0) } else { px(0.0) })
-                            .flex_col()
-                            .items_end();
-                        if let Some(strip) = render_user_message_thumbnail_strip(
-                            msg_text,
-                            attachments,
-                            theme,
-                            bridge.clone(),
-                        ) {
-                            block = block.child(view().max_w(user_max_w).child(strip));
-                        }
-                        stream = stream.child(block.child(row.child(bubble_wrap)));
-                    }
-                    DirectStreamEntry::AgentMessage {
-                        item_id,
-                        text: msg_text,
-                        ..
-                    } => {
-                        let msg_key = format!("direct:agent:{item_id}");
-                        let copy_txt = msg_text.clone();
-                        let quote_excerpt = make_quote_excerpt(msg_text);
-                        let sender_name = memo.bot_name.clone();
-                        let b_copy = bridge.clone();
-                        let md_view = render_bot_markdown_with_tokens(
-                            msg_text,
-                            false,
-                            known_entities,
-                            bot_visuals,
-                            theme,
-                            &memo.appearance,
-                            bridge.clone(),
-                        );
-
-                        let mut bubble = view()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(bot_max_w)
-                            .overflow_hidden()
-                            .px(px(15.0))
-                            .py(px(10.0))
-                            .rounded(px(19.0))
-                            .bg(theme.bot_bubble_bg)
-                            .child(md_view);
-                        if same_as_prev {
-                            bubble = bubble.rounded_tl(px(7.0));
-                        }
-                        if same_as_next {
-                            bubble = bubble.rounded_bl(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_bl(px(5.0));
-                        }
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            msg_key.clone(),
-                            sender_name.clone(),
-                            quote_excerpt.clone(),
-                            copy_txt.clone(),
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-
-                        let key_enter = msg_key.clone();
-                        let key_leave = msg_key.clone();
-                        let key_op = msg_key.clone();
-                        let key_pe = msg_key;
-                        let actions = view()
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(2.0))
-                            .opacity(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_op.as_str())) {
-                                    0.85_f32
-                                } else {
-                                    0.0_f32
-                                }
-                            })
-                            .pointer_events(move || {
-                                if hovered_msg_key.with(|k| k.as_deref() == Some(key_pe.as_str())) {
-                                    PointerEvents::Auto
-                                } else {
-                                    PointerEvents::None
-                                }
-                            })
-                            .transition_all()
-                            .duration(130.0)
-                            .hover(|s| s.opacity(1.0))
-                            .child(icon_btn(
-                                icons::reply(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || {
-                                    reply_quote
-                                        .set(Some((sender_name.clone(), quote_excerpt.clone())))
-                                },
-                            ))
-                            .child(icon_btn(
-                                icons::copy(),
-                                24.0,
-                                12.0,
-                                theme.fg_muted,
-                                theme.surface_hover,
-                                None,
-                                move || b_copy.send(BotSpaceCommand::CopyText(copy_txt.clone())),
-                            ));
-
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .on_mouse_enter(move |_ev: &MouseEvent| {
-                                    hovered_msg_key.set(Some(key_enter.clone()));
-                                })
-                                .on_mouse_leave(move |_ev: &MouseEvent| {
-                                    if hovered_msg_key.with_untracked(|k| {
-                                        k.as_deref() == Some(key_leave.as_str())
-                                    }) {
-                                        hovered_msg_key.set(None);
-                                    }
-                                })
-                                .child(bubble)
-                                .child(actions),
-                        );
-                    }
-                    DirectStreamEntry::AvatarUpdated {
-                        item_id,
-                        event,
-                        target_visual,
-                        ..
-                    } => {
-                        stream = stream.child(view().w_full().pt(px(10.0)).child(
-                            render_inline_avatar_updated_card(
-                                item_id,
-                                event,
-                                &memo.bot_id,
-                                target_visual.as_ref(),
-                                locale,
-                                theme,
-                                bridge.clone(),
-                                inspector_open,
-                                inspector_tab,
-                                avatar_clock,
-                            ),
-                        ));
-                    }
-                    DirectStreamEntry::LiveCoPilotSummary {
-                        item_id, summary, ..
-                    } => {
-                        stream = stream.child(view().w_full().min_w(px(0.0)).pt(px(10.0)).child(
-                            render_live_copilot_summary_card(
-                                item_id,
-                                summary,
-                                &memo.bot_id,
-                                pal,
-                                bot_max_w,
-                                locale,
-                                theme,
-                                bridge.clone(),
-                                live_summary_collapsed,
-                            ),
-                        ));
-                    }
-                    DirectStreamEntry::BotEvent {
-                        event,
-                        target_visual,
-                        ..
-                    } => {
-                        if event.kind == BotTimelineEventKind::ContextReset {
-                            stream = stream
-                                .child(render_context_reset_divider(false, None, locale, theme));
-                        } else {
-                            stream = stream.child(view().w_full().pt(px(8.0)).child(
-                                render_inline_bot_event_pill(
-                                    event,
-                                    target_visual.as_ref(),
-                                    locale,
-                                    theme,
-                                    bridge.clone(),
-                                    inspector_open,
-                                    inspector_tab,
-                                ),
-                            ));
-                        }
-                    }
-                    DirectStreamEntry::Elicitation {
-                        request,
-                        resolution,
-                        ..
-                    } => {
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(top_gap)
-                                .flex_row()
-                                .justify_start()
-                                .child(render_bot_elicitation_card(
-                                    request,
-                                    resolution.as_ref(),
-                                    memo.bot_id.clone(),
-                                    &memo.bot_name,
-                                    pal,
-                                    theme,
-                                    locale,
-                                    bot_max_w,
-                                    bridge.clone(),
-                                    elicitation_drafts,
-                                    elicitation_errors,
-                                )),
-                        );
-                    }
-                    DirectStreamEntry::Error { message, .. } => {
-                        stream = stream.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .pt(px(10.0))
-                                .flex_row()
-                                .justify_center()
-                                .child(
-                                    view()
-                                        .flex_shrink(1.0)
-                                        .min_w(px(0.0))
-                                        .max_w(relative(1.0))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(14.0))
-                                        .bg(with_alpha(theme.danger, 0.10))
-                                        .child(
-                                            svg(icons::alert_triangle())
-                                                .size(px(13.0))
-                                                .flex_shrink_0()
-                                                .text_color(theme.danger),
-                                        )
-                                        .child(
-                                            text(message.clone())
-                                                .flex_shrink(1.0)
-                                                .min_w(px(0.0))
-                                                .text_size(px(12.0))
-                                                .text_color(theme.danger),
-                                        ),
-                                ),
-                        );
-                    }
-                }
-            }
-
-            // Optimistic outgoing user messages rendered immediately on Send until
-            // the runtime persists and echoes them into `direct_timeline`.
-            let optimistic_len = memo.optimistic_messages.len();
-            if memo.show_pending_reset_divider {
-                let on_undo = if memo.can_undo_pending_reset {
-                    active_session_id.clone().map(|sid| {
-                        let b_undo = bridge.clone();
-                        let bid_undo = memo.bot_id.clone();
-                        Rc::new(move || {
-                            b_undo.send(BotSpaceCommand::CancelDirectContextReset {
-                                bot_id: bid_undo.clone(),
-                                session_id: sid.clone(),
-                            });
-                        }) as Rc<dyn Fn()>
-                    })
-                } else {
-                    None
-                };
-                stream = stream.child(render_context_reset_divider(true, on_undo, locale, theme));
-            }
-            let last_persisted_is_user = !memo.show_pending_reset_divider
-                && memo.entries.last().map(DirectStreamEntry::kind) == Some(DirectEntryKind::User);
-            for (opt_idx, opt_msg) in memo.optimistic_messages.iter().enumerate() {
-                let same_as_prev = if opt_idx == 0 {
-                    last_persisted_is_user
-                } else {
-                    true
-                };
-                let same_as_next = opt_idx + 1 < optimistic_len;
-                let top_gap = if rendered_count == 0 && opt_idx == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-                stream = stream.child(render_optimistic_user_row(
-                    opt_msg,
-                    known_entities,
-                    bot_visuals,
-                    locale,
-                    &memo.appearance,
-                    bridge.clone(),
-                    top_gap,
-                    same_as_prev,
-                    same_as_next,
-                    user_max_w,
-                    theme,
-                ));
-            }
-
-            // Inline Needs-You cards and Offer cards are rendered outside `stream_view`
-            // in `direct_needs_you_view` and `direct_offers_view` (backed by isolated
-            // memos) so cross-topic/worker approvals and streaming updates never
-            // rebuild historical message bubbles or drop button clicks mid-stream.
+    let footer_view = {
+        let bridge = bridge.clone();
+        let dispatch_starter = dispatch_direct_send.clone();
+        dynamic(move || {
+            let Some(memo) = direct_footer_memo_sig.get() else {
+                return view().into_element();
+            };
+            let theme = memo.theme;
+            let locale = memo.locale;
+            let pal = bot_palette(memo.tile_color, theme.dark);
+            let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
+            let mut footer = view().w_full().min_w(px(0.0));
 
             // Ephemeral zero-pollution `/btw` side question response card
             if let Some(btw) = memo.btw.as_ref() {
@@ -7352,7 +9351,7 @@ pub fn render_direct_chat_stage(
                 let sid_fork = btw.session_id.clone();
                 let q_fork = btw.question.clone();
                 let a_fork = btw.answer.clone();
-                stream = stream.child(
+                footer = footer.child(
                     view()
                         .w_full()
                         .min_w(px(0.0))
@@ -7458,13 +9457,6 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            // Immediate 3-dot generating indicator (appears immediately on send
-            // and stays visible until the first streamed token, a blocking approval/form
-            // prompt, or final reply arrives)
-            if memo.show_typing {
-                stream = stream.child(render_typing_indicator(theme, avatar_clock));
-            }
-
             // Proactive greeting quick-reply chips: right after a newly created Bot
             // sends its opening hello and before the user has typed their first turn,
             // offer lightweight one-tap replies directly under the greeting bubble.
@@ -7543,11 +9535,13 @@ pub fn render_direct_chat_stage(
                             ),
                     );
                 }
-                stream = stream.child(chips_row);
+                footer = footer.child(chips_row);
             }
 
-            // Empty state hero with live pettable floating character + conversational starters
-            if let Some(hero) = memo.empty_hero.as_ref() {
+            if memo.is_loading {
+                footer = footer.child(render_direct_loading_skeleton(theme, avatar_clock));
+            } else if let Some(hero) = memo.empty_hero.as_ref() {
+                // Empty state hero with live pettable floating character + conversational starters
                 let starters = [
                     (
                         icons::clock(),
@@ -7632,7 +9626,7 @@ pub fn render_direct_chat_stage(
                 let hero_avatar = hero.avatar.clone();
                 let hero_expr = hero.expression;
                 let hero_dark = theme.dark;
-                stream = stream.child(
+                footer = footer.child(
                     view()
                         .w_full()
                         .pt(px(44.0))
@@ -7702,9 +9696,20 @@ pub fn render_direct_chat_stage(
                 );
             }
 
-            stream.into_element()
+            footer.into_element()
         })
     };
+
+    let stream_view = view()
+        .w_full()
+        .min_w(px(0.0))
+        .max_w(move || content_max_w_length(&direct_appearance_memo.get()))
+        .px(px(24.0))
+        .child(persisted_entries_view)
+        .child(reset_divider_view)
+        .child(optimistic_entries_view)
+        .child(live_turn_view)
+        .child(footer_view);
 
     // 2a. Isolated Needs-You tray (security approvals pinned expanded at top;
     //     work-item input prompts grouped in a collapsible sticky dock above the
@@ -10870,6 +12875,7 @@ pub fn render_direct_chat_stage(
             .get()
             .is_some_and(|h| h.active_topic_is_archived)
     });
+    let archived_delete_armed: Signal<Option<VibexSessionId>> = signal(None);
     let archived_topic_banner = {
         let bridge_restore = bridge.clone();
         when(
@@ -10920,9 +12926,16 @@ pub fn render_direct_chat_stage(
                                 ),
                         );
                     if let Some(sid) = hdr.active_session_id.clone() {
+                        let armed = archived_delete_armed.get().as_ref() == Some(&sid);
+                        let mut actions = view()
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0));
                         let b = b_restore.clone();
                         let bid = hdr.bot_id.clone();
-                        bar = bar.child(pill_button(
+                        let sid_restore = sid.clone();
+                        actions = actions.child(pill_button(
                             hdr.locale.tr("Restore topic", "恢复话题", "恢復話題"),
                             Some(icons::undo_ccw()),
                             with_alpha(theme.primary, 0.14),
@@ -10930,13 +12943,54 @@ pub fn render_direct_chat_stage(
                             theme.primary,
                             None,
                             move || {
+                                archived_delete_armed.set(None);
                                 b.send(BotSpaceCommand::ArchiveDirectTopic {
                                     bot_id: bid.clone(),
-                                    session_id: sid.clone(),
+                                    session_id: sid_restore.clone(),
                                     archived: false,
                                 });
                             },
                         ));
+                        if !hdr.active_topic_is_home {
+                            if armed {
+                                actions = actions.child(pill_button(
+                                    hdr.locale.tr("Cancel", "取消", "取消"),
+                                    None,
+                                    theme.surface_subtle,
+                                    theme.surface_hover,
+                                    theme.fg_secondary,
+                                    None,
+                                    move || archived_delete_armed.set(None),
+                                ));
+                            }
+                            let b_del = b_restore.clone();
+                            let bid_del = hdr.bot_id.clone();
+                            let sid_del = sid.clone();
+                            actions = actions.child(pill_button(
+                                if armed {
+                                    hdr.locale.tr("Confirm delete", "确认删除", "確認刪除")
+                                } else {
+                                    hdr.locale.tr("Delete topic", "删除话题", "刪除話題")
+                                },
+                                Some(icons::trash()),
+                                with_alpha(theme.danger, if armed { 0.22 } else { 0.11 }),
+                                with_alpha(theme.danger, 0.20),
+                                theme.danger,
+                                None,
+                                move || {
+                                    if armed {
+                                        archived_delete_armed.set(None);
+                                        b_del.send(BotSpaceCommand::DeleteDirectTopic {
+                                            bot_id: bid_del.clone(),
+                                            session_id: sid_del.clone(),
+                                        });
+                                    } else {
+                                        archived_delete_armed.set(Some(sid_del.clone()));
+                                    }
+                                },
+                            ));
+                        }
+                        bar = bar.child(actions);
                     }
                     bar.into_element()
                 })
@@ -11009,11 +13063,7 @@ pub fn render_direct_chat_stage(
         let exec_slash = execute_direct_slash.clone();
         let confirm_tab = confirm_active_popover;
         when(
-            move || {
-                runtime_menu_open.get()
-                    || quick_menu_open.get()
-                    || active_popover_memo.get().is_some()
-            },
+            move || quick_menu_open.get() || active_popover_memo.get().is_some(),
             move || {
                 let bot_id = bot_id.clone();
                 let bridge = bridge.clone();
@@ -11028,8 +13078,10 @@ pub fn render_direct_chat_stage(
                         ..Default::default()
                     },
                     move |_| {
-                        if runtime_menu_open.get_untracked() || quick_menu_open.get_untracked() {
-                            runtime_menu_open.set(false);
+                        if runtime_menu_open.get_untracked() {
+                            return;
+                        }
+                        if quick_menu_open.get_untracked() {
                             quick_menu_open.set(false);
                         } else if active_popover_memo.get_untracked().is_some() {
                             popover_dismissed_text.set(Some(composer_text.get_untracked()));
@@ -11150,7 +13202,7 @@ pub fn render_direct_chat_stage(
                     },
                 );
 
-                let is_modal_menu = runtime_menu_open.get() || quick_menu_open.get();
+                let is_modal_menu = quick_menu_open.get();
                 let mut container = view()
                     .absolute()
                     .inset(px(0.0))
@@ -11165,7 +13217,6 @@ pub fn render_direct_chat_stage(
 
                 if is_modal_menu {
                     container = container.on_press(move || {
-                        runtime_menu_open.set(false);
                         quick_menu_open.set(false);
                     });
                 } else {
@@ -11181,66 +13232,7 @@ pub fn render_direct_chat_stage(
                     let locale = snap.locale;
                     let content_max_w = content_max_w_length(&snap.appearance);
                     let bot = &status.bot;
-                    let rt_open = runtime_menu_open.get();
                     let menu_open = quick_menu_open.get();
-
-                    if rt_open {
-                        let effective_runtime = resolve_effective_selection(
-                            snap.runtime_catalog.as_ref(),
-                            snap.active_bot_runtime
-                                .as_ref()
-                                .or(bot.default_runtime.as_ref()),
-                        );
-                        let b_set_rt = bridge.clone();
-                        let bid_set_rt = bot.id.clone();
-                        let b_fav_rt = bridge.clone();
-                        let b_cfg_rt = bridge.clone();
-                        let b_ref_rt = bridge.clone();
-                        let scope_key = format!("chat:{}", bot.id.as_str());
-
-                        return view()
-                            .w_full()
-                            .max_w(content_max_w)
-                            .flex_row()
-                            .justify_end()
-                            .child(render_runtime_popover_card(
-                                snap.runtime_catalog.as_ref(),
-                                effective_runtime.as_ref(),
-                                &snap.saved_runtime_selections_by_agent,
-                                &snap.runtime_agent_icons,
-                                &snap.runtime_model_icons,
-                                &snap.runtime_source_icons,
-                                &snap.favorite_runtime_models,
-                                &scope_key,
-                                locale,
-                                theme,
-                                runtime_picker,
-                                move |selection| {
-                                    b_set_rt.send(BotSpaceCommand::SetBotRuntime {
-                                        bot_id: bid_set_rt.clone(),
-                                        selection,
-                                    });
-                                },
-                                move |agent_id, auth_source, model_key| {
-                                    b_fav_rt.send(BotSpaceCommand::ToggleRuntimeModelFavorite {
-                                        agent_id,
-                                        auth_source,
-                                        model_key,
-                                    });
-                                },
-                                move |agent_id| {
-                                    b_cfg_rt
-                                        .send(BotSpaceCommand::OpenAgentAuthManagement(agent_id));
-                                },
-                                move || {
-                                    b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
-                                },
-                                move || {
-                                    runtime_menu_open.set(false);
-                                },
-                            ))
-                            .into_element();
-                    }
 
                     if menu_open {
                         let routine_seed = locale
@@ -11554,6 +13546,112 @@ pub fn render_direct_chat_stage(
         )
     };
 
+    // Dedicated persistent floating overlay for the Agent/Provider/Model &
+    // Runtime Options picker so its search input and scroll containers stay
+    // mounted across live streaming snapshots, model clicks, and parameter tweaks.
+    let runtime_menu_overlay = {
+        let bot_id = bot_id.clone();
+        let bridge = bridge.clone();
+        when(
+            move || runtime_menu_open.get(),
+            move || {
+                let bid_read = bot_id.clone();
+                let bid_untracked = bot_id.clone();
+                let scope_read = format!("chat:{}", bot_id.as_str());
+                let scope_untracked = scope_read.clone();
+
+                let build_input = |snap: &BotSpaceSnapshot, bid: &BotId, scope: &str| {
+                    let theme = SpaceTheme::from_snapshot(snap);
+                    let default_rt = snap
+                        .statuses
+                        .iter()
+                        .find(|s| &s.bot.id == bid)
+                        .and_then(|s| s.bot.default_runtime.as_ref());
+                    let active_selection = resolve_effective_selection(
+                        snap.runtime_catalog.as_ref(),
+                        snap.active_bot_runtime.as_ref().or(default_rt),
+                    );
+                    RuntimePickerViewInput {
+                        catalog: snap.runtime_catalog.clone(),
+                        active_selection,
+                        saved_runtime_selections_by_agent: snap
+                            .saved_runtime_selections_by_agent
+                            .clone(),
+                        agent_icons: snap.runtime_agent_icons.clone(),
+                        model_icons: snap.runtime_model_icons.clone(),
+                        source_icons: snap.runtime_source_icons.clone(),
+                        favorites: snap.favorite_runtime_models.clone(),
+                        runtime_selection_usage: snap.runtime_selection_usage.clone(),
+                        runtime_agent_order: snap.runtime_agent_order.clone(),
+                        runtime_route_group_order: snap.runtime_route_group_order.clone(),
+                        scope_key: scope.to_string(),
+                        locale: snap.locale,
+                        theme,
+                    }
+                };
+
+                let b_set_rt = bridge.clone();
+                let bid_set_rt = bot_id.clone();
+                let b_fav_rt = bridge.clone();
+                let b_cfg_rt = bridge.clone();
+                let b_ref_rt = bridge.clone();
+
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .z_index(21)
+                    .flex_col()
+                    .justify_end()
+                    .items_center()
+                    .pt(px(12.0))
+                    .px(px(24.0))
+                    .pb(move || px(composer_height.get() + 4.0))
+                    .on_press(move || {
+                        runtime_menu_open.set(false);
+                    })
+                    .child(
+                        view()
+                            .w_full()
+                            .max_w(move || content_max_w_memo.get())
+                            .flex_row()
+                            .justify_end()
+                            .child(render_reactive_runtime_popover_card(
+                                move || snapshot.with(|s| build_input(s, &bid_read, &scope_read)),
+                                move || {
+                                    snapshot.with_untracked(|s| {
+                                        build_input(s, &bid_untracked, &scope_untracked)
+                                    })
+                                },
+                                runtime_picker,
+                                move |selection| {
+                                    b_set_rt.send(BotSpaceCommand::SetBotRuntime {
+                                        bot_id: bid_set_rt.clone(),
+                                        selection,
+                                    });
+                                },
+                                move |agent_id, auth_source, model_key| {
+                                    b_fav_rt.send(BotSpaceCommand::ToggleRuntimeModelFavorite {
+                                        agent_id,
+                                        auth_source,
+                                        model_key,
+                                    });
+                                },
+                                move |agent_id| {
+                                    b_cfg_rt
+                                        .send(BotSpaceCommand::OpenAgentAuthManagement(agent_id));
+                                },
+                                move || {
+                                    b_ref_rt.send(BotSpaceCommand::RefreshRuntimeCatalog);
+                                },
+                                move || {
+                                    runtime_menu_open.set(false);
+                                },
+                            )),
+                    )
+            },
+        )
+    };
+
     view()
         .relative()
         .overflow_hidden()
@@ -11561,6 +13659,9 @@ pub fn render_direct_chat_stage(
         .min_w(px(0.0))
         .h_full()
         .bg(move || theme_memo.get().canvas_bg)
+        .on_layout(move |bounds: &Bounds<Points>| {
+            stage_width_px.set(bounds.size.width.0);
+        })
         .child(
             scroll()
                 .element_ref(&scroll_ref)
@@ -11591,6 +13692,7 @@ pub fn render_direct_chat_stage(
         .child(direct_needs_you_tray_overlay)
         .child(activity_pill_overlay)
         .child(composer_overlay)
+        .child(runtime_menu_overlay)
         .child(history_popover_overlay)
 }
 
@@ -11608,7 +13710,6 @@ fn same_room_sender(a: &BotRoomMessage, b: &BotRoomMessage) -> bool {
 struct RoomHeaderMemo {
     title: String,
     members: Vec<(BotAvatar, BotExpressionState)>,
-    any_active: bool,
     theme: SpaceTheme,
 }
 
@@ -11691,8 +13792,9 @@ pub fn render_room_chat_stage(
                 .iter()
                 .any(|r| r.room_id == room.id);
             let is_sending_room = snap.is_sending_room(&room_id);
+            let room_msgs = room_messages_for_room(&snap.room_messages, &room.id);
             let (persisted_user_count, persisted_reply_count, latest_user_routed_empty) =
-                room_message_counts(&snap.room_messages);
+                room_message_counts_refs(&room_msgs);
             let changed = pending_outgoing.with_untracked(|cur| {
                 let mut probe = cur.clone();
                 probe
@@ -11807,7 +13909,8 @@ pub fn render_room_chat_stage(
                 action_error_revision,
                 is_generating,
             ) = snapshot.with_untracked(|snap| {
-                let (u, r, _) = room_message_counts(&snap.room_messages);
+                let room_msgs = room_messages_for_room(&snap.room_messages, &room_id);
+                let (u, r, _) = room_message_counts_refs(&room_msgs);
                 let busy = snap.is_room_generating(&room_id)
                     || pending_outgoing.with_untracked(|p| p.awaiting_reply);
                 (
@@ -11888,6 +13991,23 @@ pub fn render_room_chat_stage(
                         (s.bot.avatar.clone(), expr)
                     })
                     .collect();
+                Some(RoomHeaderMemo {
+                    title: room.title.clone(),
+                    members,
+                    theme,
+                })
+            })
+        })
+    };
+    let header_active_memo = {
+        let room_id = room_id.clone();
+        computed(move || {
+            snapshot.with(|snap| {
+                let Some(room) = snap.rooms.iter().find(|r| r.id == room_id) else {
+                    return false;
+                };
+                let status_by_id: HashMap<&BotId, &BotStatusSnapshot> =
+                    snap.statuses.iter().map(|s| (&s.bot.id, s)).collect();
                 let working_count = room
                     .member_bot_ids
                     .iter()
@@ -11897,15 +14017,11 @@ pub fn render_room_chat_stage(
                             || !s.active_workers.is_empty()
                     })
                     .count();
-                let has_streaming = !streaming_bot_ids.is_empty();
-                Some(RoomHeaderMemo {
-                    title: room.title.clone(),
-                    members,
-                    any_active: working_count > 0
-                        || has_streaming
-                        || snap.is_sending_room(&room_id),
-                    theme,
-                })
+                let has_streaming = snap
+                    .room_streaming_replies
+                    .iter()
+                    .any(|r| r.room_id == room.id);
+                working_count > 0 || has_streaming || snap.is_sending_room(&room_id)
             })
         })
     };
@@ -11948,7 +14064,6 @@ pub fn render_room_chat_stage(
                 return view().into_element();
             };
             let theme = hdr.theme;
-            let any_active = hdr.any_active;
             button()
                 .on_press(move || {
                     if !inspector_open.get() {
@@ -11997,362 +14112,279 @@ pub fn render_room_chat_stage(
                                 .text_color(theme.fg)
                                 .truncate(),
                         )
-                        .child(when(
-                            move || any_active,
-                            move || {
-                                view()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme.primary)
-                                    .animate_pulse()
-                            },
-                        )),
+                        .child(when(header_active_memo, move || {
+                            render_live_status_dot_canvas(theme.primary, true, avatar_clock)
+                        })),
                 )
                 .into_element()
         }));
 
-    // Room message stream with consecutive sender grouping, optimistic user
-    // bubbles, live streaming replies, and immediate 3-dot generating bubble.
-    // Isolated behind a fine-grained PartialEq memo so updates to unrelated Bots,
-    // other rooms, or direct timelines never rebuild this room's message stream.
-    let room_stream_memo_sig = {
+    // Keyed, non-destructive Group Room message stream:
+    // - Persisted messages are keyed by `msg.id` and isolated from streaming
+    //   deltas so historical bubbles & avatars never rebuild while Bots stream.
+    // - Optimistic outgoing user messages are keyed by monotonic `send_key`.
+    // - Active pre-stream waiting and live streaming replies share one unified
+    //   keyed `RoomLiveRow` list (`Bot(bot_id)` / `GroupWaiting`), keeping each
+    //   Bot's live volumetric 3D avatar and sender header continuously mounted
+    //   across `Send -> Thinking -> Streaming` with zero blank frames or flicker.
+    let entrance_tracker = RoomEntranceTracker::default();
+    let stream_appearance_memo = computed(move || snapshot.with(|snap| snap.appearance.clone()));
+
+    let room_optimistic_memo_sig = {
         let room_id = room_id.clone();
         computed(move || {
             let theme = theme_memo.get();
             let pending = pending_outgoing.get();
-            snapshot.with(|snap| room_stream_memo(snap, &room_id, &pending, theme))
+            snapshot
+                .with(|snap| room_optimistic_items_memo(snap, &room_id, &pending, theme))
+                .unwrap_or_default()
         })
     };
-    let stream_view = {
+
+    let room_persisted_memo_sig = {
+        let room_id = room_id.clone();
+        let tracker = entrance_tracker.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let optimistic_len = room_optimistic_memo_sig.with(Vec::len);
+            let (items, is_loading) = snapshot.with(|snap| {
+                let items = room_persisted_items_memo(snap, &room_id, optimistic_len, theme)
+                    .unwrap_or_default();
+                let is_loading = snap.room_messages_loading_id.as_deref() == Some(room_id.as_str());
+                (items, is_loading)
+            });
+            tracker.observe_persisted(&items, is_loading, crate::effective_reduce_motion());
+            items
+        })
+    };
+
+    let room_live_rows_memo_sig = {
+        let room_id = room_id.clone();
+        let tracker = entrance_tracker.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let pending = pending_outgoing.get();
+            let (rows, is_loading) = snapshot.with(|snap| {
+                let rows = room_live_rows_memo(snap, &room_id, &pending, theme).unwrap_or_default();
+                let is_loading = snap.room_messages_loading_id.as_deref() == Some(room_id.as_str());
+                (rows, is_loading)
+            });
+            tracker.observe_live(&rows, is_loading, crate::effective_reduce_motion());
+            rows
+        })
+    };
+
+    let room_footer_memo_sig = {
+        let room_id = room_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            let pending = pending_outgoing.get();
+            snapshot.with(|snap| room_footer_status_memo(snap, &room_id, &pending, theme))
+        })
+    };
+
+    let persisted_messages_view = {
         let bridge = bridge.clone();
-        dynamic(move || {
-            let Some(memo) = room_stream_memo_sig.get() else {
-                return view().into_element();
-            };
+        let tracker = entrance_tracker.clone();
+        each(
+            room_persisted_memo_sig,
+            |item: &RoomPersistedMessageItem| item.msg.id.clone(),
+            move |item_sig: ReadSignal<RoomPersistedMessageItem>, _| {
+                let msg_id = item_sig.with_untracked(|i| i.msg.id.clone());
+                let animate = tracker.take_persisted_entrance(&msg_id);
+                let body_memo = computed(move || item_sig.with(RoomPersistedMessageItem::body_key));
+                let same_as_next_memo = computed(move || item_sig.with(|i| i.same_as_next));
+                let bridge = bridge.clone();
 
-            let theme = memo.theme;
-            let locale = memo.locale;
-            let content_max_w = content_max_w_length(&memo.appearance);
-            let bot_max_w = bot_bubble_max_w_length(&memo.appearance);
-            let user_max_w = user_bubble_max_w_length(&memo.appearance);
-
-            let mut stream = view()
-                .w_full()
-                .min_w(px(0.0))
-                .max_w(content_max_w)
-                .px(px(24.0))
-                .pt(px(104.0))
-                .pb(px(18.0));
-
-            let mut last_ts: Option<i64> = None;
-            let total_msgs = memo.messages.len();
-            let optimistic_len = memo.optimistic_messages.len();
-            for idx in 0..total_msgs {
-                let msg = &memo.messages[idx];
-                let show_time = match last_ts {
-                    None => msg.sender_kind != BotRoomSenderKind::System,
-                    Some(prev) => msg.created_at_ms.saturating_sub(prev) > 15 * 60 * 1_000,
-                };
-                if show_time {
-                    stream = stream.child(render_time_divider(msg.created_at_ms, theme));
-                }
-                if msg.sender_kind != BotRoomSenderKind::System {
-                    last_ts = Some(msg.created_at_ms);
-                }
-
-                let same_as_prev =
-                    !show_time && idx > 0 && same_room_sender(&memo.messages[idx - 1], msg);
-                let next_has_time_break = idx + 1 < total_msgs
-                    && memo.messages[idx + 1]
-                        .created_at_ms
-                        .saturating_sub(msg.created_at_ms)
-                        > 15 * 60 * 1_000;
-                let same_as_next = if idx + 1 < total_msgs {
-                    !next_has_time_break && same_room_sender(msg, &memo.messages[idx + 1])
-                } else {
-                    msg.sender_kind == BotRoomSenderKind::User && optimistic_len > 0
-                };
-
-                let top_gap = if show_time || idx == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-
-                stream = stream.child(view().w_full().min_w(px(0.0)).pt(top_gap).child(
-                    render_room_message_row(
-                        msg,
-                        same_as_prev,
-                        same_as_next,
-                        &memo.bot_visuals_by_id,
-                        &memo.known_entities,
-                        &memo.bot_visuals,
-                        &memo.appearance,
-                        bot_max_w,
-                        user_max_w,
-                        locale,
-                        theme,
-                        bridge.clone(),
-                        composer_text,
-                        reply_quote,
-                        hovered_msg_key,
-                        bubble_selections,
-                        bubble_context_menu,
-                    ),
-                ));
-            }
-
-            // Optimistic outgoing user messages rendered immediately on Send until
-            // the runtime persists and refreshes `room_messages`.
-            let last_persisted_is_user = memo
-                .messages
-                .last()
-                .is_some_and(|m| m.sender_kind == BotRoomSenderKind::User);
-            for (opt_idx, opt_msg) in memo.optimistic_messages.iter().enumerate() {
-                let same_as_prev = if opt_idx == 0 {
-                    last_persisted_is_user
-                } else {
-                    true
-                };
-                let same_as_next = opt_idx + 1 < optimistic_len;
-                let top_gap = if total_msgs == 0 && opt_idx == 0 {
-                    px(4.0)
-                } else if same_as_prev {
-                    px(3.0)
-                } else {
-                    px(13.0)
-                };
-                stream = stream.child(render_optimistic_user_row(
-                    opt_msg,
-                    &memo.known_entities,
-                    &memo.bot_visuals,
-                    locale,
-                    &memo.appearance,
-                    bridge.clone(),
-                    top_gap,
-                    same_as_prev,
-                    same_as_next,
-                    user_max_w,
-                    theme,
-                ));
-            }
-
-            // Live streaming & waking Bot replies for this room
-            for streaming in &memo.streaming {
-                let sender_visual = memo.bot_visuals_by_id.get(&streaming.bot_id);
-                let accent = sender_visual
-                    .map(|v| bot_palette(v.avatar.tile_color, theme.dark).accent)
-                    .unwrap_or(theme.primary);
-                let is_thinking_placeholder = streaming.text.trim().is_empty();
-                if !is_thinking_placeholder
-                    && (is_bot_quiet_reply(&streaming.text)
-                        || is_potential_bot_quiet_prefix(&streaming.text))
-                {
-                    continue;
-                }
-
-                let avatar_slot = view()
-                    .w(px(ROOM_BOT_AVATAR_SIZE))
-                    .flex_shrink_0()
-                    .pt(px(2.0))
-                    .child(render_room_bot_avatar_badge(
-                        sender_visual.map(|v| &v.avatar),
-                        &streaming.sender_label,
-                        BotExpressionState::Working,
-                        true,
-                        accent,
-                        theme,
-                    ));
-
-                let sender_header = view()
-                    .pl(px(4.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        text(streaming.sender_label.clone())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(accent),
-                    )
-                    .child(
-                        view()
-                            .size(px(5.5))
-                            .rounded_full()
-                            .bg(accent)
-                            .animate_pulse(),
-                    );
-
-                let mut col = view()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(3.0))
-                    .child(sender_header);
-
-                if is_thinking_placeholder {
-                    let bubble = view()
-                        .flex_shrink_0()
-                        .px(px(15.0))
-                        .py(px(12.0))
-                        .rounded(px(19.0))
-                        .rounded_bl(px(5.0))
-                        .bg(theme.bot_bubble_bg)
-                        .items_center()
-                        .justify_center()
-                        .child(render_typing_dots_canvas(theme.fg_secondary, avatar_clock));
-                    col = col.child(
+                let inner = dynamic(move || {
+                    let body = body_memo.get();
+                    let theme = body.theme;
+                    let bot_max_w = bot_bubble_max_w_length(&body.appearance);
+                    let user_max_w = user_bubble_max_w_length(&body.appearance);
+                    let mut block = view().w_full().min_w(px(0.0));
+                    if body.show_time {
+                        block = block.child(render_time_divider(body.msg.created_at_ms, theme));
+                    }
+                    block.child(
                         view()
                             .w_full()
                             .min_w(px(0.0))
-                            .flex_row()
-                            .items_center()
-                            .child(bubble),
-                    );
+                            .pt(px(body.top_gap_px))
+                            .child(render_room_message_row_reactive(
+                                &body.msg,
+                                body.same_as_prev,
+                                same_as_next_memo,
+                                body.sender_visual.as_ref(),
+                                &body.known_entities,
+                                &body.bot_visuals,
+                                &body.appearance,
+                                bot_max_w,
+                                user_max_w,
+                                body.locale,
+                                theme,
+                                bridge.clone(),
+                                composer_text,
+                                reply_quote,
+                                hovered_msg_key,
+                                bubble_selections,
+                                bubble_context_menu,
+                            )),
+                    )
+                });
+
+                let row = view().w_full().min_w(px(0.0)).child(inner);
+                if animate {
+                    bind_room_fade_rise(row, 180.0, 6.0)
                 } else {
-                    let live_bubbles = split_bot_message_bubbles_streaming(&streaming.text);
-                    if live_bubbles.is_empty() {
-                        continue;
-                    }
-                    let total_bubbles = live_bubbles.len();
-                    for (b_idx, bubble_text) in live_bubbles.into_iter().enumerate() {
-                        let md_view = render_bot_markdown_with_tokens(
-                            &bubble_text,
-                            true,
-                            &memo.known_entities,
-                            &memo.bot_visuals,
-                            theme,
-                            &memo.appearance,
-                            bridge.clone(),
-                        );
-                        let mut bubble = view()
-                            .flex_shrink(1.0)
-                            .min_w(px(0.0))
-                            .max_w(bot_max_w)
-                            .overflow_hidden()
-                            .px(px(15.0))
-                            .py(px(10.0))
-                            .rounded(px(19.0))
-                            .bg(theme.bot_bubble_bg)
-                            .child(md_view);
-                        if b_idx > 0 {
-                            bubble = bubble.rounded_tl(px(7.0));
-                        }
-                        if b_idx + 1 < total_bubbles {
-                            bubble = bubble.rounded_bl(px(7.0));
-                        } else {
-                            bubble = bubble.rounded_bl(px(5.0));
-                        }
-                        bubble = attach_bubble_context_menu(
-                            bubble,
-                            format!("room:stream:{}:{b_idx}", streaming.bot_id.as_str()),
-                            streaming.sender_label.clone(),
-                            String::new(),
-                            bubble_text,
-                            bubble_selections,
-                            bubble_context_menu,
-                            bridge.clone(),
-                        );
-                        col = col.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.0))
-                                .flex_row()
-                                .items_center()
-                                .child(bubble),
-                        );
-                    }
+                    row
                 }
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.0))
-                        .pt(px(13.0))
-                        .flex_row()
-                        .items_start()
-                        .gap(px(10.0))
-                        .child(avatar_slot)
-                        .child(col),
-                );
-            }
-
-            if !memo.unreachable_members.is_empty() {
-                let labels: Vec<String> = memo
-                    .unreachable_members
-                    .iter()
-                    .map(|member| {
-                        let name = member
-                            .cached_name
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| member.bot_id.as_str());
-                        match member.instance_id.as_deref() {
-                            Some(inst) => format!("{name} (@{inst})"),
-                            None => name.to_string(),
-                        }
-                    })
-                    .collect();
-                let notice = locale.tr_fmt(
-                    "Offline peer members skipped: {members}",
-                    "已跳过离线的远程成员：{members}",
-                    "已略過離線的遠端成員：{members}",
-                    &[("members", labels.join(", "))],
-                );
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .pt(px(10.0))
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            view()
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded_full()
-                                .bg(with_alpha(theme.warning, 0.12))
-                                .border(px(1.0))
-                                .border_color(with_alpha(theme.warning, 0.25))
-                                .child(text(notice).text_size(px(11.0)).text_color(theme.warning)),
-                        ),
-                );
-            }
-
-            // Immediate 3-dot generating indicator while waiting for the first
-            // routed Bot streaming token or final reply.
-            if memo.show_typing {
-                stream = stream.child(render_typing_indicator(theme, avatar_clock));
-            }
-
-            if let Some(title) = memo.empty_room_title {
-                stream = stream.child(
-                    view()
-                        .w_full()
-                        .py(px(56.0))
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(title)
-                                .text_size(px(19.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.fg),
-                        )
-                        .child(
-                            text(locale.tr(
-                                "Mention @Bot to address a specialist, or @everyone to collaborate together.",
-                                "输入 @Bot 指定某位专家，或使用 @everyone 让所有成员一起协作。",
-                                "輸入 @Bot 指定某位專家，或使用 @everyone 讓所有成員一起協作。",
-                            ))
-                            .text_size(px(13.0))
-                            .text_color(theme.fg_muted),
-                        ),
-                );
-            }
-
-            stream.into_element()
-        })
+            },
+        )
     };
+
+    let optimistic_messages_view = {
+        let bridge = bridge.clone();
+        each(
+            room_optimistic_memo_sig,
+            |item: &RoomOptimisticMessageItem| item.send_key,
+            move |item_sig: ReadSignal<RoomOptimisticMessageItem>, _| {
+                let bridge = bridge.clone();
+                let inner = dynamic(move || {
+                    let item = item_sig.get();
+                    let user_max_w = user_bubble_max_w_length(&item.appearance);
+                    render_optimistic_user_row(
+                        &item.msg,
+                        &item.known_entities,
+                        &item.bot_visuals,
+                        item.locale,
+                        &item.appearance,
+                        bridge.clone(),
+                        px(item.top_gap_px),
+                        item.same_as_prev,
+                        item.same_as_next,
+                        user_max_w,
+                        item.theme,
+                    )
+                });
+                bind_room_fade_rise(view().w_full().min_w(px(0.0)).child(inner), 150.0, 5.0)
+            },
+        )
+    };
+
+    let live_rows_view = {
+        let room_id = room_id.clone();
+        let bridge = bridge.clone();
+        let tracker = entrance_tracker.clone();
+        each(
+            room_live_rows_memo_sig,
+            |row: &RoomLiveRowItem| row.key.clone(),
+            move |row_sig: ReadSignal<RoomLiveRowItem>, _| {
+                let row_key = row_sig.with_untracked(|r| r.key.clone());
+                let animate = tracker.take_live_entrance(&row_key);
+                render_room_live_row(
+                    room_id.clone(),
+                    row_sig,
+                    animate,
+                    avatar_clock,
+                    bridge.clone(),
+                    bubble_selections,
+                    bubble_context_menu,
+                )
+            },
+        )
+    };
+
+    let footer_status_view = dynamic(move || {
+        let Some(memo) = room_footer_memo_sig.get() else {
+            return view().into_element();
+        };
+        let theme = memo.theme;
+        let locale = memo.locale;
+        let mut col = view().w_full().min_w(px(0.0));
+
+        if !memo.unreachable_members.is_empty() {
+            let labels: Vec<String> = memo
+                .unreachable_members
+                .iter()
+                .map(|member| {
+                    let name = member
+                        .cached_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| member.bot_id.as_str());
+                    match member.instance_id.as_deref() {
+                        Some(inst) => format!("{name} (@{inst})"),
+                        None => name.to_string(),
+                    }
+                })
+                .collect();
+            let notice = locale.tr_fmt(
+                "Offline peer members skipped: {members}",
+                "已跳过离线的远程成员：{members}",
+                "已略過離線的遠端成員：{members}",
+                &[("members", labels.join(", "))],
+            );
+            col = col.child(
+                view()
+                    .w_full()
+                    .pt(px(10.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(with_alpha(theme.warning, 0.12))
+                            .border(px(1.0))
+                            .border_color(with_alpha(theme.warning, 0.25))
+                            .child(text(notice).text_size(px(11.0)).text_color(theme.warning)),
+                    ),
+            );
+        }
+
+        if memo.is_loading {
+            col = col.child(render_room_loading_skeleton(theme, avatar_clock));
+        } else if let Some(title) = memo.empty_room_title {
+            col = col.child(
+                view()
+                    .w_full()
+                    .py(px(56.0))
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        text(title)
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.fg),
+                    )
+                    .child(
+                        text(locale.tr(
+                            "Mention @Bot to address a specialist, or @everyone to collaborate together.",
+                            "输入 @Bot 指定某位专家，或使用 @everyone 让所有成员一起协作。",
+                            "輸入 @Bot 指定某位專家，或使用 @everyone 讓所有成員一起協作。",
+                        ))
+                        .text_size(px(13.0))
+                        .text_color(theme.fg_muted),
+                    ),
+            );
+        }
+
+        col.into_element()
+    });
+
+    let stream_view = view()
+        .w_full()
+        .min_w(px(0.0))
+        .max_w(move || content_max_w_length(&stream_appearance_memo.get()))
+        .px(px(24.0))
+        .pt(px(104.0))
+        .pb(px(18.0))
+        .child(persisted_messages_view)
+        .child(optimistic_messages_view)
+        .child(live_rows_view)
+        .child(footer_status_view);
 
     // Quick @mention pill strip (queue tray & reply quote live in independent memo slots below).
     // Isolated behind a fine-grained PartialEq memo so streaming chunks, unrelated Bots, and
@@ -13578,12 +15610,274 @@ fn render_room_bot_avatar_badge(
     }
 }
 
+/// Renders a persistently mounted live Group Room reply row (either a single
+/// waking/streaming Bot or a compact multi-Bot group waiting indicator).
+///
+/// The left avatar canvas and sender header subscribe only to narrow metadata
+/// memos (`avatar_memo` / `header_memo`) so streaming text chunks NEVER unmount
+/// or flicker the Bot avatar, breathing aura, or nameplate.
 #[allow(clippy::too_many_arguments)]
-fn render_room_message_row(
+fn render_room_live_row(
+    room_id: String,
+    row_sig: ReadSignal<RoomLiveRowItem>,
+    animate_entrance: bool,
+    avatar_clock: AvatarLiveClock,
+    bridge: Arc<BotSpaceBridge>,
+    bubble_selections: Stored<HashMap<String, String>>,
+    bubble_context_menu: Signal<Option<BubbleContextMenuState>>,
+) -> View {
+    let avatar_memo = computed(move || row_sig.with(RoomLiveRowItem::avatar_key));
+    let header_memo = computed(move || row_sig.with(RoomLiveRowItem::header_key));
+    let bubble_memo = computed(move || row_sig.with(RoomLiveRowItem::bubble_key));
+    let phase_memo = computed(move || row_sig.with(|r| r.phase));
+    let is_streaming_memo = computed(move || phase_memo.get() == RoomLivePhase::Streaming);
+
+    let avatar_slot = view()
+        .w(px(ROOM_BOT_AVATAR_SIZE))
+        .flex_shrink_0()
+        .pt(px(2.0))
+        .child(dynamic(move || {
+            let av = avatar_memo.get();
+            match av.avatar_spec {
+                RoomLiveAvatarSpec::Bot {
+                    bot_id,
+                    avatar: Some(avatar),
+                    ..
+                } => {
+                    let seed_key = format!("room-live:{}:{}", room_id, bot_id.as_str());
+                    bot_avatar_live_passive_reactive_motion(
+                        &seed_key,
+                        &avatar,
+                        move || match phase_memo.get() {
+                            RoomLivePhase::Thinking => AvatarMotionState::Thinking,
+                            RoomLivePhase::Streaming => AvatarMotionState::Working,
+                        },
+                        AvatarMood::Neutral,
+                        None,
+                        ROOM_BOT_AVATAR_SIZE,
+                        av.dark,
+                        true,
+                        avatar_clock,
+                    )
+                    .into_element()
+                }
+                RoomLiveAvatarSpec::Bot {
+                    avatar: None,
+                    sender_label,
+                    ..
+                } => view()
+                    .relative()
+                    .size(px(ROOM_BOT_AVATAR_SIZE))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(render_avatar_soft_halo_canvas(
+                        av.accent,
+                        ROOM_BOT_AVATAR_SIZE,
+                        avatar_clock,
+                    ))
+                    .child(
+                        view()
+                            .size(px(ROOM_BOT_AVATAR_SIZE))
+                            .rounded_full()
+                            .bg(with_alpha(av.accent, 0.16))
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(room_bot_fallback_monogram(&sender_label))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(av.accent),
+                            ),
+                    )
+                    .into_element(),
+                RoomLiveAvatarSpec::Group { members } => view()
+                    .relative()
+                    .size(px(ROOM_BOT_AVATAR_SIZE))
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .child(render_avatar_soft_halo_canvas(
+                        av.accent,
+                        ROOM_BOT_AVATAR_SIZE,
+                        avatar_clock,
+                    ))
+                    .child(bot_group_avatar(
+                        &members,
+                        ROOM_BOT_AVATAR_SIZE,
+                        av.canvas_bg,
+                        av.dark,
+                    ))
+                    .into_element(),
+            }
+        }));
+
+    let sender_header = dynamic(move || {
+        let hdr = header_memo.get();
+        let is_streaming = hdr.phase == RoomLivePhase::Streaming;
+        let phase_label = if is_streaming {
+            hdr.locale.tr("Replying", "正在回复", "正在回覆")
+        } else {
+            hdr.locale.tr("Thinking", "正在思考", "正在思考")
+        };
+        view()
+            .pl(px(4.0))
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                text(hdr.sender_label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hdr.accent),
+            )
+            .child(render_live_status_dot_canvas(
+                hdr.accent,
+                is_streaming,
+                avatar_clock,
+            ))
+            .child(
+                text(phase_label)
+                    .text_size(px(10.5))
+                    .text_color(hdr.fg_muted),
+            )
+            .into_element()
+    });
+
+    let bubble_area = when(is_streaming_memo, move || {
+        let bridge = bridge.clone();
+        let stream_body = dynamic(move || {
+            let b = bubble_memo.get();
+            let theme = b.theme;
+            let bot_max_w = bot_bubble_max_w_length(&b.appearance);
+            let live_bubbles = split_bot_message_bubbles_streaming(&b.text);
+            if live_bubbles.is_empty() {
+                return view().into_element();
+            }
+            let total_bubbles = live_bubbles.len();
+            let bot_key_id = b
+                .bot_id
+                .as_ref()
+                .map(|id| id.as_str().to_string())
+                .unwrap_or_else(|| "group".to_string());
+            let mut stack = view().w_full().min_w(px(0.0)).gap(px(3.0));
+            for (b_idx, bubble_text) in live_bubbles.into_iter().enumerate() {
+                let md_view = render_bot_markdown_with_tokens(
+                    &bubble_text,
+                    true,
+                    &b.known_entities,
+                    &b.bot_visuals,
+                    theme,
+                    &b.appearance,
+                    bridge.clone(),
+                );
+                let mut bubble = view()
+                    .flex_shrink(1.0)
+                    .min_w(px(0.0))
+                    .max_w(bot_max_w)
+                    .overflow_hidden()
+                    .px(px(15.0))
+                    .py(px(10.0))
+                    .rounded(px(19.0))
+                    .bg(theme.bot_bubble_bg)
+                    .border(px(1.0))
+                    .border_color(with_alpha(b.accent, 0.20))
+                    .child(md_view);
+                if b_idx > 0 {
+                    bubble = bubble.rounded_tl(px(7.0));
+                }
+                if b_idx + 1 < total_bubbles {
+                    bubble = bubble.rounded_bl(px(7.0));
+                } else {
+                    bubble = bubble.rounded_bl(px(5.0));
+                }
+                bubble = attach_bubble_context_menu(
+                    bubble,
+                    format!("room:stream:{bot_key_id}:{b_idx}"),
+                    b.sender_label.clone(),
+                    String::new(),
+                    bubble_text,
+                    bubble_selections,
+                    bubble_context_menu,
+                    bridge.clone(),
+                );
+                stack = stack.child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .child(bubble),
+                );
+            }
+            stack.into_element()
+        });
+        bind_room_soft_reveal(
+            view().w_full().min_w(px(0.0)).child(stream_body),
+            0.72,
+            140.0,
+        )
+    })
+    .otherwise(move || {
+        let thinking_bubble = dynamic(move || {
+            let b = bubble_memo.get();
+            let theme = b.theme;
+            let bubble = view()
+                .flex_shrink_0()
+                .px(px(15.0))
+                .py(px(12.0))
+                .rounded(px(19.0))
+                .rounded_bl(px(5.0))
+                .bg(theme.bot_bubble_bg)
+                .border(px(1.0))
+                .border_color(with_alpha(b.accent, 0.16))
+                .items_center()
+                .justify_center()
+                .child(render_typing_dots_canvas(
+                    with_alpha(b.accent, 0.85),
+                    avatar_clock,
+                ));
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .child(bubble)
+                .into_element()
+        });
+        view().w_full().min_w(px(0.0)).child(thinking_bubble)
+    });
+
+    let col = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap(px(3.0))
+        .child(sender_header)
+        .child(bubble_area);
+
+    let row = view()
+        .w_full()
+        .min_w(px(0.0))
+        .pt(px(13.0))
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(avatar_slot)
+        .child(col);
+
+    if animate_entrance {
+        bind_room_fade_rise(row, 200.0, 8.0)
+    } else {
+        row
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_room_message_row_reactive(
     msg: &BotRoomMessage,
     same_as_prev: bool,
-    same_as_next: bool,
-    bot_visuals_by_id: &HashMap<BotId, BotVisualRef>,
+    same_as_next_memo: Memo<bool>,
+    sender_visual: Option<&BotVisualRef>,
     known_entities: &[vibex_ui::inline_token::KnownInlineEntity],
     bot_visuals: &[BotTokenVisual],
     appearance: &BotSpaceAppearance,
@@ -13620,6 +15914,13 @@ fn render_room_message_row(
                 .px(px(14.0))
                 .py(px(9.5))
                 .rounded(px(19.0))
+                .rounded_br(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
                 .bg(theme.user_bubble_bg);
             if !clean_text.trim().is_empty() || !extracted_attachments.is_empty() {
                 bubble = bubble.child(render_user_message_with_tokens_and_attachments(
@@ -13635,11 +15936,6 @@ fn render_room_message_row(
             }
             if same_as_prev {
                 bubble = bubble.rounded_tr(px(7.0));
-            }
-            if same_as_next {
-                bubble = bubble.rounded_br(px(7.0));
-            } else {
-                bubble = bubble.rounded_br(px(5.0));
             }
             bubble = attach_bubble_context_menu(
                 bubble,
@@ -13739,10 +16035,6 @@ fn render_room_message_row(
             ),
         BotRoomSenderKind::Bot => {
             let msg_key = format!("room:bot:{}", msg.id);
-            let sender_visual = msg
-                .sender_bot_id
-                .as_ref()
-                .and_then(|id| bot_visuals_by_id.get(id));
             let accent = sender_visual
                 .map(|v| bot_palette(v.avatar.tile_color, theme.dark).accent)
                 .unwrap_or(theme.primary);
@@ -13773,15 +16065,17 @@ fn render_room_message_row(
                 .px(px(15.0))
                 .py(px(10.0))
                 .rounded(px(19.0))
+                .rounded_bl(move || {
+                    if same_as_next_memo.get() {
+                        px(7.0)
+                    } else {
+                        px(5.0)
+                    }
+                })
                 .bg(theme.bot_bubble_bg)
                 .child(md_view);
             if same_as_prev {
                 bubble = bubble.rounded_tl(px(7.0));
-            }
-            if same_as_next {
-                bubble = bubble.rounded_bl(px(7.0));
-            } else {
-                bubble = bubble.rounded_bl(px(5.0));
             }
             bubble = attach_bubble_context_menu(
                 bubble,
@@ -14405,17 +16699,10 @@ pub fn render_new_group_composer(
                                 .truncate(),
                         )
                         .child(
-                            text(
-                                if st.bot.description.trim().is_empty() {
-                                    locale.tr("Specialist Bot", "专属 Bot", "專屬 Bot")
-                                } else {
-                                    st.bot.description.as_str()
-                                }
-                                .to_string(),
-                            )
-                            .text_size(px(11.5))
-                            .text_color(theme.fg_muted)
-                            .truncate(),
+                            text(crate::controls::resolved_bot_description(&st.bot, locale))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_muted)
+                                .truncate(),
                         ),
                 )
                 .child(
@@ -18523,12 +20810,16 @@ mod tests {
                 speaking: false,
                 muted: false,
                 speak_replies: false,
+                stt_model_downloading: false,
+                stt_download_percent: None,
                 scene_generation: 1,
                 latest_pointer: None,
                 pending_confirm: None,
                 overlay_shapes: Vec::new(),
                 demo_recording: None,
                 linked_worker_sessions: Vec::new(),
+                computer_session_id: None,
+                ephemeral_agent_session_id: None,
                 capabilities: BotLivePlatformCapabilities {
                     display_server: ComputerPlatform::LinuxWayland,
                     audio_capture: BotLiveCapabilitySupport::Full,
@@ -26801,5 +29092,1287 @@ mod tests {
             } if *item_id == item_pr && reply_text == "Ship it"
         ));
         assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
+    }
+
+    #[test]
+    fn room_pending_responders_predicts_single_and_group_targets() {
+        use std::collections::HashMap;
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotRoomRecord, BotRoomReplyMode, BotStatusSnapshot, SessionToolSettings,
+            WorkspaceId,
+        };
+
+        let alpha = BotId::parse("bot_alpha_pred").unwrap();
+        let beta = BotId::parse("bot_beta_pred").unwrap();
+
+        let make_status =
+            |id: &BotId, name: &str, color: BotAvatarColor, expr: BotExpressionState| {
+                let avatar = BotAvatar {
+                    tile_color: color,
+                    ..BotAvatar::default()
+                };
+                BotStatusSnapshot {
+                    bot: BotRecord {
+                        id: id.clone(),
+                        slug: name.to_lowercase(),
+                        name: name.into(),
+                        description: String::new(),
+                        template_id: None,
+                        avatar,
+                        reply_style: BotReplyStyle::default(),
+                        soul: String::new(),
+                        soul_sha256: String::new(),
+                        paused: false,
+                        first_look_completed: true,
+                        default_runtime: None,
+                        autonomy_preset: BotAutonomyPreset::default(),
+                        safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                        tools: SessionToolSettings::default(),
+                        execution_policy: BotExecutionPolicy::default(),
+                        allowed_project_ids: Vec::new(),
+                        skill_project_ids: Vec::new(),
+                        home_workspace_id: WorkspaceId::new(),
+                        home_session_id: None,
+                        accepted_offers: Vec::new(),
+                        memory_config: BotMemoryConfig::default(),
+                        look_around: BotLookAroundConfig::default(),
+                        created_at_ms: 1_000,
+                        updated_at_ms: 1_000,
+                        archived_at_ms: None,
+                    },
+                    expression: expr,
+                    active_workers: Vec::new(),
+                    needs_you: Vec::new(),
+                    pending_waits: Vec::new(),
+                    open_items: Vec::new(),
+                    unread_count: 0,
+                    first_look: None,
+                    authority_host_label: "local".into(),
+                    is_headless_server: false,
+                    quota_resume_at_ms: None,
+                    pending_offers: Vec::new(),
+                    managed_sessions: Vec::new(),
+                }
+            };
+
+        let st_alpha = make_status(
+            &alpha,
+            "Alpha",
+            BotAvatarColor::Indigo,
+            BotExpressionState::Idle,
+        );
+        let st_beta = make_status(
+            &beta,
+            "Beta",
+            BotAvatarColor::Emerald,
+            BotExpressionState::Idle,
+        );
+        let mut by_id = HashMap::new();
+        by_id.insert(&alpha, &st_alpha);
+        by_id.insert(&beta, &st_beta);
+
+        let room = BotRoomRecord {
+            id: "room-pred".into(),
+            group_id: None,
+            title: "Design".into(),
+            member_bot_ids: vec![alpha.clone(), beta.clone()],
+            member_refs: Vec::new(),
+            lead_bot_id: alpha.clone(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
+            last_addressed_bot_id: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+
+        // Plain message in DefaultBot mode predicts the lead Bot immediately.
+        let opt_default = vec![super::OptimisticUserMessage {
+            text: "help check this".into(),
+            attachments: Vec::new(),
+        }];
+        assert!(matches!(
+            super::resolve_room_pending_responders(&room, &by_id, &[], &opt_default),
+            super::RoomPendingResponders::Single { ref bot_id, ref sender_label, .. }
+                if *bot_id == alpha && sender_label == "Alpha"
+        ));
+
+        // Explicit @Beta mention predicts Beta specifically.
+        let opt_beta = vec![super::OptimisticUserMessage {
+            text: "@Beta review this PR".into(),
+            attachments: Vec::new(),
+        }];
+        assert!(matches!(
+            super::resolve_room_pending_responders(&room, &by_id, &[], &opt_beta),
+            super::RoomPendingResponders::Single { ref bot_id, ref sender_label, .. }
+                if *bot_id == beta && sender_label == "Beta"
+        ));
+
+        // @everyone predicts a multi-bot group indicator.
+        let opt_all = vec![super::OptimisticUserMessage {
+            text: "@everyone brainstorm".into(),
+            attachments: Vec::new(),
+        }];
+        assert!(matches!(
+            super::resolve_room_pending_responders(&room, &by_id, &[], &opt_all),
+            super::RoomPendingResponders::Group { ref members, .. } if members.len() == 2
+        ));
+    }
+
+    #[test]
+    fn room_entrance_tracker_suppresses_initial_load_and_stream_handoffs() {
+        use vibex_core::{BotId, BotRoomMessage, BotRoomSenderKind};
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        let bot_a = BotId::parse("bot_entr_a").unwrap();
+        let bot_b = BotId::parse("bot_entr_b").unwrap();
+        let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+
+        let make_persisted = |id: &str, bot: Option<&BotId>| super::RoomPersistedMessageItem {
+            msg: BotRoomMessage {
+                id: id.into(),
+                room_id: "room-e".into(),
+                sender_kind: if bot.is_some() {
+                    BotRoomSenderKind::Bot
+                } else {
+                    BotRoomSenderKind::User
+                },
+                sender_bot_id: bot.cloned(),
+                sender_instance_id: None,
+                sender_label: "Alpha".into(),
+                text: "msg".into(),
+                routed_bot_ids: Vec::new(),
+                created_at_ms: 1_000,
+            },
+            show_time: false,
+            same_as_prev: false,
+            same_as_next: false,
+            top_gap_px: 4.0,
+            sender_visual: None,
+            known_entities: Vec::new(),
+            bot_visuals: Vec::new(),
+            appearance: Default::default(),
+            locale: Default::default(),
+            theme,
+        };
+        let make_live = |bot: &BotId| super::RoomLiveRowItem {
+            key: super::RoomLiveRowKey::Bot(bot.clone()),
+            avatar_spec: super::RoomLiveAvatarSpec::Bot {
+                bot_id: bot.clone(),
+                avatar: None,
+                sender_label: "Alpha".into(),
+            },
+            sender_label: "Alpha".into(),
+            accent: theme.primary,
+            phase: super::RoomLivePhase::Streaming,
+            text: "hi".into(),
+            known_entities: Vec::new(),
+            bot_visuals: Vec::new(),
+            appearance: Default::default(),
+            locale: Default::default(),
+            theme,
+        };
+
+        let tracker = super::RoomEntranceTracker::default();
+
+        // While initial room fetch is in flight, stay unseeded.
+        tracker.observe_persisted(&[], true, false);
+        tracker.observe_live(&[], true, false);
+
+        // Initial history load must never animate.
+        let initial = vec![
+            make_persisted("m1", None),
+            make_persisted("m2", Some(&bot_a)),
+        ];
+        tracker.observe_persisted(&initial, false, false);
+        tracker.observe_live(&[], false, false);
+        assert!(!tracker.take_persisted_entrance("m1"));
+        assert!(!tracker.take_persisted_entrance("m2"));
+
+        // Bot A starts streaming live -> live row animates once.
+        let live_a = vec![make_live(&bot_a)];
+        tracker.observe_live(&live_a, false, false);
+        assert!(tracker.take_live_entrance(&super::RoomLiveRowKey::Bot(bot_a.clone())));
+        assert!(!tracker.take_live_entrance(&super::RoomLiveRowKey::Bot(bot_a.clone())));
+
+        // Atomic handoff Order A: `observe_persisted` runs BEFORE `observe_live` exits Bot A.
+        let mut with_handoff = initial.clone();
+        with_handoff.push(make_persisted("m3", Some(&bot_a)));
+        tracker.observe_persisted(&with_handoff, false, false);
+        tracker.observe_live(&[], false, false);
+        assert!(
+            !tracker.take_persisted_entrance("m3"),
+            "streaming-to-persisted handoff must not replay entrance animation"
+        );
+
+        // Atomic handoff Order B: `observe_live` exits Bot B BEFORE `observe_persisted` lands.
+        let live_b = vec![make_live(&bot_b)];
+        tracker.observe_live(&live_b, false, false);
+        assert!(tracker.take_live_entrance(&super::RoomLiveRowKey::Bot(bot_b.clone())));
+        tracker.observe_live(&[], false, false);
+        with_handoff.push(make_persisted("m4", Some(&bot_b)));
+        tracker.observe_persisted(&with_handoff, false, false);
+        assert!(
+            !tracker.take_persisted_entrance("m4"),
+            "streaming-to-persisted handoff must suppress entrance regardless of memo order"
+        );
+
+        // A direct non-streamed Bot reply arriving later DOES animate cleanly.
+        with_handoff.push(make_persisted("m5", Some(&bot_a)));
+        tracker.observe_persisted(&with_handoff, false, false);
+        assert!(tracker.take_persisted_entrance("m5"));
+    }
+
+    #[test]
+    fn room_chat_streaming_keeps_persisted_rows_and_live_avatar_mounted() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy,
+            BotExpressionState, BotId, BotLookAroundConfig, BotMemoryConfig, BotRecord,
+            BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind,
+            BotStatusSnapshot, SessionToolSettings, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotRoomStreamingReply, BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget},
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let room_id = "room_stream_stable".to_string();
+        let alpha_id = BotId::parse("bot_room_stream_alpha").unwrap();
+        let alpha_avatar = BotAvatar {
+            tile_color: BotAvatarColor::Indigo,
+            ..BotAvatar::default()
+        };
+
+        let mut initial_snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Room(room_id.clone()),
+            ..Default::default()
+        };
+        initial_snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: alpha_id.clone(),
+                slug: "alpha".into(),
+                name: "Alpha".into(),
+                description: String::new(),
+                template_id: None,
+                avatar: alpha_avatar,
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: None,
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        });
+        initial_snap.rooms.push(BotRoomRecord {
+            id: room_id.clone(),
+            group_id: None,
+            title: "Core Team".into(),
+            lead_bot_id: alpha_id.clone(),
+            last_addressed_bot_id: None,
+            member_bot_ids: vec![alpha_id.clone()],
+            member_refs: Vec::new(),
+            reply_mode: BotRoomReplyMode::DefaultBot,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        });
+        initial_snap.room_messages.push(BotRoomMessage {
+            id: "rmsg-history-1".into(),
+            room_id: room_id.clone(),
+            sender_kind: BotRoomSenderKind::Bot,
+            sender_bot_id: Some(alpha_id.clone()),
+            sender_instance_id: None,
+            sender_label: "Alpha".into(),
+            text: "Historical message stays mounted".into(),
+            routed_bot_ids: Vec::new(),
+            created_at_ms: 1_100,
+        });
+
+        let (bridge, _rx) = BotSpaceBridge::new(initial_snap.clone());
+        type RoomStableSetup = (String, BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static ROOM_STABLE_SETUP: RefCell<Option<RoomStableSetup>> = const { RefCell::new(None) };
+        }
+        ROOM_STABLE_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((room_id.clone(), alpha_id.clone(), initial_snap, bridge));
+        });
+
+        #[component]
+        fn RoomStreamStableStage() -> impl IntoElement {
+            let (room_id, alpha_id, snap, bridge) = ROOM_STABLE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("room stable setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            let rid_p1 = room_id.clone();
+            let rid_p2 = room_id.clone();
+            let rid_p4 = room_id.clone();
+            let alpha_p2 = alpha_id.clone();
+            let alpha_p4 = alpha_id;
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || {
+                            let rid = rid_p1.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.sending_room_ids.push(rid);
+                            });
+                        })
+                        .child(text("__room_phase_1_waiting__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            let rid = rid_p2.clone();
+                            let bid = alpha_p2.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.room_streaming_replies.push(BotRoomStreamingReply {
+                                    room_id: rid,
+                                    bot_id: bid,
+                                    sender_label: "Alpha".into(),
+                                    text: "First chunk".into(),
+                                });
+                            });
+                        })
+                        .child(text("__room_phase_2_stream_1__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.room_streaming_replies[0].text =
+                                    "First chunk, second chunk, third chunk!".into();
+                            });
+                        })
+                        .child(text("__room_phase_3_stream_2__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            let rid = rid_p4.clone();
+                            let bid = alpha_p4.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.sending_room_ids.clear();
+                                s.room_streaming_replies.clear();
+                                s.room_messages.push(BotRoomMessage {
+                                    id: "rmsg-final-2".into(),
+                                    room_id: rid,
+                                    sender_kind: BotRoomSenderKind::Bot,
+                                    sender_bot_id: Some(bid),
+                                    sender_instance_id: None,
+                                    sender_label: "Alpha".into(),
+                                    text: "First chunk, second chunk, third chunk!".into(),
+                                    routed_bot_ids: Vec::new(),
+                                    created_at_ms: 1_200,
+                                });
+                            });
+                        })
+                        .child(text("__room_phase_4_settled__")),
+                )
+                .child(super::render_room_chat_stage(
+                    room_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    signal(String::new()),
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<RoomStreamStableStage>(|| ());
+        core.mount_root(&root);
+
+        let mut kinds = HashMap::<NodeId, ViewKind>::new();
+        let mut parents = HashMap::<NodeId, NodeId>::new();
+        let mut children = HashMap::<NodeId, Vec<NodeId>>::new();
+        let mut texts = HashMap::<NodeId, String>::new();
+        let mut pressable = HashSet::<NodeId>::new();
+        let mut live_nodes = HashSet::<NodeId>::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    kinds: &mut HashMap<NodeId, ViewKind>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    children: &mut HashMap<NodeId, Vec<NodeId>>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    live_nodes: &mut HashSet<NodeId>| {
+            for _ in 0..8 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, kind } => {
+                            kinds.insert(id, kind);
+                            live_nodes.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            if let Some(prev) = parents.insert(child, parent)
+                                && let Some(sibs) = children.get_mut(&prev)
+                            {
+                                sibs.retain(|&c| c != child);
+                            }
+                            let sibs = children.entry(parent).or_default();
+                            if !sibs.contains(&child) {
+                                sibs.push(child);
+                            }
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            if let Some(parent) = parents.remove(&id)
+                                && let Some(sibs) = children.get_mut(&parent)
+                            {
+                                sibs.retain(|&c| c != id);
+                            }
+                            live_nodes.remove(&id);
+                            texts.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_btn = |label: &str,
+                        parents: &HashMap<NodeId, NodeId>,
+                        texts: &HashMap<NodeId, String>,
+                        pressable: &HashSet<NodeId>|
+         -> NodeId {
+            let mut cur = texts
+                .iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| panic!("missing button label {label}"));
+            for _ in 0..8 {
+                if pressable.contains(&cur) {
+                    return cur;
+                }
+                cur = *parents.get(&cur).expect("button ancestor");
+            }
+            panic!("no pressable ancestor for {label}")
+        };
+        let find_nearby_canvas = |start: NodeId,
+                                  parents: &HashMap<NodeId, NodeId>,
+                                  children: &HashMap<NodeId, Vec<NodeId>>,
+                                  kinds: &HashMap<NodeId, ViewKind>,
+                                  live_nodes: &HashSet<NodeId>|
+         -> NodeId {
+            let mut ancestor = start;
+            for _ in 0..12 {
+                let mut stack = vec![ancestor];
+                while let Some(node) = stack.pop() {
+                    if live_nodes.contains(&node) && kinds.get(&node) == Some(&ViewKind::Canvas) {
+                        return node;
+                    }
+                    if let Some(kids) = children.get(&node) {
+                        stack.extend(kids.iter().copied());
+                    }
+                }
+                let Some(&p) = parents.get(&ancestor) else {
+                    break;
+                };
+                ancestor = p;
+            }
+            panic!("expected synchronous Canvas avatar in message row subtree");
+        };
+
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        let history_text_id = texts
+            .iter()
+            .find(|(_, t)| t.contains("Historical message stays mounted"))
+            .map(|(&id, _)| id)
+            .expect("historical bot message mounted");
+        let history_avatar_canvas_id =
+            find_nearby_canvas(history_text_id, &parents, &children, &kinds, &live_nodes);
+        let initial_canvases: HashSet<NodeId> = live_nodes
+            .iter()
+            .copied()
+            .filter(|id| kinds.get(id) == Some(&ViewKind::Canvas))
+            .collect();
+        let initial_images = live_nodes
+            .iter()
+            .filter(|id| kinds.get(id) == Some(&ViewKind::Image))
+            .count();
+        assert_eq!(
+            initial_images, 0,
+            "group room avatars must not rely on deferred ViewKind::Image SVGs"
+        );
+
+        // Phase 1: Immediately after send (`sending_room_ids` set, before any streaming chunk)
+        // the predicted Bot's live avatar canvas mounts right away.
+        let p1_btn = find_btn("__room_phase_1_waiting__", &parents, &texts, &pressable);
+        core.component_event(p1_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        let after_waiting_canvases: HashSet<NodeId> = live_nodes
+            .iter()
+            .copied()
+            .filter(|id| kinds.get(id) == Some(&ViewKind::Canvas))
+            .collect();
+        let new_live_canvases: HashSet<NodeId> = after_waiting_canvases
+            .difference(&initial_canvases)
+            .copied()
+            .collect();
+        assert!(
+            new_live_canvases.len() >= 2,
+            "pre-stream waiting row should immediately mount Bot live avatar + halo/status canvases"
+        );
+        assert!(
+            live_nodes.contains(&history_text_id) && live_nodes.contains(&history_avatar_canvas_id),
+            "historical persisted message and its avatar canvas must stay mounted when live waiting starts"
+        );
+
+        // Phase 2: Backend starts streaming tokens for the SAME Bot.
+        let p2_btn = find_btn("__room_phase_2_stream_1__", &parents, &texts, &pressable);
+        core.component_event(p2_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        // Phase 3: More streaming chunks arrive.
+        let p3_btn = find_btn("__room_phase_3_stream_2__", &parents, &texts, &pressable);
+        core.component_event(p3_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        // Historical message + its avatar canvas AND the live Bot's avatar + halo canvases
+        // stayed mounted across pre-stream waiting -> first chunk -> subsequent deltas!
+        assert!(
+            live_nodes.contains(&history_text_id),
+            "historical message node must NEVER unmount during streaming"
+        );
+        assert!(
+            live_nodes.contains(&history_avatar_canvas_id),
+            "historical Bot avatar canvas must NEVER unmount during streaming"
+        );
+        let surviving_live_canvases = new_live_canvases
+            .iter()
+            .filter(|id| live_nodes.contains(id))
+            .count();
+        assert!(
+            surviving_live_canvases >= 2,
+            "streaming Bot avatar & halo canvases must stay continuously mounted from pre-stream waiting through streaming deltas (survived={surviving_live_canvases})"
+        );
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("First chunk, second chunk, third chunk!")),
+            "streaming text should update in place"
+        );
+
+        // Phase 4: Atomic completion handoff into persisted BotRoomMessage keeps
+        // the earlier history mounted and renders zero deferred ViewKind::Image avatars.
+        let p4_btn = find_btn("__room_phase_4_settled__", &parents, &texts, &pressable);
+        core.component_event(p4_btn, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut children,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        assert!(live_nodes.contains(&history_text_id));
+        assert!(live_nodes.contains(&history_avatar_canvas_id));
+        assert_eq!(
+            live_nodes
+                .iter()
+                .filter(|id| kinds.get(id) == Some(&ViewKind::Image))
+                .count(),
+            0,
+            "settled room messages must render synchronous Canvas avatars without ViewKind::Image"
+        );
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("First chunk, second chunk, third chunk!")),
+            "settled persisted message text should remain visible immediately after handoff"
+        );
+    }
+
+    #[test]
+    fn direct_entrance_tracker_suppresses_initial_load_topic_switch_and_stream_handoffs() {
+        use vibex_core::{BotAvatarColor, BotId, VibexSessionId};
+
+        use crate::{bridge::BotSpaceSnapshot, theme::SpaceTheme};
+
+        let bot_id = BotId::parse("bot_direct_entr").unwrap();
+        let sid_1 = Some(VibexSessionId::parse("session_direct_entr_1").unwrap());
+        let sid_2 = Some(VibexSessionId::parse("session_direct_entr_2").unwrap());
+        let theme = SpaceTheme::from_snapshot(&BotSpaceSnapshot::default());
+
+        let make_item = |key: &str, entry: super::DirectStreamEntry| super::DirectPersistedItem {
+            key: key.to_string(),
+            entry,
+            show_time: false,
+            same_as_prev: false,
+            same_as_next: false,
+            top_gap_px: 4.0,
+            bot_id: bot_id.clone(),
+            bot_name: "Alpha".into(),
+            tile_color: BotAvatarColor::Indigo,
+            active_session_id: sid_1.clone(),
+            known_entities: Vec::new(),
+            bot_visuals: Vec::new(),
+            ui_surface_snapshot: None,
+            ui_surface_inline_state: None,
+            inline_canvas_capable: false,
+            is_canvas_active: false,
+            appearance: Default::default(),
+            locale: Default::default(),
+            theme,
+        };
+
+        let tracker = super::DirectEntranceTracker::default();
+
+        // While loading, stay unseeded so the first loaded history batch does not cascade.
+        tracker.observe_persisted(&sid_1, &[], true, false);
+        let initial = vec![make_item(
+            "agent:m1",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "m1".into(),
+                text: "Hello".into(),
+                ts_ms: 1_000,
+            },
+        )];
+        tracker.observe_persisted(&sid_1, &initial, false, false);
+        assert!(!tracker.take_entrance("agent:m1"));
+
+        // Live streaming followed by finalized AgentMessage suppresses entrance replay.
+        tracker.observe_streaming(&sid_1, true);
+        let mut with_handoff = initial.clone();
+        with_handoff.push(make_item(
+            "agent:m2",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "m2".into(),
+                text: "Streamed answer".into(),
+                ts_ms: 1_100,
+            },
+        ));
+        tracker.observe_persisted(&sid_1, &with_handoff, false, false);
+        tracker.observe_streaming(&sid_1, false);
+        assert!(
+            !tracker.take_entrance("agent:m2"),
+            "streaming-to-final Direct Bot handoff must not replay entrance animation"
+        );
+
+        // A genuinely new non-streamed Bot message animates cleanly.
+        with_handoff.push(make_item(
+            "agent:m3",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "m3".into(),
+                text: "Proactive note".into(),
+                ts_ms: 1_200,
+            },
+        ));
+        tracker.observe_persisted(&sid_1, &with_handoff, false, false);
+        assert!(tracker.take_entrance("agent:m3"));
+
+        // Switching to a different topic session re-seeds without cascading existing rows.
+        let topic2_initial = vec![make_item(
+            "agent:t2_m1",
+            super::DirectStreamEntry::AgentMessage {
+                item_id: "t2_m1".into(),
+                text: "Topic 2 history".into(),
+                ts_ms: 2_000,
+            },
+        )];
+        tracker.observe_persisted(&sid_2, &topic2_initial, false, false);
+        assert!(!tracker.take_entrance("agent:t2_m1"));
+    }
+
+    #[test]
+    fn direct_chat_streaming_and_header_behavior_keep_history_and_avatar_mounted() {
+        use std::{
+            cell::RefCell,
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+
+        use nsh_base::button;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, Points, Size,
+            TextEngine, TextLayout, ViewKind,
+            element::{IntoElement, Root, component},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentMessageDeltaPayload, AgentMessagePayload, AgentSessionSafety, BotAutonomyPreset,
+            BotAvatar, BotAvatarColor, BotExecutionPolicy, BotExpressionState, BotId,
+            BotLookAroundConfig, BotMemoryConfig, BotRecord, BotReplyStyle, BotStatusSnapshot,
+            SessionToolSettings, TimelineItemId, TimelinePayload, UserMessagePayload,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceSnapshot, BotSpaceViewTarget},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 20.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(20.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::parse("bot_direct_stable").unwrap();
+        let peer_bot_id = BotId::parse("bot_direct_peer").unwrap();
+        let sid = VibexSessionId::parse("session_direct_stable").unwrap();
+
+        let make_status = |id: &BotId, name: &str, color: BotAvatarColor| BotStatusSnapshot {
+            bot: BotRecord {
+                id: id.clone(),
+                slug: name.to_lowercase(),
+                name: name.into(),
+                description: String::new(),
+                template_id: None,
+                avatar: BotAvatar {
+                    tile_color: color,
+                    ..BotAvatar::default()
+                },
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::Idle,
+            active_workers: Vec::new(),
+            needs_you: Vec::new(),
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+            managed_sessions: Vec::new(),
+        };
+
+        // Start in loading state (empty timeline, direct_timeline_loading = true) so
+        // Empty Hero must stay hidden while the top 68px floating avatar mounts immediately.
+        let mut initial_snap = BotSpaceSnapshot {
+            target: BotSpaceViewTarget::Bot(bot_id.clone()),
+            direct_timeline_loading: true,
+            ..Default::default()
+        };
+        initial_snap
+            .statuses
+            .push(make_status(&bot_id, "Alpha", BotAvatarColor::Indigo));
+        initial_snap
+            .statuses
+            .push(make_status(&peer_bot_id, "Beta", BotAvatarColor::Emerald));
+        initial_snap
+            .selected_session_by_bot
+            .insert(bot_id.clone(), sid.clone());
+
+        let (bridge, _rx) = BotSpaceBridge::new(initial_snap.clone());
+        type DirectStableSetup = (BotId, VibexSessionId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static DIRECT_STABLE_SETUP: RefCell<Option<DirectStableSetup>> = const { RefCell::new(None) };
+        }
+        DIRECT_STABLE_SETUP.with(|slot| {
+            *slot.borrow_mut() = Some((bot_id.clone(), sid.clone(), initial_snap, bridge));
+        });
+
+        #[component]
+        fn DirectStreamStableStage() -> impl IntoElement {
+            let (bot_id, sid, snap, bridge) = DIRECT_STABLE_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("direct stable setup");
+            let snapshot = signal(snap);
+            let composer_text = signal(String::new());
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            let sid_loaded = sid.clone();
+            let sid_s1 = sid.clone();
+            let sid_s2 = sid.clone();
+            let sid_final = sid;
+
+            let mk =
+                |session_id: &VibexSessionId, seq: i64, ts_ms: i64, payload: TimelinePayload| {
+                    let mut item = make_item(seq, ts_ms, payload);
+                    item.id =
+                        TimelineItemId::parse(format!("timeline_direct_stable_{seq}")).unwrap();
+                    item.session_id = session_id.clone();
+                    item
+                };
+
+            view()
+                .size_full()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    button()
+                        .on_press(move || {
+                            let s_id = sid_loaded.clone();
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.direct_timeline_loading = false;
+                                s.direct_timeline.push(mk(
+                                    &s_id,
+                                    1,
+                                    1_000,
+                                    TimelinePayload::UserMessage(UserMessagePayload {
+                                        text: "Check @Beta status".into(),
+                                        ..Default::default()
+                                    }),
+                                ));
+                                s.direct_timeline.push(mk(
+                                    &s_id,
+                                    2,
+                                    1_100,
+                                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                                        text: "PERSISTED_HISTORY_DIRECT_SENTINEL".into(),
+                                        is_final: true,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p1_loaded__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            composer_text.set("typing changes gaze".to_string());
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.left_sidebar_visible = !s.left_sidebar_visible;
+                                s.statuses[0].expression = BotExpressionState::Working;
+                                s.direct_session_running = Some(true);
+                                s.direct_timeline.push(mk(
+                                    &sid_s1,
+                                    3,
+                                    1_200,
+                                    TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                                        text_delta: "Stream part 1 ".into(),
+                                        chunk_index: 0,
+                                        phase: None,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p2_stream_1__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.direct_timeline.push(mk(
+                                    &sid_s2,
+                                    4,
+                                    1_250,
+                                    TimelinePayload::AgentMessageDelta(AgentMessageDeltaPayload {
+                                        text_delta: "and part 2!".into(),
+                                        chunk_index: 1,
+                                        phase: None,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p3_stream_2__")),
+                )
+                .child(
+                    button()
+                        .on_press(move || {
+                            snapshot.update(|s| {
+                                s.revision += 1;
+                                s.statuses[0].expression = BotExpressionState::Idle;
+                                s.direct_session_running = Some(false);
+                                s.direct_timeline.push(mk(
+                                    &sid_final,
+                                    5,
+                                    1_300,
+                                    TimelinePayload::AgentMessage(AgentMessagePayload {
+                                        text: "Stream part 1 and part 2!".into(),
+                                        is_final: true,
+                                    }),
+                                ));
+                            });
+                        })
+                        .child(text("__direct_p4_final__")),
+                )
+                .child(super::render_direct_chat_stage(
+                    bot_id,
+                    snapshot,
+                    theme_memo,
+                    bridge,
+                    composer_text,
+                    signal(None),
+                    signal(None),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    signal(false),
+                    BotRuntimePickerSignals::new(),
+                    signal(false),
+                    signal(0usize),
+                    avatar_clock,
+                ))
+        }
+
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(680.0),
+            },
+        );
+        let root = Root::new::<DirectStreamStableStage>(|| ());
+        core.mount_root(&root);
+
+        let mut kinds = HashMap::<NodeId, ViewKind>::new();
+        let mut parents = HashMap::<NodeId, NodeId>::new();
+        let mut frames = HashMap::<NodeId, (f32, f32)>::new();
+        let mut texts = HashMap::<NodeId, String>::new();
+        let mut pressable = HashSet::<NodeId>::new();
+        let mut live_nodes = HashSet::<NodeId>::new();
+        let pump = |core: &mut Core<SimpleTextEngine>,
+                    kinds: &mut HashMap<NodeId, ViewKind>,
+                    parents: &mut HashMap<NodeId, NodeId>,
+                    frames: &mut HashMap<NodeId, (f32, f32)>,
+                    texts: &mut HashMap<NodeId, String>,
+                    pressable: &mut HashSet<NodeId>,
+                    live_nodes: &mut HashSet<NodeId>| {
+            for _ in 0..8 {
+                let Some(batch) = core.commit() else {
+                    break;
+                };
+                for item in batch.items {
+                    match item {
+                        MountItem::Create { id, kind } => {
+                            kinds.insert(id, kind);
+                            live_nodes.insert(id);
+                        }
+                        MountItem::Insert { parent, child, .. } => {
+                            parents.insert(child, parent);
+                        }
+                        MountItem::Frame { id, frame } => {
+                            frames.insert(id, (frame.size.width.0, frame.size.height.0));
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::Events { id, events } => {
+                            if events.contains(EventKind::Press) {
+                                pressable.insert(id);
+                            } else {
+                                pressable.remove(&id);
+                            }
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            live_nodes.remove(&id);
+                            frames.remove(&id);
+                            texts.remove(&id);
+                            parents.remove(&id);
+                            pressable.remove(&id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        };
+        let find_btn = |label: &str,
+                        parents: &HashMap<NodeId, NodeId>,
+                        texts: &HashMap<NodeId, String>,
+                        pressable: &HashSet<NodeId>|
+         -> NodeId {
+            let mut cur = texts
+                .iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| panic!("missing button label {label}"));
+            for _ in 0..8 {
+                if pressable.contains(&cur) {
+                    return cur;
+                }
+                cur = *parents.get(&cur).expect("button ancestor");
+            }
+            panic!("no pressable ancestor for {label}")
+        };
+
+        // Phase 0: Loading state suppresses Empty Hero flash and keeps the top 68px Bot avatar canvas mounted.
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        assert!(
+            !texts
+                .values()
+                .any(|t| t.contains("Say hi, delegate a task")),
+            "empty hero must not flash while direct_timeline_loading is true"
+        );
+        let top_avatar_canvases: Vec<NodeId> = live_nodes
+            .iter()
+            .copied()
+            .filter(|id| {
+                kinds.get(id) == Some(&ViewKind::Canvas)
+                    && frames
+                        .get(id)
+                        .is_some_and(|&(w, h)| (w - 68.0).abs() < 1.0 && (h - 68.0).abs() < 1.0)
+            })
+            .collect();
+        assert_eq!(
+            top_avatar_canvases.len(),
+            1,
+            "expected top floating 68px Bot avatar canvas during loading state"
+        );
+        let top_avatar_canvas_id = top_avatar_canvases[0];
+
+        // Phase 1: Initial history lands (including an inline @Beta token).
+        let p1 = find_btn("__direct_p1_loaded__", &parents, &texts, &pressable);
+        core.component_event(p1, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        let history_text_id = texts
+            .iter()
+            .find(|(_, t)| t.contains("PERSISTED_HISTORY_DIRECT_SENTINEL"))
+            .map(|(&id, _)| id)
+            .expect("persisted history message mounted");
+        assert!(
+            live_nodes.contains(&top_avatar_canvas_id),
+            "top floating Bot avatar must stay mounted when initial history finishes loading"
+        );
+        assert_eq!(
+            live_nodes
+                .iter()
+                .filter(|id| kinds.get(id) == Some(&ViewKind::Image))
+                .count(),
+            0,
+            "inline @Bot avatars must render synchronously via Canvas, not ViewKind::Image"
+        );
+
+        // Phase 2 & 3: Typing (gaze change), sidebar toggle, Working expression, and streaming chunks.
+        let p2 = find_btn("__direct_p2_stream_1__", &parents, &texts, &pressable);
+        core.component_event(p2, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        let p3 = find_btn("__direct_p3_stream_2__", &parents, &texts, &pressable);
+        core.component_event(p3, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+
+        assert!(
+            live_nodes.contains(&top_avatar_canvas_id),
+            "top 68px Bot avatar canvas must NEVER unmount across typing gaze, sidebar toggle, or streaming"
+        );
+        assert!(
+            live_nodes.contains(&history_text_id),
+            "persisted Direct Bot history row must NEVER unmount during streaming deltas"
+        );
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("Stream part 1 and part 2!")),
+            "streaming Direct Bot reply should update in place"
+        );
+
+        // Phase 4: Finalized AgentMessage settles cleanly with history & top avatar untouched.
+        let p4 = find_btn("__direct_p4_final__", &parents, &texts, &pressable);
+        core.component_event(p4, EventKind::Press, &EventPayload::None);
+        pump(
+            &mut core,
+            &mut kinds,
+            &mut parents,
+            &mut frames,
+            &mut texts,
+            &mut pressable,
+            &mut live_nodes,
+        );
+        assert!(live_nodes.contains(&top_avatar_canvas_id));
+        assert!(live_nodes.contains(&history_text_id));
+        assert!(
+            texts
+                .values()
+                .any(|t| t.contains("Stream part 1 and part 2!")),
+            "finalized Direct Bot message should stay visible after streaming handoff"
+        );
     }
 }
