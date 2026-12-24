@@ -406,6 +406,23 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         NewSessionMode::Group if room_available() => NewSessionMode::Group,
         _ => NewSessionMode::Session,
     };
+    {
+        let create_hotkey = create.clone();
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                let is_session = untracked(effective_mode) == NewSessionMode::Session;
+                if is_session && untracked(can_create) {
+                    create_hotkey();
+                }
+            },
+        );
+    }
     let runtime_for_bot_summary = runtime_summary;
     let on_open_runtime_bot = runtime.on_open.clone();
 
@@ -413,6 +430,7 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
         .flex_1()
         .min_h(px(0.0))
         .flex_col()
+        .px_safe_area()
         .pb_keyboard()
         .child(when(
             move || effective_mode() == NewSessionMode::Session,
@@ -494,8 +512,7 @@ pub fn new_session(host: NewSessionHost) -> impl IntoElement {
                             on_arm_entry,
                         ))
                         .child(
-                            view()
-                                .w_full()
+                            crate::layout::centered_column(crate::layout::PROSE_MAX_WIDTH)
                                 .flex_shrink_0()
                                 .gap(px(theme::SPACING_SM))
                                 .px(px(theme::SPACING_MD))

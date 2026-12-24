@@ -46,6 +46,7 @@ use vibex_ui::{AgentProviderBindingEditorState, ProjectionCredentialSurface};
 
 mod auth_terminal_modal;
 mod controller_agents;
+mod controller_plugins;
 mod controller_providers;
 mod controller_resources;
 mod nsh_bridge;
@@ -206,6 +207,25 @@ pub(crate) enum ManagementEvent {
     AgentUpdatePolicyChanged {
         agent_id: String,
         policy: Option<vibex_core::AgentPerAgentUpdatePolicy>,
+    },
+    /// User asked to open an installed plugin's `nsh(js)` UI view from Config
+    /// Center into its declared desktop extension slot.
+    OpenPluginView {
+        plugin_id: String,
+        view_id: String,
+    },
+    /// Installed plugins or their permissions/lifecycle changed and the
+    /// desktop `PluginSlotManager` should synchronize active slots & watchers.
+    PluginsCatalogChanged,
+    /// A theme plugin was installed, toggled, uninstalled, previewed, or
+    /// reverted so the workbench must refresh its window backdrop and Settings
+    /// theme catalog cards.
+    ThemeAppearanceChanged,
+    /// User committed a plugin theme via "Install & apply" or "Apply theme"
+    /// and the workbench must persist the new theme selection immediately.
+    ApplyPluginTheme {
+        light_id: Option<String>,
+        dark_id: Option<String>,
     },
 }
 
@@ -444,6 +464,10 @@ struct AgentInstallTracker {
 
 pub struct ManagementCenter {
     runtime: Option<Arc<DesktopRuntime>>,
+    /// Local desktop home directory remembered across remote-instance switches
+    /// so live theme try-on previews can always stage Theme Pack v2 assets
+    /// locally for the desktop shell.
+    local_home_dir: Option<PathBuf>,
     /// Authority-agnostic handle for the sections whose Remote v2 contract is
     /// implemented. A paired runtime leaves `runtime` empty, so these sections
     /// are the only ones that can drive a headless authority.
@@ -874,6 +898,7 @@ pub struct ManagementCenter {
     /// starting a new Prompt, and deleting the open one are one transition
     /// instead of three states that can disagree.
     selected_prompt_id: Option<String>,
+    plugins: controller_plugins::PluginCenterHostState,
     nsh: nsh_bridge::ManagementNshState,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -1044,6 +1069,7 @@ impl ManagementCenter {
         ];
         Self {
             runtime: None,
+            local_home_dir: None,
             backend: None,
             terminal_transport: None,
             navigation: ManagementNavigation::default(),
@@ -1240,6 +1266,7 @@ impl ManagementCenter {
             prompt_name,
             prompt_body,
             selected_prompt_id: None,
+            plugins: controller_plugins::PluginCenterHostState::default(),
             nsh: nsh_bridge::ManagementNshState::default(),
             _subscriptions: subscriptions,
         }
@@ -1277,6 +1304,7 @@ impl ManagementCenter {
         self.nsh.agent_detail_open = false;
         self.nsh.agent_provider_modal.open = false;
         self.nsh.native_import_modal_open = false;
+        self.plugins.reset();
         self.profile_secret_task = None;
         self.provider_create_page_open = false;
         self.route_group_page_open = false;
@@ -1299,6 +1327,13 @@ impl ManagementCenter {
         self.notice = None;
         self.nsh.clear_inline_feedback();
         cx.notify();
+    }
+
+    /// Records the local desktop home directory so live theme try-on previews
+    /// can always stage Theme Pack v2 assets locally even when the active
+    /// management scope is bound to a paired remote authority.
+    pub fn set_local_home_dir(&mut self, home_dir: PathBuf) {
+        self.local_home_dir = Some(home_dir);
     }
 
     /// Installs the authority-agnostic backend handle.
@@ -1460,6 +1495,7 @@ impl ManagementCenter {
         if runtime_changed {
             self.reset_for_instance_switch(cx);
         }
+        self.local_home_dir = Some(runtime.config().home_dir.clone());
         self.runtime = Some(runtime);
         self.error = None;
         self.notice = None;
@@ -3602,10 +3638,14 @@ impl ManagementCenter {
             self.collapse_dismissed_route_group_recommendations(cx);
         }
         if section != previous {
+            if previous == ManagementSection::Plugins && self.plugins.theme_preview.is_some() {
+                self.revert_plugin_theme_preview(None, cx);
+            }
             match section {
                 ManagementSection::Mcp => self.open_mcp_market(cx),
                 ManagementSection::Skills => self.open_skill_market(cx),
                 ManagementSection::PromptsHooks => self.nsh.bump_prompt_editor(),
+                ManagementSection::Plugins => self.open_plugins_section(cx),
                 _ => {}
             }
         }
@@ -5602,9 +5642,9 @@ impl ManagementCenter {
     }
 
     fn present_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let error = self.error.take();
+        let error = self.error.take().or_else(|| self.plugins.error.take());
         let agent_auth_error = self.agent_auth_error.take();
-        let notice = self.notice.take();
+        let notice = self.notice.take().or_else(|| self.plugins.notice.take());
 
         if let Some(ref err) = error {
             self.nsh.inline_error = Some(err.clone());
@@ -9951,6 +9991,7 @@ fn management_primary_section(section: ManagementSection) -> ManagementSection {
         ManagementSection::Mcp => ManagementSection::Mcp,
         ManagementSection::Skills => ManagementSection::Skills,
         ManagementSection::PromptsHooks => ManagementSection::PromptsHooks,
+        ManagementSection::Plugins => ManagementSection::Plugins,
     }
 }
 
@@ -14082,6 +14123,10 @@ fn save(cx: &mut Context<Self>) {
             management_primary_section(ManagementSection::PromptsHooks),
             ManagementSection::PromptsHooks
         );
+        assert_eq!(
+            management_primary_section(ManagementSection::Plugins),
+            ManagementSection::Plugins
+        );
         // Removed legacy hidden sections normalize safely to Agents while
         // preserving enum deserialization compatibility.
         for section in [
@@ -14106,6 +14151,7 @@ fn save(cx: &mut Context<Self>) {
         assert!(nav_ui.contains("ManagementSection::Mcp"));
         assert!(nav_ui.contains("ManagementSection::Skills"));
         assert!(nav_ui.contains("ManagementSection::PromptsHooks"));
+        assert!(nav_ui.contains("ManagementSection::Plugins"));
         assert!(!nav_ui.contains("ManagementSection::Advanced"));
         assert!(!nav_ui.contains("ManagementSection::Scheduled"));
         assert!(!nav_ui.contains("ManagementSection::Automation"));

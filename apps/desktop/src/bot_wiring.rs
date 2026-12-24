@@ -14,9 +14,10 @@ use std::rc::Rc;
 
 use base64::Engine as _;
 use gpui::{
-    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Task, WeakEntity, Window,
-    div, prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, BoxShadow, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, WeakEntity, Window, div, hsla, prelude::FluentBuilder as _, px, relative,
+    rems,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
@@ -73,6 +74,158 @@ fn bot_text_filled(
     args: &[(&str, String)],
 ) -> String {
     bot_locale().tr_fmt(en, zh_cn, zh_tw, args)
+}
+
+type FrostedModeTabSelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Frosted-glass variant of the sidebar's two-way `Projects | Bots` segmented
+/// switcher. Keeps the same `2rem` segmented geometry and spring-sliding thumb
+/// as `gpui-component`'s `TabBar::segmented`, using translucent glass fills so
+/// the sidebar's OS vibrancy or blurred wallpaper shines through both the track
+/// and the active pill.
+#[derive(IntoElement)]
+struct FrostedSidebarModeTabs {
+    selected_index: usize,
+    first_selector: &'static str,
+    second_selector: &'static str,
+    first_label: &'static str,
+    second_label: &'static str,
+    first_content: AnyElement,
+    second_content: AnyElement,
+    on_select: FrostedModeTabSelectHandler,
+}
+
+impl RenderOnce for FrostedSidebarModeTabs {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_dark = cx.theme().is_dark();
+        let track_bg = crate::theme::sidebar_frosted_track_surface(is_dark);
+        let thumb_bg = crate::theme::sidebar_frosted_control_surface(is_dark);
+        let active_fg = cx.theme().tab_active_foreground;
+        let inactive_fg = cx.theme().tab_foreground;
+        // Match `gpui-component`'s `TabVariant::Segmented` geometry (Medium):
+        // borderless `radius_lg` trough, concentric `radius_lg - 2px` raised
+        // pill with `raised_shadow()`, `2rem` track / `1.5rem` pill height.
+        let outer_radius = cx.theme().radius_lg;
+        let inner_radius = (outer_radius - px(2.0)).max(px(0.0));
+        let shadow_ink = hsla(0.0, 0.0, 0.0, 0.1);
+        let thumb_shadow = vec![
+            BoxShadow::new(px(0.0), px(1.0), shadow_ink).blur_radius(px(1.5)),
+            BoxShadow::new(px(0.0), px(1.0), shadow_ink)
+                .blur_radius(px(1.0))
+                .spread_radius(px(-1.0)),
+        ];
+
+        let selected_target = if self.selected_index == 0 {
+            0.0_f32
+        } else {
+            1.0_f32
+        };
+        // `spring_move` defaults to pixel tolerance (`0.1px`); scale tolerance
+        // down to normalized `[0.0, 1.0]` travel so the full 280ms 0.85-damped
+        // glide plays smoothly without clipping the settle tail.
+        let indicator_pos = gpui_base::spring(
+            SharedString::from("sidebar-mode-tabs-frosted-indicator"),
+            selected_target,
+            cx.theme().motion_tokens().spring_move.with_epsilon(0.001),
+            window,
+            cx,
+        );
+
+        let on_select_first = self.on_select.clone();
+        let on_select_second = self.on_select;
+        let first_selected = self.selected_index == 0;
+        let second_selected = self.selected_index == 1;
+        let first_selector = self.first_selector;
+        let second_selector = self.second_selector;
+
+        div()
+            .id("sidebar-mode-tabs")
+            .relative()
+            .w_full()
+            .h(rems(2.0))
+            .flex()
+            .items_center()
+            .px(rems(0.25))
+            .gap(rems(0.125))
+            .rounded(outer_radius)
+            .bg(track_bg)
+            .text_color(inactive_fg)
+            .role(Role::TabList)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(rems(0.25))
+                    .right(rems(0.25))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(indicator_pos * 0.5))
+                            .w(relative(0.5))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(rems(1.5))
+                                    .rounded(inner_radius)
+                                    .bg(thumb_bg)
+                                    .shadow(thumb_shadow),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id(first_selector)
+                    .relative()
+                    .flex_1()
+                    .h(rems(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .role(Role::Tab)
+                    .aria_label(self.first_label)
+                    .debug_selector(move || first_selector.into())
+                    .text_color(if first_selected {
+                        active_fg
+                    } else {
+                        inactive_fg
+                    })
+                    .when(!first_selected, |this| {
+                        this.hover(move |s| s.text_color(active_fg))
+                    })
+                    .on_click(move |_, window, cx| on_select_first(0, window, cx))
+                    .child(self.first_content),
+            )
+            .child(
+                div()
+                    .id(second_selector)
+                    .relative()
+                    .flex_1()
+                    .h(rems(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .role(Role::Tab)
+                    .aria_label(self.second_label)
+                    .debug_selector(move || second_selector.into())
+                    .text_color(if second_selected {
+                        active_fg
+                    } else {
+                        inactive_fg
+                    })
+                    .when(!second_selected, |this| {
+                        this.hover(move |s| s.text_color(active_fg))
+                    })
+                    .on_click(move |_, window, cx| on_select_second(1, window, cx))
+                    .child(self.second_content),
+            )
+    }
 }
 
 /// Active conversation target in the embedded Bot workspace.
@@ -384,6 +537,13 @@ pub(super) struct BotShellState {
     pub remote_peer_bots: HashMap<String, Vec<vibex_core::DiscoverablePeerBotSummary>>,
     pub remote_peer_workspaces: HashMap<String, Vec<vibex_core::PeerWorkspaceSummary>>,
     pub room_unreachable_members: HashMap<String, Vec<vibex_core::QualifiedBotRef>>,
+    pub selected_peer_inbound_collaborations: Vec<vibex_core::BotPeerInboundCollaborationRecord>,
+    pub selected_peer_link_overrides: Vec<vibex_core::BotPeerLinkOverride>,
+    pub selected_room_shared_items: Vec<vibex_core::BotRoomSharedItemRecord>,
+    pub colleague_link_dialog: vibex_bot_ui::bridge::BotColleagueLinkDialogState,
+    pub colleague_link_task: Option<Task<()>>,
+    pub colleague_lan_scan_task: Option<Task<()>>,
+    pub colleague_lan_window_task: Option<Task<()>>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (synced from `BackendFacade`).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
     /// Latest measured `(main_stage_bounds, main_window_bounds)` captured from
@@ -408,6 +568,10 @@ pub(super) struct BotShellState {
     pub live_platform_capabilities: Option<vibex_core::BotLivePlatformCapabilities>,
     /// True while a host capability probe is in flight (prevents duplicate startup probes).
     pub live_capabilities_probing: bool,
+    /// True after an automatic startup capability probe has been attempted for
+    /// the current backend authority (prevents render-loop re-probing when an
+    /// offline or failing backend returns `Err`).
+    pub live_capabilities_attempted: bool,
     /// In-flight capability probe task.
     pub live_capabilities_task: Option<Task<()>>,
     /// Monotonic sequence counter for Bot composer speech dictation insertions.
@@ -1205,6 +1369,7 @@ impl BotShellState {
         self.closed_items_task = None;
         self.live_capabilities_task = None;
         self.live_capabilities_probing = false;
+        self.live_capabilities_attempted = false;
         self.live_platform_capabilities = None;
         self.active_live_copilot = None;
         self.mutation_task = None;
@@ -1230,6 +1395,13 @@ impl BotShellState {
         self.remote_peer_bots.clear();
         self.remote_peer_workspaces.clear();
         self.room_unreachable_members.clear();
+        self.selected_peer_inbound_collaborations.clear();
+        self.selected_peer_link_overrides.clear();
+        self.selected_room_shared_items.clear();
+        self.colleague_link_dialog = Default::default();
+        self.colleague_link_task = None;
+        self.colleague_lan_scan_task = None;
+        self.colleague_lan_window_task = None;
         self.nsh_workspace_bot_id = None;
         self.nsh_workspace_dir.clear();
         self.nsh_workspace_files.clear();
@@ -2696,6 +2868,8 @@ impl VibexWorkbench {
                 peer_instances,
                 remote_grants,
                 remote_delegations,
+                peer_inbound_collaborations,
+                peer_link_overrides,
             ) = tokio::join!(
                 bot_api.memory_snapshot(bot_id.clone()),
                 bot_api.list_bot_sessions(bot_id.clone()),
@@ -2705,7 +2879,9 @@ impl VibexWorkbench {
                 bot_api.get_today_digest(Some(bot_id.clone()), Some(24)),
                 bot_api.list_peer_instances(),
                 bot_api.list_remote_grants(bot_id.clone()),
-                bot_api.list_remote_delegations(Some(bot_id), true),
+                bot_api.list_remote_delegations(Some(bot_id.clone()), true),
+                bot_api.list_peer_inbound_collaborations(bot_id.clone(), true),
+                bot_api.list_bot_peer_link_overrides(bot_id),
             );
             let routines = routines.unwrap_or_default();
             let mgmt_api = backend.management();
@@ -2752,6 +2928,8 @@ impl VibexWorkbench {
                 peer_instances,
                 remote_grants.unwrap_or_default(),
                 remote_delegations.unwrap_or_default(),
+                peer_inbound_collaborations.unwrap_or_default(),
+                peer_link_overrides.unwrap_or_default(),
                 remote_peer_bots,
                 remote_peer_workspaces,
             )
@@ -2768,6 +2946,8 @@ impl VibexWorkbench {
                 peer_instances,
                 remote_grants,
                 remote_delegations,
+                peer_inbound_collaborations,
+                peer_link_overrides,
                 remote_peer_bots,
                 remote_peer_workspaces,
             )) = runner.await
@@ -2802,6 +2982,9 @@ impl VibexWorkbench {
                     this.bot_shell.selected_today_digest = today_digest;
                     this.bot_shell.selected_remote_grants = remote_grants;
                     this.bot_shell.selected_remote_delegations = remote_delegations;
+                    this.bot_shell.selected_peer_inbound_collaborations =
+                        peer_inbound_collaborations;
+                    this.bot_shell.selected_peer_link_overrides = peer_link_overrides;
                     cx.notify();
                 }
             });
@@ -4519,6 +4702,59 @@ impl VibexWorkbench {
             .child(bots_label)
             .children(bots_unread_badge);
 
+        if self.ui_state.appearance.sidebar_frosted_glass {
+            let (
+                first_selector,
+                first_label,
+                first_content,
+                second_selector,
+                second_label,
+                second_content,
+            ) = match tab_order {
+                SidebarModeTabOrder::ProjectsFirst => (
+                    "sidebar-mode-tab-projects",
+                    projects_label,
+                    projects_content.into_any_element(),
+                    "sidebar-mode-tab-bots",
+                    bots_label,
+                    bots_content.into_any_element(),
+                ),
+                SidebarModeTabOrder::BotsFirst => (
+                    "sidebar-mode-tab-bots",
+                    bots_label,
+                    bots_content.into_any_element(),
+                    "sidebar-mode-tab-projects",
+                    projects_label,
+                    projects_content.into_any_element(),
+                ),
+            };
+            let entity = cx.weak_entity();
+            return FrostedSidebarModeTabs {
+                selected_index,
+                first_selector,
+                second_selector,
+                first_label,
+                second_label,
+                first_content,
+                second_content,
+                on_select: Rc::new(move |index, _window, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        match this
+                            .ui_state
+                            .workbench
+                            .sidebar_mode_tab_order
+                            .bot_mode_for_index(index)
+                        {
+                            Some(false) => this.exit_bot_mode(cx),
+                            Some(true) => this.enter_bot_mode(cx),
+                            None => {}
+                        }
+                    });
+                }),
+            }
+            .into_any_element();
+        }
+
         let projects_tab = Tab::new()
             .flex_1()
             .aria_label(projects_label)
@@ -5387,16 +5623,24 @@ impl VibexWorkbench {
         };
         let requested_id = room_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            backend
-                .bot()
-                .list_bot_room_messages(room_id, Some(200))
-                .await
+            let bot_api = backend.bot();
+            let (messages, shared_items) = tokio::join!(
+                bot_api.list_bot_room_messages(room_id.clone(), Some(200)),
+                bot_api.list_bot_room_shared_items(room_id),
+            );
+            (messages, shared_items.unwrap_or_default())
         });
         self.bot_shell.room_detail_task = Some(cx.spawn(async move |this, cx| {
-            let fetched = runner.await.ok().and_then(Result::ok);
+            let (fetched, shared_items) = match runner.await {
+                Ok((msgs, items)) => (msgs.ok(), Some(items)),
+                Err(_) => (None, None),
+            };
             let _ = this.update(cx, |this, cx| {
                 let viewing_room = this.bot_shell.space_target.as_ref()
                     == Some(&BotSpaceTarget::Room(requested_id.clone()));
+                if viewing_room && let Some(items) = shared_items {
+                    this.bot_shell.selected_room_shared_items = items;
+                }
                 if let Some(messages) = fetched {
                     let last_visible = messages.iter().rev().find_map(|msg| {
                         if msg.sender_kind == BotRoomSenderKind::System {
@@ -7362,6 +7606,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -7389,6 +7634,11 @@ mod tests {
             approval_request_id: Some(request_id.to_string()),
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms,
         }
@@ -7415,6 +7665,11 @@ mod tests {
             approval_request_id: None,
             source_instance_id: None,
             source_instance_label: None,
+            peer_collaboration_id: None,
+            peer_action_kind: None,
+            peer_recipient_label: None,
+            peer_reply_draft: None,
+            peer_redaction_warning: None,
             unread: true,
             created_at_ms,
         }
@@ -8552,6 +8807,7 @@ mod tests {
             copy_notice: Some("copied".to_string()),
             export_notice: Some("exported".to_string()),
             live_capabilities_probing: true,
+            live_capabilities_attempted: true,
             has_applied_backend_snapshot: true,
             snapshot_stale_after_switch: false,
             ..Default::default()
@@ -8595,6 +8851,7 @@ mod tests {
         assert!(shell.copy_notice.is_none());
         assert!(shell.export_notice.is_none());
         assert!(!shell.live_capabilities_probing);
+        assert!(!shell.live_capabilities_attempted);
         assert!(!shell.has_applied_backend_snapshot);
         assert!(shell.snapshot_stale_after_switch);
 

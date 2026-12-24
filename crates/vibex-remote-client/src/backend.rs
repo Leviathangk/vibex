@@ -1144,6 +1144,7 @@ impl WebRemoteBackend {
         )
         .with_bot(self.clone())
         .with_forge(self.clone())
+        .with_plugin(self.clone())
     }
 }
 
@@ -10785,6 +10786,120 @@ impl vibex_backend::BotBackend for WebRemoteBackend {
         self.bot_rpc(vibex_core::RemoteBotAction::RemoveRemoteGrant { grant_id })
     }
 
+    fn set_bot_peer_link_preset(
+        &self,
+        bot_id: vibex_core::BotId,
+        preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::SetBotPeerLinkPreset { bot_id, preset })
+    }
+
+    fn list_bot_peer_link_overrides(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerLinkOverride>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotPeerLinkOverrides { bot_id })
+    }
+
+    fn upsert_bot_peer_link_override(
+        &self,
+        request: vibex_core::UpsertBotPeerLinkOverrideRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerLinkOverride> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpsertBotPeerLinkOverride(
+            request,
+        ))
+    }
+
+    fn remove_bot_peer_link_override(
+        &self,
+        bot_id: vibex_core::BotId,
+        instance_id: String,
+    ) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::RemoveBotPeerLinkOverride {
+            bot_id,
+            instance_id,
+        })
+    }
+
+    fn list_peer_inbound_collaborations(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerInboundCollaborationRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListPeerInboundCollaborations {
+            bot_id,
+            include_terminal,
+        })
+    }
+
+    fn resolve_peer_inbound_collaboration(
+        &self,
+        collaboration_id: String,
+        action: vibex_core::ResolvePeerInboundAction,
+    ) -> BackendFuture<'_, vibex_core::BotPeerInboundCollaborationRecord> {
+        self.bot_rpc(
+            vibex_core::RemoteBotAction::ResolvePeerInboundCollaboration {
+                collaboration_id,
+                action,
+            },
+        )
+    }
+
+    fn cancel_peer_collaboration(
+        &self,
+        delegation_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::CancelPeerCollaboration { delegation_id })
+    }
+
+    fn approve_outbound_peer_consensus(
+        &self,
+        delegation_id: String,
+        approved: bool,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ApproveOutboundPeerConsensus {
+            delegation_id,
+            approved,
+        })
+    }
+
+    fn promote_peer_collaboration_to_room(
+        &self,
+        delegation_id: String,
+        title: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        self.bot_rpc(
+            vibex_core::RemoteBotAction::PromotePeerCollaborationToRoom {
+                delegation_id,
+                title,
+            },
+        )
+    }
+
+    fn list_bot_room_shared_items(
+        &self,
+        room_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomSharedItemRecord>> {
+        self.bot_rpc(vibex_core::RemoteBotAction::ListBotRoomSharedItems { room_id })
+    }
+
+    fn upsert_bot_room_shared_item(
+        &self,
+        request: vibex_core::UpsertBotRoomSharedItemRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomSharedItemRecord> {
+        self.bot_rpc(vibex_core::RemoteBotAction::UpsertBotRoomSharedItem(
+            request,
+        ))
+    }
+
+    fn delete_bot_room_shared_item(
+        &self,
+        room_id: String,
+        item_id: String,
+    ) -> BackendFuture<'_, bool> {
+        self.bot_rpc(vibex_core::RemoteBotAction::DeleteBotRoomSharedItem { room_id, item_id })
+    }
+
     fn list_remote_delegations(
         &self,
         bot_id: Option<vibex_core::BotId>,
@@ -11560,6 +11675,306 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
             idempotency_key,
             input,
         })
+    }
+}
+
+impl WebRemoteBackend {
+    fn plugin_rpc<T: DeserializeOwned + Send + 'static>(
+        &self,
+        action: vibex_core::RemotePluginAction,
+    ) -> BackendFuture<'_, T> {
+        let this = self.clone();
+        Box::pin(async move {
+            let payload = RemoteAgentRequest::PluginRpc(vibex_core::RemotePluginRpcRequest {
+                auth: this.auth(),
+                request: action,
+            });
+            let response = this
+                .rpc_response(
+                    RemoteOperationKind::AgentSession,
+                    payload,
+                    None,
+                    None,
+                    vibex_core::RemoteTimeoutClass::LongRunning,
+                )
+                .await?;
+            decode::<T>(response.payload.unwrap_or(serde_json::Value::Null))
+        })
+    }
+}
+
+impl vibex_backend::PluginBackend for WebRemoteBackend {
+    fn list_installed_plugins(&self) -> BackendFuture<'_, vibex_core::PluginInstalledListResponse> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::ListInstalled)
+    }
+
+    fn get_plugin_detail(
+        &self,
+        request: vibex_core::PluginDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginDetailResponse> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetDetail { request })
+    }
+
+    fn set_plugin_enabled(
+        &self,
+        request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetEnabled {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn set_plugin_settings(
+        &self,
+        request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetSettings {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn set_plugin_secret(
+        &self,
+        request: MutationRequest<vibex_core::PluginSecretSetRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginSecretStatus> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetSecret {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn set_plugin_permissions(
+        &self,
+        request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetPermissions {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn set_plugin_auto_update(
+        &self,
+        request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetAutoUpdate {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn set_plugin_tools_exposed(
+        &self,
+        request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetToolsExposed {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn mark_plugins_kept(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, ()> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::MarkKept {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn batch_disable_plugins(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::BatchDisable {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn batch_uninstall_plugins(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::BatchUninstall {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn search_plugin_market(
+        &self,
+        request: vibex_core::PluginMarketSearchRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketSearchResponse> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SearchMarket { request })
+    }
+
+    fn get_plugin_market_detail(
+        &self,
+        request: vibex_core::PluginMarketDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketDetail> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetMarketDetail { request })
+    }
+
+    fn get_plugin_market_icon(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, vibex_core::MarketIcon> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetMarketIcon { plugin_id })
+    }
+
+    fn inspect_plugin_install(
+        &self,
+        request: vibex_core::PluginInstallInspectRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginInstallPlan> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::InspectInstall { request })
+    }
+
+    fn install_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginInstallRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::Install {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn check_plugin_updates(&self) -> BackendFuture<'_, vibex_core::PluginUpdateCheckResponse> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::CheckUpdates)
+    }
+
+    fn update_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::Update {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn switch_plugin_version(
+        &self,
+        request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SwitchVersion {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn pin_plugin_version(
+        &self,
+        request: MutationRequest<vibex_core::PluginPinVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::PinVersion {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn uninstall_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginUninstallRequest>,
+    ) -> BackendFuture<'_, ()> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::Uninstall {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn check_local_plugin(
+        &self,
+        request: vibex_core::PluginLocalCheckRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginCheckReport> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::CheckLocal { request })
+    }
+
+    fn attach_local_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::AttachLocal {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn preview_plugin_theme(
+        &self,
+        request: vibex_core::PluginThemePreviewRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginThemePreviewPayload> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::PreviewTheme { request })
+    }
+
+    fn get_publisher_account(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::PluginPublisherAccount>> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::GetPublisherAccount)
+    }
+
+    fn start_publisher_device_auth(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthChallenge> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::StartPublisherDeviceAuth)
+    }
+
+    fn poll_publisher_device_auth(
+        &self,
+        request: vibex_core::PluginPublisherDeviceAuthPollRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::PollPublisherDeviceAuth { request })
+    }
+
+    fn sign_out_publisher(&self, request: MutationRequest<()>) -> BackendFuture<'_, ()> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SignOutPublisher {
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn list_my_published_plugins(&self) -> BackendFuture<'_, vibex_core::PublishedPluginsResponse> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::ListMyPublished)
+    }
+
+    fn publish_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginPublishRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginVersion> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::Publish {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn set_published_visibility(
+        &self,
+        request: MutationRequest<vibex_core::PluginVisibilityRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginSummary> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::SetPublishedVisibility {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn withdraw_published_version(
+        &self,
+        request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
+    ) -> BackendFuture<'_, ()> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::WithdrawPublishedVersion {
+            request: request.payload,
+            idempotency_key: request.idempotency_key,
+        })
+    }
+
+    fn fetch_plugin_ui_bundle(
+        &self,
+        request: vibex_core::PluginUiBundleRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginUiBundleBytes> {
+        self.plugin_rpc(vibex_core::RemotePluginAction::FetchUiBundle { request })
     }
 }
 
@@ -13861,6 +14276,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: vibex_core::BotMemoryConfig::default(),
             look_around: vibex_core::BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
             archived_at_ms: None,

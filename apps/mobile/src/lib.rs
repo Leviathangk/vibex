@@ -42,6 +42,7 @@ use std::{rc::Rc, time::Duration};
 
 use nsh_core::{
     element::{screen, stack},
+    keymap::When,
     platform::Lifecycle,
     prelude::*,
 };
@@ -147,7 +148,14 @@ pub fn App() -> impl IntoElement {
     host::start(pairing.clone());
     let settings = SettingsState::new(&data);
     settings.apply();
+    {
+        let settings_for_panes = settings.clone();
+        vibex_mobile_ui::layout::set_on_pane_widths_change(Rc::new(move |sidebar, workbench| {
+            settings_for_panes.set_tablet_pane_widths(sidebar, workbench);
+        }));
+    }
     register_terminal_fonts();
+    vibex_mobile_ui::ui::markdown::install_text_view_parts();
     vibex_mobile_ui::update::watch();
 
     let connected = pairing.connected();
@@ -179,11 +187,12 @@ pub fn App() -> impl IntoElement {
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         phone_control_state,
     );
-    on_back_press({
+    let handle_back_action: Rc<dyn Fn() -> bool> = {
         let pairing = pairing.clone();
-        move || {
+        Rc::new(move || {
             if settings_open.get_untracked() {
-                match settings_page.get_untracked().parent() {
+                let wide = untracked(vibex_mobile_ui::layout::is_wide);
+                match settings_page.get_untracked().back_target(wide) {
                     None => settings_open.set(false),
                     Some(parent) => settings_page.set(parent),
                 }
@@ -195,6 +204,34 @@ pub fn App() -> impl IntoElement {
                 return session_screen::handle_back();
             }
             true
+        })
+    };
+    on_back_press({
+        let handle_back = handle_back_action.clone();
+        move || handle_back()
+    });
+    // Hardware keyboard global shortcuts (iPadOS Magic Keyboard / Android keyboard).
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        {
+            let handle_back = handle_back_action.clone();
+            move |_| {
+                if !handle_back() {
+                    dismiss_keyboard();
+                }
+            }
+        },
+    );
+    on_key_with("mod+,", KeyOptions::default(), move |_| {
+        if settings_open.get_untracked() {
+            settings_open.set(false);
+        } else {
+            settings_page.set(SettingsPage::Root);
+            settings_open.set(true);
         }
     });
 

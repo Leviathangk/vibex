@@ -1,0 +1,2313 @@
+//! Desktop GPUI controller for the Config Center `Plugins` tab.
+//!
+//! Owns host-side plugin marketplace state, asynchronous `PluginBackend`
+//! invocations off the GPUI thread, proxied marketplace icon caching, native
+//! folder/archive file pickers, and zero-restart desktop theme hot-reload and
+//! live try-on coordination.
+
+use std::collections::BTreeSet;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use gpui::{Context, PathPromptOptions, Task, Window};
+use vibex_backend::MutationRequest;
+use vibex_core::{
+    InstalledPlugin, PluginAdvisory, PluginAutoUpdateRequest, PluginBatchIdsRequest,
+    PluginCategory, PluginCheckReport, PluginDetailRequest, PluginDetailResponse, PluginId,
+    PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest, PluginLocalCheckRequest,
+    PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry, PluginMarketSearchRequest,
+    PluginPermissionsUpdateRequest, PluginPinVersionRequest, PluginPublishRequest,
+    PluginPublisherDeviceAuthPollRequest, PluginPublisherDeviceAuthState, PluginSecretSetRequest,
+    PluginSetEnabledRequest, PluginSettingsUpdateRequest, PluginSwitchVersionRequest,
+    PluginThemePreviewRequest, PluginToolsExposedRequest, PluginTrustTier, PluginUninstallRequest,
+    PluginUpdateCandidate, PluginUpdateRequest, PluginVisibility, PluginVisibilityRequest,
+    PluginWithdrawVersionRequest, PublishedPluginsResponse,
+};
+use vibex_management_ui::bridge::{
+    PluginCreateStarterTemplate, PluginDeviceAuthView, PluginDiagnosticLogItem,
+    PluginPublishModalState, PluginRuntimeDiagnosticsView,
+};
+use vibex_management_ui::{
+    ManagementCommand, PluginMarketSort, PluginThemePreviewBannerView, PluginsSlice, PluginsSubView,
+};
+
+use super::{ManagementCenter, ManagementEvent, management_locale_text, management_off_thread};
+use crate::plugin_host::PluginDiagnosticsRegistry;
+
+#[derive(Default)]
+pub(super) struct PluginCenterHostState {
+    pub initialized: bool,
+    pub diagnostics: Option<PluginDiagnosticsRegistry>,
+    pub sub_view: PluginsSubView,
+    pub loading: bool,
+    pub busy_action: Option<String>,
+    pub busy_plugin_id: Option<String>,
+    pub busy_message: Option<String>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub installed: Vec<InstalledPlugin>,
+    pub advisories: Vec<PluginAdvisory>,
+    pub idle_plugin_ids: Vec<PluginId>,
+    pub update_candidates: Vec<PluginUpdateCandidate>,
+    pub market_entries: Vec<PluginMarketEntry>,
+    pub market_total: usize,
+    pub market_has_more: bool,
+    pub market_next_cursor: Option<String>,
+    pub market_stale: bool,
+    pub market_loading: bool,
+    pub market_loading_more: bool,
+    pub market_error: Option<String>,
+    pub market_query_nonce: u64,
+    pub market_query: String,
+    pub market_category: Option<PluginCategory>,
+    pub market_official_only: bool,
+    pub market_sort: PluginMarketSort,
+    pub market_generation: u64,
+    pub selected_detail_id: Option<String>,
+    pub installed_detail: Option<PluginDetailResponse>,
+    pub market_detail: Option<PluginMarketDetail>,
+    pub detail_loading: bool,
+    pub pending_update_review: Option<PluginUpdateCandidate>,
+    pub import_modal_open: bool,
+    pub import_path_nonce: u64,
+    pub import_path_seed: String,
+    pub import_report: Option<PluginCheckReport>,
+    pub published: Option<PublishedPluginsResponse>,
+    pub theme_preview: Option<PluginThemePreviewBannerView>,
+    pub create_ai_modal_open: bool,
+    pub device_auth: Option<PluginDeviceAuthView>,
+    pub device_auth_poll_task: Option<Task<()>>,
+    pub publish_modal: Option<PluginPublishModalState>,
+    pub publish_modal_nonce: u64,
+    pub pending_publish_after_auth: Option<Option<String>>,
+    pub icon_requested: BTreeSet<String>,
+    pub installed_task: Option<Task<()>>,
+    pub market_task: Option<Task<()>>,
+    pub detail_task: Option<Task<()>>,
+    pub action_task: Option<Task<()>>,
+}
+
+impl PluginCenterHostState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl ManagementCenter {
+    pub(crate) fn set_plugin_diagnostics(&mut self, diagnostics: PluginDiagnosticsRegistry) {
+        self.plugins.diagnostics = Some(diagnostics);
+    }
+
+    pub(crate) fn open_plugin_diagnostics(&mut self, plugin_id: &PluginId, cx: &mut Context<Self>) {
+        self.select_section(vibex_desktop_model::ManagementSection::Plugins, false, cx);
+        self.plugins.sub_view = PluginsSubView::Installed;
+        self.open_plugin_detail(plugin_id.as_str().to_owned(), false, cx);
+    }
+
+    pub(super) fn open_plugins_section(&mut self, cx: &mut Context<Self>) {
+        self.plugins.error = None;
+        self.refresh_plugins_installed(cx);
+        if !self.plugins.initialized {
+            self.plugins.initialized = true;
+            self.search_plugin_market(false, cx);
+            self.refresh_published_plugins(cx);
+        }
+    }
+
+    pub(super) fn build_plugins_slice(&self) -> PluginsSlice {
+        let p = &self.plugins;
+        PluginsSlice {
+            sub_view: p.sub_view,
+            loading: p.loading,
+            busy_action: p.busy_action.clone(),
+            busy_plugin_id: p.busy_plugin_id.clone(),
+            busy_message: p.busy_message.clone(),
+            error: p.error.clone(),
+            notice: p.notice.clone(),
+            installed: p.installed.clone(),
+            advisories: p.advisories.clone(),
+            idle_plugin_ids: p.idle_plugin_ids.clone(),
+            update_candidates: p.update_candidates.clone(),
+            market_entries: p.market_entries.clone(),
+            market_total: p.market_total,
+            market_has_more: p.market_has_more,
+            market_next_cursor: p.market_next_cursor.clone(),
+            market_stale: p.market_stale,
+            market_loading: p.market_loading,
+            market_loading_more: p.market_loading_more,
+            market_error: p.market_error.clone(),
+            market_query_nonce: p.market_query_nonce,
+            market_query_seed: p.market_query.clone(),
+            market_category: p.market_category,
+            market_official_only: p.market_official_only,
+            market_sort: p.market_sort,
+            selected_detail_id: p.selected_detail_id.clone(),
+            installed_detail: p.installed_detail.clone(),
+            market_detail: p.market_detail.clone(),
+            detail_loading: p.detail_loading,
+            pending_update_review: p.pending_update_review.clone(),
+            import_modal_open: p.import_modal_open,
+            import_path_nonce: p.import_path_nonce,
+            import_path_seed: p.import_path_seed.clone(),
+            import_report: p.import_report.clone(),
+            published: p.published.clone(),
+            theme_preview: p.theme_preview.clone(),
+            runtime_diagnostics: p
+                .selected_detail_id
+                .as_deref()
+                .and_then(|raw| PluginId::parse(raw).ok())
+                .and_then(|pid| p.diagnostics.as_ref().map(|reg| reg.snapshot(&pid)))
+                .map(|snap| PluginRuntimeDiagnosticsView {
+                    active_mounts: snap.metrics.active_mounts,
+                    total_mounts: snap.metrics.total_mounts,
+                    rpc_allowed_count: snap.metrics.rpc_allowed_count,
+                    rpc_denied_count: snap.metrics.rpc_denied_count,
+                    error_count: snap.metrics.error_count,
+                    reload_count: snap.metrics.reload_count,
+                    last_error: snap.metrics.last_error,
+                    recent_logs: snap
+                        .entries
+                        .into_iter()
+                        .map(|e| PluginDiagnosticLogItem {
+                            timestamp_ms: e.timestamp_ms,
+                            level: e.level.tag().to_owned(),
+                            source: e.source,
+                            code: e.code,
+                            message: e.message,
+                        })
+                        .collect(),
+                }),
+            create_ai_modal_open: p.create_ai_modal_open,
+            device_auth: p.device_auth.clone(),
+            publish_modal: p.publish_modal.clone(),
+        }
+    }
+
+    pub(super) fn plugins_nav_counts(&self) -> (usize, bool) {
+        let enabled = self
+            .plugins
+            .installed
+            .iter()
+            .filter(|p| p.lifecycle_state == PluginLifecycleState::Enabled)
+            .count();
+        let attention = !self.plugins.update_candidates.is_empty()
+            || self.plugins.installed.iter().any(|p| {
+                matches!(
+                    p.lifecycle_state,
+                    PluginLifecycleState::DisabledByAdvisory
+                        | PluginLifecycleState::PendingApproval
+                        | PluginLifecycleState::Error
+                )
+            });
+        (enabled, attention)
+    }
+
+    pub(super) fn handle_nsh_plugin_command(
+        &mut self,
+        cmd: ManagementCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ManagementCommand> {
+        match cmd {
+            ManagementCommand::SetPluginsSubView { sub_view } => {
+                self.plugins.sub_view = sub_view;
+                self.plugins.error = None;
+                self.plugins.notice = None;
+                match sub_view {
+                    PluginsSubView::Discover => {
+                        if self.plugins.market_entries.is_empty() && !self.plugins.market_loading {
+                            self.search_plugin_market(false, cx);
+                        }
+                    }
+                    PluginsSubView::Installed => self.refresh_plugins_installed(cx),
+                    PluginsSubView::Published => self.refresh_published_plugins(cx),
+                }
+                cx.notify();
+                None
+            }
+            ManagementCommand::RefreshPluginsInstalled => {
+                self.refresh_plugins_installed(cx);
+                None
+            }
+            ManagementCommand::SearchPluginMarket {
+                query,
+                category,
+                official_only,
+                sort,
+            } => {
+                self.plugins.market_query = query;
+                self.plugins.market_category = category;
+                self.plugins.market_official_only = official_only;
+                self.plugins.market_sort = sort;
+                self.search_plugin_market(false, cx);
+                None
+            }
+            ManagementCommand::LoadMorePluginMarket => {
+                self.search_plugin_market(true, cx);
+                None
+            }
+            ManagementCommand::OpenPluginDetail {
+                plugin_id,
+                from_market,
+            } => {
+                self.open_plugin_detail(plugin_id, from_market, cx);
+                None
+            }
+            ManagementCommand::ClosePluginDetail => {
+                self.plugins.selected_detail_id = None;
+                self.plugins.installed_detail = None;
+                self.plugins.market_detail = None;
+                self.plugins.detail_loading = false;
+                cx.notify();
+                None
+            }
+            ManagementCommand::OpenPluginImportModal => {
+                self.plugins.import_modal_open = true;
+                self.plugins.import_report = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::ClosePluginImportModal => {
+                self.plugins.import_modal_open = false;
+                self.plugins.import_report = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::PickLocalPluginFolder => {
+                self.pick_local_plugin_path(true, cx);
+                None
+            }
+            ManagementCommand::PickLocalPluginArchive => {
+                self.pick_local_plugin_path(false, cx);
+                None
+            }
+            ManagementCommand::CheckLocalPlugin { directory } => {
+                self.run_check_local_plugin(directory, cx);
+                None
+            }
+            ManagementCommand::AttachLocalPlugin { directory } => {
+                self.run_attach_local_plugin(directory, cx);
+                None
+            }
+            ManagementCommand::InstallPlugin {
+                plugin_id,
+                version,
+                source_uri,
+                approved_permissions,
+                apply_theme,
+            } => {
+                self.run_install_plugin(
+                    plugin_id,
+                    version,
+                    source_uri,
+                    approved_permissions,
+                    apply_theme,
+                    cx,
+                );
+                None
+            }
+            ManagementCommand::SetPluginEnabled { plugin_id, enabled } => {
+                self.run_set_plugin_enabled(plugin_id, enabled, cx);
+                None
+            }
+            ManagementCommand::SetPluginToolsExposed { plugin_id, expose } => {
+                self.run_set_plugin_tools_exposed(plugin_id, expose, cx);
+                None
+            }
+            ManagementCommand::SetPluginAutoUpdate { plugin_id, policy } => {
+                self.run_set_plugin_auto_update(plugin_id, policy, cx);
+                None
+            }
+            ManagementCommand::SavePluginSettings { plugin_id, values } => {
+                self.run_save_plugin_settings(plugin_id, values, cx);
+                None
+            }
+            ManagementCommand::SavePluginSecret {
+                plugin_id,
+                setting_key,
+                plaintext_value,
+            } => {
+                self.run_save_plugin_secret(plugin_id, setting_key, plaintext_value, cx);
+                None
+            }
+            ManagementCommand::SetPluginPermissions { plugin_id, grants } => {
+                self.run_set_plugin_permissions(plugin_id, grants, cx);
+                None
+            }
+            ManagementCommand::CheckPluginUpdates => {
+                self.run_check_plugin_updates(cx);
+                None
+            }
+            ManagementCommand::OpenPluginUpdateReview { plugin_id } => {
+                self.plugins.pending_update_review = self
+                    .plugins
+                    .update_candidates
+                    .iter()
+                    .find(|c| c.plugin_id.as_str() == plugin_id)
+                    .cloned();
+                cx.notify();
+                None
+            }
+            ManagementCommand::ClosePluginUpdateReview => {
+                self.plugins.pending_update_review = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::ApplyPluginUpdate {
+                plugin_id,
+                target_version,
+                approved_new_permissions,
+            } => {
+                self.run_apply_plugin_update(
+                    plugin_id,
+                    target_version,
+                    approved_new_permissions,
+                    cx,
+                );
+                None
+            }
+            ManagementCommand::SwitchPluginVersion {
+                plugin_id,
+                target_version,
+                approved_new_permissions,
+            } => {
+                self.run_switch_plugin_version(
+                    plugin_id,
+                    target_version,
+                    approved_new_permissions,
+                    cx,
+                );
+                None
+            }
+            ManagementCommand::PinPluginVersion {
+                plugin_id,
+                pinned_version,
+            } => {
+                self.run_pin_plugin_version(plugin_id, pinned_version, cx);
+                None
+            }
+            ManagementCommand::UninstallPlugin {
+                plugin_id,
+                purge_settings,
+            } => {
+                self.run_uninstall_plugin(plugin_id, purge_settings, cx);
+                None
+            }
+            ManagementCommand::MarkPluginsKept { plugin_ids } => {
+                self.run_mark_plugins_kept(plugin_ids, cx);
+                None
+            }
+            ManagementCommand::BatchDisablePlugins { plugin_ids } => {
+                self.run_batch_disable_plugins(plugin_ids, cx);
+                None
+            }
+            ManagementCommand::BatchUninstallPlugins { plugin_ids } => {
+                self.run_batch_uninstall_plugins(plugin_ids, cx);
+                None
+            }
+            ManagementCommand::TryPluginTheme {
+                plugin_id,
+                theme_slug,
+            } => {
+                self.run_try_plugin_theme(plugin_id, theme_slug, window, cx);
+                None
+            }
+            ManagementCommand::ApplyPluginTheme { plugin_id } => {
+                self.run_apply_plugin_theme(plugin_id, cx);
+                None
+            }
+            ManagementCommand::RevertPluginThemePreview => {
+                self.revert_plugin_theme_preview(Some(window), cx);
+                None
+            }
+            ManagementCommand::OpenPluginView { plugin_id, view_id } => {
+                cx.emit(ManagementEvent::OpenPluginView { plugin_id, view_id });
+                None
+            }
+            ManagementCommand::StartCreatePluginWithAi => {
+                self.plugins.create_ai_modal_open = true;
+                self.plugins.error = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::CloseCreatePluginWithAi => {
+                self.plugins.create_ai_modal_open = false;
+                cx.notify();
+                None
+            }
+            ManagementCommand::ScaffoldPluginWithAi {
+                template,
+                slug,
+                name,
+                description,
+            } => {
+                self.run_scaffold_plugin_with_ai(template, slug, name, description, cx);
+                None
+            }
+            ManagementCommand::StartPublisherDeviceAuth => {
+                self.run_start_publisher_device_auth(cx);
+                None
+            }
+            ManagementCommand::PollPublisherDeviceAuth { device_code_id } => {
+                self.run_poll_publisher_device_auth_once(device_code_id, cx);
+                None
+            }
+            ManagementCommand::CancelPublisherDeviceAuth => {
+                self.plugins.device_auth = None;
+                self.plugins.device_auth_poll_task = None;
+                self.plugins.pending_publish_after_auth = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::SignOutPublisher => {
+                self.run_sign_out_publisher(cx);
+                None
+            }
+            ManagementCommand::OpenPluginPublishModal { source_dir } => {
+                self.open_plugin_publish_modal(source_dir, cx);
+                None
+            }
+            ManagementCommand::ClosePluginPublishModal => {
+                self.plugins.publish_modal = None;
+                cx.notify();
+                None
+            }
+            ManagementCommand::PickPublishPluginFolder => {
+                self.pick_publish_plugin_folder(cx);
+                None
+            }
+            ManagementCommand::CheckPublishPluginFolder { directory } => {
+                self.run_check_publish_plugin_folder(directory, cx);
+                None
+            }
+            ManagementCommand::ConfirmPublishPlugin {
+                source_dir,
+                visibility,
+                release_notes,
+                submit_registry_pr,
+            } => {
+                self.run_confirm_publish_plugin(
+                    source_dir,
+                    visibility,
+                    release_notes,
+                    submit_registry_pr,
+                    cx,
+                );
+                None
+            }
+            ManagementCommand::SetPublishedPluginVisibility {
+                plugin_id,
+                visibility,
+            } => {
+                self.run_set_published_visibility(plugin_id, visibility, cx);
+                None
+            }
+            ManagementCommand::WithdrawPublishedPluginVersion { plugin_id, version } => {
+                self.run_withdraw_published_version(plugin_id, version, cx);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    fn set_plugin_busy(
+        &mut self,
+        action: impl Into<String>,
+        plugin_id: Option<String>,
+        message: impl Into<String>,
+    ) {
+        self.plugins.busy_action = Some(action.into());
+        self.plugins.busy_plugin_id = plugin_id;
+        self.plugins.busy_message = Some(message.into());
+        self.plugins.error = None;
+    }
+
+    fn clear_plugin_busy(&mut self) {
+        self.plugins.busy_action = None;
+        self.plugins.busy_plugin_id = None;
+        self.plugins.busy_message = None;
+    }
+
+    fn resolve_plugin_display_name(&self, plugin_id: &str) -> String {
+        self.plugins
+            .installed
+            .iter()
+            .find(|p| p.plugin_id.as_str() == plugin_id)
+            .map(|p| p.display_name.clone())
+            .or_else(|| {
+                self.plugins
+                    .market_entries
+                    .iter()
+                    .find(|e| e.plugin_id.as_str() == plugin_id)
+                    .map(|e| e.name.clone())
+            })
+            .or_else(|| {
+                self.plugins
+                    .market_detail
+                    .as_ref()
+                    .filter(|d| d.entry.plugin_id.as_str() == plugin_id)
+                    .map(|d| d.entry.name.clone())
+            })
+            .unwrap_or_else(|| plugin_id.to_owned())
+    }
+
+    fn plugin_theme_home_dir(&self) -> Option<std::path::PathBuf> {
+        self.runtime
+            .as_ref()
+            .map(|r| r.config().home_dir.clone())
+            .or_else(|| self.local_home_dir.clone())
+    }
+
+    fn reload_desktop_plugin_themes(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(home_dir) = self.plugin_theme_home_dir() {
+            crate::theme::reapply_installed_themes(&home_dir, window, cx);
+        }
+        cx.emit(ManagementEvent::PluginsCatalogChanged);
+        cx.emit(ManagementEvent::ThemeAppearanceChanged);
+    }
+
+    fn refresh_plugins_installed(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.loading = true;
+        cx.notify();
+        self.plugins.installed_task = Some(cx.spawn(async move |this, cx| {
+            let result = management_off_thread(cx, async move {
+                backend.plugin().list_installed_plugins().await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugins.loading = false;
+                match result {
+                    Ok(resp) => {
+                        this.plugins.installed = resp.plugins;
+                        this.plugins.advisories = resp.advisories;
+                        this.plugins.idle_plugin_ids = resp.idle_plugin_ids;
+                    }
+                    Err(err) => {
+                        this.plugins.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn refresh_published_plugins(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = management_off_thread(cx, async move {
+                backend.plugin().list_my_published_plugins().await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(resp) = result {
+                    this.plugins.published = Some(resp);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn search_plugin_market(&mut self, append: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if append && (!self.plugins.market_has_more || self.plugins.market_loading_more) {
+            return;
+        }
+        self.plugins.market_generation = self.plugins.market_generation.wrapping_add(1);
+        let generation = self.plugins.market_generation;
+        if append {
+            self.plugins.market_loading_more = true;
+        } else {
+            self.plugins.market_loading = true;
+            self.plugins.market_error = None;
+        }
+        let request = PluginMarketSearchRequest {
+            query: self.plugins.market_query.clone(),
+            category: self.plugins.market_category,
+            trust_tier: self
+                .plugins
+                .market_official_only
+                .then_some(PluginTrustTier::Verified),
+            publisher: None,
+            limit: 24,
+            offset: 0,
+            cursor: if append {
+                self.plugins.market_next_cursor.clone()
+            } else {
+                None
+            },
+        };
+        let sort = self.plugins.market_sort;
+        cx.notify();
+        self.plugins.market_task = Some(cx.spawn(async move |this, cx| {
+            let result = management_off_thread(cx, async move {
+                backend.plugin().search_plugin_market(request).await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.plugins.market_generation != generation {
+                    return;
+                }
+                this.plugins.market_loading = false;
+                this.plugins.market_loading_more = false;
+                match result {
+                    Ok(mut resp) => {
+                        match sort {
+                            PluginMarketSort::Popular => resp.entries.sort_by(|a, b| {
+                                b.stars.cmp(&a.stars).then(b.downloads.cmp(&a.downloads))
+                            }),
+                            PluginMarketSort::RecentlyUpdated | PluginMarketSort::Newest => resp
+                                .entries
+                                .sort_by_key(|a| std::cmp::Reverse(a.updated_at_ms)),
+                        }
+                        let ids_to_fetch: Vec<PluginId> =
+                            resp.entries.iter().map(|e| e.plugin_id.clone()).collect();
+                        if append {
+                            this.plugins.market_entries.extend(resp.entries);
+                        } else {
+                            this.plugins.market_entries = resp.entries;
+                        }
+                        this.plugins.market_total = resp.total_matches;
+                        this.plugins.market_has_more = resp.has_more;
+                        this.plugins.market_next_cursor = resp.next_cursor;
+                        this.plugins.market_stale = resp.catalog_stale;
+                        this.plugins.market_error = None;
+                        this.fetch_plugin_market_icons(ids_to_fetch, cx);
+                    }
+                    Err(err) => {
+                        this.plugins.market_error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn fetch_plugin_market_icons(&mut self, plugin_ids: Vec<PluginId>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        for plugin_id in plugin_ids {
+            let key = format!("plugin:{}", plugin_id.as_str());
+            if self.nsh.market_icon_data_uris.contains_key(&key)
+                || !self.plugins.icon_requested.insert(key.clone())
+            {
+                continue;
+            }
+            let backend = backend.clone();
+            cx.spawn(async move |this, cx| {
+                let res = management_off_thread(cx, async move {
+                    backend.plugin().get_plugin_market_icon(plugin_id).await
+                })
+                .await;
+                if let Ok(icon) = res
+                    && let Some(mime) = icon.mime
+                    && !icon.bytes.is_empty()
+                {
+                    let data_uri =
+                        format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&icon.bytes));
+                    let _ = this.update(cx, |this, cx| {
+                        this.nsh.market_icon_data_uris.insert(key, data_uri);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn open_plugin_detail(
+        &mut self,
+        plugin_id_str: String,
+        _from_market: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(plugin_id) = PluginId::parse(plugin_id_str.clone()) else {
+            return;
+        };
+        self.plugins.selected_detail_id = Some(plugin_id_str);
+        self.plugins.detail_loading = true;
+        self.plugins.installed_detail = None;
+        self.plugins.market_detail = None;
+        self.plugins.error = None;
+        cx.notify();
+
+        let is_installed = self
+            .plugins
+            .installed
+            .iter()
+            .any(|p| p.plugin_id == plugin_id);
+        self.plugins.detail_task = Some(cx.spawn(async move |this, cx| {
+            let id_inst = plugin_id.clone();
+            let id_mkt = plugin_id.clone();
+            let result = management_off_thread(cx, async move {
+                let installed_res = if is_installed {
+                    backend
+                        .plugin()
+                        .get_plugin_detail(PluginDetailRequest { plugin_id: id_inst })
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let market_res = backend
+                    .plugin()
+                    .get_plugin_market_detail(PluginMarketDetailRequest { plugin_id: id_mkt })
+                    .await
+                    .ok();
+                Ok((installed_res, market_res))
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.plugins.detail_loading = false;
+                if let Ok((inst, mkt)) = result {
+                    this.plugins.installed_detail = inst;
+                    this.plugins.market_detail = mkt;
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn pick_local_plugin_path(&mut self, directory: bool, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: !directory,
+            directories: directory,
+            multiple: false,
+            prompt: Some(
+                if directory {
+                    management_locale_text(
+                        "Select plugin directory",
+                        "选择插件目录",
+                        "選擇外掛資料夾",
+                    )
+                } else {
+                    management_locale_text(
+                        "Select .vbxpkg plugin archive",
+                        "选择 .vbxpkg 插件安装包",
+                        "選擇 .vbxpkg 外掛安裝包",
+                    )
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = prompt.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let chosen = first.to_string_lossy().into_owned();
+                let _ = this.update(cx, |this, cx| {
+                    this.plugins.import_path_seed = chosen.clone();
+                    this.plugins.import_path_nonce = this.plugins.import_path_nonce.wrapping_add(1);
+                    if directory {
+                        this.run_check_local_plugin(chosen, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_check_local_plugin(&mut self, directory: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.busy_action = Some("check".to_owned());
+        self.plugins.error = None;
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .check_local_plugin(PluginLocalCheckRequest { directory })
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugins.busy_action = None;
+                match res {
+                    Ok(report) => this.plugins.import_report = Some(report),
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_attach_local_plugin(&mut self, directory: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.set_plugin_busy(
+            "attach",
+            None,
+            management_locale_text(
+                "Loading local plugin...",
+                "正在加载本地插件...",
+                "正在載入本機外掛...",
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .attach_local_plugin(MutationRequest::new(PluginLocalAttachRequest {
+                        directory,
+                        created_by_session_id: None,
+                        approved_permissions: Vec::new(),
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(installed) => {
+                        this.plugins.import_modal_open = false;
+                        this.plugins.import_report = None;
+                        this.plugins.sub_view = PluginsSubView::Installed;
+                        this.plugins.notice = Some(format!(
+                            "Loaded {} v{}",
+                            installed.display_name, installed.installed_version
+                        ));
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_install_plugin(
+        &mut self,
+        plugin_id: Option<String>,
+        version: Option<String>,
+        source_uri: Option<String>,
+        approved_permissions: Vec<String>,
+        apply_theme: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let raw_plugin_id = plugin_id.clone();
+        let parsed_id = match plugin_id {
+            Some(id) => match PluginId::parse(id) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    self.plugins.error = Some(err.message);
+                    cx.notify();
+                    return;
+                }
+            },
+            None => None,
+        };
+        let display_name = raw_plugin_id
+            .as_deref()
+            .map(|id| self.resolve_plugin_display_name(id));
+        let busy_msg = match (apply_theme, display_name) {
+            (true, Some(name)) => format!(
+                "{} “{name}”...",
+                management_locale_text(
+                    "Downloading, installing & applying",
+                    "正在下载、安装并应用",
+                    "正在下載、安裝並套用",
+                )
+            ),
+            (false, Some(name)) => format!(
+                "{} “{name}”...",
+                management_locale_text(
+                    "Downloading & installing",
+                    "正在下载并安装",
+                    "正在下載並安裝"
+                )
+            ),
+            _ => {
+                management_locale_text("Installing plugin...", "正在安装插件...", "正在安裝外掛...")
+                    .to_owned()
+            }
+        };
+        self.set_plugin_busy(
+            if apply_theme {
+                "install_apply"
+            } else {
+                "install"
+            },
+            raw_plugin_id,
+            busy_msg,
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .install_plugin(MutationRequest::new(PluginInstallRequest {
+                        plugin_id: parsed_id,
+                        version,
+                        source_uri,
+                        approved_permissions,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(installed) => {
+                        let was_previewing = this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| p.plugin_id == installed.plugin_id.as_str());
+                        let should_apply_theme = apply_theme || was_previewing;
+                        this.plugins.import_modal_open = false;
+                        this.plugins.import_report = None;
+                        this.plugins.theme_preview = None;
+                        this.reload_desktop_plugin_themes(None, cx);
+                        if should_apply_theme && !installed.manifest.contributes.themes.is_empty() {
+                            let (light_id, dark_id) =
+                                crate::theme::resolved_plugin_theme_pair(&installed.slug);
+                            if light_id.is_some() || dark_id.is_some() {
+                                cx.emit(ManagementEvent::ApplyPluginTheme { light_id, dark_id });
+                            }
+                            this.plugins.notice = Some(format!(
+                                "{} {} v{}",
+                                management_locale_text(
+                                    "Installed and applied",
+                                    "已安装并应用主题",
+                                    "已安裝並套用主題",
+                                ),
+                                installed.display_name,
+                                installed.installed_version
+                            ));
+                        } else {
+                            this.plugins.notice = Some(format!(
+                                "Installed {} v{}",
+                                installed.display_name, installed.installed_version
+                            ));
+                        }
+                        this.refresh_plugins_installed(cx);
+                        if this.plugins.selected_detail_id.as_deref()
+                            == Some(installed.plugin_id.as_str())
+                        {
+                            this.open_plugin_detail(
+                                installed.plugin_id.as_str().to_owned(),
+                                false,
+                                cx,
+                            );
+                        }
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_set_plugin_enabled(&mut self, plugin_id: String, enabled: bool, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "toggle",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}”...",
+                if enabled {
+                    management_locale_text("Enabling", "正在启用", "正在啟用")
+                } else {
+                    management_locale_text("Disabling", "正在停用", "正在停用")
+                }
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_plugin_enabled(MutationRequest::new(PluginSetEnabledRequest {
+                        plugin_id: parsed_id,
+                        enabled,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(_) => {
+                        if !enabled
+                            && this
+                                .plugins
+                                .theme_preview
+                                .as_ref()
+                                .is_some_and(|p| p.plugin_id == plugin_id)
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_set_plugin_tools_exposed(
+        &mut self,
+        plugin_id: String,
+        expose: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_plugin_tools_exposed(MutationRequest::new(PluginToolsExposedRequest {
+                        plugin_id: parsed_id,
+                        expose_to_agents: expose,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        this.refresh_plugins_installed(cx);
+                        if this.plugins.selected_detail_id.as_deref() == Some(plugin_id.as_str()) {
+                            this.open_plugin_detail(plugin_id, false, cx);
+                        }
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_set_plugin_auto_update(
+        &mut self,
+        plugin_id: String,
+        policy: vibex_core::PluginAutoUpdatePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_plugin_auto_update(MutationRequest::new(PluginAutoUpdateRequest {
+                        plugin_id: parsed_id,
+                        policy,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        this.refresh_plugins_installed(cx);
+                        if this.plugins.selected_detail_id.as_deref() == Some(plugin_id.as_str()) {
+                            this.open_plugin_detail(plugin_id, false, cx);
+                        }
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_save_plugin_settings(
+        &mut self,
+        plugin_id: String,
+        values: std::collections::BTreeMap<String, serde_json::Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_plugin_settings(MutationRequest::new(PluginSettingsUpdateRequest {
+                        plugin_id: parsed_id,
+                        values,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Plugin settings saved",
+                                "插件配置已保存",
+                                "外掛設定已儲存",
+                            )
+                            .to_string(),
+                        );
+                        this.open_plugin_detail(plugin_id, false, cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_save_plugin_secret(
+        &mut self,
+        plugin_id: String,
+        setting_key: String,
+        plaintext_value: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_plugin_secret(MutationRequest::new(PluginSecretSetRequest {
+                        plugin_id: parsed_id,
+                        setting_key,
+                        plaintext_value,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Secret updated in OS Keychain",
+                                "密钥已更新至系统密钥链",
+                                "金鑰已更新至系統鑰匙圈",
+                            )
+                            .to_string(),
+                        );
+                        this.open_plugin_detail(plugin_id, false, cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_set_plugin_permissions(
+        &mut self,
+        plugin_id: String,
+        grants: std::collections::BTreeMap<String, bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_plugin_permissions(MutationRequest::new(PluginPermissionsUpdateRequest {
+                        plugin_id: parsed_id,
+                        grants,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => this.open_plugin_detail(plugin_id, false, cx),
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_check_plugin_updates(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.set_plugin_busy(
+            "updates",
+            None,
+            management_locale_text(
+                "Checking for plugin updates...",
+                "正在检查插件更新...",
+                "正在檢查外掛更新...",
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task =
+            Some(cx.spawn(async move |this, cx| {
+                let res = management_off_thread(cx, async move {
+                    backend.plugin().check_plugin_updates().await
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.clear_plugin_busy();
+                    match res {
+                        Ok(resp) => {
+                            let count = resp.candidates.len();
+                            this.plugins.update_candidates = resp.candidates;
+                            this.refresh_plugins_installed(cx);
+                            this.plugins.notice = Some(if count == 0 {
+                                management_locale_text(
+                                    "All installed plugins are up to date",
+                                    "所有已安装插件均为最新版本",
+                                    "所有已安裝外掛皆為最新版本",
+                                )
+                                .to_string()
+                            } else {
+                                format!("{count} plugin update(s) available")
+                            });
+                        }
+                        Err(err) => this.plugins.error = Some(err.message),
+                    }
+                    cx.notify();
+                });
+            }));
+    }
+
+    fn run_apply_plugin_update(
+        &mut self,
+        plugin_id: String,
+        target_version: Option<String>,
+        approved_new_permissions: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "update",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}”...",
+                management_locale_text(
+                    "Downloading & updating",
+                    "正在下载并更新",
+                    "正在下載並更新"
+                )
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .update_plugin(MutationRequest::new(PluginUpdateRequest {
+                        plugin_id: parsed_id,
+                        target_version,
+                        approved_new_permissions,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                this.plugins.pending_update_review = None;
+                match res {
+                    Ok(updated) => {
+                        this.plugins
+                            .update_candidates
+                            .retain(|c| c.plugin_id != updated.plugin_id);
+                        this.plugins.notice = Some(format!(
+                            "Updated {} to v{}",
+                            updated.display_name, updated.installed_version
+                        ));
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        if this.plugins.selected_detail_id.as_deref() == Some(plugin_id.as_str()) {
+                            this.open_plugin_detail(plugin_id, false, cx);
+                        }
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_switch_plugin_version(
+        &mut self,
+        plugin_id: String,
+        target_version: String,
+        approved_new_permissions: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "switch",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}” v{target_version}...",
+                management_locale_text("Switching to", "正在切换至", "正在切換至")
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .switch_plugin_version(MutationRequest::new(PluginSwitchVersionRequest {
+                        plugin_id: parsed_id,
+                        target_version,
+                        approved_new_permissions,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(updated) => {
+                        this.plugins.notice = Some(format!(
+                            "Switched {} to v{} (pinned)",
+                            updated.display_name, updated.installed_version
+                        ));
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        this.open_plugin_detail(plugin_id, false, cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_pin_plugin_version(
+        &mut self,
+        plugin_id: String,
+        pinned_version: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.set_plugin_busy(
+            "pin",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Updating version policy...",
+                "正在更新版本锁定策略...",
+                "正在更新版本鎖定策略...",
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .pin_plugin_version(MutationRequest::new(PluginPinVersionRequest {
+                        plugin_id: parsed_id,
+                        pinned_version,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(_) => {
+                        this.refresh_plugins_installed(cx);
+                        this.open_plugin_detail(plugin_id, false, cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_uninstall_plugin(
+        &mut self,
+        plugin_id: String,
+        purge_settings: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let display_name = self.resolve_plugin_display_name(&plugin_id);
+        self.set_plugin_busy(
+            "uninstall",
+            Some(plugin_id.clone()),
+            format!(
+                "{} “{display_name}”...",
+                management_locale_text("Uninstalling", "正在卸载", "正在解除安裝")
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .uninstall_plugin(MutationRequest::new(PluginUninstallRequest {
+                        plugin_id: parsed_id,
+                        purge_settings,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(()) => {
+                        if this.plugins.selected_detail_id.as_deref() == Some(plugin_id.as_str()) {
+                            this.plugins.selected_detail_id = None;
+                            this.plugins.installed_detail = None;
+                        }
+                        if this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| p.plugin_id == plugin_id)
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_mark_plugins_kept(&mut self, plugin_ids: Vec<String>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let parsed: Vec<PluginId> = plugin_ids
+            .into_iter()
+            .filter_map(|s| PluginId::parse(s).ok())
+            .collect();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .mark_plugins_kept(MutationRequest::new(PluginBatchIdsRequest {
+                        plugin_ids: parsed,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => this.refresh_plugins_installed(cx),
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_batch_disable_plugins(&mut self, plugin_ids: Vec<String>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let raw_ids = plugin_ids.clone();
+        let parsed: Vec<PluginId> = plugin_ids
+            .into_iter()
+            .filter_map(|s| PluginId::parse(s).ok())
+            .collect();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .batch_disable_plugins(MutationRequest::new(PluginBatchIdsRequest {
+                        plugin_ids: parsed,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        if this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| raw_ids.iter().any(|id| id == &p.plugin_id))
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_batch_uninstall_plugins(&mut self, plugin_ids: Vec<String>, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let raw_ids = plugin_ids.clone();
+        let parsed: Vec<PluginId> = plugin_ids
+            .into_iter()
+            .filter_map(|s| PluginId::parse(s).ok())
+            .collect();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .batch_uninstall_plugins(MutationRequest::new(PluginBatchIdsRequest {
+                        plugin_ids: parsed,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(_) => {
+                        if this
+                            .plugins
+                            .theme_preview
+                            .as_ref()
+                            .is_some_and(|p| raw_ids.iter().any(|id| id == &p.plugin_id))
+                        {
+                            this.plugins.theme_preview = None;
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_try_plugin_theme(
+        &mut self,
+        plugin_id: String,
+        theme_slug: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let plugin_name = self.resolve_plugin_display_name(&plugin_id);
+        let is_installed = self
+            .plugins
+            .installed
+            .iter()
+            .any(|p| p.plugin_id == parsed_id);
+
+        self.set_plugin_busy(
+            "try",
+            Some(plugin_id),
+            format!(
+                "{} “{plugin_name}”...",
+                management_locale_text(
+                    "Loading full theme preview for",
+                    "正在加载主题与特效预览",
+                    "正在載入主題與特效預覽",
+                )
+            ),
+        );
+        cx.notify();
+
+        let local_home_dir = self.plugin_theme_home_dir();
+        let is_local_authority = self.runtime.is_some();
+
+        self.plugins.action_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let id_req = parsed_id.clone();
+            let req = PluginThemePreviewRequest {
+                plugin_id: id_req,
+                version: None,
+                theme_slug,
+            };
+            let res = management_off_thread(cx, async move {
+                // Themes always render inside the local desktop window: when
+                // connected to a remote authority, stage preview assets locally
+                // so Theme Pack v2 wallpapers, decorations, and icons resolve
+                // on the desktop's own filesystem.
+                if !is_local_authority
+                    && let Some(home) = local_home_dir
+                {
+                    let svc =
+                        vibex_config_switch::PluginConfigService::new(&home, home.join("vibex.db"));
+                    return svc
+                        .preview_plugin_theme(req)
+                        .map_err(vibex_backend::BackendError::from);
+                }
+                backend.plugin().preview_plugin_theme(req).await
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok(payload) => {
+                        if let Some(home_dir) = this.plugin_theme_home_dir() {
+                            let asset_dir_buf = payload
+                                .asset_dir
+                                .as_deref()
+                                .map(std::path::PathBuf::from)
+                                .filter(|dir| dir.is_dir());
+                            let visuals_source = payload
+                                .contribution
+                                .as_ref()
+                                .map(|contrib| (asset_dir_buf.as_deref(), contrib));
+                            if let Some(contrib) = payload.contribution.as_ref()
+                                && asset_dir_buf.is_none()
+                                && (contrib.wallpaper.is_some()
+                                    || !contrib.decorations.is_empty()
+                                    || !contrib.icon_overrides.is_empty())
+                            {
+                                tracing::warn!(
+                                    plugin = %payload.plugin_id,
+                                    "theme preview loaded without local visual asset directory; only palette and shader effects will apply"
+                                );
+                            }
+                            match crate::theme::preview_live_plugin_theme(
+                                &home_dir,
+                                &payload.plugin_id,
+                                payload.plugin_id.slug(),
+                                &payload.theme_id,
+                                &payload.theme_json,
+                                visuals_source,
+                                Some(window),
+                                cx,
+                            ) {
+                                Ok(_) => {
+                                    this.plugins.theme_preview =
+                                        Some(PluginThemePreviewBannerView {
+                                            plugin_id: payload.plugin_id.as_str().to_owned(),
+                                            plugin_name: plugin_name.clone(),
+                                            theme_id: payload.theme_id,
+                                            theme_name: plugin_name,
+                                            installed: is_installed,
+                                        });
+                                    cx.emit(ManagementEvent::ThemeAppearanceChanged);
+                                }
+                                Err(err) => this.plugins.error = Some(err),
+                            }
+                        }
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_apply_plugin_theme(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        let Some(installed) = self
+            .plugins
+            .installed
+            .iter()
+            .find(|p| p.plugin_id == parsed_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.plugins.theme_preview = None;
+        self.reload_desktop_plugin_themes(None, cx);
+        let (light_id, dark_id) = crate::theme::resolved_plugin_theme_pair(&installed.slug);
+        if light_id.is_some() || dark_id.is_some() {
+            cx.emit(ManagementEvent::ApplyPluginTheme { light_id, dark_id });
+            self.plugins.notice = Some(format!(
+                "{} {}",
+                management_locale_text("Applied theme", "已应用主题", "已套用主題"),
+                installed.display_name
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn revert_plugin_theme_preview(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugins.theme_preview = None;
+        if let Some(home_dir) = self.plugin_theme_home_dir() {
+            crate::theme::revert_live_plugin_theme_preview(&home_dir, window, cx);
+        }
+        cx.emit(ManagementEvent::ThemeAppearanceChanged);
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3: Create with AI Scaffold, GitHub Device Flow & Publishing
+    // -----------------------------------------------------------------------
+
+    fn run_scaffold_plugin_with_ai(
+        &mut self,
+        template: PluginCreateStarterTemplate,
+        slug: String,
+        name: String,
+        description: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runtime) = self.runtime.clone() else {
+            self.plugins.error = Some("Local runtime required to scaffold a plugin".to_owned());
+            cx.notify();
+            return;
+        };
+        let home_dir = runtime.config().home_dir.clone();
+        let db_path = runtime.config().database_path.clone();
+        let starter_tpl = match template {
+            PluginCreateStarterTemplate::NativeUi => {
+                vibex_config_switch::PluginStarterTemplate::NativeUi
+            }
+            PluginCreateStarterTemplate::Theme => vibex_config_switch::PluginStarterTemplate::Theme,
+            PluginCreateStarterTemplate::McpBundle => {
+                vibex_config_switch::PluginStarterTemplate::McpBundle
+            }
+        };
+        let publisher = self
+            .plugins
+            .published
+            .as_ref()
+            .and_then(|p| p.account.as_ref())
+            .map(|a| a.handle.to_ascii_lowercase().replace('_', "-"));
+        self.plugins.busy_action = Some("scaffold".to_owned());
+        self.plugins.error = None;
+        cx.notify();
+
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                let svc = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+                let scaffolded = svc
+                    .scaffold_plugin(vibex_config_switch::PluginScaffoldRequest {
+                        template: starter_tpl,
+                        slug,
+                        name,
+                        publisher,
+                        description: Some(description),
+                        target_parent_dir: None,
+                    })
+                    .map_err(vibex_backend::BackendError::from)?;
+                let installed = svc
+                    .attach_local_plugin(PluginLocalAttachRequest {
+                        directory: scaffolded.directory.clone(),
+                        created_by_session_id: None,
+                        approved_permissions: Vec::new(),
+                    })
+                    .map_err(vibex_backend::BackendError::from)?;
+                Ok((scaffolded, installed))
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this.plugins.busy_action = None;
+                match res {
+                    Ok((scaffolded, installed)) => {
+                        this.plugins.create_ai_modal_open = false;
+                        this.plugins.sub_view = PluginsSubView::Installed;
+                        this.plugins.notice = Some(format!(
+                            "Created `{}` in {} and attached in local dev mode with live hot reload.",
+                            installed.display_name, scaffolded.directory
+                        ));
+                        this.reload_desktop_plugin_themes(None, cx);
+                        this.refresh_plugins_installed(cx);
+                        this.open_plugin_detail(installed.plugin_id.as_str().to_owned(), false, cx);
+                    }
+                    Err(err) => {
+                        this.plugins.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_start_publisher_device_auth(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.busy_action = Some("device-auth".to_owned());
+        self.plugins.error = None;
+        cx.notify();
+
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend.plugin().start_publisher_device_auth().await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugins.busy_action = None;
+                match res {
+                    Ok(challenge) => {
+                        let device_code_id = challenge.device_code_id.clone();
+                        let interval_secs = challenge.interval_secs.max(2);
+                        this.plugins.device_auth = Some(PluginDeviceAuthView {
+                            device_code_id: challenge.device_code_id,
+                            user_code: challenge.user_code,
+                            verification_uri: challenge.verification_uri,
+                            interval_secs: challenge.interval_secs,
+                            expires_at_ms: challenge.expires_at_ms,
+                            state: PluginPublisherDeviceAuthState::Pending,
+                            message: None,
+                        });
+                        this.start_device_auth_poll_loop(device_code_id, interval_secs, cx);
+                    }
+                    Err(err) => {
+                        this.plugins.error = Some(err.message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn start_device_auth_poll_loop(
+        &mut self,
+        device_code_id: String,
+        interval_secs: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.device_auth_poll_task = Some(cx.spawn(async move |this, cx| {
+            let mut delay_secs = interval_secs.max(2);
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(delay_secs))
+                    .await;
+                let still_active = this
+                    .read_with(cx, |this, _| {
+                        this.plugins
+                            .device_auth
+                            .as_ref()
+                            .is_some_and(|a| a.device_code_id == device_code_id)
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    break;
+                }
+                let backend_poll = backend.clone();
+                let id_poll = device_code_id.clone();
+                let res = management_off_thread(cx, async move {
+                    backend_poll
+                        .plugin()
+                        .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                            device_code_id: id_poll,
+                        })
+                        .await
+                })
+                .await;
+
+                let mut done = false;
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(status) = res {
+                        match status.state {
+                            PluginPublisherDeviceAuthState::Authorized => {
+                                this.plugins.device_auth = None;
+                                this.plugins.device_auth_poll_task = None;
+                                this.plugins.notice = status
+                                    .account
+                                    .as_ref()
+                                    .map(|a| format!("Connected GitHub publisher @{}", a.handle));
+                                this.refresh_published_plugins(cx);
+                                if let Some(pending_dir) =
+                                    this.plugins.pending_publish_after_auth.take()
+                                {
+                                    this.open_publish_modal_direct(pending_dir, cx);
+                                }
+                                done = true;
+                            }
+                            PluginPublisherDeviceAuthState::SlowDown => {
+                                delay_secs = delay_secs.saturating_add(5);
+                                if let Some(view) = this.plugins.device_auth.as_mut() {
+                                    view.state = status.state;
+                                    view.message = status.message;
+                                }
+                            }
+                            PluginPublisherDeviceAuthState::Expired
+                            | PluginPublisherDeviceAuthState::Denied => {
+                                if let Some(view) = this.plugins.device_auth.as_mut() {
+                                    view.state = status.state;
+                                    view.message = status.message;
+                                }
+                                done = true;
+                            }
+                            PluginPublisherDeviceAuthState::Pending => {}
+                        }
+                        cx.notify();
+                    }
+                });
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn run_poll_publisher_device_auth_once(
+        &mut self,
+        device_code_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                        device_code_id,
+                    })
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(status) = res {
+                    if status.state == PluginPublisherDeviceAuthState::Authorized {
+                        this.plugins.device_auth = None;
+                        this.plugins.device_auth_poll_task = None;
+                        this.refresh_published_plugins(cx);
+                        if let Some(pending_dir) = this.plugins.pending_publish_after_auth.take() {
+                            this.open_publish_modal_direct(pending_dir, cx);
+                        }
+                    } else if let Some(view) = this.plugins.device_auth.as_mut() {
+                        view.state = status.state;
+                        view.message = status.message;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn run_sign_out_publisher(&mut self, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .sign_out_publisher(MutationRequest::new(()))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.plugins.notice =
+                            Some("Signed out GitHub publisher account".to_owned());
+                        this.refresh_published_plugins(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn open_plugin_publish_modal(&mut self, source_dir: Option<String>, cx: &mut Context<Self>) {
+        let connected = self
+            .plugins
+            .published
+            .as_ref()
+            .and_then(|p| p.account.as_ref())
+            .is_some();
+        if !connected {
+            self.plugins.pending_publish_after_auth = Some(source_dir);
+            self.run_start_publisher_device_auth(cx);
+            return;
+        }
+        self.open_publish_modal_direct(source_dir, cx);
+    }
+
+    fn open_publish_modal_direct(&mut self, source_dir: Option<String>, cx: &mut Context<Self>) {
+        self.plugins.publish_modal_nonce = self.plugins.publish_modal_nonce.wrapping_add(1);
+        let seed = source_dir.clone().unwrap_or_default();
+        self.plugins.publish_modal = Some(PluginPublishModalState {
+            source_dir_nonce: self.plugins.publish_modal_nonce,
+            source_dir_seed: seed.clone(),
+            visibility: PluginVisibility::Public,
+            release_notes: String::new(),
+            submit_registry_pr: true,
+            report: None,
+            busy: false,
+            published_result: None,
+        });
+        cx.notify();
+        if !seed.trim().is_empty() {
+            self.run_check_publish_plugin_folder(seed, cx);
+        }
+    }
+
+    fn pick_publish_plugin_folder(&mut self, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                management_locale_text(
+                    "Select plugin directory to publish",
+                    "选择要发布的插件目录",
+                    "選擇要發佈的外掛資料夾",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = prompt.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let chosen = first.to_string_lossy().into_owned();
+                let _ = this.update(cx, |this, cx| {
+                    this.plugins.publish_modal_nonce =
+                        this.plugins.publish_modal_nonce.wrapping_add(1);
+                    if let Some(modal) = this.plugins.publish_modal.as_mut() {
+                        modal.source_dir_nonce = this.plugins.publish_modal_nonce;
+                        modal.source_dir_seed = chosen.clone();
+                    }
+                    this.run_check_publish_plugin_folder(chosen, cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn run_check_publish_plugin_folder(&mut self, directory: String, cx: &mut Context<Self>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .check_local_plugin(PluginLocalCheckRequest { directory })
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(report) => {
+                        if let Some(modal) = this.plugins.publish_modal.as_mut() {
+                            modal.report = Some(report);
+                        }
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_confirm_publish_plugin(
+        &mut self,
+        source_dir: String,
+        visibility: PluginVisibility,
+        release_notes: String,
+        submit_registry_pr: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        if let Some(modal) = self.plugins.publish_modal.as_mut() {
+            modal.busy = true;
+            modal.published_result = None;
+        }
+        self.plugins.error = None;
+        cx.notify();
+
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .publish_plugin(MutationRequest::new(PluginPublishRequest {
+                        source_dir,
+                        visibility,
+                        release_notes,
+                        submit_registry_pr,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(modal) = this.plugins.publish_modal.as_mut() {
+                    modal.busy = false;
+                    match res {
+                        Ok(published) => {
+                            this.plugins.notice = Some(format!(
+                                "Published {} v{} to {}",
+                                published.plugin_id, published.version, published.release_url
+                            ));
+                            modal.published_result = Some(published);
+                            this.refresh_published_plugins(cx);
+                        }
+                        Err(err) => {
+                            this.plugins.error = Some(err.message);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_set_published_visibility(
+        &mut self,
+        plugin_id: String,
+        visibility: PluginVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed) = PluginId::parse(plugin_id) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .set_published_visibility(MutationRequest::new(PluginVisibilityRequest {
+                        plugin_id: parsed,
+                        visibility,
+                    }))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(summary) => {
+                        this.plugins.notice = Some(format!(
+                            "Updated visibility for `{}` to {:?}",
+                            summary.slug, summary.visibility
+                        ));
+                        this.refresh_published_plugins(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn run_withdraw_published_version(
+        &mut self,
+        plugin_id: String,
+        version: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed) = PluginId::parse(plugin_id) else {
+            return;
+        };
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                backend
+                    .plugin()
+                    .withdraw_published_version(MutationRequest::new(
+                        PluginWithdrawVersionRequest {
+                            plugin_id: parsed,
+                            version,
+                        },
+                    ))
+                    .await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.plugins.notice = Some("Release withdrawn on GitHub".to_owned());
+                        this.refresh_published_plugins(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+}

@@ -1,0 +1,2722 @@
+//! Zero-server signed marketplace catalog fetcher, Ed25519 signature verifier,
+//! security advisory kill-switch, icon proxy, permission-delta upgrade planner,
+//! and version-switching engine for [`PluginConfigService`].
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use ed25519_dalek::{Signature, VerifyingKey};
+use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use url::Url;
+use vibex_core::{
+    InstalledPlugin, MarketIcon, PLUGIN_ADVISORIES_SCHEMA_VERSION, PLUGIN_CATALOG_MAX_AGE_MS,
+    PLUGIN_CATALOG_SCHEMA_VERSION, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES,
+    PLUGIN_MAX_THEME_ARCHIVE_BYTES, PluginActionKind, PluginActionStatus, PluginAdvisory,
+    PluginAutoUpdatePolicy, PluginCategory, PluginId, PluginInstallInspectRequest,
+    PluginInstallPlan, PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest,
+    PluginManifest, PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry,
+    PluginMarketSearchRequest, PluginMarketSearchResponse, PluginMarketVersionInfo,
+    PluginSourceKind, PluginSwitchVersionRequest, PluginThemePreviewPayload,
+    PluginThemePreviewRequest, PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse,
+    PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
+    is_safe_plugin_relative_path, is_valid_plugin_public_https_url, unix_timestamp_ms,
+};
+use vibex_db::PluginRepository;
+
+use crate::plugin::{
+    PluginConfigService, advisory_matches_version, assert_not_blocked_by_advisory,
+    build_permission_grants, copy_dir_recursive, default_expose_tools, ensure_vibex_compatible,
+    first_theme_slug_in_json, is_manifest_compatible_with_vibex, is_version_compatible_with_vibex,
+    resolve_theme_preview_from_dir, sha256_hex, sync_plugin_layer1_resources,
+    theme_json_contains_slug, validate_plugin_theme_json,
+};
+
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ADVISORIES_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 1024;
+const MAX_README_FETCH_BYTES: usize = 256 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const ARCHIVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SEARCH_LIMIT: usize = 50;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedCatalogDocument {
+    schema_version: String,
+    #[serde(default)]
+    generated_at: Option<String>,
+    #[serde(default)]
+    generated_at_ms: i64,
+    #[serde(default)]
+    entries: Vec<SignedCatalogItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedCatalogItem {
+    entry: PluginMarketEntry,
+    manifest: PluginManifest,
+    #[serde(default)]
+    icon_url: Option<String>,
+    #[serde(default)]
+    readme_url: Option<String>,
+    #[serde(default)]
+    versions: Vec<PluginMarketVersionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignedAdvisoriesDocument {
+    schema_version: String,
+    #[serde(default)]
+    generated_at_ms: i64,
+    #[serde(default)]
+    advisories: Vec<PluginAdvisory>,
+}
+
+fn remote_err(code: impl Into<String>, message: impl Into<String>) -> VibexError {
+    VibexError::new(vibex_core::ErrorCategory::Remote, code, message)
+}
+
+struct LoadedCatalog {
+    doc: SignedCatalogDocument,
+    stale: bool,
+}
+
+impl PluginConfigService {
+    // -----------------------------------------------------------------------
+    // Marketplace Search, Detail & Icon Proxy
+    // -----------------------------------------------------------------------
+
+    pub fn search_plugin_market(
+        &self,
+        req: PluginMarketSearchRequest,
+    ) -> VibexResult<PluginMarketSearchResponse> {
+        let loaded = self.load_verified_catalog()?;
+        let _ = self.refresh_advisories_and_quarantine();
+
+        let query_lower = req.query.trim().to_ascii_lowercase();
+        let publisher_filter = req
+            .publisher
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut matched: Vec<PluginMarketEntry> = loaded
+            .doc
+            .entries
+            .into_iter()
+            .filter(|item| {
+                if let Some(cat) = req.category
+                    && cat != PluginCategory::All
+                    && item.entry.category != cat
+                {
+                    return false;
+                }
+                if let Some(tier) = req.trust_tier
+                    && item.entry.trust_tier != tier
+                {
+                    return false;
+                }
+                if let Some(pub_filter) = publisher_filter
+                    && !item.entry.publisher.eq_ignore_ascii_case(pub_filter)
+                {
+                    return false;
+                }
+                if !query_lower.is_empty() {
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        item.entry.name,
+                        item.entry.slug,
+                        item.entry.publisher,
+                        item.entry.description,
+                        item.manifest.tags.join(" "),
+                        item.entry.plugin_id.as_str(),
+                    )
+                    .to_ascii_lowercase();
+                    if !hay.contains(&query_lower) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .map(|mut item| {
+                item.entry.compatible_version = highest_compatible_version(&item.versions);
+                item.entry
+            })
+            .collect();
+
+        let total_matches = matched.len();
+        let limit = if req.limit == 0 {
+            24
+        } else {
+            req.limit.min(MAX_SEARCH_LIMIT)
+        };
+        let offset = req
+            .cursor
+            .as_deref()
+            .and_then(|c| c.parse::<usize>().ok())
+            .unwrap_or(req.offset)
+            .min(total_matches);
+
+        let page: Vec<PluginMarketEntry> = matched.drain(offset..).take(limit).collect();
+        let next_offset = offset + page.len();
+        let has_more = next_offset < total_matches;
+
+        Ok(PluginMarketSearchResponse {
+            entries: page,
+            total_matches,
+            has_more,
+            next_cursor: has_more.then(|| next_offset.to_string()),
+            catalog_generated_at_ms: Some(loaded.doc.generated_at_ms),
+            catalog_stale: loaded.stale,
+        })
+    }
+
+    pub fn get_plugin_market_detail(
+        &self,
+        req: PluginMarketDetailRequest,
+    ) -> VibexResult<PluginMarketDetail> {
+        let loaded = self.load_verified_catalog()?;
+        let _ = self.refresh_advisories_and_quarantine();
+
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|item| item.entry.plugin_id == req.plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!(
+                        "plugin `{}` was not found in the marketplace catalog",
+                        req.plugin_id
+                    ),
+                )
+            })?;
+
+        let conn = self.open_migrated_db()?;
+        let advisories = PluginRepository::list_advisories_for_plugin(&conn, &req.plugin_id)?;
+
+        let mut entry = item.entry;
+        entry.compatible_version = highest_compatible_version(&item.versions);
+
+        let versions: Vec<PluginMarketVersionInfo> = item
+            .versions
+            .into_iter()
+            .map(|mut v| {
+                v.compatible = is_version_compatible_with_vibex(&v.min_vibex_version);
+                v
+            })
+            .collect();
+
+        let readme_markdown = item.readme_url.as_deref().and_then(|url| {
+            self.fetch_public_bytes(url, MAX_README_FETCH_BYTES)
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        });
+
+        Ok(PluginMarketDetail {
+            entry,
+            manifest: item.manifest,
+            versions,
+            advisories,
+            readme_markdown,
+        })
+    }
+
+    pub fn get_plugin_market_icon(&self, plugin_id: &PluginId) -> VibexResult<MarketIcon> {
+        let loaded = self.load_verified_catalog()?;
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|item| &item.entry.plugin_id == plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!("plugin `{plugin_id}` was not found in the marketplace catalog"),
+                )
+            })?;
+
+        let Some(icon_url) = item.icon_url else {
+            return Ok(MarketIcon {
+                mime: None,
+                bytes: Vec::new(),
+            });
+        };
+
+        let url_digest = sha256_hex(icon_url.as_bytes());
+        let icon_cache_dir = self.cache_root().join("icons");
+        let cache_bin =
+            icon_cache_dir.join(format!("{}-{}.bin", plugin_id.as_str(), &url_digest[..12]));
+        if let Ok(cached_bytes) = fs::read(&cache_bin)
+            && let Some(mime) = sniff_icon_mime(&cached_bytes)
+        {
+            return Ok(MarketIcon {
+                mime: Some(mime.to_owned()),
+                bytes: cached_bytes,
+            });
+        }
+
+        let bytes = self.fetch_public_bytes(&icon_url, PLUGIN_MAX_ICON_BYTES as usize)?;
+        let mime = sniff_icon_mime(&bytes).ok_or_else(|| {
+            VibexError::validation(
+                "plugin_icon_unsupported",
+                "marketplace icon did not match an allowed image format (png/jpeg/webp/gif/svg)",
+            )
+        })?;
+        let _ = fs::create_dir_all(&icon_cache_dir);
+        let _ = fs::write(&cache_bin, &bytes);
+        Ok(MarketIcon {
+            mime: Some(mime.to_owned()),
+            bytes,
+        })
+    }
+
+    fn cached_marketplace_archive_path(&self, plugin_id: &PluginId, version: &str) -> PathBuf {
+        self.preview_cache_root()
+            .join("archives")
+            .join(format!("{}-{version}.vbxpkg", plugin_id.as_str()))
+    }
+
+    fn load_or_fetch_verified_marketplace_archive(
+        &self,
+        plugin_id: &PluginId,
+        version: &str,
+        download_url: &str,
+        expected_sha256: &str,
+        max_bytes: usize,
+    ) -> VibexResult<Vec<u8>> {
+        let archive_cache = self.cached_marketplace_archive_path(plugin_id, version);
+        if let Ok(cached) = fs::read(&archive_cache)
+            && cached.len() <= max_bytes
+            && sha256_hex(&cached).eq_ignore_ascii_case(expected_sha256)
+        {
+            return Ok(cached);
+        }
+        let bytes = match self.fetch_public_bytes_with_timeout(
+            download_url,
+            max_bytes,
+            ARCHIVE_REQUEST_TIMEOUT,
+        ) {
+            Ok(bytes) => bytes,
+            Err(first_err) if first_err.category == vibex_core::ErrorCategory::Remote => self
+                .fetch_public_bytes_with_timeout(download_url, max_bytes, ARCHIVE_REQUEST_TIMEOUT)
+                .map_err(|_| first_err)?,
+            Err(err) => return Err(err),
+        };
+        if sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256)
+            && let Some(parent) = archive_cache.parent()
+            && fs::create_dir_all(parent).is_ok()
+        {
+            let _ = fs::write(&archive_cache, &bytes);
+        }
+        Ok(bytes)
+    }
+
+    fn stage_marketplace_preview_dir(
+        &self,
+        item: &SignedCatalogItem,
+        version_info: &PluginMarketVersionInfo,
+    ) -> VibexResult<(PathBuf, PluginManifest)> {
+        let preview_dir = self
+            .preview_cache_root()
+            .join(item.entry.plugin_id.as_str())
+            .join(&version_info.version);
+        let marker_path = preview_dir.join(".vibex-preview-sha256");
+        let manifest_path = preview_dir.join("vibex-plugin.json");
+        if let Ok(marker) = fs::read_to_string(&marker_path)
+            && marker.trim().eq_ignore_ascii_case(&version_info.sha256)
+            && let Ok(raw_manifest) = fs::read_to_string(&manifest_path)
+            && let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw_manifest)
+        {
+            return Ok((preview_dir, manifest));
+        }
+
+        let max_bytes = if item.entry.category == PluginCategory::Theme {
+            PLUGIN_MAX_THEME_ARCHIVE_BYTES
+        } else {
+            PLUGIN_MAX_ARCHIVE_BYTES
+        } as usize;
+        let archive_bytes = self.load_or_fetch_verified_marketplace_archive(
+            &item.entry.plugin_id,
+            &version_info.version,
+            &version_info.download_url,
+            &version_info.sha256,
+            max_bytes,
+        )?;
+        let staged = self.stage_archive_bytes(&archive_bytes, Some(&version_info.sha256))?;
+        let manifest = staged.manifest.clone();
+
+        if let Some(parent) = preview_dir.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                VibexError::storage(
+                    "plugin_preview_cache_failed",
+                    format!("failed to prepare preview cache directory: {err}"),
+                )
+            })?;
+        }
+        if preview_dir.exists() {
+            let _ = fs::remove_dir_all(&preview_dir);
+        }
+        if fs::rename(&staged.package_root, &preview_dir).is_err() {
+            copy_dir_recursive(&staged.package_root, &preview_dir)?;
+        }
+        let _ = fs::remove_dir_all(&staged.stage_root);
+        let _ = fs::write(&marker_path, &version_info.sha256);
+        Ok((preview_dir, manifest))
+    }
+
+    fn fetch_raw_preview_asset(
+        &self,
+        raw_bases: &[String],
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Option<Vec<u8>> {
+        if !is_safe_plugin_relative_path(rel_path) {
+            return None;
+        }
+        for base in raw_bases {
+            let url = format!("{base}/{rel_path}");
+            if let Ok(bytes) = self.fetch_public_bytes(&url, max_bytes) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    /// Stages Theme Pack v2 visual assets (wallpapers, SVG icon overrides, and
+    /// decorations) referenced by `contribution` from raw repository mirrors
+    /// into `plugins/preview-cache/<plugin_id>/<version>-raw/` when the full
+    /// `.vbxpkg` release archive could not be fetched.
+    fn stage_raw_theme_v2_assets(
+        &self,
+        plugin_id: &PluginId,
+        version: &str,
+        raw_bases: &[String],
+        contribution: &vibex_core::PluginThemeContribution,
+    ) -> Option<PathBuf> {
+        let mut asset_paths: Vec<(&str, bool)> = Vec::new();
+        if let Some(wp) = &contribution.wallpaper {
+            if let Some(light) = wp.light.as_deref() {
+                asset_paths.push((light, false));
+            }
+            if let Some(dark) = wp.dark.as_deref() {
+                asset_paths.push((dark, false));
+            }
+        }
+        for rel in contribution.icon_overrides.values() {
+            asset_paths.push((rel.as_str(), true));
+        }
+        for deco in &contribution.decorations {
+            let is_svg = deco.asset.to_ascii_lowercase().ends_with(".svg");
+            asset_paths.push((deco.asset.as_str(), is_svg));
+        }
+        if asset_paths.is_empty() {
+            return None;
+        }
+
+        let cache_dir = self
+            .preview_cache_root()
+            .join(plugin_id.as_str())
+            .join(format!("{version}-raw"));
+        let mut staged_any = false;
+        for (rel, require_safe_svg) in asset_paths {
+            if !is_safe_plugin_relative_path(rel) {
+                continue;
+            }
+            let dest = cache_dir.join(rel);
+            if dest.is_file() {
+                staged_any = true;
+                continue;
+            }
+            let max_bytes = if require_safe_svg {
+                vibex_core::PLUGIN_THEME_MAX_SVG_BYTES
+            } else {
+                vibex_core::PLUGIN_MAX_SINGLE_FILE_BYTES as usize
+            };
+            let Some(bytes) = self.fetch_raw_preview_asset(raw_bases, rel, max_bytes) else {
+                continue;
+            };
+            if require_safe_svg && !vibex_core::is_safe_plugin_svg_bytes(&bytes) {
+                continue;
+            }
+            if let Some(parent) = dest.parent()
+                && fs::create_dir_all(parent).is_ok()
+                && fs::write(&dest, &bytes).is_ok()
+            {
+                staged_any = true;
+            }
+        }
+        staged_any.then_some(cache_dir)
+    }
+
+    pub(crate) fn preview_marketplace_theme(
+        &self,
+        req: PluginThemePreviewRequest,
+    ) -> VibexResult<PluginThemePreviewPayload> {
+        let loaded = self.load_verified_catalog()?;
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|item| item.entry.plugin_id == req.plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!(
+                        "plugin `{}` was not found in the marketplace catalog",
+                        req.plugin_id
+                    ),
+                )
+            })?;
+
+        let requested_slug = req.theme_slug.trim();
+
+        // Preferred path: download & SHA-256-verify the full `.vbxpkg` archive
+        // into `plugins/preview-cache/` so live try-on renders complete Theme
+        // Pack v2 wallpapers, decorations, effects, and icon overrides before
+        // installation (and warms the verified archive cache for instant
+        // "Install & apply").
+        let selected_version = select_market_version(&item.versions, req.version.as_deref()).ok();
+        if let Some(version_info) = selected_version
+            && !version_info.download_url.trim().is_empty()
+            && !version_info.sha256.trim().is_empty()
+            && let Ok((preview_dir, manifest)) =
+                self.stage_marketplace_preview_dir(&item, version_info)
+            && let Some(payload) = resolve_theme_preview_from_dir(
+                &req.plugin_id,
+                &item.entry.slug,
+                &manifest.contributes.themes,
+                &preview_dir,
+                requested_slug,
+            )?
+        {
+            return Ok(payload);
+        }
+
+        // Fallback path when the `.vbxpkg` archive is unreachable: fetch the
+        // theme JSON and declared Theme Pack v2 visual assets from raw
+        // repository mirrors next to `readme_url` so live try-on still renders
+        // full wallpapers, decorations, effects, and SVG icon overrides.
+        let raw_base = item
+            .readme_url
+            .as_deref()
+            .and_then(|u| u.rsplit_once('/').map(|(prefix, _)| prefix.to_owned()))
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_theme_preview_unavailable",
+                    "marketplace entry does not expose theme preview files",
+                )
+            })?;
+        let raw_bases = raw_preview_mirror_bases(&raw_base);
+        let fallback_version = selected_version
+            .map(|v| v.version.as_str())
+            .unwrap_or(item.entry.latest_version.as_str());
+
+        let allow_default_fallback = requested_slug.is_empty() || requested_slug == item.entry.slug;
+        let mut fallback_candidate: Option<(vibex_core::PluginThemeContribution, String, String)> =
+            None;
+
+        for contribution in &item.manifest.contributes.themes {
+            let Some(bytes) =
+                self.fetch_raw_preview_asset(&raw_bases, &contribution.path, 512 * 1024)
+            else {
+                continue;
+            };
+            let raw = String::from_utf8_lossy(&bytes).into_owned();
+            if !requested_slug.is_empty() && theme_json_contains_slug(&raw, requested_slug) {
+                let mut findings = Vec::new();
+                validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
+                if findings
+                    .iter()
+                    .any(|f| f.severity == vibex_core::PluginCheckSeverity::Error)
+                {
+                    return Err(VibexError::validation(
+                        "plugin_theme_invalid",
+                        "marketplace theme preview failed validation",
+                    ));
+                }
+                let asset_dir = self
+                    .stage_raw_theme_v2_assets(
+                        &req.plugin_id,
+                        fallback_version,
+                        &raw_bases,
+                        contribution,
+                    )
+                    .map(|p| p.to_string_lossy().into_owned());
+                return Ok(PluginThemePreviewPayload {
+                    plugin_id: req.plugin_id,
+                    theme_id: format!("{}--{}", item.entry.slug, requested_slug),
+                    theme_json: raw,
+                    asset_dir,
+                    contribution: Some(contribution.clone()),
+                });
+            }
+            if allow_default_fallback
+                && fallback_candidate.is_none()
+                && let Some(first_slug) = first_theme_slug_in_json(&raw)
+            {
+                fallback_candidate = Some((contribution.clone(), first_slug, raw));
+            }
+        }
+        if let Some((contribution, resolved_slug, raw)) = fallback_candidate {
+            let mut findings = Vec::new();
+            validate_plugin_theme_json(&raw, &contribution.path, &mut findings);
+            if findings
+                .iter()
+                .any(|f| f.severity == vibex_core::PluginCheckSeverity::Error)
+            {
+                return Err(VibexError::validation(
+                    "plugin_theme_invalid",
+                    "marketplace theme preview failed validation",
+                ));
+            }
+            let asset_dir = self
+                .stage_raw_theme_v2_assets(
+                    &req.plugin_id,
+                    fallback_version,
+                    &raw_bases,
+                    &contribution,
+                )
+                .map(|p| p.to_string_lossy().into_owned());
+            return Ok(PluginThemePreviewPayload {
+                plugin_id: req.plugin_id,
+                theme_id: format!("{}--{}", item.entry.slug, resolved_slug),
+                theme_json: raw,
+                asset_dir,
+                contribution: Some(contribution),
+            });
+        }
+        Err(VibexError::validation(
+            "plugin_theme_invalid",
+            format!(
+                "theme `{}` was not found in plugin `{}`",
+                req.theme_slug, req.plugin_id
+            ),
+        ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Install Inspection, Installation, Update Governance & Version Switching
+    // -----------------------------------------------------------------------
+
+    pub fn inspect_plugin_install(
+        &self,
+        req: PluginInstallInspectRequest,
+    ) -> VibexResult<PluginInstallPlan> {
+        let _ = self.refresh_advisories_and_quarantine();
+        let conn = self.open_migrated_db()?;
+
+        if let Some(source_uri) = req.source_uri.as_deref() {
+            return self.inspect_source_uri_install(&conn, source_uri);
+        }
+
+        let plugin_id = req.plugin_id.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_install_source_missing",
+                "either pluginId or sourceUri must be provided",
+            )
+        })?;
+        let loaded = self.load_verified_catalog()?;
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|item| item.entry.plugin_id == plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!("plugin `{plugin_id}` was not found in the marketplace catalog"),
+                )
+            })?;
+
+        let selected_version = select_market_version(&item.versions, req.version.as_deref())?;
+        let mut manifest = item.manifest.clone();
+        manifest.version = selected_version.version.clone();
+        manifest.min_vibex_version = selected_version.min_vibex_version.clone();
+
+        let existing = PluginRepository::get_plugin(&conn, &plugin_id)?;
+        let update_delta = existing
+            .as_ref()
+            .map(|inst| compute_plugin_update_delta(&inst.manifest, &manifest));
+        let advisories = PluginRepository::list_advisories_for_plugin(&conn, &plugin_id)?
+            .into_iter()
+            .filter(|adv| advisory_matches_version(adv, &selected_version.version))
+            .collect();
+
+        Ok(PluginInstallPlan {
+            requested_permissions: manifest.capabilities.canonical_keys().into_iter().collect(),
+            compatible: is_version_compatible_with_vibex(&selected_version.min_vibex_version),
+            source_kind: PluginSourceKind::Marketplace,
+            trust_tier: item.entry.trust_tier,
+            manifest,
+            update_delta,
+            advisories,
+        })
+    }
+
+    fn inspect_source_uri_install(
+        &self,
+        conn: &vibex_db::DbConnection,
+        source_uri: &str,
+    ) -> VibexResult<PluginInstallPlan> {
+        let trimmed = source_uri.trim();
+        let local_path = trimmed
+            .strip_prefix("file://")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(trimmed));
+        let (manifest, source_kind, trust_tier) = if local_path.is_dir() {
+            let report = self.check_local_plugin(&local_path)?;
+            let manifest = report.manifest.ok_or_else(|| {
+                VibexError::validation("plugin_manifest_missing", "plugin manifest missing")
+            })?;
+            if !report.valid {
+                return Err(VibexError::validation(
+                    "plugin_manifest_invalid",
+                    "local plugin directory failed validation",
+                ));
+            }
+            (
+                manifest,
+                PluginSourceKind::LocalDirectory,
+                PluginTrustTier::LocalDev,
+            )
+        } else if local_path.is_file() {
+            let bytes = fs::read(&local_path).map_err(|err| {
+                VibexError::validation(
+                    "plugin_archive_unreadable",
+                    format!("failed to read archive `{}`: {err}", local_path.display()),
+                )
+            })?;
+            let staged = self.stage_archive_bytes(&bytes, None)?;
+            (
+                staged.manifest.clone(),
+                PluginSourceKind::LocalDirectory,
+                PluginTrustTier::LocalDev,
+            )
+        } else {
+            let bytes =
+                self.fetch_public_bytes(trimmed, PLUGIN_MAX_THEME_ARCHIVE_BYTES as usize)?;
+            let staged = self.stage_archive_bytes(&bytes, None)?;
+            (
+                staged.manifest.clone(),
+                PluginSourceKind::GitRepository,
+                PluginTrustTier::Community,
+            )
+        };
+
+        let existing = PluginRepository::get_plugin(conn, &manifest.id)?;
+        let update_delta = existing
+            .as_ref()
+            .map(|inst| compute_plugin_update_delta(&inst.manifest, &manifest));
+        let advisories = PluginRepository::list_advisories_for_plugin(conn, &manifest.id)?
+            .into_iter()
+            .filter(|adv| advisory_matches_version(adv, &manifest.version))
+            .collect();
+
+        Ok(PluginInstallPlan {
+            requested_permissions: manifest.capabilities.canonical_keys().into_iter().collect(),
+            compatible: is_manifest_compatible_with_vibex(&manifest),
+            source_kind,
+            trust_tier,
+            manifest,
+            update_delta,
+            advisories,
+        })
+    }
+
+    pub fn install_plugin(
+        &self,
+        req: PluginInstallRequest,
+        idempotency_key: Option<&str>,
+    ) -> VibexResult<InstalledPlugin> {
+        let _ = self.refresh_advisories_and_quarantine();
+
+        if let Some(source_uri) = req.source_uri.as_deref() {
+            let trimmed = source_uri.trim();
+            let local_path = trimmed
+                .strip_prefix("file://")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(trimmed));
+            if local_path.is_dir() {
+                return self.attach_local_plugin(PluginLocalAttachRequest {
+                    directory: local_path.to_string_lossy().into_owned(),
+                    created_by_session_id: None,
+                    approved_permissions: req.approved_permissions,
+                });
+            }
+            let (archive_bytes, source_kind, trust_tier) = if local_path.is_file() {
+                let bytes = fs::read(&local_path).map_err(|err| {
+                    VibexError::validation(
+                        "plugin_archive_unreadable",
+                        format!("failed to read `{}`: {err}", local_path.display()),
+                    )
+                })?;
+                (
+                    bytes,
+                    PluginSourceKind::LocalDirectory,
+                    PluginTrustTier::LocalDev,
+                )
+            } else {
+                let bytes =
+                    self.fetch_public_bytes(trimmed, PLUGIN_MAX_THEME_ARCHIVE_BYTES as usize)?;
+                (
+                    bytes,
+                    PluginSourceKind::GitRepository,
+                    PluginTrustTier::Community,
+                )
+            };
+            return self.install_from_verified_archive(
+                &archive_bytes,
+                None,
+                source_kind,
+                trust_tier,
+                Some(trimmed.to_owned()),
+                false,
+                &req.approved_permissions,
+                idempotency_key,
+            );
+        }
+
+        let plugin_id = req.plugin_id.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_install_source_missing",
+                "either pluginId or sourceUri must be provided",
+            )
+        })?;
+        let loaded = self.load_verified_catalog()?;
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|item| item.entry.plugin_id == plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!("plugin `{plugin_id}` was not found in the marketplace catalog"),
+                )
+            })?;
+        let version_info = select_market_version(&item.versions, req.version.as_deref())?;
+        if version_info.withdrawn {
+            return Err(VibexError::validation(
+                "plugin_version_withdrawn",
+                format!(
+                    "plugin `{}` v{} has been withdrawn",
+                    plugin_id, version_info.version
+                ),
+            ));
+        }
+        if !is_version_compatible_with_vibex(&version_info.min_vibex_version) {
+            return Err(VibexError::capability(
+                "plugin_incompatible",
+                format!(
+                    "plugin `{}` v{} requires Vibex >= {}",
+                    plugin_id, version_info.version, version_info.min_vibex_version
+                ),
+            ));
+        }
+        {
+            let conn = self.open_migrated_db()?;
+            assert_not_blocked_by_advisory(&conn, &plugin_id, &version_info.version)?;
+        }
+
+        let max_bytes = if item.entry.category == PluginCategory::Theme {
+            PLUGIN_MAX_THEME_ARCHIVE_BYTES
+        } else {
+            PLUGIN_MAX_ARCHIVE_BYTES
+        } as usize;
+        let archive_bytes = self.load_or_fetch_verified_marketplace_archive(
+            &plugin_id,
+            &version_info.version,
+            &version_info.download_url,
+            &version_info.sha256,
+            max_bytes,
+        )?;
+
+        self.install_from_verified_archive(
+            &archive_bytes,
+            Some(&version_info.sha256),
+            PluginSourceKind::Marketplace,
+            item.entry.trust_tier,
+            item.entry.repository_url.clone(),
+            true,
+            &req.approved_permissions,
+            idempotency_key,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_from_verified_archive(
+        &self,
+        archive_bytes: &[u8],
+        expected_sha256: Option<&str>,
+        source_kind: PluginSourceKind,
+        trust_tier: PluginTrustTier,
+        source_uri: Option<String>,
+        signature_verified: bool,
+        approved_permissions: &[String],
+        idempotency_key: Option<&str>,
+    ) -> VibexResult<InstalledPlugin> {
+        let staged = self.stage_archive_bytes(archive_bytes, expected_sha256)?;
+        ensure_vibex_compatible(&staged.manifest)?;
+
+        let mut conn = self.open_migrated_db()?;
+        assert_not_blocked_by_advisory(&conn, &staged.manifest.id, &staged.manifest.version)?;
+        Self::claim_ledger_action(
+            &mut conn,
+            idempotency_key,
+            &staged.manifest.id,
+            PluginActionKind::Install,
+        )?;
+
+        let commit_res = (|| -> VibexResult<InstalledPlugin> {
+            let (manifest, archive_sha256, dest_dir) = self.commit_staged_to_store(staged)?;
+            let now_ms = unix_timestamp_ms();
+            let installed = InstalledPlugin {
+                plugin_id: manifest.id.clone(),
+                slug: manifest.slug.clone(),
+                display_name: manifest.name.clone(),
+                source_kind,
+                trust_tier,
+                category: manifest.category,
+                lifecycle_state: PluginLifecycleState::Enabled,
+                installed_version: manifest.version.clone(),
+                pinned_version: None,
+                auto_update_policy: PluginAutoUpdatePolicy::Default,
+                expose_tools_to_agents: default_expose_tools(&manifest),
+                idle_keep_forever: false,
+                source_uri,
+                created_by_session_id: None,
+                active_content_sha256: archive_sha256.clone(),
+                manifest: manifest.clone(),
+                last_used_at_ms: Some(now_ms),
+                last_error_code: None,
+                last_error_message: None,
+                installed_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            let version_rec = PluginVersionRecord {
+                plugin_id: manifest.id.clone(),
+                version: manifest.version.clone(),
+                content_sha256: archive_sha256,
+                install_dir: dest_dir.to_string_lossy().into_owned(),
+                signature_verified,
+                manifest: manifest.clone(),
+                installed_at_ms: now_ms,
+            };
+            PluginRepository::upsert_plugin(&conn, &installed)?;
+            PluginRepository::upsert_version(&conn, &version_rec)?;
+            let grants = build_permission_grants(&manifest, approved_permissions);
+            if !grants.is_empty() {
+                PluginRepository::set_permissions(
+                    &mut conn,
+                    &manifest.id,
+                    &grants,
+                    &manifest.version,
+                    now_ms,
+                )?;
+            }
+            sync_plugin_layer1_resources(&conn, &installed, Some(&dest_dir))?;
+            Ok(installed)
+        })();
+
+        match commit_res {
+            Ok(installed) => {
+                Self::settle_ledger_action(
+                    &conn,
+                    idempotency_key,
+                    PluginActionStatus::Succeeded,
+                    None,
+                );
+                Ok(installed)
+            }
+            Err(err) => {
+                Self::settle_ledger_action(
+                    &conn,
+                    idempotency_key,
+                    PluginActionStatus::Failed,
+                    Some(&err.code),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub fn check_plugin_updates(&self) -> VibexResult<PluginUpdateCheckResponse> {
+        let blocked_by_advisory = self.refresh_advisories_and_quarantine()?;
+        let loaded = self.load_verified_catalog()?;
+        let conn = self.open_migrated_db()?;
+        let installed_list = PluginRepository::list_plugins(&conn)?;
+        let advisories = PluginRepository::list_advisories(&conn)?;
+
+        let catalog_by_id: BTreeMap<PluginId, SignedCatalogItem> = loaded
+            .doc
+            .entries
+            .into_iter()
+            .map(|item| (item.entry.plugin_id.clone(), item))
+            .collect();
+
+        let mut candidates = Vec::new();
+        for installed in installed_list {
+            if matches!(
+                installed.source_kind,
+                PluginSourceKind::LocalDirectory | PluginSourceKind::AiAuthored
+            ) || installed.lifecycle_state == PluginLifecycleState::DisabledByAdvisory
+            {
+                continue;
+            }
+            let Some(item) = catalog_by_id.get(&installed.plugin_id) else {
+                continue;
+            };
+            let Ok(current_ver) = Version::parse(&installed.installed_version) else {
+                continue;
+            };
+            let best_compatible = item
+                .versions
+                .iter()
+                .filter(|v| {
+                    !v.withdrawn
+                        && is_version_compatible_with_vibex(&v.min_vibex_version)
+                        && !advisories.iter().any(|adv| {
+                            adv.plugin_id == installed.plugin_id
+                                && advisory_matches_version(adv, &v.version)
+                        })
+                })
+                .filter_map(|v| Version::parse(&v.version).ok().map(|parsed| (parsed, v)))
+                .filter(|(parsed, _)| parsed > &current_ver)
+                .max_by(|(a, _), (b, _)| a.cmp(b));
+
+            let Some((_, target)) = best_compatible else {
+                continue;
+            };
+            let mut candidate_manifest = item.manifest.clone();
+            candidate_manifest.version = target.version.clone();
+            let delta = compute_plugin_update_delta(&installed.manifest, &candidate_manifest);
+
+            let auto_eligible = installed.pinned_version.is_none()
+                && !delta.has_escalated_permissions
+                && match installed.auto_update_policy {
+                    PluginAutoUpdatePolicy::Manual => false,
+                    PluginAutoUpdatePolicy::Auto => true,
+                    PluginAutoUpdatePolicy::Default => matches!(
+                        installed.trust_tier,
+                        PluginTrustTier::Official | PluginTrustTier::Verified
+                    ),
+                };
+
+            candidates.push(PluginUpdateCandidate {
+                plugin_id: installed.plugin_id.clone(),
+                current_version: installed.installed_version.clone(),
+                target_version: target.version.clone(),
+                market_latest_version: item.entry.latest_version.clone(),
+                delta,
+                auto_eligible,
+            });
+        }
+
+        Ok(PluginUpdateCheckResponse {
+            candidates,
+            blocked_by_advisory,
+            checked_at_ms: unix_timestamp_ms(),
+        })
+    }
+
+    pub fn update_plugin(
+        &self,
+        req: PluginUpdateRequest,
+        idempotency_key: Option<&str>,
+    ) -> VibexResult<InstalledPlugin> {
+        let _ = self.refresh_advisories_and_quarantine();
+        let loaded = self.load_verified_catalog()?;
+        let mut conn = self.open_migrated_db()?;
+        let installed = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|entry| entry.entry.plugin_id == req.plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!(
+                        "plugin `{}` was not found in the marketplace catalog",
+                        req.plugin_id
+                    ),
+                )
+            })?;
+        let target = select_market_version(&item.versions, req.target_version.as_deref())?;
+        if target.withdrawn {
+            return Err(VibexError::validation(
+                "plugin_version_withdrawn",
+                format!("target version `{}` has been withdrawn", target.version),
+            ));
+        }
+        assert_not_blocked_by_advisory(&conn, &req.plugin_id, &target.version)?;
+
+        let max_bytes = if installed.category == PluginCategory::Theme {
+            PLUGIN_MAX_THEME_ARCHIVE_BYTES
+        } else {
+            PLUGIN_MAX_ARCHIVE_BYTES
+        } as usize;
+        let archive_bytes = self.fetch_public_bytes(&target.download_url, max_bytes)?;
+        let staged = self.stage_archive_bytes(&archive_bytes, Some(&target.sha256))?;
+        ensure_vibex_compatible(&staged.manifest)?;
+
+        let delta = compute_plugin_update_delta(&installed.manifest, &staged.manifest);
+        if delta.has_escalated_permissions && !req.approved_new_permissions {
+            return Err(VibexError::permission(
+                "plugin_permission_escalation_required",
+                format!(
+                    "updating `{}` to v{} adds new permissions ({}) and requires explicit approval",
+                    req.plugin_id,
+                    staged.manifest.version,
+                    delta.added_permissions.join(", ")
+                ),
+            ));
+        }
+
+        Self::claim_ledger_action(
+            &mut conn,
+            idempotency_key,
+            &req.plugin_id,
+            PluginActionKind::Update,
+        )?;
+        let res = (|| -> VibexResult<InstalledPlugin> {
+            let (manifest, archive_sha256, dest_dir) = self.commit_staged_to_store(staged)?;
+            let now_ms = unix_timestamp_ms();
+            let version_rec = PluginVersionRecord {
+                plugin_id: manifest.id.clone(),
+                version: manifest.version.clone(),
+                content_sha256: archive_sha256,
+                install_dir: dest_dir.to_string_lossy().into_owned(),
+                signature_verified: true,
+                manifest: manifest.clone(),
+                installed_at_ms: now_ms,
+            };
+            let updated = PluginRepository::atomic_switch_active_version(
+                &mut conn,
+                &version_rec,
+                installed.pinned_version.as_deref(),
+                now_ms,
+            )?;
+            let grants = build_permission_grants(&manifest, &[]);
+            if !grants.is_empty() {
+                PluginRepository::set_permissions(
+                    &mut conn,
+                    &manifest.id,
+                    &grants,
+                    &manifest.version,
+                    now_ms,
+                )?;
+            }
+            sync_plugin_layer1_resources(&conn, &updated, Some(&dest_dir))?;
+            Ok(updated)
+        })();
+
+        match res {
+            Ok(updated) => {
+                Self::settle_ledger_action(
+                    &conn,
+                    idempotency_key,
+                    PluginActionStatus::Succeeded,
+                    None,
+                );
+                Ok(updated)
+            }
+            Err(err) => {
+                Self::settle_ledger_action(
+                    &conn,
+                    idempotency_key,
+                    PluginActionStatus::Failed,
+                    Some(&err.code),
+                );
+                Err(err)
+            }
+        }
+    }
+
+    pub fn switch_plugin_version(
+        &self,
+        req: PluginSwitchVersionRequest,
+        idempotency_key: Option<&str>,
+    ) -> VibexResult<InstalledPlugin> {
+        let _ = self.refresh_advisories_and_quarantine();
+        let mut conn = self.open_migrated_db()?;
+        let installed = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
+            VibexError::validation(
+                "plugin_not_found",
+                format!("plugin `{}` is not installed", req.plugin_id),
+            )
+        })?;
+        assert_not_blocked_by_advisory(&conn, &req.plugin_id, &req.target_version)?;
+
+        let existing_settings = PluginRepository::list_settings(&conn, &req.plugin_id)?;
+        let local_versions = PluginRepository::list_versions(&conn, &req.plugin_id)?;
+
+        // Prefer already-staged local version record if its install_dir still exists.
+        if let Some(existing_ver) = local_versions
+            .into_iter()
+            .find(|v| v.version == req.target_version && Path::new(&v.install_dir).is_dir())
+        {
+            ensure_vibex_compatible(&existing_ver.manifest)?;
+            validate_settings_compatible_with_manifest(&existing_settings, &existing_ver.manifest)?;
+            let delta = compute_plugin_update_delta(&installed.manifest, &existing_ver.manifest);
+            if delta.has_escalated_permissions && !req.approved_new_permissions {
+                return Err(VibexError::permission(
+                    "plugin_permission_escalation_required",
+                    "switching to this version adds new permissions and requires explicit approval",
+                ));
+            }
+            Self::claim_ledger_action(
+                &mut conn,
+                idempotency_key,
+                &req.plugin_id,
+                PluginActionKind::SwitchVersion,
+            )?;
+            let updated = PluginRepository::atomic_switch_active_version(
+                &mut conn,
+                &existing_ver,
+                Some(req.target_version.as_str()),
+                unix_timestamp_ms(),
+            )?;
+            sync_plugin_layer1_resources(
+                &conn,
+                &updated,
+                Some(Path::new(&existing_ver.install_dir)),
+            )?;
+            Self::settle_ledger_action(&conn, idempotency_key, PluginActionStatus::Succeeded, None);
+            return Ok(updated);
+        }
+
+        // Otherwise download the historical release from the verified marketplace catalog.
+        let loaded = self.load_verified_catalog()?;
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|entry| entry.entry.plugin_id == req.plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!(
+                        "plugin `{}` was not found in the marketplace catalog",
+                        req.plugin_id
+                    ),
+                )
+            })?;
+        let target = select_market_version(&item.versions, Some(&req.target_version))?;
+        if target.withdrawn {
+            return Err(VibexError::validation(
+                "plugin_version_withdrawn",
+                format!("version `{}` has been withdrawn", req.target_version),
+            ));
+        }
+        let max_bytes = if installed.category == PluginCategory::Theme {
+            PLUGIN_MAX_THEME_ARCHIVE_BYTES
+        } else {
+            PLUGIN_MAX_ARCHIVE_BYTES
+        } as usize;
+        let archive_bytes = self.fetch_public_bytes(&target.download_url, max_bytes)?;
+        let staged = self.stage_archive_bytes(&archive_bytes, Some(&target.sha256))?;
+        ensure_vibex_compatible(&staged.manifest)?;
+        validate_settings_compatible_with_manifest(&existing_settings, &staged.manifest)?;
+
+        let delta = compute_plugin_update_delta(&installed.manifest, &staged.manifest);
+        if delta.has_escalated_permissions && !req.approved_new_permissions {
+            return Err(VibexError::permission(
+                "plugin_permission_escalation_required",
+                "switching to this version adds new permissions and requires explicit approval",
+            ));
+        }
+
+        Self::claim_ledger_action(
+            &mut conn,
+            idempotency_key,
+            &req.plugin_id,
+            PluginActionKind::SwitchVersion,
+        )?;
+        let (manifest, archive_sha256, dest_dir) = self.commit_staged_to_store(staged)?;
+        let now_ms = unix_timestamp_ms();
+        let version_rec = PluginVersionRecord {
+            plugin_id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            content_sha256: archive_sha256,
+            install_dir: dest_dir.to_string_lossy().into_owned(),
+            signature_verified: true,
+            manifest,
+            installed_at_ms: now_ms,
+        };
+        let updated = PluginRepository::atomic_switch_active_version(
+            &mut conn,
+            &version_rec,
+            Some(req.target_version.as_str()),
+            now_ms,
+        )?;
+        sync_plugin_layer1_resources(&conn, &updated, Some(&dest_dir))?;
+        Self::settle_ledger_action(&conn, idempotency_key, PluginActionStatus::Succeeded, None);
+        Ok(updated)
+    }
+
+    // -----------------------------------------------------------------------
+    // Signed Static Catalog & Advisory Fetch + Verification + Quarantine
+    // -----------------------------------------------------------------------
+
+    fn load_verified_catalog(&self) -> VibexResult<LoadedCatalog> {
+        let mut last_error: Option<VibexError> = None;
+        for base in &self.catalog_endpoints {
+            let trimmed = base.trim_end_matches('/');
+            let json_url = format!("{trimmed}/catalog.v1.json");
+            let sig_url = format!("{trimmed}/catalog.v1.json.sig");
+            match self.fetch_signed_json::<SignedCatalogDocument>(
+                &json_url,
+                &sig_url,
+                MAX_CATALOG_BYTES,
+            ) {
+                Ok((raw_json, raw_sig, doc)) => {
+                    if doc.schema_version != PLUGIN_CATALOG_SCHEMA_VERSION {
+                        last_error = Some(VibexError::permission(
+                            "plugin_catalog_untrusted",
+                            format!("unexpected catalog schemaVersion `{}`", doc.schema_version),
+                        ));
+                        continue;
+                    }
+                    let _ = self.write_verified_cache("catalog.v1.json", &raw_json, &raw_sig);
+                    let stale = unix_timestamp_ms().saturating_sub(doc.generated_at_ms)
+                        > PLUGIN_CATALOG_MAX_AGE_MS;
+                    return Ok(LoadedCatalog { doc, stale });
+                }
+                Err(err) => {
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        // Fall back to the last verified on-disk cache if mirrors are unreachable.
+        if let Ok(doc) = self.read_verified_cache::<SignedCatalogDocument>("catalog.v1.json")
+            && doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION
+        {
+            return Ok(LoadedCatalog { doc, stale: true });
+        }
+
+        Err(last_error.unwrap_or_else(|| {
+            remote_err(
+                "plugin_catalog_unreachable",
+                "unable to reach any plugin marketplace catalog endpoint",
+            )
+        }))
+    }
+
+    pub fn refresh_advisories_and_quarantine(&self) -> VibexResult<Vec<PluginAdvisory>> {
+        let mut fetched_doc: Option<SignedAdvisoriesDocument> = None;
+        for base in &self.catalog_endpoints {
+            let trimmed = base.trim_end_matches('/');
+            let json_url = format!("{trimmed}/advisories.v1.json");
+            let sig_url = format!("{trimmed}/advisories.v1.json.sig");
+            if let Ok((raw_json, raw_sig, doc)) = self
+                .fetch_signed_json::<SignedAdvisoriesDocument>(
+                    &json_url,
+                    &sig_url,
+                    MAX_ADVISORIES_BYTES,
+                )
+                && doc.schema_version == PLUGIN_ADVISORIES_SCHEMA_VERSION
+            {
+                let _ = self.write_verified_cache("advisories.v1.json", &raw_json, &raw_sig);
+                fetched_doc = Some(doc);
+                break;
+            }
+        }
+
+        let advisories = if let Some(doc) = fetched_doc {
+            let mut conn = self.open_migrated_db()?;
+            PluginRepository::replace_advisories(&mut conn, &doc.advisories)?;
+            doc.advisories
+        } else {
+            let conn = self.open_migrated_db()?;
+            PluginRepository::list_advisories(&conn)?
+        };
+
+        let conn = self.open_migrated_db()?;
+        let installed = PluginRepository::list_plugins(&conn)?;
+        let mut matched_advisories = Vec::new();
+        let now_ms = unix_timestamp_ms();
+        for plugin in installed {
+            if let Some(hit) = advisories.iter().find(|adv| {
+                adv.plugin_id == plugin.plugin_id
+                    && advisory_matches_version(adv, &plugin.installed_version)
+            }) {
+                matched_advisories.push(hit.clone());
+                if plugin.lifecycle_state != PluginLifecycleState::DisabledByAdvisory {
+                    PluginRepository::set_lifecycle_state(
+                        &conn,
+                        &plugin.plugin_id,
+                        PluginLifecycleState::DisabledByAdvisory,
+                        Some("plugin_blocked_by_advisory"),
+                        Some(&format!("{}: {}", hit.advisory_id, hit.reason)),
+                        now_ms,
+                    )?;
+                    let mut disabled = plugin.clone();
+                    disabled.lifecycle_state = PluginLifecycleState::DisabledByAdvisory;
+                    sync_plugin_layer1_resources(&conn, &disabled, None)?;
+                }
+            }
+        }
+        Ok(matched_advisories)
+    }
+
+    fn fetch_signed_json<T: serde::de::DeserializeOwned>(
+        &self,
+        json_url: &str,
+        sig_url: &str,
+        max_bytes: usize,
+    ) -> VibexResult<(Vec<u8>, Vec<u8>, T)> {
+        let json_bytes = self.fetch_public_bytes(json_url, max_bytes)?;
+        let sig_bytes = self.fetch_public_bytes(sig_url, MAX_SIGNATURE_BYTES)?;
+        let sig_text = std::str::from_utf8(&sig_bytes).map_err(|_| {
+            VibexError::permission(
+                "plugin_catalog_untrusted",
+                "catalog signature payload is not valid UTF-8",
+            )
+        })?;
+        verify_ed25519_signature(&json_bytes, sig_text, &self.catalog_public_key_b64)?;
+        let parsed: T = serde_json::from_slice(&json_bytes).map_err(|err| {
+            VibexError::permission(
+                "plugin_catalog_untrusted",
+                format!("signed marketplace payload failed JSON parsing: {err}"),
+            )
+        })?;
+        Ok((json_bytes, sig_bytes, parsed))
+    }
+
+    fn write_verified_cache(&self, name: &str, json: &[u8], sig: &[u8]) -> VibexResult<()> {
+        let dir = self.cache_root();
+        fs::create_dir_all(&dir)
+            .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
+        fs::write(dir.join(name), json)
+            .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
+        fs::write(dir.join(format!("{name}.sig")), sig)
+            .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
+        Ok(())
+    }
+
+    fn read_verified_cache<T: serde::de::DeserializeOwned>(&self, name: &str) -> VibexResult<T> {
+        let dir = self.cache_root();
+        let json_bytes = fs::read(dir.join(name))
+            .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
+        let sig_text = fs::read_to_string(dir.join(format!("{name}.sig")))
+            .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
+        verify_ed25519_signature(&json_bytes, &sig_text, &self.catalog_public_key_b64)?;
+        serde_json::from_slice(&json_bytes)
+            .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))
+    }
+
+    pub(crate) fn fetch_public_bytes(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+    ) -> VibexResult<Vec<u8>> {
+        self.fetch_public_bytes_with_timeout(raw_url, max_bytes, REQUEST_TIMEOUT)
+    }
+
+    fn fetch_public_bytes_with_timeout(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> VibexResult<Vec<u8>> {
+        self.validate_outbound_url(raw_url)?;
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(timeout)
+            .user_agent("vibex-plugin-client/1.0")
+            .build()
+            .map_err(|err| {
+                remote_err(
+                    "plugin_http_client_failed",
+                    format!("failed to initialize HTTP client: {err}"),
+                )
+            })?;
+
+        let mut current_url = raw_url.to_owned();
+        for _hop in 0..=MAX_REDIRECT_HOPS {
+            self.validate_outbound_url(&current_url)?;
+            let response = client.get(&current_url).send().map_err(|err| {
+                remote_err(
+                    "plugin_http_fetch_failed",
+                    format!("failed fetching marketplace resource: {err}"),
+                )
+            })?;
+            let status = response.status();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        remote_err(
+                            "plugin_redirect_invalid",
+                            "marketplace redirect missing Location header",
+                        )
+                    })?;
+                let base = Url::parse(&current_url).map_err(|err| {
+                    VibexError::validation("plugin_url_rejected", err.to_string())
+                })?;
+                let next = base.join(location).map_err(|err| {
+                    VibexError::validation("plugin_url_rejected", err.to_string())
+                })?;
+                current_url = next.to_string();
+                continue;
+            }
+            if !status.is_success() {
+                return Err(remote_err(
+                    "plugin_http_status_error",
+                    format!("marketplace request returned HTTP {}", status.as_u16()),
+                ));
+            }
+            let mut bytes = Vec::new();
+            response
+                .take((max_bytes + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|err| {
+                    remote_err(
+                        "plugin_http_read_failed",
+                        format!("failed reading marketplace response body: {err}"),
+                    )
+                })?;
+            if bytes.len() > max_bytes {
+                return Err(VibexError::validation(
+                    "plugin_archive_unsafe",
+                    format!("remote payload exceeded {max_bytes}-byte safety ceiling"),
+                ));
+            }
+            return Ok(bytes);
+        }
+        Err(remote_err(
+            "plugin_redirect_limit",
+            "marketplace request exceeded maximum redirect hops",
+        ))
+    }
+
+    fn validate_outbound_url(&self, raw_url: &str) -> VibexResult<()> {
+        #[cfg(test)]
+        if self.allow_insecure_local_test_urls
+            && (raw_url.starts_with("http://127.0.0.1:") || raw_url.starts_with("http://[::1]:"))
+        {
+            return Ok(());
+        }
+        if !is_valid_plugin_public_https_url(raw_url) {
+            return Err(VibexError::validation(
+                "plugin_url_rejected",
+                format!("outbound plugin URL `{raw_url}` must be a public https:// URL"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Verifies a standard Base64 64-byte Ed25519 signature over `payload` using a
+/// raw 32-byte Base64 public key.
+pub fn verify_ed25519_signature(
+    payload: &[u8],
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> VibexResult<()> {
+    let pub_bytes = BASE64_STANDARD.decode(public_key_b64.trim()).map_err(|_| {
+        VibexError::permission(
+            "plugin_catalog_untrusted",
+            "catalog verifying public key is malformed",
+        )
+    })?;
+    let pub_arr: [u8; 32] = pub_bytes.try_into().map_err(|_| {
+        VibexError::permission(
+            "plugin_catalog_untrusted",
+            "catalog verifying public key must be 32 bytes",
+        )
+    })?;
+    let verifying_key = VerifyingKey::from_bytes(&pub_arr).map_err(|_| {
+        VibexError::permission(
+            "plugin_catalog_untrusted",
+            "catalog verifying public key is invalid",
+        )
+    })?;
+    let sig_bytes = BASE64_STANDARD.decode(signature_b64.trim()).map_err(|_| {
+        VibexError::permission(
+            "plugin_catalog_untrusted",
+            "catalog signature is not valid base64",
+        )
+    })?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        VibexError::permission(
+            "plugin_catalog_untrusted",
+            "catalog signature must be 64 bytes",
+        )
+    })?;
+    let signature = Signature::from_bytes(&sig_arr);
+    verifying_key
+        .verify_strict(payload, &signature)
+        .map_err(|_| {
+            VibexError::permission(
+                "plugin_catalog_untrusted",
+                "catalog Ed25519 signature verification failed",
+            )
+        })
+}
+
+fn raw_preview_mirror_bases(raw_base: &str) -> Vec<String> {
+    let trimmed = raw_base.trim_end_matches('/');
+    let mut bases = vec![trimmed.to_owned()];
+    if let Some(rest) = trimmed.strip_prefix("https://raw.githubusercontent.com/") {
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(owner), Some(repo), Some(git_ref), tail) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !git_ref.is_empty()
+        {
+            let mut mirror = format!("https://cdn.jsdelivr.net/gh/{owner}/{repo}@{git_ref}");
+            if let Some(subdir) = tail
+                && !subdir.is_empty()
+            {
+                mirror.push('/');
+                mirror.push_str(subdir);
+            }
+            bases.push(mirror);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("https://cdn.jsdelivr.net/gh/") {
+        let mut parts = rest.splitn(3, '/');
+        if let (Some(owner), Some(repo_at_ref), tail) = (parts.next(), parts.next(), parts.next())
+            && let Some((repo, git_ref)) = repo_at_ref.split_once('@')
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !git_ref.is_empty()
+        {
+            let mut mirror = format!("https://raw.githubusercontent.com/{owner}/{repo}/{git_ref}");
+            if let Some(subdir) = tail
+                && !subdir.is_empty()
+            {
+                mirror.push('/');
+                mirror.push_str(subdir);
+            }
+            bases.push(mirror);
+        }
+    }
+    bases
+}
+
+fn highest_compatible_version(versions: &[PluginMarketVersionInfo]) -> Option<String> {
+    versions
+        .iter()
+        .filter(|v| !v.withdrawn && is_version_compatible_with_vibex(&v.min_vibex_version))
+        .filter_map(|v| {
+            Version::parse(&v.version)
+                .ok()
+                .map(|p| (p, v.version.clone()))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, s)| s)
+}
+
+fn select_market_version<'a>(
+    versions: &'a [PluginMarketVersionInfo],
+    requested: Option<&str>,
+) -> VibexResult<&'a PluginMarketVersionInfo> {
+    if let Some(target) = requested {
+        return versions
+            .iter()
+            .find(|v| v.version == target)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_version_not_found",
+                    format!("version `{target}` is not published in the catalog"),
+                )
+            });
+    }
+    versions
+        .iter()
+        .filter(|v| !v.withdrawn && is_version_compatible_with_vibex(&v.min_vibex_version))
+        .filter_map(|v| Version::parse(&v.version).ok().map(|p| (p, v)))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, v)| v)
+        .ok_or_else(|| {
+            VibexError::capability(
+                "plugin_incompatible",
+                "no compatible non-withdrawn plugin release is available for this Vibex version",
+            )
+        })
+}
+
+fn validate_settings_compatible_with_manifest(
+    settings: &[vibex_core::PluginSettingEntry],
+    target_manifest: &PluginManifest,
+) -> VibexResult<()> {
+    let Some(properties) = target_manifest
+        .contributes
+        .settings_schema
+        .as_ref()
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    for entry in settings {
+        let Some(prop_schema) = properties.get(&entry.setting_key) else {
+            continue;
+        };
+        let Some(expected_type) = prop_schema.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let matches = match expected_type {
+            "string" => entry.value.is_string(),
+            "boolean" => entry.value.is_boolean(),
+            "integer" => entry.value.as_i64().is_some() || entry.value.as_u64().is_some(),
+            "number" => entry.value.is_number(),
+            "array" => entry.value.is_array(),
+            "object" => entry.value.is_object(),
+            _ => true,
+        };
+        if !matches {
+            return Err(VibexError::validation(
+                "plugin_settings_incompatible",
+                format!(
+                    "saved setting `{}` is incompatible with target version schema type `{expected_type}`",
+                    entry.setting_key
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sniff_icon_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok()?;
+    let trimmed = head.trim_start();
+    if trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+        return Some("image/svg+xml");
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::json;
+    use std::io::{Cursor, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+    use vibex_core::{
+        PLUGIN_MANIFEST_SCHEMA_VERSION, PluginAdvisorySeverity, PluginCapabilities,
+        PluginContributes, PluginMcpServerContribution, PluginSecretSetRequest,
+        PluginSetEnabledRequest, PluginThemeContribution, PluginToolsExposedRequest,
+        PluginUninstallRequest,
+    };
+    use vibex_db::{McpServerRepository, PromptRepository, SkillRepository};
+
+    fn sample_theme_json(slug: &str, fg: &str, bg: &str) -> String {
+        json!({
+            "schemaVersion": "vibex-theme-file.v1",
+            "name": "Ink Mountain",
+            "themes": [
+                {
+                    "id": slug,
+                    "name": "Ink Dark",
+                    "mode": "dark",
+                    "semanticColors": {
+                        "background": bg,
+                        "foreground": fg,
+                        "primary": "#60a5fa"
+                    }
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    fn write_sample_plugin_dir(
+        root: &Path,
+        version: &str,
+        extra_write_perm: bool,
+    ) -> PluginManifest {
+        fs::create_dir_all(root.join("themes")).unwrap();
+        fs::create_dir_all(root.join("skills/helper")).unwrap();
+        fs::create_dir_all(root.join("prompts")).unwrap();
+        fs::write(
+            root.join("themes/ink.json"),
+            sample_theme_json("ink-dark", "#f8fafc", "#0f172a"),
+        )
+        .unwrap();
+        fs::write(
+            root.join("skills/helper/SKILL.md"),
+            "# Helper Skill\nUse wisely.\n",
+        )
+        .unwrap();
+        fs::write(root.join("prompts/review.md"), "Review the diff carefully.").unwrap();
+        fs::write(
+            root.join("README.md"),
+            "# Ink Mountain\nA calm theme & bundle.",
+        )
+        .unwrap();
+
+        let mut workspace_perms = vec!["read".to_owned()];
+        if extra_write_perm {
+            workspace_perms.push("write".to_owned());
+        }
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: PluginId::parse("acme.ink-mountain").unwrap(),
+            slug: "ink-mountain".to_owned(),
+            name: "Ink Mountain".to_owned(),
+            version: version.to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: None,
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Theme and Layer 1 bundle".to_owned(),
+            description_locales: BTreeMap::new(),
+            category: PluginCategory::Theme,
+            tags: vec!["theme".to_owned(), "dark".to_owned()],
+            icon: None,
+            homepage: Some("https://example.org/ink-mountain".to_owned()),
+            repository: Some("https://github.com/acme/vibex-plugin-ink-mountain".to_owned()),
+            contributes: PluginContributes {
+                themes: vec![PluginThemeContribution {
+                    path: "themes/ink.json".to_owned(),
+                    ..Default::default()
+                }],
+                mcp_servers: vec![PluginMcpServerContribution {
+                    id: "helper-mcp".to_owned(),
+                    display_name: "Ink Helper MCP".to_owned(),
+                    transport: "stdio".to_owned(),
+                    command: Some("npx".to_owned()),
+                    args: vec!["-y".to_owned(), "@acme/ink-helper".to_owned()],
+                    url: None,
+                    expose_to_agents_by_default: true,
+                }],
+                skills: vec!["skills/helper/SKILL.md".to_owned()],
+                prompts: vec!["prompts/review.md".to_owned()],
+                ..Default::default()
+            },
+            capabilities: PluginCapabilities {
+                workspace: workspace_perms,
+                storage: true,
+                ..Default::default()
+            },
+        };
+        fs::write(
+            root.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        manifest
+    }
+
+    fn build_zip_vbxpkg(dir: &Path) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            for rel in [
+                "vibex-plugin.json",
+                "themes/ink.json",
+                "skills/helper/SKILL.md",
+                "prompts/review.md",
+                "README.md",
+            ] {
+                zip.start_file(rel, options).unwrap();
+                zip.write_all(&fs::read(dir.join(rel)).unwrap()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn check_local_attach_layer1_projection_secrets_and_theme_collection() {
+        let home = tempfile::tempdir().unwrap();
+        let plugin_dir = home.path().join("dev-ink");
+        write_sample_plugin_dir(&plugin_dir, "1.0.0", false);
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"));
+        let report = svc.check_local_plugin(&plugin_dir).unwrap();
+        assert!(report.valid, "findings: {:?}", report.findings);
+
+        // Low-contrast theme fails plugin_check.
+        let bad_dir = home.path().join("dev-bad");
+        write_sample_plugin_dir(&bad_dir, "1.0.0", false);
+        fs::write(
+            bad_dir.join("themes/ink.json"),
+            sample_theme_json("bad-contrast", "#222222", "#111111"),
+        )
+        .unwrap();
+        let bad_report = svc.check_local_plugin(&bad_dir).unwrap();
+        assert!(!bad_report.valid);
+        assert!(
+            bad_report
+                .findings
+                .iter()
+                .any(|f| f.code == "plugin_theme_invalid")
+        );
+
+        // Attach local plugin & verify Layer 1 projection + theme collection.
+        let installed = svc
+            .attach_local_plugin(PluginLocalAttachRequest {
+                directory: plugin_dir.to_string_lossy().into_owned(),
+                created_by_session_id: None,
+                approved_permissions: vec!["workspace.read".to_owned(), "storage".to_owned()],
+            })
+            .unwrap();
+        assert_eq!(installed.installed_version, "1.0.0");
+
+        let themes = svc.collect_enabled_plugin_themes().unwrap();
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0].plugin_slug, "ink-mountain");
+
+        let preview = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: installed.plugin_id.clone(),
+                version: None,
+                theme_slug: "ink-dark".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(preview.theme_id, "ink-mountain--ink-dark");
+
+        // Secret persistence stores only redacted hint in SQLite.
+        let secret_status = svc
+            .set_plugin_secret(PluginSecretSetRequest {
+                plugin_id: installed.plugin_id.clone(),
+                setting_key: "apiToken".to_owned(),
+                plaintext_value: Some("sk-secret-9876".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(secret_status.setup_state, "configured");
+        assert_eq!(secret_status.redacted_hint, "••••9876");
+        assert!(!secret_status.redacted_hint.contains("sk-secret"));
+
+        // Verify MCP, Skill, and Prompt projected cleanly.
+        let conn = svc.open_migrated_db().unwrap();
+        let mcps = McpServerRepository::list(&conn).unwrap();
+        assert_eq!(mcps.len(), 1);
+        assert_eq!(mcps[0].status, vibex_core::McpServerStatus::Enabled);
+        assert_eq!(SkillRepository::list(&conn).unwrap().len(), 1);
+        assert_eq!(PromptRepository::list(&conn).unwrap().len(), 1);
+        drop(conn);
+
+        // Hide tools from agents disables projected MCP without disabling plugin themes.
+        svc.set_plugin_tools_exposed(PluginToolsExposedRequest {
+            plugin_id: installed.plugin_id.clone(),
+            expose_to_agents: false,
+        })
+        .unwrap();
+        let conn = svc.open_migrated_db().unwrap();
+        assert_eq!(
+            McpServerRepository::list(&conn).unwrap()[0].status,
+            vibex_core::McpServerStatus::Disabled
+        );
+        drop(conn);
+        assert_eq!(svc.collect_enabled_plugin_themes().unwrap().len(), 1);
+
+        // Disabling removes active themes; uninstall cleans up projected resources.
+        svc.set_plugin_enabled(PluginSetEnabledRequest {
+            plugin_id: installed.plugin_id.clone(),
+            enabled: false,
+        })
+        .unwrap();
+        assert!(svc.collect_enabled_plugin_themes().unwrap().is_empty());
+
+        svc.uninstall_plugin(PluginUninstallRequest {
+            plugin_id: installed.plugin_id,
+            purge_settings: true,
+        })
+        .unwrap();
+        let conn = svc.open_migrated_db().unwrap();
+        assert!(McpServerRepository::list(&conn).unwrap().is_empty());
+        assert!(SkillRepository::list(&conn).unwrap().is_empty());
+        assert!(PromptRepository::list(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn signed_marketplace_install_permission_delta_upgrade_rollback_and_advisory() {
+        let home = tempfile::tempdir().unwrap();
+        let v1_dir = home.path().join("src-v1");
+        let v2_dir = home.path().join("src-v2");
+        let m1 = write_sample_plugin_dir(&v1_dir, "1.0.0", false);
+        let m2 = write_sample_plugin_dir(&v2_dir, "1.1.0", true);
+        let zip_v1 = build_zip_vbxpkg(&v1_dir);
+        let zip_v2 = build_zip_vbxpkg(&v2_dir);
+        let sha_v1 = sha256_hex(&zip_v1);
+        let sha_v2 = sha256_hex(&zip_v2);
+        let svg_icon =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"></svg>".to_vec();
+
+        // Generate ephemeral Ed25519 signing keypair.
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let now_ms = unix_timestamp_ms();
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            entries: vec![SignedCatalogItem {
+                entry: PluginMarketEntry {
+                    plugin_id: m2.id.clone(),
+                    slug: m2.slug.clone(),
+                    name: m2.name.clone(),
+                    publisher: m2.publisher.clone(),
+                    trust_tier: PluginTrustTier::Verified,
+                    category: PluginCategory::Theme,
+                    description: m2.description.clone(),
+                    description_locales: BTreeMap::new(),
+                    latest_version: "1.1.0".to_owned(),
+                    compatible_version: Some("1.1.0".to_owned()),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    repository_url: m2.repository.clone(),
+                    homepage_url: m2.homepage.clone(),
+                    license: Some("MIT".to_owned()),
+                    stars: 42,
+                    downloads: 120,
+                    has_native_ui: false,
+                    has_themes: true,
+                    has_mcp_servers: true,
+                    updated_at_ms: now_ms,
+                },
+                manifest: m2.clone(),
+                icon_url: Some(format!("{base_url}/icon.svg")),
+                readme_url: Some(format!("{base_url}/README.md")),
+                versions: vec![
+                    PluginMarketVersionInfo {
+                        version: "1.1.0".to_owned(),
+                        min_vibex_version: "0.2.0".to_owned(),
+                        download_url: format!("{base_url}/ink-1.1.0.vbxpkg"),
+                        sha256: sha_v2.clone(),
+                        size_bytes: zip_v2.len() as u64,
+                        published_at_ms: now_ms,
+                        compatible: true,
+                        withdrawn: false,
+                        release_notes: Some("Adds workspace.write".to_owned()),
+                    },
+                    PluginMarketVersionInfo {
+                        version: "1.0.0".to_owned(),
+                        min_vibex_version: "0.2.0".to_owned(),
+                        download_url: format!("{base_url}/ink-1.0.0.vbxpkg"),
+                        sha256: sha_v1.clone(),
+                        size_bytes: zip_v1.len() as u64,
+                        published_at_ms: now_ms - 10_000,
+                        compatible: true,
+                        withdrawn: false,
+                        release_notes: Some("Initial".to_owned()),
+                    },
+                ],
+            }],
+        };
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let catalog_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&catalog_bytes).to_bytes())
+            .into_bytes();
+
+        let advisories_clean = SignedAdvisoriesDocument {
+            schema_version: PLUGIN_ADVISORIES_SCHEMA_VERSION.to_owned(),
+            generated_at_ms: now_ms,
+            advisories: Vec::new(),
+        };
+        let adv_bytes = serde_json::to_vec(&advisories_clean).unwrap();
+        let adv_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&adv_bytes).to_bytes())
+            .into_bytes();
+
+        let routes: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), catalog_bytes),
+            ("/catalog.v1.json.sig".to_owned(), catalog_sig),
+            ("/advisories.v1.json".to_owned(), adv_bytes),
+            ("/advisories.v1.json.sig".to_owned(), adv_sig),
+            ("/ink-1.0.0.vbxpkg".to_owned(), zip_v1),
+            ("/ink-1.1.0.vbxpkg".to_owned(), zip_v2),
+            ("/icon.svg".to_owned(), svg_icon),
+            ("/README.md".to_owned(), b"# Market Readme".to_vec()),
+        ]));
+
+        let routes_bg = routes.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url.clone()], pub_b64);
+
+        // 1. Search catalog & proxy icon.
+        let search = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                query: "ink".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(search.entries.len(), 1);
+        assert!(!search.catalog_stale);
+
+        let icon = svc.get_plugin_market_icon(&m1.id).unwrap();
+        assert_eq!(icon.mime.as_deref(), Some("image/svg+xml"));
+
+        // 2. Install v1.0.0 from signed catalog.
+        let installed = svc
+            .install_plugin(
+                PluginInstallRequest {
+                    plugin_id: Some(m1.id.clone()),
+                    version: Some("1.0.0".to_owned()),
+                    source_uri: None,
+                    approved_permissions: vec!["workspace.read".to_owned(), "storage".to_owned()],
+                },
+                Some("install-v1"),
+            )
+            .unwrap();
+        assert_eq!(installed.installed_version, "1.0.0");
+
+        // 3. Check updates detects permission escalation (`workspace.write`), pausing auto-update.
+        let updates = svc.check_plugin_updates().unwrap();
+        assert_eq!(updates.candidates.len(), 1);
+        assert!(updates.candidates[0].delta.has_escalated_permissions);
+        assert!(!updates.candidates[0].auto_eligible);
+
+        // 4. Update without explicit permission approval is rejected.
+        let err = svc
+            .update_plugin(
+                PluginUpdateRequest {
+                    plugin_id: m1.id.clone(),
+                    target_version: Some("1.1.0".to_owned()),
+                    approved_new_permissions: false,
+                },
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_permission_escalation_required");
+
+        // 5. Update with explicit approval succeeds atomically.
+        let upgraded = svc
+            .update_plugin(
+                PluginUpdateRequest {
+                    plugin_id: m1.id.clone(),
+                    target_version: Some("1.1.0".to_owned()),
+                    approved_new_permissions: true,
+                },
+                Some("upgrade-v2"),
+            )
+            .unwrap();
+        assert_eq!(upgraded.installed_version, "1.1.0");
+
+        // 6. Rollback to v1.0.0 automatically pins v1.0.0.
+        let rolled = svc
+            .switch_plugin_version(
+                PluginSwitchVersionRequest {
+                    plugin_id: m1.id.clone(),
+                    target_version: "1.0.0".to_owned(),
+                    approved_new_permissions: false,
+                },
+                Some("rollback-v1"),
+            )
+            .unwrap();
+        assert_eq!(rolled.installed_version, "1.0.0");
+        assert_eq!(rolled.pinned_version.as_deref(), Some("1.0.0"));
+
+        // 7. Advisory match blocks re-enable & rejects compromised versions.
+        let mut conn = svc.open_migrated_db().unwrap();
+        PluginRepository::replace_advisories(
+            &mut conn,
+            &[PluginAdvisory {
+                advisory_id: "VBX-ADV-TEST-1".to_owned(),
+                plugin_id: m1.id.clone(),
+                affected_version_range: "<=1.0.0".to_owned(),
+                severity: PluginAdvisorySeverity::Critical,
+                reason: "Compromised test build".to_owned(),
+                reference_url: None,
+                fetched_at_ms: now_ms,
+            }],
+        )
+        .unwrap();
+        drop(conn);
+        let enable_err = svc
+            .set_plugin_enabled(PluginSetEnabledRequest {
+                plugin_id: m1.id,
+                enabled: true,
+            })
+            .unwrap_err();
+        assert_eq!(enable_err.code, "plugin_blocked_by_advisory");
+    }
+
+    #[test]
+    fn ed25519_verification_rejects_tampered_payloads() {
+        let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let payload = br#"{"schemaVersion":"vibex-plugin-catalog.v1","entries":[]}"#;
+        let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(payload).to_bytes());
+
+        assert!(verify_ed25519_signature(payload, &sig_b64, &pub_b64).is_ok());
+
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0x01;
+        let err = verify_ed25519_signature(&tampered, &sig_b64, &pub_b64).unwrap_err();
+        assert_eq!(err.code, "plugin_catalog_untrusted");
+    }
+
+    #[test]
+    fn preview_plugin_theme_falls_back_to_first_palette_when_given_plugin_slug() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let db = home.join("vibex.db");
+        let svc = PluginConfigService::new(&home, &db);
+
+        let plugin_dir = dir.path().join("christmas-theme");
+        fs::create_dir_all(plugin_dir.join("themes")).unwrap();
+        fs::write(
+            plugin_dir.join("vibex-plugin.json"),
+            serde_json::json!({
+                "schemaVersion": "vibex-plugin.v1",
+                "id": "vibex-ai.christmas-theme",
+                "slug": "christmas-theme",
+                "name": "Christmas Theme",
+                "version": "0.1.0",
+                "minVibexVersion": "0.2.0",
+                "publisher": "vibex-ai",
+                "license": "MIT",
+                "description": "Paired Light & Dark holiday themes",
+                "category": "theme",
+                "contributes": {
+                    "themes": [{ "path": "themes/christmas.json" }]
+                },
+                "capabilities": {
+                    "theme": ["provide"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            plugin_dir.join("themes/christmas.json"),
+            serde_json::json!({
+                "schemaVersion": "vibex-theme-file.v1",
+                "themes": [
+                    {
+                        "id": "christmas-hearth-dark",
+                        "name": "Christmas Hearth Dark",
+                        "mode": "dark",
+                        "semanticColors": { "background": "#0c1410", "foreground": "#f4efe4" }
+                    },
+                    {
+                        "id": "christmas-snow-light",
+                        "name": "Christmas Snow Light",
+                        "mode": "light",
+                        "semanticColors": { "background": "#fcf9f2", "foreground": "#1a261f" }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        svc.attach_local_plugin(PluginLocalAttachRequest {
+            directory: plugin_dir.to_string_lossy().into_owned(),
+            created_by_session_id: None,
+            approved_permissions: vec!["theme.provide".to_owned()],
+        })
+        .unwrap();
+
+        // Passing the plugin slug (as Marketplace/Detail "Try theme" buttons do)
+        // resolves to the first concrete theme palette in the pack.
+        let preview = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: PluginId::parse("vibex-ai.christmas-theme").unwrap(),
+                version: None,
+                theme_slug: "christmas-theme".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(preview.theme_id, "christmas-theme--christmas-hearth-dark");
+
+        // Passing an explicit palette slug selects that exact palette.
+        let light = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: PluginId::parse("vibex-ai.christmas-theme").unwrap(),
+                version: None,
+                theme_slug: "christmas-snow-light".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(light.theme_id, "christmas-theme--christmas-snow-light");
+
+        // An unknown explicit slug is still rejected.
+        let err = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: PluginId::parse("vibex-ai.christmas-theme").unwrap(),
+                version: None,
+                theme_slug: "nonexistent-palette".to_owned(),
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_theme_invalid");
+    }
+
+    fn write_sample_theme_v2_dir(root: &Path) -> (PluginManifest, Vec<u8>) {
+        fs::create_dir_all(root.join("themes")).unwrap();
+        fs::create_dir_all(root.join("assets/icons")).unwrap();
+        let theme_json = json!({
+            "schemaVersion": "vibex-theme-file.v1",
+            "name": "Holiday Pack",
+            "themes": [
+                {
+                    "id": "holiday-dark",
+                    "name": "Holiday Dark",
+                    "mode": "dark",
+                    "semanticColors": {
+                        "background": "#0c1410",
+                        "foreground": "#f4efe4",
+                        "primary": "#d64545"
+                    }
+                },
+                {
+                    "id": "holiday-light",
+                    "name": "Holiday Light",
+                    "mode": "light",
+                    "semanticColors": {
+                        "background": "#fcf9f2",
+                        "foreground": "#1a261f",
+                        "primary": "#b91c1c"
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let svg_send = b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"6\"/></svg>";
+        let fake_png = b"\x89PNG\r\n\x1a\nfake-hat-png";
+        let fake_jpg_dark = b"\xff\xd8\xff\xe0fake-dark-jpg";
+        let fake_jpg_light = b"\xff\xd8\xff\xe0fake-light-jpg";
+
+        fs::write(root.join("themes/holiday.json"), &theme_json).unwrap();
+        fs::write(root.join("assets/wallpaper-dark.jpg"), fake_jpg_dark).unwrap();
+        fs::write(root.join("assets/wallpaper-light.jpg"), fake_jpg_light).unwrap();
+        fs::write(root.join("assets/hat.png"), fake_png).unwrap();
+        fs::write(root.join("assets/icons/send.svg"), svg_send).unwrap();
+        fs::write(root.join("README.md"), "# Holiday Pack\n").unwrap();
+
+        let contrib = PluginThemeContribution {
+            path: "themes/holiday.json".to_owned(),
+            wallpaper: Some(vibex_core::PluginThemeWallpaper {
+                light: Some("assets/wallpaper-light.jpg".to_owned()),
+                dark: Some("assets/wallpaper-dark.jpg".to_owned()),
+                fit: Some("cover".to_owned()),
+                default_opacity: None,
+                dim_percent: Some(36),
+                blur_percent: Some(0),
+            }),
+            icon_overrides: BTreeMap::from([(
+                "composer_send".to_owned(),
+                "assets/icons/send.svg".to_owned(),
+            )]),
+            decorations: vec![vibex_core::PluginThemeDecoration {
+                slot: vibex_core::PluginThemeDecorationSlot::ComposerTopLeft,
+                asset: "assets/hat.png".to_owned(),
+                width: 48.0,
+                height: 44.0,
+                offset_x: -10.0,
+                offset_y: -20.0,
+                opacity: Some(0.95),
+                mode: None,
+            }],
+            effects: Some(vibex_core::PluginThemeEffects {
+                composer_border: Some(vibex_core::PluginComposerBorderEffect {
+                    kind: "festive_shimmer".to_owned(),
+                    colors: vec!["#c7343a".to_owned(), "#e6b85c".to_owned()],
+                    intensity: Some(0.75),
+                    animated: true,
+                }),
+                ambient: Some(vibex_core::PluginAmbientEffect {
+                    kind: "snowfall".to_owned(),
+                    colors: vec!["#ffffff".to_owned()],
+                    density: Some(0.5),
+                    speed: Some(0.8),
+                    opacity: Some(0.45),
+                }),
+            }),
+        };
+
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: PluginId::parse("acme.holiday-pack").unwrap(),
+            slug: "holiday-pack".to_owned(),
+            name: "Holiday Pack".to_owned(),
+            version: "0.2.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: None,
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Full Theme Pack v2 preview test".to_owned(),
+            description_locales: BTreeMap::new(),
+            category: PluginCategory::Theme,
+            tags: vec!["theme".to_owned()],
+            icon: None,
+            homepage: Some("https://example.org/holiday-pack".to_owned()),
+            repository: Some("https://github.com/acme/vibex-plugin-holiday-pack".to_owned()),
+            contributes: PluginContributes {
+                themes: vec![contrib],
+                ..Default::default()
+            },
+            capabilities: PluginCapabilities {
+                theme: vec!["provide".to_owned()],
+                ..Default::default()
+            },
+        };
+        fs::write(
+            root.join("vibex-plugin.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            let options = zip::write::SimpleFileOptions::default();
+            for rel in [
+                "vibex-plugin.json",
+                "themes/holiday.json",
+                "assets/wallpaper-dark.jpg",
+                "assets/wallpaper-light.jpg",
+                "assets/hat.png",
+                "assets/icons/send.svg",
+                "README.md",
+            ] {
+                zip.start_file(rel, options).unwrap();
+                zip.write_all(&fs::read(root.join(rel)).unwrap()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        (manifest, buf.into_inner())
+    }
+
+    #[test]
+    fn marketplace_theme_v2_preview_stages_full_assets_and_hits_vibex_plugin_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = tempfile::tempdir().unwrap();
+        let src_dir = home.path().join("src-holiday");
+        let (manifest, zip_bytes) = write_sample_theme_v2_dir(&src_dir);
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let signing_key = SigningKey::from_bytes(&[11u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let now_ms = unix_timestamp_ms();
+
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            entries: vec![SignedCatalogItem {
+                entry: PluginMarketEntry {
+                    plugin_id: manifest.id.clone(),
+                    slug: manifest.slug.clone(),
+                    name: manifest.name.clone(),
+                    publisher: manifest.publisher.clone(),
+                    trust_tier: PluginTrustTier::Official,
+                    category: PluginCategory::Theme,
+                    description: manifest.description.clone(),
+                    description_locales: BTreeMap::new(),
+                    latest_version: "0.2.0".to_owned(),
+                    compatible_version: Some("0.2.0".to_owned()),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    repository_url: manifest.repository.clone(),
+                    homepage_url: manifest.homepage.clone(),
+                    license: Some("MIT".to_owned()),
+                    stars: 5,
+                    downloads: 10,
+                    has_native_ui: false,
+                    has_themes: true,
+                    has_mcp_servers: false,
+                    updated_at_ms: now_ms,
+                },
+                manifest: manifest.clone(),
+                icon_url: None,
+                readme_url: Some(format!("{base_url}/raw/README.md")),
+                versions: vec![PluginMarketVersionInfo {
+                    version: "0.2.0".to_owned(),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    download_url: format!("{base_url}/releases/holiday-0.2.0.vbxpkg"),
+                    sha256: zip_sha,
+                    size_bytes: zip_bytes.len() as u64,
+                    published_at_ms: now_ms,
+                    compatible: true,
+                    withdrawn: false,
+                    release_notes: None,
+                }],
+            }],
+        };
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let catalog_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&catalog_bytes).to_bytes())
+            .into_bytes();
+
+        let archive_hits = Arc::new(AtomicUsize::new(0));
+        let archive_hits_bg = archive_hits.clone();
+        let routes = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), catalog_bytes),
+            ("/catalog.v1.json.sig".to_owned(), catalog_sig),
+            ("/releases/holiday-0.2.0.vbxpkg".to_owned(), zip_bytes),
+        ]));
+        let routes_bg = routes.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/releases/holiday-0.2.0.vbxpkg" {
+                    archive_hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url], pub_b64);
+
+        // First try-on downloads & extracts the `.vbxpkg` archive into preview-cache.
+        let first = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: manifest.id.clone(),
+                version: None,
+                theme_slug: "holiday-pack".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(first.theme_id, "holiday-pack--holiday-dark");
+        let asset_dir = PathBuf::from(
+            first
+                .asset_dir
+                .as_deref()
+                .expect("archive preview must expose staged asset_dir"),
+        );
+        assert!(asset_dir.join("vibex-plugin.json").is_file());
+        assert!(asset_dir.join("assets/wallpaper-dark.jpg").is_file());
+        assert!(asset_dir.join("assets/hat.png").is_file());
+        assert!(asset_dir.join("assets/icons/send.svg").is_file());
+        assert!(
+            first
+                .contribution
+                .as_ref()
+                .and_then(|c| c.wallpaper.as_ref())
+                .is_some()
+        );
+        assert_eq!(archive_hits.load(Ordering::SeqCst), 1);
+
+        // Second try-on hits the staged `vibex-plugin.json` preview cache without re-downloading.
+        let second = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: manifest.id,
+                version: None,
+                theme_slug: "holiday-pack".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(second.asset_dir, first.asset_dir);
+        assert_eq!(archive_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn marketplace_theme_v2_preview_raw_fallback_stages_assets_when_archive_fails() {
+        let home = tempfile::tempdir().unwrap();
+        let src_dir = home.path().join("src-holiday-raw");
+        let (manifest, zip_bytes) = write_sample_theme_v2_dir(&src_dir);
+        let zip_sha = sha256_hex(&zip_bytes);
+
+        let signing_key = SigningKey::from_bytes(&[13u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let now_ms = unix_timestamp_ms();
+
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            entries: vec![SignedCatalogItem {
+                entry: PluginMarketEntry {
+                    plugin_id: manifest.id.clone(),
+                    slug: manifest.slug.clone(),
+                    name: manifest.name.clone(),
+                    publisher: manifest.publisher.clone(),
+                    trust_tier: PluginTrustTier::Official,
+                    category: PluginCategory::Theme,
+                    description: manifest.description.clone(),
+                    description_locales: BTreeMap::new(),
+                    latest_version: "0.2.0".to_owned(),
+                    compatible_version: Some("0.2.0".to_owned()),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    repository_url: manifest.repository.clone(),
+                    homepage_url: manifest.homepage.clone(),
+                    license: Some("MIT".to_owned()),
+                    stars: 5,
+                    downloads: 10,
+                    has_native_ui: false,
+                    has_themes: true,
+                    has_mcp_servers: false,
+                    updated_at_ms: now_ms,
+                },
+                manifest: manifest.clone(),
+                icon_url: None,
+                readme_url: Some(format!("{base_url}/raw/README.md")),
+                versions: vec![PluginMarketVersionInfo {
+                    version: "0.2.0".to_owned(),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    // Archive endpoint intentionally missing (404) to force raw fallback.
+                    download_url: format!("{base_url}/releases/unavailable.vbxpkg"),
+                    sha256: zip_sha,
+                    size_bytes: zip_bytes.len() as u64,
+                    published_at_ms: now_ms,
+                    compatible: true,
+                    withdrawn: false,
+                    release_notes: None,
+                }],
+            }],
+        };
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let catalog_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&catalog_bytes).to_bytes())
+            .into_bytes();
+
+        let routes = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), catalog_bytes),
+            ("/catalog.v1.json.sig".to_owned(), catalog_sig),
+            (
+                "/raw/themes/holiday.json".to_owned(),
+                fs::read(src_dir.join("themes/holiday.json")).unwrap(),
+            ),
+            (
+                "/raw/assets/wallpaper-dark.jpg".to_owned(),
+                fs::read(src_dir.join("assets/wallpaper-dark.jpg")).unwrap(),
+            ),
+            (
+                "/raw/assets/wallpaper-light.jpg".to_owned(),
+                fs::read(src_dir.join("assets/wallpaper-light.jpg")).unwrap(),
+            ),
+            (
+                "/raw/assets/hat.png".to_owned(),
+                fs::read(src_dir.join("assets/hat.png")).unwrap(),
+            ),
+            (
+                "/raw/assets/icons/send.svg".to_owned(),
+                fs::read(src_dir.join("assets/icons/send.svg")).unwrap(),
+            ),
+        ]));
+        let routes_bg = routes.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_line = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(vec![base_url], pub_b64);
+
+        let payload = svc
+            .preview_plugin_theme(PluginThemePreviewRequest {
+                plugin_id: manifest.id,
+                version: None,
+                theme_slug: "holiday-pack".to_owned(),
+            })
+            .unwrap();
+        let asset_dir = PathBuf::from(
+            payload
+                .asset_dir
+                .as_deref()
+                .expect("raw fallback must still stage Theme Pack v2 visual assets"),
+        );
+        assert!(asset_dir.join("assets/wallpaper-dark.jpg").is_file());
+        assert!(asset_dir.join("assets/wallpaper-light.jpg").is_file());
+        assert!(asset_dir.join("assets/hat.png").is_file());
+        assert!(asset_dir.join("assets/icons/send.svg").is_file());
+    }
+}

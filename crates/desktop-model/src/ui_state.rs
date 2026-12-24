@@ -531,6 +531,14 @@ pub struct AppearanceUiState {
     /// color. Absent keeps the theme in charge of the whole window.
     #[serde(default)]
     pub background_image: BackgroundImageUiState,
+    /// Give the docked left sidebar a translucent frosted-glass / acrylic
+    /// surface (native vibrancy on macOS, DWM Acrylic on Windows 11, compositor
+    /// blur on supported Linux Wayland desktops, and soft translucency
+    /// elsewhere). Enabled by default. When a custom wallpaper is also
+    /// configured, the sidebar renders over a frosted blurred pass of that
+    /// wallpaper.
+    #[serde(default = "default_sidebar_frosted_glass")]
+    pub sidebar_frosted_glass: bool,
     /// Draw the code font's programming ligatures in terminal surfaces.
     ///
     /// Off by default: a ligature collapses several cells' glyphs into one, and
@@ -544,6 +552,10 @@ pub struct AppearanceUiState {
     /// instead of a rectangle pasted onto it.
     #[serde(default = "default_terminal_opacity_percent")]
     pub terminal_opacity_percent: u16,
+}
+
+const fn default_sidebar_frosted_glass() -> bool {
+    true
 }
 
 const fn default_terminal_opacity_percent() -> u16 {
@@ -589,6 +601,11 @@ pub struct BackgroundImageUiState {
     /// the surfaces above it on a legible field.
     #[serde(default = "default_background_image_dim_percent")]
     pub dim_percent: u16,
+    /// Gaussian blur strength applied to a static wallpaper image, in percent
+    /// (`0..=100`). Zero paints the image sharp; higher values soften detail
+    /// for a frosted backdrop behind translucent surfaces.
+    #[serde(default)]
+    pub blur_percent: u16,
 }
 
 impl Default for BackgroundImageUiState {
@@ -597,6 +614,7 @@ impl Default for BackgroundImageUiState {
             file: None,
             fit: BackgroundImageFit::default(),
             dim_percent: default_background_image_dim_percent(),
+            blur_percent: BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
         }
     }
 }
@@ -617,6 +635,10 @@ impl BackgroundImageUiState {
             BACKGROUND_IMAGE_MIN_DIM_PERCENT,
             BACKGROUND_IMAGE_MAX_DIM_PERCENT,
         );
+        self.blur_percent = self.blur_percent.clamp(
+            BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
+            BACKGROUND_IMAGE_MAX_BLUR_PERCENT,
+        );
     }
 }
 
@@ -628,6 +650,8 @@ pub const BACKGROUND_IMAGE_MIN_DIM_PERCENT: u16 = 0;
 /// The veil never becomes a full cover: at 100 percent the image would be
 /// invisible while every surface stayed translucent for nothing.
 pub const BACKGROUND_IMAGE_MAX_DIM_PERCENT: u16 = 90;
+pub const BACKGROUND_IMAGE_MIN_BLUR_PERCENT: u16 = 0;
+pub const BACKGROUND_IMAGE_MAX_BLUR_PERCENT: u16 = 100;
 
 /// The formats a background image may be stored in.
 ///
@@ -863,6 +887,7 @@ impl Default for AppearanceUiState {
             high_contrast: false,
             theme_selection: ThemeSelection::default(),
             background_image: BackgroundImageUiState::default(),
+            sidebar_frosted_glass: default_sidebar_frosted_glass(),
             terminal_ligatures: false,
             terminal_opacity_percent: default_terminal_opacity_percent(),
         }
@@ -6483,26 +6508,35 @@ mod tests {
         let store = UiStateStore::new(dir.path().join("desktop-ui-state.json"));
         let digest = "a".repeat(64);
         let mut state = DesktopUiStateV1::default();
+        assert!(state.appearance.sidebar_frosted_glass);
         state.appearance.background_image = BackgroundImageUiState {
             file: Some(format!("{digest}.webp")),
             fit: BackgroundImageFit::Contain,
             dim_percent: 55,
+            blur_percent: 35,
         };
+        state.appearance.sidebar_frosted_glass = false;
         store.save(&state).unwrap();
         let loaded = store.load_or_default(2_000).unwrap().state;
         assert_eq!(
             loaded.appearance.background_image,
             state.appearance.background_image
         );
+        assert!(!loaded.appearance.sidebar_frosted_glass);
 
-        // A veil beyond the authored range comes back inside it, and an unfit
-        // stored name is dropped rather than pointed at a file.
+        // A veil or blur beyond the authored range comes back inside it, and an
+        // unfit stored name is dropped rather than pointed at a file.
         let mut over = state.clone();
         over.appearance.background_image.dim_percent = 400;
+        over.appearance.background_image.blur_percent = 250;
         over.normalize().unwrap();
         assert_eq!(
             over.appearance.background_image.dim_percent,
             BACKGROUND_IMAGE_MAX_DIM_PERCENT
+        );
+        assert_eq!(
+            over.appearance.background_image.blur_percent,
+            BACKGROUND_IMAGE_MAX_BLUR_PERCENT
         );
         let mut traversal = state.clone();
         traversal.appearance.background_image.file = Some("../../../etc/passwd.png".to_string());

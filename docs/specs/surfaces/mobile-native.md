@@ -95,8 +95,53 @@ pnpm build:mobile:ios
   `theme::TERMINAL_FONT_FAMILY` (bundled `Lilex` + `Symbols Nerd Font Mono` with
   `Menlo`/`monospace` fallback).
 - The phone's safe-area and keyboard geometry come from the platform through
-  `nsh`; screens apply `.pt_safe_area()` / `.pb_safe_area()` and the reported
-  insets, never deriving a content rectangle of their own.
+  `nsh`; screens apply `.pt_safe_area()`, `.pb_safe_area()`, and horizontal
+  safe-area insets (`.px_safe_area()` / `.pl_safe_area_plus(...)` /
+  `.pr_safe_area_plus(...)`) for landscape cutouts and iPadOS window controls,
+  never deriving a content rectangle of their own.
+- **Phone portrait lock with tablet/foldable landscape support.** Phones stay
+  locked to portrait (`UISupportedInterfaceOrientations` portrait-only on
+  iPhone; runtime `smallestScreenWidthDp < 600` portrait lock on Android), while
+  iPad (`TARGETED_DEVICE_FAMILY: "1,2"`, `UISupportedInterfaceOrientations~ipad`
+  all four orientations, `UIWindowSceneDelegate` for Split View / Stage Manager)
+  and Android tablets, unfolded foldables, and multi-window sessions
+  (`android:resizeableActivity="true"`, `screenLayout|smallestScreenSize` config
+  handling) rotate and resize freely without recreating the running app. Both
+  QR pairing scanners adapt preview rotation and tap-to-focus coordinates across
+  orientations. Wide viewports (`crates/vibex-mobile-ui/src/layout.rs`) bound
+  readable columns (`PROSE_MAX_WIDTH`, `FORM_MAX_WIDTH`,
+  `WIDE_CONTENT_MAX_WIDTH`) and center bottom sheets, toasts, and attached
+  context menus rather than stretching phone chrome edge-to-edge.
+- **Responsive multi-pane tablet workspace (zero-remount).**
+  `crates/vibex-mobile-ui/src/screens/session/pager.rs` classifies the live
+  `nsh` window into `Compact` (`width < 680pt` or `height < 500pt`), `Medium`
+  (`680–1079pt` with `height >= 500pt`), and `Expanded` (`>= 1080pt` with
+  `height >= 500pt`) inside one stable three-slot tree so crossing breakpoints
+  (Split View drag, Stage Manager resize, foldable open/close) never remounts
+  the session tree, transcript, composer, or workbench. `Compact` preserves the
+  phone's three-page swipe pager; `Medium` pins a collapsible left Sessions
+  column (`280pt`) beside the conversation and presents Workbench as a right
+  slide-over drawer (`360–460pt`, tap-outside scrim to close); `Expanded`
+  supports side-by-side three-column docking (left Sessions `296pt`, center
+  Conversation, toggleable right Workbench `396pt`) with both conversation and
+  workbench terminals active concurrently. Context menus anchor to their
+  triggering pane (`Menu::scoped`), Settings opens as a centered Master-Detail
+  modal on wide viewports, and workspace/session terminal resizes debounce
+  trailing changes (`120 ms`) after an immediate leading resize.
+- **Tablet peripherals (hardware keyboard, resizable splits, pointer hover).**
+  `nsh` physical keyboard bindings (`on_key_with`) wire `mod+b` (toggle
+  sidebar), `mod+j` / `mod+shift+b` (toggle Workbench), `mod+n` (new session),
+  `mod+f` (find in active terminal or transcript), `mod+1`/`2`/`3` (jump to
+  Workbench Files/Changes/Terminal), `mod+,` (toggle Settings), `escape`
+  (unified back/dismiss fallback to hiding the keyboard), and `mod+enter`
+  (send prompt from Session, New Session, and Bot Room composers while leaving
+  plain `Enter` for multiline editing). In `Expanded` mode, 1pt hairline split
+  dividers (`13pt` horizontal hit-slop, `Cursor::ColResize`) let users drag
+  sidebar (`240–380pt`) and Workbench (`320–560pt`) widths while preserving at
+  least `400pt` for the center column, persisting widths across restarts in
+  `vibex.mobile.settings.v1`. Primary chrome controls, segmented tracks,
+  composer pills, sidebar rows, and tablet Settings rows provide restrained
+  pointer hover states and `Cursor::Pointer` feedback for trackpad/mouse use.
 - The phone's text fields are the platform's own (Android `EditText`, UIKit text
   input through `nsh`'s text engine), so composition, selection, IME actions,
   and the caret belong to the system. The app owns the document; it never

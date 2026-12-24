@@ -40,6 +40,7 @@ pub mod pairing_code_link;
 pub mod path_rewrite;
 pub mod peer;
 pub mod permission;
+pub mod plugin;
 #[cfg(not(target_family = "wasm"))]
 pub mod process_environment;
 pub mod project_port;
@@ -754,6 +755,7 @@ pub mod team;
 pub use path_rewrite::{
     MAX_PATH_REWRITE_PAIRS, PathRewriteMap, PathRewritePair, PathRewriter, PathStyle,
 };
+pub use plugin::*;
 pub use session_clone::*;
 pub use team::*;
 pub use timeline::{
@@ -776,9 +778,9 @@ pub use timeline::{
     TurnExecutionAttributionView, UserMessageDelivery, UserMessagePayload, WebSearchPayload,
     claude_subagent_message_correlation_id, host_local_image_attachment_mime,
     infer_image_mime_from_path, inline_attachment_index, is_agent_initiated_turn_notice,
-    is_runtime_startup_message, latest_timeline_turn_ended_normally,
-    latest_timeline_turn_was_explicitly_cancelled, turn_startup_notice, user_message_display_text,
-    utf16_offset_to_byte,
+    is_data_image_uri, is_data_uri, is_runtime_startup_message,
+    latest_timeline_turn_ended_normally, latest_timeline_turn_was_explicitly_cancelled,
+    turn_startup_notice, user_message_display_text, utf16_offset_to_byte,
 };
 pub use ui_surface::*;
 pub use usage::{

@@ -213,7 +213,8 @@ use vibex_desktop_model::HelperAiSource;
 use vibex_desktop_model::HelperAiUiState;
 use vibex_desktop_model::{
     AgentOrderEntry, AgentOrdering, AgentPlanProjection, AgentSortStrategy,
-    BACKGROUND_IMAGE_EXTENSIONS, BACKGROUND_IMAGE_MAX_DIM_PERCENT,
+    BACKGROUND_IMAGE_EXTENSIONS, BACKGROUND_IMAGE_MAX_BLUR_PERCENT,
+    BACKGROUND_IMAGE_MAX_DIM_PERCENT, BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
     BACKGROUND_IMAGE_MIN_DIM_PERCENT, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage,
     BrowserUiState, CloseBehavior, ComposerAttachment, ComposerQueueCommand, ComposerQueueEntry,
     ComposerQueueSendMode, ComposerSuggestionSelection, ComposerTrigger, ComputerPanelMode,
@@ -1142,12 +1143,39 @@ const SIDEBAR_SESSION_LIST_HOVER_TRACK: &str = "sidebar-session-list";
 /// sliding hover highlight behind the navigation list acts as the sole hover
 /// fill while preserving the selected/active fill and foreground tokens.
 fn sidebar_nav_ghost_variant(cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    let is_dark = cx.theme().is_dark();
+    let active_bg = if theme::sidebar_frosted_glass_enabled() {
+        theme::sidebar_frosted_control_surface(is_dark)
+    } else {
+        cx.theme().secondary_active
+    };
     gpui_component::button::ButtonCustomVariant::new(cx)
         .color(cx.theme().transparent)
         .foreground(cx.theme().secondary_foreground)
         .hover_foreground(cx.theme().accent_foreground)
         .hover(cx.theme().transparent)
-        .active(cx.theme().secondary_active)
+        .active(active_bg)
+}
+
+/// Ghost button variant for controls sitting on the left sidebar surface.
+///
+/// Uses translucent frosted-glass hover and active/selected washes when sidebar
+/// frosted glass is active, and falls back to the kit's standard `Ghost`
+/// variant otherwise.
+fn sidebar_ghost_variant(cx: &App) -> gpui_component::button::ButtonVariant {
+    if theme::sidebar_frosted_glass_enabled() {
+        let is_dark = cx.theme().is_dark();
+        gpui_component::button::ButtonVariant::Custom(
+            gpui_component::button::ButtonCustomVariant::new(cx)
+                .color(cx.theme().transparent)
+                .foreground(cx.theme().foreground)
+                .hover_foreground(cx.theme().accent_foreground)
+                .hover(theme::sidebar_frosted_control_hover(is_dark))
+                .active(theme::sidebar_frosted_control_surface(is_dark)),
+        )
+    } else {
+        gpui_component::button::ButtonVariant::Ghost
+    }
 }
 const SIDEBAR_PROJECT_REORDER_GAP: f32 = 12.0;
 const SIDEBAR_PROJECT_CONTENT_GAP: f32 = 4.0;
@@ -1424,6 +1452,11 @@ const TIMELINE_PROCESS_RUN_OVERSCAN_PX: f32 = 640.0;
 /// Units a turn lays out in flow rather than windowing. Below this the run
 /// costs less to build outright than to place unit by unit.
 const TIMELINE_PROCESS_RUN_FLOW_LIMIT: usize = 16;
+/// Maximum combined height before a multi-unit process run or expanded activity
+/// group switches from inline flow to viewport windowing, even when its unit or
+/// row count sits below the count threshold (for example, several expanded diff
+/// cards or reasoning blocks in one turn).
+const TIMELINE_PROCESS_RUN_FLOW_MAX_HEIGHT_PX: f32 = 720.0;
 /// Rows an expanded process group must hold before its body windows them.
 ///
 /// A short group costs less to build outright than to place row by row, the
@@ -1443,6 +1476,22 @@ const TIMELINE_PROCESS_UNIT_GAP: f32 = 12.0;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_LIMIT: usize = 256;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const TURN_FILE_CHANGES_VISIBLE_COUNT: usize = 3;
+/// Maximum number of full inline file-diff cards kept active by default in a
+/// single turn before earlier file operations fold into lightweight one-line
+/// entries (click any folded line to open its diff, or unfold all cards from
+/// the turn's process fold bar).
+const TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT: usize = 6;
+
+fn timeline_turn_file_edits_fold_key(turn_id: &str) -> String {
+    format!("turn-file-edits-unfolded:{turn_id}")
+}
+
+fn turn_file_operation_row_count(turn: &TimelineConversationTurn) -> usize {
+    turn.process_rows
+        .iter()
+        .filter(|row| row.kind == TimelineRowKind::FileOperation)
+        .count()
+}
 const AGENT_TIMELINE_IDLE_POLL_THRESHOLD: u16 = 4;
 const AGENT_TIMELINE_IDLE_POLL_MAX_MS: u64 = 2_000;
 const AGENT_TURN_PREVIEW_EDGE_TRIGGER_WIDTH: f32 = 18.0;
@@ -11015,8 +11064,7 @@ struct UserMessageMenuContext {
     edit_action_state: UserMessageEditActionState,
     row_is_live_view: bool,
     child_session: Option<String>,
-    copy_item: ClipboardItem,
-    attachments: Vec<MessageAttachment>,
+    attachments: Arc<[MessageAttachment]>,
     mentions: Vec<VibexUseMention>,
     timestamp: Option<i64>,
     foldable: bool,
@@ -13854,6 +13902,7 @@ impl Render for TitleBarView {
 /// [`SidebarHeaderView`].
 struct SidebarShellSnapshot {
     bot_mode: bool,
+    frosted_glass: bool,
     header_view: Entity<SidebarHeaderView>,
     list_view: Entity<SidebarListView>,
     sidebar_scroll: ScrollHandle,
@@ -13946,7 +13995,7 @@ impl Render for SidebarView {
                 .size_full()
                 .min_w_0()
                 .overflow_hidden()
-                .bg(cx.theme().sidebar)
+                .when(!snapshot.frosted_glass, |this| this.bg(cx.theme().sidebar))
                 .text_color(cx.theme().sidebar_foreground)
                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                     let _ = blur_target.update(cx, |this, cx| {
@@ -16964,6 +17013,9 @@ pub struct VibexWorkbench {
     child_agent_tabs: Vec<VibexSessionId>,
     child_agent_active_tab: Option<VibexSessionId>,
     child_agent_panel_active: bool,
+    pub(crate) plugin_slots: crate::plugin_slots::PluginSlotManager,
+    _plugin_ui_action_task: Task<()>,
+    _plugin_dev_watch_task: Task<()>,
     /// The scroller state of each child Agent transcript the rail has drawn.
     ///
     /// Keyed by child session so a tab switch returns to the place that tab
@@ -17781,6 +17833,10 @@ impl VibexWorkbench {
         };
         let runtime = self.local_authority();
         let backend = self.backend.clone();
+        let clipboard_bucket = self
+            .config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"));
         // The row was resolved out of the borrowed view, so the session that
         // owns the read is the one whose timeline carries the item — not the
         // selection: a session group pane reads detail for its own session
@@ -17790,7 +17846,7 @@ impl VibexWorkbench {
         let row_id = row_id.to_string();
         self.timeline_detail_in_flight.insert(row_id.clone());
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            match runtime {
+            let outcome = match runtime {
                 Some(runtime) => runtime.agent().fetch_timeline_item(request).await,
                 None => {
                     let Some(backend) = backend else {
@@ -17805,6 +17861,23 @@ impl VibexWorkbench {
                         .await
                         .map_err(|error| vibex_core::VibexError::storage(error.code, error.message))
                 }
+            };
+            match (outcome, clipboard_bucket) {
+                (Ok(mut item), Some(bucket)) if timeline_item_has_data_image_attachment(&item) => {
+                    match tokio::task::spawn_blocking(move || {
+                        materialize_remote_timeline_item_images(&mut item, Some(&bucket));
+                        item
+                    })
+                    .await
+                    {
+                        Ok(item) => Ok(item),
+                        Err(error) => Err(vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )),
+                    }
+                }
+                (outcome, _) => outcome,
             }
         });
         cx.spawn(
@@ -18088,6 +18161,13 @@ impl VibexWorkbench {
             .is_some(),
         );
         theme::apply_appearance(&ui_state.appearance, backdrop, Some(window), cx);
+        let effective_has_wallpaper = backdrop.is_wallpaper()
+            || crate::plugin_theme_visuals::active_wallpaper(cx.theme().is_dark()).is_some();
+        theme::apply_workbench_window_backdrop(
+            &ui_state.appearance,
+            effective_has_wallpaper,
+            window,
+        );
         Theme::global_mut(cx).notification.placement = Anchor::TopCenter;
         let focus_handle = cx.focus_handle();
         let new_session_project_menu_focus = cx.focus_handle();
@@ -18503,7 +18583,13 @@ impl VibexWorkbench {
         let code_active_side_chat_session_ids =
             code_workbench.read(cx).active_side_chat_session_ids();
         let code_right_rail = cx.new(|cx| CodeRightRail::new(code_workbench.clone(), window, cx));
-        let management_view = cx.new(|cx| ManagementCenter::new(window, cx));
+        let management_view = cx.new(|cx| {
+            let mut center = ManagementCenter::new(window, cx);
+            if let Some(cfg) = config.as_ref() {
+                center.set_local_home_dir(cfg.home_dir.clone());
+            }
+            center
+        });
         let usage_view = cx.new(|_| UsageView::new());
         let forge_hub_view = cx.new(|cx| {
             let mut hub = crate::forge_hub::ForgeHubView::new(window, cx);
@@ -18640,6 +18726,12 @@ impl VibexWorkbench {
                     enabled,
                 } => this.set_agent_tool_enabled(agent_id.clone(), *tool, *enabled, cx),
                 ManagementEvent::OpenComputerSettings => {}
+                ManagementEvent::OpenPluginView { .. } => {}
+                ManagementEvent::PluginsCatalogChanged => {
+                    this.refresh_plugin_slots(cx);
+                }
+                ManagementEvent::ThemeAppearanceChanged
+                | ManagementEvent::ApplyPluginTheme { .. } => {}
                 ManagementEvent::RouteGroupOrderChanged {
                     agent_id,
                     ordered_route_ids,
@@ -18691,12 +18783,69 @@ impl VibexWorkbench {
         agent_subscriptions.push(cx.subscribe_in(
             &management_view,
             window,
-            |this, _, event: &ManagementEvent, window, cx| {
-                if matches!(event, ManagementEvent::OpenComputerSettings) {
+            |this, _, event: &ManagementEvent, window, cx| match event {
+                ManagementEvent::OpenComputerSettings => {
                     this.open_computer_settings(window, cx);
                 }
+                ManagementEvent::OpenPluginView { plugin_id, view_id } => {
+                    this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
+                }
+                ManagementEvent::PluginsCatalogChanged
+                | ManagementEvent::ThemeAppearanceChanged => {
+                    this.sync_workbench_window_backdrop(window, cx);
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.reload_theme_palette_cards(cx);
+                    });
+                    cx.notify();
+                }
+                ManagementEvent::ApplyPluginTheme { light_id, dark_id } => {
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.reload_theme_palette_cards(cx);
+                    });
+                    match (light_id.as_deref(), dark_id.as_deref()) {
+                        (Some(light), Some(dark)) => {
+                            this.set_theme_pair(light, dark, window, cx);
+                        }
+                        (Some(light), None) => {
+                            this.set_theme_variant(GpuiThemeMode::Light, light, window, cx);
+                        }
+                        (None, Some(dark)) => {
+                            this.set_theme_variant(GpuiThemeMode::Dark, dark, window, cx);
+                        }
+                        (None, None) => {
+                            this.sync_workbench_window_backdrop(window, cx);
+                            cx.notify();
+                        }
+                    }
+                    this.settings_view.update(cx, |settings, cx| {
+                        settings.notify_settings_changed(cx);
+                    });
+                }
+                _ => {}
             },
         ));
+        let (plugin_slots, mut plugin_ui_rx, mut plugin_watch_rx) =
+            crate::plugin_slots::PluginSlotManager::new(None);
+        let plugin_diagnostics_registry = plugin_slots.diagnostics();
+        management_view.update(cx, |management, _| {
+            management.set_plugin_diagnostics(plugin_diagnostics_registry);
+        });
+        let plugin_ui_action_task = cx.spawn_in(window, async move |this, cx| {
+            use futures_util::StreamExt as _;
+            while let Some(action) = plugin_ui_rx.next().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.handle_plugin_ui_action(action, window, cx);
+                });
+            }
+        });
+        let plugin_dev_watch_task = cx.spawn(async move |this, cx| {
+            use futures_util::StreamExt as _;
+            while let Some(event) = plugin_watch_rx.next().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.handle_plugin_dev_watch_event(event, cx);
+                });
+            }
+        });
         // The cards render the persisted answers from the first frame; the
         // runtime learns them when the local authority is installed, and a
         // remote seat simply has no authority to tell.
@@ -19338,6 +19487,9 @@ impl VibexWorkbench {
             child_agent_tabs: Vec::new(),
             child_agent_active_tab: None,
             child_agent_panel_active: false,
+            plugin_slots,
+            _plugin_ui_action_task: plugin_ui_action_task,
+            _plugin_dev_watch_task: plugin_dev_watch_task,
             child_agent_timeline_scrollers: BTreeMap::new(),
             child_agent_timeline_scroller_revisions: BTreeMap::new(),
             child_agent_render_session: None,
@@ -19575,6 +19727,7 @@ impl VibexWorkbench {
             this.start_fps_monitor_recording(window.window_handle().window_id(), cx);
         }
         this.sync_onboarding_welcome_carousel(cx);
+        this.refresh_plugin_slots(cx);
         this
     }
 
@@ -19592,11 +19745,27 @@ impl VibexWorkbench {
             let backdrop = self.backdrop();
             theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
         }
+        self.sync_workbench_window_backdrop(window, cx);
         self.appearance_subscription =
             Some(cx.observe_window_appearance(window, |this, window, cx| {
                 if this.ui_state.appearance.theme == ModelThemeMode::System {
                     let backdrop = this.backdrop();
-                    theme::apply_appearance(&this.ui_state.appearance, backdrop, Some(window), cx);
+                    if theme::has_live_plugin_theme_preview() {
+                        theme::resync_live_plugin_theme_preview_system_appearance(
+                            &this.ui_state.appearance,
+                            backdrop,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        theme::apply_appearance(
+                            &this.ui_state.appearance,
+                            backdrop,
+                            Some(window),
+                            cx,
+                        );
+                    }
+                    this.sync_workbench_window_backdrop(window, cx);
                     cx.notify();
                 }
             }));
@@ -19663,6 +19832,74 @@ impl VibexWorkbench {
 
     pub(crate) fn open_management_from_tray(&mut self, cx: &mut Context<Self>) {
         self.open_management(cx);
+    }
+
+    pub(crate) fn plugin_backend(&self) -> Option<Arc<BackendFacade>> {
+        self.backend.clone().map(Arc::new)
+    }
+
+    pub(crate) fn plugin_tokio_handle(&self, cx: &App) -> Option<tokio::runtime::Handle> {
+        gpui_tokio::Tokio::initialized(cx)
+            .then(|| gpui_tokio::Tokio::handle(cx))
+            .or_else(|| tokio::runtime::Handle::try_current().ok())
+    }
+
+    pub(crate) fn plugin_runtime(&self) -> Option<&Arc<DesktopRuntime>> {
+        self.runtime.as_ref()
+    }
+
+    pub(crate) fn plugin_reduced_motion(&self) -> bool {
+        self.ui_state.appearance.reduced_motion
+    }
+
+    pub(crate) fn plugin_right_rail_open(&self) -> bool {
+        self.right_rail_panel_open()
+    }
+
+    pub(crate) fn open_right_rail_for_plugin(&mut self, cx: &mut Context<Self>) {
+        self.child_agent_panel_active = false;
+        self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
+        self.set_right_rail_panel_visible(true, cx);
+    }
+
+    pub(crate) fn set_right_rail_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let changed = self.ui_state.workbench.right_rail_visible != visible;
+        self.ui_state.workbench.right_rail_visible = visible;
+        if visible {
+            if !self.right_rail_docks_when_open(cx) {
+                self.right_rail_overlay_open = true;
+                self.preview_overlay_open = false;
+            } else {
+                self.right_rail_overlay_open = false;
+            }
+        } else {
+            self.right_rail_overlay_open = false;
+        }
+        if changed {
+            self.queue_ui_state();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn leave_management_for_plugin_slot(&mut self, cx: &mut Context<Self>) {
+        if self.ui_state.workbench.active_tab == "management" {
+            self.ui_state.workbench.active_tab = "agent".to_owned();
+            self.queue_ui_state();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_plugin_diagnostics_in_management(
+        &mut self,
+        plugin_id: &vibex_core::PluginId,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_management(cx);
+        let pid = plugin_id.clone();
+        self.management_view.update(cx, |mgmt, cx| {
+            mgmt.open_plugin_diagnostics(&pid, cx);
+        });
     }
 
     pub(crate) fn open_settings_from_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -33557,7 +33794,7 @@ impl VibexWorkbench {
         };
         Button::new("sidebar-multi-instance-layout")
             .small()
-            .ghost()
+            .with_variant(sidebar_ghost_variant(cx))
             .compact()
             .w(px(30.0))
             .h(px(32.0))
@@ -33692,11 +33929,16 @@ impl VibexWorkbench {
                 .hover(accent.opacity(0.16))
                 .active(accent.opacity(0.22))
         } else if open {
+            let open_bg = if self.ui_state.appearance.sidebar_frosted_glass {
+                theme::sidebar_frosted_control_surface(is_dark)
+            } else {
+                cx.theme().secondary_active
+            };
             ButtonCustomVariant::new(cx)
-                .color(cx.theme().secondary_active)
+                .color(open_bg)
                 .foreground(cx.theme().foreground)
-                .hover(cx.theme().secondary_active)
-                .active(cx.theme().secondary_active)
+                .hover(open_bg)
+                .active(open_bg)
         } else {
             sidebar_nav_ghost_variant(cx)
         };
@@ -35717,15 +35959,29 @@ impl VibexWorkbench {
                 }
             }
         }
+        let (trust_tier, default_peer_link_preset) = self
+            .runtime_registry
+            .remote(&runtime_id)
+            .map(|r| (r.trust_tier, r.default_peer_link_preset))
+            .unwrap_or((
+                vibex_core::PeerTrustTier::SameOwner,
+                vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
+            ));
         let route = self.runtime_route_badge_for(&runtime_id, &client);
-        self.runtime_pool.install_online_client(
+        self.runtime_pool.install_online_client_with_trust(
             &runtime_id,
             kind,
             route,
             client.clone(),
+            trust_tier,
+            default_peer_link_preset,
             unix_timestamp_ms(),
         );
-        self.ensure_pooled_sidebar_pump(runtime_id.clone(), client, cx);
+        if trust_tier == vibex_core::PeerTrustTier::RestrictedPeer {
+            self.refresh_peer_catalog(cx);
+        } else {
+            self.ensure_pooled_sidebar_pump(runtime_id.clone(), client, cx);
+        }
         if self.resolve_config_target_runtime_id() == runtime_id {
             self.config_bound_runtime_id = None;
             self.sync_config_target_views(cx);
@@ -38154,7 +38410,7 @@ impl VibexWorkbench {
                     .child(
                         Button::new("agg-connecting-cancel")
                             .xsmall()
-                            .ghost()
+                            .with_variant(sidebar_ghost_variant(cx))
                             .label(locale::text("Cancel", "取消", "取消"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel_pending_runtime_switch(cx);
@@ -38224,7 +38480,10 @@ impl VibexWorkbench {
                         .rounded(px(7.0))
                         .cursor_pointer()
                         .bg(if item.is_selected {
-                            cx.theme().sidebar_accent
+                            sidebar_selected_session_background(
+                                cx.theme().sidebar_accent,
+                                cx.theme().is_dark(),
+                            )
                         } else {
                             cx.theme().transparent
                         })
@@ -38463,8 +38722,11 @@ impl VibexWorkbench {
                     .into_any_element()
             };
 
+            let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
             let header_bg = if drop_active {
                 cx.theme().sidebar_accent.opacity(0.22)
+            } else if frosted_glass {
+                theme::sidebar_frosted_section_surface(is_dark, is_focal, false)
             } else if is_focal {
                 if is_dark {
                     crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.06)
@@ -38476,7 +38738,9 @@ impl VibexWorkbench {
             } else {
                 cx.theme().foreground.opacity(0.028)
             };
-            let header_hover_bg = if is_dark {
+            let header_hover_bg = if frosted_glass {
+                theme::sidebar_frosted_section_surface(is_dark, is_focal, true)
+            } else if is_dark {
                 crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.085)
             } else {
                 cx.theme().foreground.opacity(0.068)
@@ -38615,7 +38879,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new(scoped_element_id("agg-rt-focus", &rt_id, "eye"))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .size(px(22.0))
                                 .px_0()
@@ -38633,7 +38897,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new(scoped_element_id("agg-rt-more", &rt_id, "menu"))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .size(px(22.0))
                                 .px_0()
@@ -38658,7 +38922,7 @@ impl VibexWorkbench {
                         .child(
                             Button::new(scoped_element_id("agg-rt-new", &rt_id, "plus"))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .size(px(22.0))
                                 .px_0()
@@ -38985,12 +39249,19 @@ impl VibexWorkbench {
             .iter()
             .map(|section| section.runtime_id.clone())
             .collect();
-        let active_bg = if is_dark {
+        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
+        let active_bg = if frosted_glass {
+            theme::sidebar_frosted_control_surface(is_dark)
+        } else if is_dark {
             crate::motion::mix(cx.theme().sidebar, cx.theme().foreground, 0.10)
         } else {
             cx.theme().background
         };
-        let active_border = cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 });
+        let active_border = if frosted_glass {
+            theme::sidebar_frosted_control_border(is_dark)
+        } else {
+            cx.theme().border.opacity(if is_dark { 0.85 } else { 0.90 })
+        };
         let strip_available_ids = available_ids.to_vec();
 
         let mut strip = h_flex()
@@ -39760,9 +40031,10 @@ impl VibexWorkbench {
                     // patched. The authority publishes one per session update,
                     // up to four a second while Agents work, so the re-read is
                     // coalesced: the pass in flight finishes and at most one
-                    // follow-up runs behind it.
+                    // follow-up runs behind it. Requesting that async pass
+                    // mutates no visible chrome synchronously, so do not force
+                    // a full-shell rebuild before the read returns.
                     self.request_agent_overview_refresh(AgentOverviewTrigger::Invalidated, cx);
-                    repaint.merge(RuntimeUiRepaint::shell());
                 }
                 RuntimeUiSignal::GitInvalidated => {
                     // Names no workspace, so every context is re-read, on the
@@ -39814,6 +40086,7 @@ impl VibexWorkbench {
                     if this.agent_catalog_generation != generation {
                         return;
                     }
+                    let mut should_notify = false;
                     match outcome {
                         Ok(Ok((agents, profiles))) => {
                             let preferred_new_session_agent = this
@@ -39830,10 +40103,14 @@ impl VibexWorkbench {
                                         .fallback_default_runtime_selection()
                                         .map(|selection| selection.agent_id.clone())
                                 });
-                            this.new_session_agent_id = default_new_session_agent_id(
+                            let next_new_session_agent_id = default_new_session_agent_id(
                                 &agents,
                                 preferred_new_session_agent.as_ref(),
                             );
+                            if this.new_session_agent_id != next_new_session_agent_id {
+                                this.new_session_agent_id = next_new_session_agent_id;
+                                should_notify = true;
+                            }
                             this.sync_home_arena_agent(cx);
                             // Keep the last complete catalog visible while a
                             // profile-only refresh fetches the authoritative
@@ -39849,14 +40126,22 @@ impl VibexWorkbench {
                                         &BTreeMap::new(),
                                     )));
                                 this.runtime_catalog_is_provisional = true;
+                                should_notify = true;
                             }
-                            this.runtime_provider_profiles = profiles;
-                            this.agent_snapshots = agents;
+                            if this.runtime_provider_profiles != profiles {
+                                this.runtime_provider_profiles = profiles;
+                                should_notify = true;
+                            }
+                            if this.agent_snapshots != agents {
+                                this.agent_snapshots = agents;
+                                should_notify = true;
+                            }
                             this.refresh_agent_auth_contexts(cx);
-                            if this.reconcile_new_session_runtime_selection()
-                                && this.new_session_open
-                            {
-                                this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                            if this.reconcile_new_session_runtime_selection() {
+                                should_notify = true;
+                                if this.new_session_open {
+                                    this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                                }
                             }
                             this.watch_new_session_agent_downloads(cx);
                             this.load_agent_runtime_catalog(cx);
@@ -39870,10 +40155,14 @@ impl VibexWorkbench {
                                     "Configured runtime catalog deferred due to transient remote RPC concurrency limit"
                                 );
                             } else {
-                                this.runtime_note_error = Some(format!(
+                                let next_error = Some(format!(
                                     "Configured runtime catalog unavailable ({}: {})",
                                     error.code, error.message
                                 ));
+                                if this.runtime_note_error != next_error {
+                                    this.runtime_note_error = next_error;
+                                    should_notify = true;
+                                }
                             }
                             // This read is only the provisional half. A failure
                             // here must not leave the selectors on a catalogue
@@ -39882,12 +40171,18 @@ impl VibexWorkbench {
                             this.load_agent_runtime_catalog(cx);
                         }
                         Err(error) => {
-                            this.runtime_note_error =
+                            let next_error =
                                 Some(format!("configured runtime catalog task failed: {error}"));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                             this.load_agent_runtime_catalog(cx);
                         }
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
             },
         ));
@@ -40863,8 +41158,9 @@ impl VibexWorkbench {
                         return;
                     }
                     this.workspace_context_task = None;
+                    let mut should_notify = false;
                     match outcome {
-                        Ok(Ok((Some(summaries), targets, contexts))) => {
+                        Ok(Ok((Some(summaries), targets, mut contexts))) => {
                             let workspaces: Vec<(ProjectRecord, WorkspaceRecord)> = summaries
                                 .into_iter()
                                 .map(|summary| (summary.project, summary.workspace))
@@ -40884,14 +41180,15 @@ impl VibexWorkbench {
                                     })
                                     .collect()
                             };
-                            let workspaces_changed = this.workspaces != workspaces;
-                            this.workspaces = workspaces;
-                            this.workspace_contexts = contexts;
-                            this.workspace_contexts.retain(|workspace_id, _| {
-                                this.workspaces
+                            contexts.retain(|workspace_id, _| {
+                                workspaces
                                     .iter()
                                     .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
                             });
+                            let workspaces_changed = this.workspaces != workspaces;
+                            let contexts_changed = this.workspace_contexts != contexts;
+                            this.workspaces = workspaces;
+                            this.workspace_contexts = contexts;
                             this.remote_reads
                                 .workspace_contexts
                                 .record(&targets, &newest);
@@ -40899,31 +41196,54 @@ impl VibexWorkbench {
                             if workspaces_changed {
                                 this.publish_sidebar_invalidation();
                             }
+                            should_notify = workspaces_changed || contexts_changed;
                         }
                         Ok(Ok((None, targets, contexts))) => {
                             // A partial refresh patches the contexts it read
                             // into the map; the list it read them for is the
                             // overview's, which already landed.
-                            this.workspace_contexts.extend(contexts);
+                            for (workspace_id, context) in contexts {
+                                if this
+                                    .workspaces
+                                    .iter()
+                                    .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
+                                    && this.workspace_contexts.get(&workspace_id) != Some(&context)
+                                {
+                                    this.workspace_contexts.insert(workspace_id, context);
+                                    should_notify = true;
+                                }
+                            }
+                            let before_len = this.workspace_contexts.len();
                             this.workspace_contexts.retain(|workspace_id, _| {
                                 this.workspaces
                                     .iter()
                                     .any(|(_, workspace)| workspace.id.as_str() == workspace_id)
                             });
+                            if this.workspace_contexts.len() != before_len {
+                                should_notify = true;
+                            }
                             this.remote_reads
                                 .workspace_contexts
                                 .record(&targets, &newest);
                             this.reconcile_sidebar_state();
                         }
                         Ok(Err(error)) => {
-                            this.runtime_note_error = Some(format!(
+                            let next_error = Some(format!(
                                 "Workspace context refresh failed: {}: {}",
                                 error.code, error.message
                             ));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                         }
                         Err(error) => {
-                            this.runtime_note_error =
+                            let next_error =
                                 Some(format!("Workspace context task failed: {error}"));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                         }
                     }
                     let workspaces = &this.workspaces;
@@ -40937,7 +41257,9 @@ impl VibexWorkbench {
                     if this.remote_reads.workspace_contexts.take_pending() {
                         this.refresh_workspace_contexts_after_overview(cx);
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
             },
         ));
@@ -40979,36 +41301,56 @@ impl VibexWorkbench {
                     if this.agent_catalog_generation != generation {
                         return;
                     }
+                    let mut should_notify = false;
                     match outcome {
                         Ok(Ok(catalog)) => {
                             this.agent_catalog_retry_pending = false;
                             this.agent_catalog_retry_task = None;
-                            this.runtime_catalog = Some(Rc::new(catalog));
-                            this.runtime_catalog_is_provisional = false;
+                            let catalog_changed = this.runtime_catalog_is_provisional
+                                || this
+                                    .runtime_catalog
+                                    .as_deref()
+                                    .is_none_or(|existing| existing != &catalog);
+                            if catalog_changed {
+                                this.runtime_catalog = Some(Rc::new(catalog));
+                                this.runtime_catalog_is_provisional = false;
+                                should_notify = true;
+                            }
                             if this.new_session_runtime_selection_provisional {
                                 this.new_session_runtime_selection = None;
                                 this.new_session_runtime_selection_provisional = false;
+                                should_notify = true;
                             }
-                            if this.reconcile_new_session_runtime_selection()
-                                && this.new_session_open
-                            {
-                                this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                            if this.reconcile_new_session_runtime_selection() {
+                                should_notify = true;
+                                if this.new_session_open {
+                                    this.refresh_active_suggestions(ComposerTarget::NewSession, cx);
+                                }
                             }
                         }
                         Ok(Err(error)) => {
-                            this.runtime_note_error = Some(format!(
+                            let next_error = Some(format!(
                                 "Runtime catalog unavailable ({}: {})",
                                 error.code, error.message
                             ));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                             this.schedule_agent_catalog_retry(retry_entity, cx);
                         }
                         Err(error) => {
-                            this.runtime_note_error =
-                                Some(format!("Runtime catalog task failed: {error}"));
+                            let next_error = Some(format!("Runtime catalog task failed: {error}"));
+                            if this.runtime_note_error != next_error {
+                                this.runtime_note_error = next_error;
+                                should_notify = true;
+                            }
                             this.schedule_agent_catalog_retry(retry_entity, cx);
                         }
                     }
-                    cx.notify();
+                    if should_notify {
+                        cx.notify();
+                    }
                 });
             },
         ));
@@ -44967,7 +45309,7 @@ impl VibexWorkbench {
         workbench: WeakEntity<Self>,
         session_id: &str,
         hover_group: &SharedString,
-        _cx: &App,
+        cx: &App,
     ) -> Option<AnyElement> {
         if !self.delegated_has_children(session_id) {
             return None;
@@ -44991,7 +45333,7 @@ impl VibexWorkbench {
                             move || format!("sidebar-delegated-toggle-{id}")
                         })
                         .xsmall()
-                        .ghost()
+                        .with_variant(sidebar_ghost_variant(cx))
                         .compact()
                         .w(px(SIDEBAR_BRANCH_TOGGLE_SIZE))
                         .h(px(SIDEBAR_BRANCH_TOGGLE_SIZE))
@@ -55546,6 +55888,10 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
+        self.timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
+            .copied()
+            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -55636,6 +55982,10 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
+        self.timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
+            .copied()
+            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -55774,6 +56124,10 @@ impl VibexWorkbench {
             .hash(&mut hasher);
         self.timeline_file_changes_expansion
             .get(&turn.id)
+            .copied()
+            .hash(&mut hasher);
+        self.timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
             .copied()
             .hash(&mut hasher);
         self.ui_state
@@ -60203,7 +60557,7 @@ impl VibexWorkbench {
             if attachment
                 .uri
                 .as_deref()
-                .is_some_and(|uri| uri.trim().to_ascii_lowercase().starts_with("data:image/"))
+                .is_some_and(vibex_core::is_data_image_uri)
                 && let Some(path) =
                     message_attachment_image_file(attachment, clipboard_bucket.as_deref())
             {
@@ -63856,8 +64210,8 @@ impl VibexWorkbench {
                 entry.active = active;
                 entry.searched = None;
             }
-            let unchanged =
-                entry.source.len() == source.len() && Arc::ptr_eq(&entry.source, source);
+            let unchanged = entry.source.len() == source.len()
+                && (Arc::ptr_eq(&entry.source, source) || entry.source.as_ref() == source.as_ref());
             if !unchanged || entry.streaming != streaming {
                 let (prepared_source, prepared_edits) = if unchanged {
                     (entry.prepared_source.clone(), None)
@@ -66138,20 +66492,21 @@ impl VibexWorkbench {
             .config
             .as_ref()
             .map(|config| config.home_dir.join("clipboard-attachments"));
-        let attachments =
-            attachments
-                .into_iter()
-                .map(|mut attachment| {
-                    if attachment.uri.as_deref().is_some_and(|uri| {
-                        uri.trim().to_ascii_lowercase().starts_with("data:image/")
-                    }) && let Some(path) =
+        let attachments = attachments
+            .into_iter()
+            .map(|mut attachment| {
+                if attachment
+                    .uri
+                    .as_deref()
+                    .is_some_and(vibex_core::is_data_image_uri)
+                    && let Some(path) =
                         message_attachment_image_file(&attachment, clipboard_bucket.as_deref())
-                    {
-                        attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
-                    }
-                    attachment
-                })
-                .collect::<Vec<_>>();
+                {
+                    attachment.uri = Some(format!("file://{}", path.to_string_lossy()));
+                }
+                attachment
+            })
+            .collect::<Vec<_>>();
         let (initial, attachments, serial) =
             composer_queue_edit_insertion(&initial, &attachments, self.composer_attachment_serial);
         self.composer_attachment_serial = serial;
@@ -76018,6 +76373,7 @@ impl VibexWorkbench {
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         if visibility_changed {
             self.queue_ui_state();
@@ -76119,6 +76475,7 @@ impl VibexWorkbench {
         }
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         let activity_id = right_rail_activity_id(mode).to_string();
         let mode_changed =
@@ -76183,7 +76540,11 @@ impl VibexWorkbench {
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active || self.computer_panel_active || self.phone_panel_active {
+        if self.child_agent_panel_active
+            || self.computer_panel_active
+            || self.phone_panel_active
+            || self.plugin_slots.active_right_rail.is_some()
+        {
             return if self.last_visibility.right_rail_docked {
                 self.ui_state.workbench.right_rail_visible
             } else {
@@ -76224,6 +76585,9 @@ impl VibexWorkbench {
     /// the workbench's render pass — the panel that owns an element tree also
     /// owns its frame requests. See [`ChildAgentRailView`].
     fn render_right_rail_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(plugin_panel) = self.plugin_slots.render_right_rail_panel(cx) {
+            return plugin_panel;
+        }
         if self.phone_panel_active
             && let Some(surface) = self.phone_panel_embedded.clone()
         {
@@ -76544,6 +76908,40 @@ impl VibexWorkbench {
                     .when_some(drop_position, |this, position| {
                         this.child(right_rail_activity_drop_line(position, cx))
                     })
+                    .into_any_element(),
+            );
+        }
+
+        for entry in self
+            .plugin_slots
+            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
+        {
+            let selected =
+                panel_open && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
+            let click_key = entry.key.clone();
+            let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
+            let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
+            activities.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "right-rail-plugin-slot-{}",
+                        entry.key.persisted_id()
+                    )))
+                    .relative()
+                    .flex_none()
+                    .child(
+                        right_rail_activity_button(
+                            id,
+                            Icon::default().path("icons/vibex/boxes.svg"),
+                        )
+                        .tooltip(tooltip_text)
+                        .selected(selected)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.toggle_right_rail_plugin(click_key.clone(), window, cx);
+                            },
+                        )),
+                    )
                     .into_any_element(),
             );
         }
@@ -78756,6 +79154,7 @@ impl VibexWorkbench {
         self.ui_state.appearance.theme = mode;
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -78776,6 +79175,7 @@ impl VibexWorkbench {
         }
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -78794,6 +79194,7 @@ impl VibexWorkbench {
         selection.select_dark(dark_id);
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
     }
@@ -80305,6 +80706,59 @@ impl VibexWorkbench {
         )
     }
 
+    /// Resolves the effective wallpaper path and settings for the current
+    /// appearance mode: a user-chosen personal wallpaper always takes
+    /// precedence, otherwise falls back to the active Theme Pack v2 wallpaper.
+    fn effective_wallpaper(
+        &self,
+        is_dark: bool,
+    ) -> Option<(
+        std::path::PathBuf,
+        vibex_desktop_model::BackgroundImageUiState,
+    )> {
+        if let Some(user_path) = appearance_background::resolve(
+            self.config.as_ref().map(|config| config.home_dir.as_path()),
+            &self.ui_state.appearance.background_image,
+        ) {
+            return Some((user_path, self.ui_state.appearance.background_image.clone()));
+        }
+        crate::plugin_theme_visuals::active_wallpaper(is_dark)
+    }
+
+    /// Returns `true` when either a personal background image or the active
+    /// theme pack provides a wallpaper for the current light/dark appearance.
+    pub(crate) fn has_effective_wallpaper(&self, cx: &App) -> bool {
+        self.effective_wallpaper(cx.theme().is_dark()).is_some()
+    }
+
+    /// Synchronizes the OS window backdrop (`Blurred` vs opaque/transparent)
+    /// against both the personal wallpaper and any active Theme Pack v2
+    /// wallpaper.
+    pub(crate) fn sync_workbench_window_backdrop(&self, window: &mut Window, cx: &App) {
+        theme::apply_workbench_window_backdrop(
+            &self.ui_state.appearance,
+            self.has_effective_wallpaper(cx),
+            window,
+        );
+    }
+
+    pub(crate) fn sync_workbench_window_backdrop_from_handle(&self, cx: &mut Context<Self>) {
+        if let Some(window_handle) = self.window_handle {
+            let wb = cx.weak_entity();
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = wb.update(cx, |this, cx| {
+                    this.sync_workbench_window_backdrop(window, cx);
+                });
+            });
+        }
+    }
+
+    pub(crate) fn reload_settings_theme_palette_cards(&self, cx: &mut App) {
+        self.settings_view.update(cx, |settings, cx| {
+            settings.reload_theme_palette_cards(cx);
+        });
+    }
+
     /// What the appearance pass paints behind the workbench's surfaces.
     fn backdrop(&self) -> theme::Backdrop {
         theme::Backdrop::for_wallpaper(self.background_image_path().is_some())
@@ -80318,8 +80772,45 @@ impl VibexWorkbench {
     fn apply_background_image_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         self.queue_ui_state();
         cx.notify();
+    }
+
+    /// Resolves a pre-blurred static wallpaper variant if cached, or kicks off
+    /// background generation once and repaints when ready.
+    fn resolve_blurred_wallpaper_path(
+        &self,
+        blur_percent: u16,
+        cx: &mut Context<Self>,
+    ) -> Option<std::path::PathBuf> {
+        if blur_percent == 0 {
+            return None;
+        }
+        let home = self.config.as_ref()?.home_dir.as_path();
+        let file_name = self.ui_state.appearance.background_image.file.as_deref()?;
+        if let Some(ready) =
+            appearance_background::resolve_blurred_cached(home, file_name, blur_percent)
+        {
+            return Some(ready);
+        }
+        if appearance_background::claim_blur_generation(home, file_name, blur_percent) {
+            let home = home.to_path_buf();
+            let file_name = file_name.to_string();
+            cx.spawn(async move |entity, cx| {
+                let generated = cx
+                    .background_executor()
+                    .spawn(async move {
+                        appearance_background::generate_blurred(&home, &file_name, blur_percent)
+                    })
+                    .await;
+                if generated.is_some() {
+                    let _ = entity.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+        None
     }
 
     /// Import a picked image and paint it as the workbench's background.
@@ -80461,6 +80952,49 @@ impl VibexWorkbench {
         }
         *dim_percent = clamped;
         self.apply_background_image_change(window, cx);
+    }
+
+    /// Set Gaussian blur strength (`0..=100`) for a static custom wallpaper.
+    fn set_background_image_blur(
+        &mut self,
+        percent: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let blur_percent = &mut self.ui_state.appearance.background_image.blur_percent;
+        let clamped = percent.clamp(
+            BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
+            BACKGROUND_IMAGE_MAX_BLUR_PERCENT,
+        );
+        if clamped == *blur_percent {
+            return;
+        }
+        *blur_percent = clamped;
+        let _ = self.resolve_blurred_wallpaper_path(clamped, cx);
+        self.apply_background_image_change(window, cx);
+    }
+
+    /// Toggle the frosted-glass / acrylic surface for the docked left sidebar.
+    fn set_sidebar_frosted_glass(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ui_state.appearance.sidebar_frosted_glass == enabled {
+            return;
+        }
+        self.ui_state.appearance.sidebar_frosted_glass = enabled;
+        if enabled && self.background_image_path().is_some() {
+            let sidebar_blur = appearance_background::effective_sidebar_blur_percent(
+                &self.ui_state.appearance.background_image,
+                true,
+            );
+            let _ = self.resolve_blurred_wallpaper_path(sidebar_blur, cx);
+        }
+        self.sync_workbench_window_backdrop(window, cx);
+        self.queue_ui_state();
+        cx.notify();
     }
 
     /// Records a won AI Souls encounter.
@@ -80696,6 +81230,7 @@ impl VibexWorkbench {
         });
         let backdrop = self.backdrop();
         theme::apply_appearance(&self.ui_state.appearance, backdrop, Some(window), cx);
+        self.sync_workbench_window_backdrop(window, cx);
         locale::apply_locale(self.ui_state.appearance.locale);
         self.sync_locale_dependents(window, cx);
         crate::system_tray::update_locale(self.resolved_locale(), cx);
@@ -81898,6 +82433,14 @@ impl VibexWorkbench {
         // desktop's own layout.
         let window_controls = window_control_layout(window);
         let window_controls_maximized = window.is_maximized();
+        let window_radii = gpui_component::window_corner_radii(window, cx);
+        let left_controls_over_frosted_sidebar =
+            sidebar_inline_open && self.ui_state.appearance.sidebar_frosted_glass;
+        let titlebar_sidebar_button_variant = if left_controls_over_frosted_sidebar {
+            sidebar_ghost_variant(cx)
+        } else {
+            gpui_component::button::ButtonVariant::Ghost
+        };
         let show_app_update_entry =
             self.update_surfaces_enabled() && self.update_snapshot.state.should_show_update_entry();
         let show_agent_update_entry = self.agent_update_entry_visible();
@@ -81966,6 +82509,8 @@ impl VibexWorkbench {
                     &window_controls.left,
                     wide_window_controls,
                     window_controls_maximized,
+                    left_controls_over_frosted_sidebar,
+                    window_radii,
                     cx,
                 ))
             })
@@ -82002,7 +82547,12 @@ impl VibexWorkbench {
                             // hole in the chrome. The collapsed segment
                             // therefore takes the same page the rest of the
                             // strip paints.
-                            .when(!sidebar_inline_open, |this| this.bg(cx.theme().background))
+                            .when(!sidebar_inline_open, |this| {
+                                this.bg(cx.theme().background)
+                                    .when(window_controls.left.is_empty(), |this| {
+                                        this.rounded_tl(window_radii.top_left)
+                                    })
+                            })
                             .px(px(TITLE_BAR_CLUSTER_PAD))
                             .when(cfg!(target_os = "macos"), |this| this.pl(px(80.0)))
                             .child(
@@ -82020,7 +82570,7 @@ impl VibexWorkbench {
                                             .child(
                                                 Button::new("toggle-sidebar")
                                                     .small()
-                                                    .ghost()
+                                                    .with_variant(titlebar_sidebar_button_variant)
                                                     .compact()
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
@@ -82043,7 +82593,7 @@ impl VibexWorkbench {
                                             .child(
                                                 Button::new("navigate-back")
                                                     .small()
-                                                    .ghost()
+                                                    .with_variant(titlebar_sidebar_button_variant)
                                                     .compact()
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
@@ -82063,7 +82613,7 @@ impl VibexWorkbench {
                                             .child(
                                                 Button::new("navigate-forward")
                                                     .small()
-                                                    .ghost()
+                                                    .with_variant(titlebar_sidebar_button_variant)
                                                     .compact()
                                                     .size(px(TITLE_BAR_CONTROL_SIZE))
                                                     .px_0()
@@ -82096,6 +82646,9 @@ impl VibexWorkbench {
                             // The workbench end of the strip owns its surface,
                             // so panels below never show through the chrome.
                             .bg(cx.theme().background)
+                            .when(window_controls.right.is_empty(), |this| {
+                                this.rounded_tr(window_radii.top_right)
+                            })
                             .text_color(cx.theme().foreground)
                             .when(management_open, |this| {
                                 let picker = self.build_instance_scope_picker_snapshot();
@@ -82543,6 +83096,8 @@ impl VibexWorkbench {
                     &window_controls.right,
                     wide_window_controls,
                     window_controls_maximized,
+                    false,
+                    window_radii,
                     cx,
                 ))
             })
@@ -82960,7 +83515,7 @@ impl VibexWorkbench {
         let entity = cx.weak_entity();
         let trigger = Button::new("sidebar-session-filter")
             .small()
-            .ghost()
+            .with_variant(sidebar_ghost_variant(cx))
             .compact()
             .w(px(28.0))
             .h(px(28.0))
@@ -83124,10 +83679,12 @@ impl VibexWorkbench {
 
     fn capture_sidebar_shell_snapshot(&mut self, cx: &mut Context<Self>) -> SidebarShellSnapshot {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
         let header_view = self.ensure_sidebar_header_view(cx);
         let list_view = self.ensure_sidebar_list_view(cx);
         SidebarShellSnapshot {
             bot_mode,
+            frosted_glass,
             header_view,
             list_view,
             sidebar_scroll: self.sidebar_scroll.clone(),
@@ -83136,17 +83693,16 @@ impl VibexWorkbench {
 
     fn render_agent_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let frosted_glass = self.ui_state.appearance.sidebar_frosted_glass;
         if bot_mode {
-            let (top_nav, mode_tabs) = self.render_agent_sidebar_top_nav(true, window, cx);
             return v_flex()
                 .id("agent-sidebar")
                 .size_full()
                 .min_w_0()
                 .overflow_hidden()
-                .bg(cx.theme().sidebar)
+                .when(!frosted_glass, |this| this.bg(cx.theme().sidebar))
                 .text_color(cx.theme().sidebar_foreground)
-                .child(top_nav)
-                .children(mode_tabs)
+                .child(self.ensure_sidebar_header_view(cx))
                 .child(self.render_bot_nsh_sidebar(window, cx))
                 .into_any_element();
         }
@@ -83155,7 +83711,7 @@ impl VibexWorkbench {
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .bg(cx.theme().sidebar)
+            .when(!frosted_glass, |this| this.bg(cx.theme().sidebar))
             .text_color(cx.theme().sidebar_foreground)
             .on_mouse_down(
                 MouseButton::Left,
@@ -83879,10 +84435,20 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let bot_mode = self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode;
+        let (top_nav, mode_tabs) = self.render_agent_sidebar_top_nav(bot_mode, window, cx);
+        if bot_mode {
+            return v_flex()
+                .flex_none()
+                .w_full()
+                .min_w_0()
+                .child(top_nav)
+                .children(mode_tabs)
+                .into_any_element();
+        }
         let strings = self.strings();
         let is_aggregated = !self.runtime_registry.runtimes.is_empty()
             && self.ui_state.sidebar.runtime_scope.is_aggregated();
-        let (top_nav, mode_tabs) = self.render_agent_sidebar_top_nav(false, window, cx);
         let toolbar_target_runtime_id = self.sidebar_toolbar_target_runtime_id();
         let toolbar_target_editable = toolbar_target_runtime_id
             .as_deref()
@@ -83974,7 +84540,7 @@ impl VibexWorkbench {
                             .child(
                                 Button::new("sidebar-toolbar-more")
                                     .small()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
@@ -84008,7 +84574,7 @@ impl VibexWorkbench {
                             .child(
                                 Button::new("sidebar-collapse-all")
                                     .small()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
@@ -84026,7 +84592,7 @@ impl VibexWorkbench {
                             .child(
                                 Button::new("sidebar-locate-session")
                                     .small()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(28.0))
                                     .h(px(28.0))
@@ -84045,7 +84611,7 @@ impl VibexWorkbench {
                                 this.child(
                                     Button::new("sidebar-new-project")
                                         .small()
-                                        .ghost()
+                                        .with_variant(sidebar_ghost_variant(cx))
                                         .compact()
                                         .w(px(28.0))
                                         .h(px(28.0))
@@ -84121,7 +84687,7 @@ impl VibexWorkbench {
                                         .child(
                                             Button::new("sidebar-clear-batch")
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .label(strings.sidebar_clear)
                                                 .disabled(selected_count == 0)
@@ -84133,7 +84699,7 @@ impl VibexWorkbench {
                                         .child(
                                             Button::new("sidebar-exit-batch")
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .icon(IconName::Close)
                                                 .tooltip(strings.sidebar_exit_batch)
@@ -84493,7 +85059,7 @@ impl VibexWorkbench {
                         this.child(
                             Button::new("sidebar-clear-session-filter")
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .label(locale::text(
                                     "Show all sessions",
                                     "显示全部会话",
@@ -89144,7 +89710,7 @@ impl VibexWorkbench {
                                                     "sidebar-group-toggle-{group_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -89172,7 +89738,7 @@ impl VibexWorkbench {
                                                     "sidebar-group-menu-{group_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -89200,7 +89766,7 @@ impl VibexWorkbench {
                                                     "sidebar-group-new-{group_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -90002,7 +90568,7 @@ impl VibexWorkbench {
                                                 "sidebar-folder-menu-{folder_id}"
                                             )))
                                             .xsmall()
-                                            .ghost()
+                                            .with_variant(sidebar_ghost_variant(cx))
                                             .compact()
                                             .size(px(24.0))
                                             .icon(IconName::Ellipsis)
@@ -90042,7 +90608,7 @@ impl VibexWorkbench {
                                                     "sidebar-folder-new-{folder_id}"
                                                 )))
                                                 .xsmall()
-                                                .ghost()
+                                                .with_variant(sidebar_ghost_variant(cx))
                                                 .compact()
                                                 .w(px(24.0))
                                                 .h(px(24.0))
@@ -91001,7 +91567,7 @@ impl VibexWorkbench {
                                 "sidebar-project-toggle-{project_id_string}"
                             )))
                             .xsmall()
-                            .ghost()
+                            .with_variant(sidebar_ghost_variant(cx))
                             .compact()
                             .w(px(24.0))
                             .h(px(24.0))
@@ -91034,7 +91600,7 @@ impl VibexWorkbench {
                                     "sidebar-project-menu-{project_id_string}"
                                 )))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
@@ -91057,7 +91623,7 @@ impl VibexWorkbench {
                                     "sidebar-project-new-{project_id_string}"
                                 )))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
@@ -91668,7 +92234,7 @@ impl VibexWorkbench {
                                     "sidebar-workspace-new-{workspace_id}"
                                 )))
                                 .xsmall()
-                                .ghost()
+                                .with_variant(sidebar_ghost_variant(cx))
                                 .compact()
                                 .w(px(24.0))
                                 .h(px(24.0))
@@ -91706,7 +92272,7 @@ impl VibexWorkbench {
                                         "sidebar-workspace-edit-{workspace_id}"
                                     )))
                                     .xsmall()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(24.0))
                                     .h(px(24.0))
@@ -91732,7 +92298,7 @@ impl VibexWorkbench {
                                         "sidebar-workspace-delete-{workspace_id}"
                                     )))
                                     .xsmall()
-                                    .ghost()
+                                    .with_variant(sidebar_ghost_variant(cx))
                                     .compact()
                                     .w(px(24.0))
                                     .h(px(24.0))
@@ -98265,28 +98831,53 @@ impl VibexWorkbench {
                             })
                             .child(
                                 v_flex()
+                                    .relative()
                                     .w_full()
                                     .min_w_0()
-                                    .overflow_hidden()
                                     .when(self.new_session_expanded, |this| {
                                         this.flex_1().min_h(px(240.0))
                                     })
-                                    // The prompt box wears the transport it
-                                    // will create, and keeps one silhouette
-                                    // while doing it: the corner radius is the
-                                    // page's, not the mode's, so switching
-                                    // modes changes what the box *is* without
-                                    // making the layout jump.
-                                    .rounded(px(20.0))
-                                    // One appearance for both modes. The mode
-                                    // is announced by the prompt mark inside the
-                                    // box, not by repainting it: a box that
-                                    // changes surface, border and padding moved
-                                    // the input line whenever the reader switched.
-                                    .border_color(cx.theme().border.opacity(0.72))
-                                    .bg(card_color)
-                                    .border_1()
-                                    .shadow_lg()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .when(self.new_session_expanded, |this| {
+                                                this.flex_1().min_h(px(240.0))
+                                            })
+                                            // The prompt box wears the transport it
+                                            // will create, and keeps one silhouette
+                                            // while doing it: the corner radius is the
+                                            // page's, not the mode's, so switching
+                                            // modes changes what the box *is* without
+                                            // making the layout jump.
+                                            .rounded(px(20.0))
+                                            // One appearance for both modes. The mode
+                                            // is announced by the prompt mark inside the
+                                            // box, not by repainting it: a box that
+                                            // changes surface, border and padding moved
+                                            // the input line whenever the reader switched.
+                                            .border_color(
+                                                crate::plugin_theme_visuals::composer_border_override(
+                                                    cx.theme().is_dark(),
+                                                    false,
+                                                    cx.theme().border.opacity(0.72),
+                                                ),
+                                            )
+                                            .bg(card_color)
+                                            .border_1()
+                                            .map(|this| {
+                                                if let Some(glow) =
+                                                    crate::plugin_theme_visuals::composer_glow_shadows(
+                                                        cx.theme().is_dark(),
+                                                        false,
+                                                    )
+                                                {
+                                                    this.shadow(glow)
+                                                } else {
+                                                    this.shadow_lg()
+                                                }
+                                            })
                                     .on_prepaint(move |bounds, _, cx| {
                                         let _ = surface_geometry_entity.update(cx, |this, cx| {
                                             if this.new_session_composer_geometry.surface_bounds
@@ -98703,7 +99294,13 @@ impl VibexWorkbench {
                                                                 .compact()
                                                                 .size(px(40.0))
                                                                 .rounded(px(20.0))
-                                                                .icon(IconName::ArrowUp)
+                                                                .icon(
+                                                                    crate::plugin_theme_visuals::themed_icon(
+                                                                        "composer_send",
+                                                                        cx.theme().is_dark(),
+                                                                        || Icon::new(IconName::ArrowUp),
+                                                                    ),
+                                                                )
                                                                 .tooltip(if self.new_session_schedule.is_some() {
                                                                     locale::text("Schedule message", "定时发送", "定時傳送")
                                                                 } else { strings.new_session_create })
@@ -98719,7 +99316,25 @@ impl VibexWorkbench {
                                                         ),
                                                 ),
                                         )
-                                    })
+                                    }),
+                                    )
+                                    .when_some(
+                                        crate::plugin_theme_visuals::render_composer_border_shimmer(
+                                            "new-session",
+                                            cx.theme().is_dark(),
+                                            false,
+                                            self.plugin_reduced_motion(),
+                                            20.0,
+                                            window,
+                                            cx,
+                                        ),
+                                        |this, shimmer| this.child(shimmer),
+                                    )
+                                    .children(
+                                        crate::plugin_theme_visuals::render_composer_decorations(
+                                            cx.theme().is_dark(),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(workspace_controls),
@@ -103755,6 +104370,7 @@ impl VibexWorkbench {
             let conclusion_row = timeline_turn_conclusion_row(turn);
             if !has_ui_surface_rows {
                 if process_reveal > 0.0 && has_collapsible_process_rows {
+                    let fold_bar = self.render_turn_file_edits_fold_bar(turn, cx);
                     let rows = self.render_timeline_process_rows(turn, turn_index, window, cx);
                     response = response.child(timeline_disclosure_body(
                         format!("process-body:{}", turn.id),
@@ -103764,6 +104380,7 @@ impl VibexWorkbench {
                             .min_w_0()
                             .flex_none()
                             .gap_2()
+                            .when_some(fold_bar, |this, bar| this.child(bar))
                             .children(rows)
                             .into_any_element(),
                     ));
@@ -103790,6 +104407,9 @@ impl VibexWorkbench {
                     ));
                 }
             } else {
+                let mut fold_bar = (process_reveal > 0.0 && has_collapsible_process_rows)
+                    .then(|| self.render_turn_file_edits_fold_bar(turn, cx))
+                    .flatten();
                 let units = if process_reveal > 0.0 && has_collapsible_process_rows {
                     self.timeline_process_units(turn)
                 } else {
@@ -103818,6 +104438,7 @@ impl VibexWorkbench {
                                             .min_w_0()
                                             .flex_none()
                                             .gap_2()
+                                            .when_some(fold_bar.take(), |this, bar| this.child(bar))
                                             .children(rows)
                                             .into_any_element(),
                                     ));
@@ -104567,8 +105188,12 @@ impl VibexWorkbench {
             return Vec::new();
         }
         // A short section, and every child-agent preview, lays out in flow
-        // where the measured height is always the real one.
-        if self.rendering_child_agent_timeline() || units.len() <= TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        // where the measured height is always the real one; once either unit
+        // count or combined height crosses the flow budget, windowing takes
+        // over so off-screen cards are not rebuilt every frame.
+        if self.rendering_child_agent_timeline()
+            || !self.timeline_process_units_exceed_flow_budget(&units)
+        {
             return units
                 .iter()
                 .map(|unit| self.render_timeline_process_unit(turn, unit, window, cx))
@@ -104658,7 +105283,9 @@ impl VibexWorkbench {
         if slice.is_empty() {
             return Vec::new();
         }
-        if self.rendering_child_agent_timeline() || slice.len() <= TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        if self.rendering_child_agent_timeline()
+            || !self.timeline_process_units_exceed_flow_budget(slice)
+        {
             return slice
                 .iter()
                 .map(|unit| self.render_timeline_process_unit(turn, unit, window, cx))
@@ -105773,6 +106400,12 @@ impl VibexWorkbench {
             }
             TimelineRowKind::FileOperation
                 if !self.rendering_child_agent_timeline()
+                    && self.timeline_file_operation_row_is_folded(turn, row) =>
+            {
+                self.render_folded_file_operation_entry(row, None, turn_live, window, cx)
+            }
+            TimelineRowKind::FileOperation
+                if !self.rendering_child_agent_timeline()
                     && self.ui_state.session.enhanced_file_operation_display =>
             {
                 self.render_file_operation_card(row, turn_live, window, cx)
@@ -106155,28 +106788,47 @@ impl VibexWorkbench {
     }
 
     /// File snapshots can be large, and a line diff is substantially more expensive than
-    /// rendering its bounded preview. Reuse the projection until the timeline row changes.
-    fn agent_file_diff_preview_cached(
+    /// rendering its bounded preview. Reuse the projection until the timeline row changes,
+    /// borrowing the row's latest [`vibex_core::FileOperationPayload`] without cloning its
+    /// full snapshot strings on every frame.
+    fn agent_file_diff_preview_cached_for_row(
         &mut self,
         row: &TimelineRow,
-        operation: &vibex_core::FileOperationPayload,
-    ) -> Rc<AgentFileDiffPreview> {
-        if let Some((sequence, preview)) = self.timeline_file_diff_previews.get(&row.id)
-            && *sequence == row.last_sequence
-        {
-            return preview.clone();
+        fallback_operation: Option<&vibex_core::FileOperationPayload>,
+    ) -> Option<(String, Option<Rc<AgentFileDiffPreview>>)> {
+        let cached_preview = self
+            .timeline_file_diff_previews
+            .get(&row.id)
+            .filter(|(sequence, _)| *sequence == row.last_sequence)
+            .map(|(_, preview)| preview.clone());
+        let (path, computed_preview) = {
+            let operation = self
+                .timeline_row_latest_item(row)
+                .and_then(|item| match &item.payload {
+                    TimelinePayload::FileOperation(operation) => Some(operation),
+                    _ => None,
+                })
+                .or(fallback_operation)?;
+            let path = operation.path.clone();
+            if cached_preview.is_some() {
+                return Some((path, cached_preview));
+            }
+            let preview = file_operation_has_diff(operation)
+                .then(|| Rc::new(agent_file_operation_diff_preview(operation)));
+            (path, preview)
+        };
+        if let Some(preview) = computed_preview.as_ref() {
+            insert_bounded_timeline_projection(
+                &mut self.timeline_file_diff_previews,
+                row.id.clone(),
+                row.last_sequence,
+                preview.clone(),
+                TIMELINE_FILE_DIFF_PREVIEW_CACHE_LIMIT,
+                TIMELINE_FILE_DIFF_PREVIEW_CACHE_BYTES,
+                |preview| preview.approximate_bytes(),
+            );
         }
-        let preview = Rc::new(agent_file_operation_diff_preview(operation));
-        insert_bounded_timeline_projection(
-            &mut self.timeline_file_diff_previews,
-            row.id.clone(),
-            row.last_sequence,
-            preview.clone(),
-            TIMELINE_FILE_DIFF_PREVIEW_CACHE_LIMIT,
-            TIMELINE_FILE_DIFF_PREVIEW_CACHE_BYTES,
-            |preview| preview.approximate_bytes(),
-        );
-        preview
+        Some((path, computed_preview))
     }
 
     fn agent_file_diff_scroll_handle(&mut self, row_id: &str) -> gpui::ScrollHandle {
@@ -106919,12 +107571,19 @@ impl VibexWorkbench {
             .separator();
 
         if has_body || has_attachments {
-            let copy_item = context.copy_item.clone();
+            let copy_body = context.row.body.clone();
+            let copy_attachments = context.attachments.clone();
+            let copy_mentions = context.mentions.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text("Copy", "复制", "複製"))
                     .icon(IconName::Copy)
                     .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(copy_item.clone());
+                        let copy_item = user_message_clipboard_item_with_mentions(
+                            &copy_body,
+                            &copy_attachments,
+                            &copy_mentions,
+                        );
+                        cx.write_to_clipboard(copy_item);
                     }),
             );
         }
@@ -107030,7 +107689,7 @@ impl VibexWorkbench {
                     let row_id = edit_row_id.clone();
                     let turn_id = edit_turn_id.clone();
                     let body = edit_body.clone();
-                    let attachments = edit_attachments.clone();
+                    let attachments = edit_attachments.to_vec();
                     let mentions = edit_mentions.clone();
                     let _ = edit_entity.update(cx, |this, cx| {
                         this.begin_inline_user_message_edit(
@@ -109328,6 +109987,11 @@ impl VibexWorkbench {
             }
             let process_expanded = timeline_turn_process_expanded(turn, explicit_process_expansion);
             if process_expanded {
+                if !self.rendering_child_agent_timeline()
+                    && turn_file_operation_row_count(turn) > TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
+                {
+                    height += 38.0;
+                }
                 height += self.estimated_timeline_process_rows_height(turn);
             }
             for ui_row in turn
@@ -109580,8 +110244,10 @@ impl VibexWorkbench {
         }
         let (attachments, delivery, mentions, provenance) =
             self.resolve_user_message_row_metadata(row);
-        let copy_item =
-            user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
+        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
+        let copy_text = row.body.clone();
+        let copy_attachments = attachments.clone();
+        let copy_mentions = mentions.clone();
         let edit_attachments = attachments.clone();
         let timestamp = self.timeline_row_timestamp(row);
         let locale = self.resolved_locale();
@@ -109625,7 +110291,7 @@ impl VibexWorkbench {
             let body_el = self.render_user_message_inline_content(
                 &row.id,
                 visible_body,
-                attachments,
+                &attachments,
                 &mentions,
                 search_highlight,
                 body_max_width,
@@ -109706,7 +110372,6 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            copy_item: copy_item.clone(),
             attachments: edit_attachments.clone(),
             mentions: mentions.clone(),
             timestamp,
@@ -109762,7 +110427,12 @@ impl VibexWorkbench {
                                 .icon(IconName::Copy)
                                 .tooltip(locale::text("Copy", "复制", "複製"))
                                 .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(copy_item.clone());
+                                    let copy_item = user_message_clipboard_item_with_mentions(
+                                        &copy_text,
+                                        &copy_attachments,
+                                        &copy_mentions,
+                                    );
+                                    cx.write_to_clipboard(copy_item);
                                 }),
                         )
                         .when(
@@ -109798,7 +110468,7 @@ impl VibexWorkbench {
                                                 edit_user_sequence,
                                                 source_end_sequence,
                                                 edit_text.clone(),
-                                                edit_attachments.clone(),
+                                                edit_attachments.to_vec(),
                                                 mentions.clone(),
                                                 window,
                                                 cx,
@@ -109844,8 +110514,7 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (attachments, _, mentions, provenance) = self.resolve_user_message_row_metadata(row);
-        let copy_item =
-            user_message_clipboard_item_with_mentions(&row.body, &attachments, &mentions);
+        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
         let timestamp = self.timeline_row_timestamp(row);
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
         let search_highlight_active = search_highlight.is_some();
@@ -109860,7 +110529,7 @@ impl VibexWorkbench {
         let body_el = self.render_user_message_inline_content(
             &row.id,
             visible_body,
-            attachments.clone(),
+            &attachments,
             &mentions,
             search_highlight,
             None,
@@ -109905,7 +110574,6 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            copy_item,
             attachments,
             mentions,
             timestamp,
@@ -110083,7 +110751,7 @@ impl VibexWorkbench {
         if let Some(path) = attachment_local_path(uri) {
             return Some(UserMessageThumbnailSource::Path(PathBuf::from(path)));
         }
-        if !uri.to_ascii_lowercase().starts_with("data:image/") {
+        if !vibex_core::is_data_image_uri(uri) {
             return None;
         }
         let key = user_message_data_uri_key(uri);
@@ -111100,7 +111768,7 @@ impl VibexWorkbench {
                 || self.pending_session_search_reveal_item_id.is_some();
             let rows_element = if timeline_group_body_windowing()
                 && !pending_reveal
-                && rows.len() > TIMELINE_GROUP_ROW_WINDOW_MIN_ROWS
+                && self.timeline_group_rows_exceed_flow_budget(rows)
             {
                 // SPIKE: build only the rows the viewport shows. See
                 // [`timeline_group_body`] for what the real element still owes.
@@ -111112,7 +111780,15 @@ impl VibexWorkbench {
                     .map(|(index, row)| {
                         #[cfg(test)]
                         self.timeline_group_rows_built.push(index);
-                        self.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
+                        self.render_group_body_row(
+                            turn,
+                            row,
+                            index,
+                            rows.len(),
+                            turn_live,
+                            window,
+                            cx,
+                        )
                     })
                     .collect::<Vec<_>>();
                 v_flex()
@@ -111146,8 +111822,10 @@ impl VibexWorkbench {
     }
 
     /// One row of an expanded process group's body, as both bodies paint it.
+    #[allow(clippy::too_many_arguments)]
     fn render_group_body_row(
         &mut self,
+        turn: &TimelineConversationTurn,
         row: &TimelineRow,
         index: usize,
         row_count: usize,
@@ -111157,6 +111835,10 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let continues = Some(index + 1 < row_count);
         if row.kind == TimelineRowKind::FileOperation
+            && self.timeline_file_operation_row_is_folded(turn, row)
+        {
+            self.render_folded_file_operation_entry(row, continues, turn_live, window, cx)
+        } else if row.kind == TimelineRowKind::FileOperation
             && self.ui_state.session.enhanced_file_operation_display
         {
             self.render_file_operation_entry(row, continues, turn_live, window, cx)
@@ -111207,7 +111889,15 @@ impl VibexWorkbench {
                         };
                         #[cfg(test)]
                         this.timeline_group_rows_built.push(index);
-                        this.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
+                        this.render_group_body_row(
+                            &turn,
+                            row,
+                            index,
+                            rows.len(),
+                            turn_live,
+                            window,
+                            cx,
+                        )
                     })
                 })
                 .unwrap_or_else(|_| Empty.into_any_element())
@@ -111361,12 +112051,85 @@ impl VibexWorkbench {
                     .unwrap_or(true);
             }
         }
-        self.ui_state.session.enhanced_command_execution_display
-            && self
-                .timeline_command_expansion
-                .get(&row.id)
-                .copied()
-                .unwrap_or(false)
+        self.timeline_command_expansion
+            .get(&row.id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn timeline_process_units_exceed_flow_budget(&self, units: &[TimelineProcessUnit]) -> bool {
+        if units.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return true;
+        }
+        if units.len() <= 1 {
+            return false;
+        }
+        let mut total_height = 0.0_f32;
+        for (index, unit) in units.iter().enumerate() {
+            let height = cached_timeline_process_unit_height(
+                self.timeline_process_unit_heights.get(&unit.id),
+                unit.revision,
+                unit.streaming,
+            )
+            .unwrap_or(unit.estimated_height);
+            total_height += height.max(1.0);
+            if index > 0 {
+                total_height += TIMELINE_PROCESS_UNIT_GAP;
+            }
+            if total_height > TIMELINE_PROCESS_RUN_FLOW_MAX_HEIGHT_PX {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn timeline_group_rows_exceed_flow_budget(&mut self, rows: &[TimelineRow]) -> bool {
+        if rows.len() > TIMELINE_GROUP_ROW_WINDOW_MIN_ROWS {
+            return true;
+        }
+        if rows.len() <= 2 {
+            return false;
+        }
+        let width = self.timeline_layout_width;
+        let mut total_height = 0.0_f32;
+        for row in rows {
+            total_height += self.timeline_group_row_height(row, width).max(1.0);
+            if total_height > TIMELINE_PROCESS_RUN_FLOW_MAX_HEIGHT_PX {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn timeline_turn_uses_windowed_process_rows(
+        &mut self,
+        turn: &TimelineConversationTurn,
+    ) -> bool {
+        if turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+            return true;
+        }
+        let units = self.timeline_process_units(turn);
+        if self.timeline_process_units_exceed_flow_budget(&units) {
+            return true;
+        }
+        if !timeline_group_body_windowing() {
+            return false;
+        }
+        for unit in units.iter() {
+            if let TimelineProcessUnitKind::Group(group) = &unit.kind
+                && timeline_activity::group_open(
+                    turn,
+                    group,
+                    self.timeline_command_expansion.get(&group.id).copied(),
+                    self.ui_state.session.auto_collapse_tool_calls,
+                )
+                && let Some(rows) = turn.process_rows.get(group.start_row..group.end_row)
+                && self.timeline_group_rows_exceed_flow_budget(rows)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// The height one row of an expanded group is placed at this frame.
@@ -112030,13 +112793,8 @@ impl VibexWorkbench {
                 cx,
             );
         }
-        let Some(operation) = self
-            .timeline_row_latest_item(row)
-            .and_then(|item| match &item.payload {
-                TimelinePayload::FileOperation(operation) => Some(operation.clone()),
-                _ => None,
-            })
-            .or_else(|| projection.file_operation.as_deref().cloned())
+        let Some((operation_path, preview)) =
+            self.agent_file_diff_preview_cached_for_row(row, projection.file_operation.as_deref())
         else {
             return self.render_process_activity_entry(row, continues, turn_live, window, cx);
         };
@@ -112046,12 +112804,10 @@ impl VibexWorkbench {
             .copied()
             .unwrap_or(false);
         let progress = self.timeline_disclosure_progress(&row.id, expanded, window, cx);
-        let preview = file_operation_has_diff(&operation)
-            .then(|| self.agent_file_diff_preview_cached(row, &operation));
         let toggle_id = row.id.clone();
         let turn_id = row.turn_id.clone();
         let open_path = agent_file_operation_preview_path(
-            &operation.path,
+            &operation_path,
             self.view_session()
                 .map(|session| session.workspace_root.as_str()),
         );
@@ -112160,7 +112916,7 @@ impl VibexWorkbench {
         &self,
         preview: &AgentFileDiffPreview,
         scroll: &gpui::ScrollHandle,
-        cx: &App,
+        cx: &Context<Self>,
     ) -> AnyElement {
         if preview.lines.is_empty() {
             return div()
@@ -112177,8 +112933,9 @@ impl VibexWorkbench {
                 ))
                 .into_any_element();
         }
-        let rows = preview
-            .lines
+        let total_lines = preview.lines.len();
+        let window = agent_file_diff_virtual_window(total_lines, scroll.offset().y);
+        let rows = preview.lines[window.clone()]
             .iter()
             .map(|line| {
                 let (prefix, background, foreground) = match line.kind {
@@ -112200,9 +112957,10 @@ impl VibexWorkbench {
                     ),
                 };
                 h_flex()
+                    .h(px(AGENT_FILE_DIFF_ROW_HEIGHT_PX))
                     .min_w_full()
                     .flex_none()
-                    .items_start()
+                    .items_center()
                     .bg(background)
                     .px_2()
                     .font_family(cx.theme().mono_font_family.clone())
@@ -112215,7 +112973,229 @@ impl VibexWorkbench {
                     .into_any_element()
             })
             .collect::<Vec<_>>();
-        render_agent_file_diff_scroll_area(rows, scroll, cx)
+        if window.start == 0 && window.end >= total_lines {
+            render_agent_file_diff_scroll_area(rows, scroll, cx)
+        } else {
+            render_agent_file_diff_virtualized_scroll_area(
+                rows,
+                window,
+                total_lines,
+                preview.max_line_chars,
+                scroll,
+                cx.weak_entity(),
+                cx,
+            )
+        }
+    }
+
+    fn timeline_file_operation_row_is_folded(
+        &self,
+        turn: &TimelineConversationTurn,
+        row: &TimelineRow,
+    ) -> bool {
+        if row.kind != TimelineRowKind::FileOperation
+            || self.rendering_child_agent_timeline()
+            || row.pending_permission
+            || row.streaming
+        {
+            return false;
+        }
+        if self
+            .timeline_command_expansion
+            .get(&timeline_turn_file_edits_fold_key(&turn.id))
+            .copied()
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if self
+            .timeline_command_expansion
+            .get(&row.id)
+            .copied()
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        if self
+            .session_search_highlight_for_rows(std::slice::from_ref(row))
+            .is_some()
+        {
+            return false;
+        }
+        let mut trailing_file_ops = 0usize;
+        for candidate in turn.process_rows.iter().rev() {
+            if candidate.kind != TimelineRowKind::FileOperation {
+                continue;
+            }
+            if candidate.id == row.id {
+                return trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT;
+            }
+            trailing_file_ops += 1;
+            if trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
+                && candidate.first_sequence > row.first_sequence
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn render_turn_file_edits_fold_bar(
+        &self,
+        turn: &TimelineConversationTurn,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.rendering_child_agent_timeline() {
+            return None;
+        }
+        let total_file_ops = turn_file_operation_row_count(turn);
+        if total_file_ops <= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT {
+            return None;
+        }
+        let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
+        let unfolded = self
+            .timeline_command_expansion
+            .get(&fold_key)
+            .copied()
+            .unwrap_or(false);
+        let folded_count = if unfolded {
+            0
+        } else {
+            turn.process_rows
+                .iter()
+                .filter(|row| self.timeline_file_operation_row_is_folded(turn, row))
+                .count()
+        };
+        if !unfolded && folded_count == 0 {
+            return None;
+        }
+        let summary_text = if unfolded {
+            locale::text_filled(
+                "Showing all {total} file diff cards in this turn",
+                "已展开本轮全部 {total} 张文件对比卡片",
+                "已展開本輪全部 {total} 張檔案對比卡片",
+                &[("total", total_file_ops.to_string())],
+            )
+        } else {
+            locale::text_filled(
+                "{folded} earlier file diffs folded ({total} file edits in this turn)",
+                "已折叠前 {folded} 处文件对比（本轮共 {total} 处文件修改）",
+                "已摺疊前 {folded} 處檔案對比（本輪共 {total} 處檔案修改）",
+                &[
+                    ("folded", folded_count.to_string()),
+                    ("total", total_file_ops.to_string()),
+                ],
+            )
+        };
+        let button_label = if unfolded {
+            locale::text("Fold earlier diffs", "折叠早期对比", "摺疊早期對比")
+        } else {
+            locale::text(
+                "Show all diff cards",
+                "展开全部对比卡片",
+                "展開全部對比卡片",
+            )
+        };
+        let turn_id = turn.id.clone();
+        Some(
+            h_flex()
+                .id(SharedString::from(format!(
+                    "turn-file-edits-fold-bar:{}",
+                    turn.id
+                )))
+                .debug_selector({
+                    let selector = format!("turn-file-edits-fold-bar:{}", turn.id);
+                    move || selector.clone()
+                })
+                .w_full()
+                .min_w_0()
+                .h(px(30.0))
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2p5()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(cx.theme().border.opacity(0.65))
+                .bg(cx.theme().muted.opacity(0.38))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            Icon::default()
+                                .path("icons/vibex/file-text.svg")
+                                .size(px(13.0))
+                                .flex_none()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(div().min_w_0().truncate().child(summary_text)),
+                )
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "toggle-turn-file-edits:{}",
+                        turn.id
+                    )))
+                    .xsmall()
+                    .ghost()
+                    .label(button_label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_timeline_disclosure(fold_key.clone(), Some(&turn_id), !unfolded);
+                        cx.notify();
+                    })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_folded_file_operation_entry(
+        &mut self,
+        row: &TimelineRow,
+        continues: Option<bool>,
+        turn_live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.timeline_disclosure_progress(&row.id, false, window, cx) > 0.0
+            || self.timeline_phone_frame(row).is_some()
+        {
+            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
+        }
+        let activity = self.activity_projection_cached(row);
+        if self.timeline_viewed_image_path(row, &activity).is_some() {
+            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
+        }
+        let toggle_id = row.id.clone();
+        let turn_id = row.turn_id.clone();
+        let header = timeline_activity::header(
+            format!("file-card-header:{}", row.id),
+            &activity,
+            timeline_activity::is_running(row, turn_live),
+            Some((false, 0.0)),
+            None,
+            None,
+            self.live_label_frame_gate.animating(),
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), true);
+            cx.notify();
+        }))
+        .into_any_element();
+        timeline_activity::row(
+            &row.id,
+            activity.icon(),
+            activity.is_failed(),
+            continues,
+            header,
+            None,
+            cx,
+        )
     }
 
     /// Applies one goal-control action to the selected session's live Agent.
@@ -114163,7 +115143,7 @@ impl VibexWorkbench {
         &mut self,
         message_id: &str,
         text: String,
-        attachments: Vec<MessageAttachment>,
+        attachments: &[MessageAttachment],
         mentions: &[VibexUseMention],
         search_highlight: Option<SessionSearchHighlight>,
         body_max_width: Option<f32>,
@@ -114189,7 +115169,7 @@ impl VibexWorkbench {
         let (source, attachment_actions, attachment_kinds) =
             user_message_inline_document_with_mentions(
                 &text,
-                &attachments,
+                attachments,
                 mentions,
                 &known,
                 self.resolved_locale(),
@@ -116782,9 +117762,13 @@ impl VibexWorkbench {
                 // the disc never shows two marks at once.
                 .when(!send_loading, |button| {
                     button.child(
-                        Icon::new(IconName::ArrowUp)
-                            .size(px(16.0))
-                            .text_color(send_ink),
+                        crate::plugin_theme_visuals::themed_icon(
+                            "composer_send",
+                            cx.theme().is_dark(),
+                            || Icon::new(IconName::ArrowUp),
+                        )
+                        .size(px(16.0))
+                        .text_color(send_ink),
                     )
                 })
                 .tooltip(if self.composer_message_schedule().is_some() {
@@ -117299,56 +118283,85 @@ impl VibexWorkbench {
                     })
                     .child(
                         v_flex()
+                            .relative()
                             .w_full()
                             .min_w_0()
-                            // The surface paints the morphed height while the
-                            // density decision has already committed its final
-                            // layout: the box sweeps between the one-line bar
-                            // and the growing multi-row box, and the caret and
-                            // draft inside it never remount. Both densities
-                            // read the same border, fill and shadow.
-                            .h(px(composer_surface_height_now))
-                            .overflow_hidden()
                             .when(self.composer_expanded, |this| {
-                                this.h_auto().flex_1().min_h(px(240.0))
+                                this.flex_1().min_h(px(240.0))
                             })
-                            .rounded(px(composer_surface_radius))
-                            .border_1()
-                            // The focused pane's composer is where that pane
-                            // says it holds the keyboard: the box wears the
-                            // focus ring every focused control wears, while the
-                            // pane frame stays quiet. In the single-session
-                            // column there is no pane to mark, so the caret in
-                            // the box is what lights the edge.
-                            .border_color(composer_surface_border(
-                                is_dark,
-                                pane_focused,
-                                composer_input_focused,
-                                cx,
-                            ))
-                            .bg(composer_background)
-                            .when(composer_extension_visible, |this| {
-                                this.shadow(vec![
-                                    gpui::BoxShadow::new(
-                                        px(0.0),
-                                        px(-2.0),
-                                        cx.theme().foreground.opacity(if is_dark {
-                                            0.075
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    // The surface paints the morphed height while the
+                                    // density decision has already committed its final
+                                    // layout: the box sweeps between the one-line bar
+                                    // and the growing multi-row box, and the caret and
+                                    // draft inside it never remount. Both densities
+                                    // read the same border, fill and shadow.
+                                    .h(px(composer_surface_height_now))
+                                    .overflow_hidden()
+                                    .when(self.composer_expanded, |this| {
+                                        this.h_auto().flex_1().min_h(px(240.0))
+                                    })
+                                    .rounded(px(composer_surface_radius))
+                                    .border_1()
+                                    // The focused pane's composer is where that pane
+                                    // says it holds the keyboard: the box wears the
+                                    // focus ring every focused control wears, while the
+                                    // pane frame stays quiet. In the single-session
+                                    // column there is no pane to mark, so the caret in
+                                    // the box is what lights the edge.
+                                    .border_color(
+                                        crate::plugin_theme_visuals::composer_border_override(
+                                            is_dark,
+                                            pane_focused || composer_input_focused,
+                                            composer_surface_border(
+                                                is_dark,
+                                                pane_focused,
+                                                composer_input_focused,
+                                                cx,
+                                            ),
+                                        ),
+                                    )
+                                    .bg(composer_background)
+                                    .map(|this| {
+                                        if let Some(glow) =
+                                            crate::plugin_theme_visuals::composer_glow_shadows(
+                                                is_dark,
+                                                pane_focused || composer_input_focused,
+                                            )
+                                        {
+                                            this.shadow(glow)
+                                        } else if composer_extension_visible {
+                                            this.shadow(vec![
+                                                gpui::BoxShadow::new(
+                                                    px(0.0),
+                                                    px(-2.0),
+                                                    cx.theme().foreground.opacity(if is_dark {
+                                                        0.075
+                                                    } else {
+                                                        0.055
+                                                    }),
+                                                )
+                                                .blur_radius(px(6.0)),
+                                                gpui::BoxShadow::new(
+                                                    px(0.0),
+                                                    px(6.0),
+                                                    gpui::black().opacity(if is_dark {
+                                                        0.18
+                                                    } else {
+                                                        0.08
+                                                    }),
+                                                )
+                                                .blur_radius(px(18.0)),
+                                            ])
+                                        } else if is_dark {
+                                            this.shadow_lg()
                                         } else {
-                                            0.055
-                                        }),
-                                    )
-                                    .blur_radius(px(6.0)),
-                                    gpui::BoxShadow::new(
-                                        px(0.0),
-                                        px(6.0),
-                                        gpui::black().opacity(if is_dark { 0.18 } else { 0.08 }),
-                                    )
-                                    .blur_radius(px(18.0)),
-                                ])
-                            })
-                            .when(!composer_extension_visible && is_dark, |this| this.shadow_lg())
-                            .when(!composer_extension_visible && !is_dark, |this| this.shadow_sm())
+                                            this.shadow_sm()
+                                        }
+                                    })
                             .on_prepaint({
                                 let surface_session = geometry_session.clone();
                                 let surface_morph_key = composer_morph_key.clone();
@@ -118076,6 +119089,22 @@ impl VibexWorkbench {
                                     ),
                                 )
                             }),
+                            )
+                            .when_some(
+                                crate::plugin_theme_visuals::render_composer_border_shimmer(
+                                    "session",
+                                    is_dark,
+                                    pane_focused || composer_input_focused,
+                                    self.plugin_reduced_motion(),
+                                    composer_surface_radius,
+                                    window,
+                                    cx,
+                                ),
+                                |this, shimmer| this.child(shimmer),
+                            )
+                            .children(crate::plugin_theme_visuals::render_composer_decorations(
+                                is_dark,
+                            )),
                     )
                     .child(self.render_composer_footer(
                         enabled,
@@ -119730,24 +120759,28 @@ impl VibexWorkbench {
         {
             return None;
         }
-        // Keep expanded long process runs uncached so viewport-windowed rows
-        // always track clip masks directly.
+        // Keep expanded windowed process runs/groups uncached so viewport-windowed
+        // rows always track clip masks directly.
         let process_expanded = timeline_turn_process_expanded(
             turn,
             self.timeline_process_expansion.get(&turn.id).copied(),
         );
-        if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        if process_expanded && self.timeline_turn_uses_windowed_process_rows(turn) {
             return None;
         }
-        // Keep turns with viewport-windowed long bodies uncached so scrolling
-        // through a multi-chunk turn mounts newly visible chunks on demand.
+        // Keep turns with visible viewport-windowed long bodies uncached so
+        // scrolling through a multi-chunk turn mounts newly visible chunks on
+        // demand. Collapsed process rows are not mounted and must not poison
+        // settled-turn retention.
         if turn.conclusion_row.as_ref().is_some_and(|row| {
             self.timeline_body_windows.contains_key(&row.id)
                 || self.timeline_body_windowed(&row.body)
-        }) || turn.process_rows.iter().any(|row| {
-            self.timeline_body_windows.contains_key(&row.id)
-                || self.timeline_body_windowed(&row.body)
-        }) {
+        }) || (process_expanded
+            && turn.process_rows.iter().any(|row| {
+                self.timeline_body_windows.contains_key(&row.id)
+                    || self.timeline_body_windowed(&row.body)
+            }))
+        {
             return None;
         }
         // Inline user-message editing mounts live text inputs inside the turn.
@@ -119901,7 +120934,7 @@ impl VibexWorkbench {
             turn,
             self.timeline_process_expansion.get(&turn.id).copied(),
         );
-        if process_expanded && turn.process_rows.len() > TIMELINE_PROCESS_RUN_FLOW_LIMIT {
+        if process_expanded && self.timeline_turn_uses_windowed_process_rows(turn) {
             return None;
         }
         if let Some(edit) = self.inline_user_message_edit.as_ref()
@@ -120270,26 +121303,72 @@ impl VibexWorkbench {
         }
         let animation_state = *animation_state.read(cx);
         let panel = if animation_state.render_child && !floating_active {
+            let is_dark = cx.theme().is_dark();
+            let effective_wp = self.effective_wallpaper(is_dark);
+            let has_wallpaper = effective_wp.is_some();
+            let sidebar_bg =
+                theme::inline_sidebar_surface(&self.ui_state.appearance, has_wallpaper, is_dark);
+            let window_radii = gpui_component::window_corner_radii(window, cx);
+            let main_blur_percent = effective_wp
+                .as_ref()
+                .map(|(_, state)| state.blur_percent)
+                .unwrap_or(self.ui_state.appearance.background_image.blur_percent)
+                .min(BACKGROUND_IMAGE_MAX_BLUR_PERCENT);
+            let sidebar_blur_percent = effective_wp
+                .as_ref()
+                .map(|(_, state)| {
+                    appearance_background::effective_sidebar_blur_percent(
+                        state,
+                        self.ui_state.appearance.sidebar_frosted_glass,
+                    )
+                })
+                .unwrap_or(0);
+            let sidebar_wallpaper_layer = effective_wp.as_ref().and_then(|(wp_path, wp_state)| {
+                if !has_wallpaper || sidebar_blur_percent <= main_blur_percent {
+                    return None;
+                }
+                let render_path = if wp_state.file.is_some() {
+                    self.resolve_blurred_wallpaper_path(sidebar_blur_percent, cx)?
+                } else {
+                    wp_path.clone()
+                };
+                Some(appearance_background::sidebar_frosted_wallpaper_layer(
+                    wp_state,
+                    &render_path,
+                    window.viewport_size(),
+                    is_dark,
+                ))
+            });
             let mut panel = div()
                 .relative()
+                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .w(px(sidebar_width))
                 .h_full()
                 .flex_none()
+                .rounded_tl(window_radii.top_left)
+                .rounded_bl(window_radii.bottom_left)
                 .border_r_1()
                 .border_color(cx.theme().border)
                 // The rail owns the left end of the floating chrome: its tone
                 // and seam run the full height, and its content starts under
                 // the bar.
-                .bg(cx.theme().sidebar)
+                .when(sidebar_wallpaper_layer.is_none(), |this| {
+                    this.bg(sidebar_bg)
+                })
+                .when_some(sidebar_wallpaper_layer, |this, layer| {
+                    this.child(layer)
+                        .child(div().absolute().inset_0().bg(sidebar_bg))
+                })
                 .pt(px(TITLE_BAR_HEIGHT))
                 .child(
-                    div().flex_1().min_h_0().child(
+                    div().relative().flex_1().min_h_0().child(
                         self.ensure_sidebar_view(cx)
                             .cached(StyleRefinement::default().size_full()),
                     ),
-                );
+                )
+                .children(crate::plugin_theme_visuals::render_sidebar_footer_decorations(is_dark));
             if visible {
                 panel = panel.child(self.render_sidebar_resize_handle(
                     visibility,
@@ -121592,7 +122671,18 @@ impl VibexWorkbench {
             self.new_session_agent_tabs_revealed = None;
         }
         let center_content: AnyElement = if bot_mode {
-            self.render_bot_nsh_main(window, cx)
+            let main = self.render_bot_nsh_main(window, cx);
+            if let Some(plugin_slot) = self.plugin_slots.render_bot_plugin_slot(cx) {
+                h_flex()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(div().flex_1().min_w_0().h_full().child(main))
+                    .child(plugin_slot)
+                    .into_any_element()
+            } else {
+                main
+            }
         } else if management_open {
             let picker = self.build_instance_scope_picker_snapshot();
             let target_offline =
@@ -121872,6 +122962,24 @@ impl VibexWorkbench {
             right_rail_animation,
             right_rail_panel,
         ));
+        if agent_open
+            && !new_session_open
+            && let Some(plugin_wb_pane) = self.plugin_slots.render_workbench_plugin_pane(cx)
+        {
+            shell = shell.child(
+                div()
+                    .w(px(420.0))
+                    .h_full()
+                    .flex_none()
+                    .pt(px(TITLE_BAR_HEIGHT))
+                    .child(Self::inset_right_panel_frame(
+                        plugin_wb_pane,
+                        RIGHT_PANEL_ACTIVITY_BAR_GAP,
+                        false,
+                        cx,
+                    )),
+            );
+        }
         if agent_open && !new_session_open {
             shell = shell.child(self.render_right_rail_activity_bar(cx));
         }
@@ -121929,6 +123037,10 @@ impl VibexWorkbench {
         // The panel spans what the sidebar leaves and lifts every column above
         // it, the rail included, instead of stopping at the conversation's own
         // right edge.
+        let has_wallpaper = self.has_effective_wallpaper(cx);
+        let frosted_window_blur =
+            theme::sidebar_window_blur_active(&self.ui_state.appearance, has_wallpaper);
+        let window_radii = gpui_component::window_corner_radii(window, cx);
         h_flex()
             .id("foundation-shell")
             .relative()
@@ -121945,6 +123057,15 @@ impl VibexWorkbench {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
+                    .when(frosted_window_blur, |this| {
+                        this.bg(cx.theme().background)
+                            .rounded_tr(window_radii.top_right)
+                            .rounded_br(window_radii.bottom_right)
+                            .when(!sidebar_docked, |this| {
+                                this.rounded_tl(window_radii.top_left)
+                                    .rounded_bl(window_radii.bottom_left)
+                            })
+                    })
                     .child(workbench)
                     .when_some(terminal_panel, |this, panel| this.child(panel)),
             )
@@ -122809,10 +123930,16 @@ enum AgentFileDiffLineKind {
     Omitted,
 }
 
+const AGENT_FILE_DIFF_ROW_HEIGHT_PX: f32 = 20.0;
+const AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX: f32 = 320.0;
+const AGENT_FILE_DIFF_VIRTUALIZE_THRESHOLD: usize = 28;
+const AGENT_FILE_DIFF_OVERSCAN_ROWS: usize = 6;
+const AGENT_FILE_DIFF_REWINDOW_MARGIN_ROWS: usize = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AgentFileDiffLine {
     kind: AgentFileDiffLineKind,
-    text: String,
+    text: SharedString,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122821,6 +123948,7 @@ struct AgentFileDiffPreview {
     added_lines: usize,
     removed_lines: usize,
     omitted_lines: usize,
+    max_line_chars: usize,
 }
 
 impl AgentFileDiffPreview {
@@ -122870,7 +123998,7 @@ impl AgentFileDiffPreviewBuilder {
         }
         let line = AgentFileDiffLine {
             kind,
-            text: bounded_agent_diff_line(text),
+            text: SharedString::from(bounded_agent_diff_line(text)),
         };
         self.total_preview_lines = self.total_preview_lines.saturating_add(1);
         if self.head.len() < self.head_limit {
@@ -122891,17 +124019,167 @@ impl AgentFileDiffPreviewBuilder {
         if omitted_lines > 0 {
             lines.push(AgentFileDiffLine {
                 kind: AgentFileDiffLineKind::Omitted,
-                text: format!("{omitted_lines} diff lines omitted"),
+                text: SharedString::from(format!("{omitted_lines} diff lines omitted")),
             });
         }
         lines.extend(self.tail);
+        let max_line_chars = lines
+            .iter()
+            .map(|line| line.text.chars().count())
+            .max()
+            .unwrap_or(0);
         AgentFileDiffPreview {
             lines,
             added_lines: self.added_lines,
             removed_lines: self.removed_lines,
             omitted_lines,
+            max_line_chars,
         }
     }
+}
+
+fn agent_file_diff_virtual_window(total_lines: usize, scroll_offset_y: Pixels) -> Range<usize> {
+    if total_lines <= AGENT_FILE_DIFF_VIRTUALIZE_THRESHOLD {
+        return 0..total_lines;
+    }
+    let visible_rows = (AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX / AGENT_FILE_DIFF_ROW_HEIGHT_PX)
+        .ceil() as usize
+        + 1;
+    let window_span = visible_rows + AGENT_FILE_DIFF_OVERSCAN_ROWS * 2;
+    if total_lines <= window_span {
+        return 0..total_lines;
+    }
+    let scroll_top = (-f32::from(scroll_offset_y)).max(0.0);
+    let first_visible = (scroll_top / AGENT_FILE_DIFF_ROW_HEIGHT_PX).floor() as usize;
+    let end = (first_visible + visible_rows + AGENT_FILE_DIFF_OVERSCAN_ROWS).min(total_lines);
+    let start = first_visible
+        .saturating_sub(AGENT_FILE_DIFF_OVERSCAN_ROWS)
+        .min(end.saturating_sub(window_span));
+    start..end
+}
+
+fn agent_file_diff_virtual_window_needs_update(
+    total_lines: usize,
+    mounted: &Range<usize>,
+    scroll_offset_y: Pixels,
+) -> bool {
+    if total_lines <= AGENT_FILE_DIFF_VIRTUALIZE_THRESHOLD
+        || (mounted.start == 0 && mounted.end >= total_lines)
+    {
+        return false;
+    }
+    let visible_rows = (AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX / AGENT_FILE_DIFF_ROW_HEIGHT_PX)
+        .ceil() as usize
+        + 1;
+    let scroll_top = (-f32::from(scroll_offset_y)).max(0.0);
+    let first_visible = ((scroll_top / AGENT_FILE_DIFF_ROW_HEIGHT_PX).floor() as usize)
+        .min(total_lines.saturating_sub(1));
+    let last_visible = (first_visible + visible_rows).min(total_lines);
+    let low_guard = if mounted.start == 0 {
+        0
+    } else {
+        mounted.start + AGENT_FILE_DIFF_REWINDOW_MARGIN_ROWS
+    };
+    let high_guard = if mounted.end >= total_lines {
+        total_lines
+    } else {
+        mounted
+            .end
+            .saturating_sub(AGENT_FILE_DIFF_REWINDOW_MARGIN_ROWS)
+    };
+    first_visible < low_guard || last_visible > high_guard
+}
+
+fn render_agent_file_diff_virtualized_scroll_area(
+    rows: Vec<AnyElement>,
+    mounted_window: Range<usize>,
+    total_lines: usize,
+    max_line_chars: usize,
+    scroll: &gpui::ScrollHandle,
+    workbench: WeakEntity<VibexWorkbench>,
+    cx: &App,
+) -> AnyElement {
+    let viewport_height = (total_lines.max(1) as f32 * AGENT_FILE_DIFF_ROW_HEIGHT_PX)
+        .min(AGENT_FILE_DIFF_MAX_VIEWPORT_HEIGHT_PX);
+    let min_content_width = px((max_line_chars as f32
+        * f32::from(cx.theme().mono_font_size)
+        * 0.62
+        + 38.0)
+        .ceil()
+        .max(1.0));
+    let top_spacer_height = mounted_window.start as f32 * AGENT_FILE_DIFF_ROW_HEIGHT_PX;
+    let bottom_spacer_height =
+        total_lines.saturating_sub(mounted_window.end) as f32 * AGENT_FILE_DIFF_ROW_HEIGHT_PX;
+    let scroll_for_wheel = scroll.clone();
+    let wheel_window = mounted_window.clone();
+    let wheel_workbench = workbench.clone();
+    let scroll_for_prepaint = scroll.clone();
+    let prepaint_window = mounted_window;
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .h(px(viewport_height))
+        .flex_none()
+        .overflow_hidden()
+        .border_t_1()
+        .border_color(cx.theme().border.opacity(0.72))
+        .child(
+            v_flex().flex_1().min_h_0().overflow_hidden().child(
+                div().flex_1().min_h_0().overflow_hidden().child(
+                    v_flex()
+                        .id("agent-file-diff-scroll-area")
+                        .size_full()
+                        .min_w_0()
+                        .relative()
+                        .track_scroll(scroll)
+                        .overflow_scroll()
+                        .scroll_gutter_both()
+                        .on_scroll(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if agent_file_diff_virtual_window_needs_update(
+                                total_lines,
+                                &wheel_window,
+                                scroll_for_wheel.offset().y,
+                            ) {
+                                let _ = wheel_workbench.update(cx, |this, cx| {
+                                    this.notify_timeline_surface_views_only(cx);
+                                });
+                            }
+                        })
+                        .on_prepaint(move |_, _, cx| {
+                            if agent_file_diff_virtual_window_needs_update(
+                                total_lines,
+                                &prepaint_window,
+                                scroll_for_prepaint.offset().y,
+                            ) {
+                                let _ = workbench.update(cx, |this, cx| {
+                                    this.notify_timeline_surface_views_only(cx);
+                                });
+                            }
+                        })
+                        .when(top_spacer_height > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .h(px(top_spacer_height))
+                                    .min_w(min_content_width)
+                                    .flex_none(),
+                            )
+                        })
+                        .children(rows)
+                        .when(bottom_spacer_height > 0.0, |this| {
+                            this.child(
+                                div()
+                                    .h(px(bottom_spacer_height))
+                                    .min_w(min_content_width)
+                                    .flex_none(),
+                            )
+                        })
+                        .lazy_pinned_scrollbar(scroll, ScrollbarAxis::Both),
+                ),
+            ),
+        )
+        .into_any_element()
 }
 
 fn render_agent_file_diff_scroll_area(
@@ -123063,7 +124341,7 @@ fn generated_image_preview_source(
     workspace_root: Option<&str>,
 ) -> Option<GeneratedImagePreviewSource> {
     let reference = reference.trim();
-    if reference.is_empty() {
+    if reference.is_empty() || vibex_core::is_data_uri(reference) {
         return None;
     }
     if let Ok(url) = url::Url::parse(reference) {
@@ -126455,6 +127733,9 @@ fn sidebar_unselected_session_foreground(foreground: Hsla, is_dark: bool) -> Hsl
 }
 
 fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
+    if theme::sidebar_frosted_glass_enabled() {
+        return theme::sidebar_frosted_selection_surface(is_dark, false);
+    }
     if is_dark {
         accent.lighten(0.24)
     } else {
@@ -126463,6 +127744,9 @@ fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
 }
 
 fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
+    if theme::sidebar_frosted_glass_enabled() {
+        return theme::sidebar_frosted_selection_surface(is_dark, true);
+    }
     if is_dark {
         accent.lighten(0.30)
     } else {
@@ -128045,31 +129329,42 @@ fn attachment_local_path(uri: &str) -> Option<String> {
     if uri.is_empty() {
         return None;
     }
-    if let Ok(url) = url::Url::parse(uri)
-        && url.scheme() == "file"
-    {
-        return file_url_to_path(&url).map(|path| {
-            strip_leading_slash_before_windows_drive(path.to_string_lossy().into_owned())
-        });
-    }
-    if let Some(rest) = uri
-        .strip_prefix("file://localhost/")
-        .or_else(|| uri.strip_prefix("file://"))
-    {
-        let decoded = percent_encoding::percent_decode_str(rest)
-            .decode_utf8_lossy()
-            .into_owned();
-        if decoded.is_empty() {
-            return None;
+    // Check the scheme prefix before calling `url::Url::parse`: remote image
+    // attachments can carry multi-megabyte `data:image/...;base64,...` URIs,
+    // which are valid URLs and would otherwise be scanned and copied in full
+    // only to fail the `url.scheme() == "file"` check.
+    let is_file_scheme = uri
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"));
+    if is_file_scheme {
+        if let Ok(url) = url::Url::parse(uri)
+            && url.scheme() == "file"
+        {
+            return file_url_to_path(&url).map(|path| {
+                strip_leading_slash_before_windows_drive(path.to_string_lossy().into_owned())
+            });
         }
-        let normalized = if is_windows_drive_path(&decoded) {
-            strip_leading_slash_before_windows_drive(decoded)
-        } else if decoded.starts_with('/') {
-            decoded
-        } else {
-            format!("/{decoded}")
-        };
-        return Some(normalized);
+        if let Some(rest) = uri
+            .strip_prefix("file://localhost/")
+            .or_else(|| uri.strip_prefix("file://"))
+        {
+            let decoded = percent_encoding::percent_decode_str(rest)
+                .decode_utf8_lossy()
+                .into_owned();
+            if decoded.is_empty() {
+                return None;
+            }
+            let normalized = if is_windows_drive_path(&decoded) {
+                strip_leading_slash_before_windows_drive(decoded)
+            } else if decoded.starts_with('/') {
+                decoded
+            } else {
+                format!("/{decoded}")
+            };
+            return Some(normalized);
+        }
+        return None;
     }
     (std::path::Path::new(uri).is_absolute() || uri.starts_with('/') || is_windows_drive_path(uri))
         .then(|| uri.to_string())
@@ -128124,6 +129419,55 @@ fn timeline_item_needs_inline_attachment_detail(item: &vibex_core::TimelineItem)
     })
 }
 
+/// Whether `item` is a `UserMessage` carrying at least one inline
+/// `data:image/...` attachment URI.
+fn timeline_item_has_data_image_attachment(item: &vibex_core::TimelineItem) -> bool {
+    let vibex_core::TimelinePayload::UserMessage(message) = &item.payload else {
+        return false;
+    };
+    message.attachments.iter().any(|attachment| {
+        attachment
+            .uri
+            .as_deref()
+            .is_some_and(vibex_core::is_data_image_uri)
+    })
+}
+
+/// Materializes inline `data:image/...;base64,...` attachments on a hydrated
+/// remote `UserMessage` item into the content-addressed `clipboard-attachments`
+/// directory and rewrites their URIs to local `file://` URLs.
+///
+/// Running this off the UI thread keeps multi-megabyte base64 strings out of
+/// resident timeline state and lets GPUI decode thumbnails asynchronously from
+/// disk just like local attachments. When no cache directory is available (or
+/// decoding/writing fails), the original `data:` URI is left intact.
+fn materialize_remote_timeline_item_images(
+    item: &mut vibex_core::TimelineItem,
+    clipboard_bucket: Option<&Path>,
+) {
+    let Some(bucket) = clipboard_bucket else {
+        return;
+    };
+    let vibex_core::TimelinePayload::UserMessage(message) = &mut item.payload else {
+        return;
+    };
+    for attachment in &mut message.attachments {
+        if !attachment
+            .uri
+            .as_deref()
+            .is_some_and(vibex_core::is_data_image_uri)
+        {
+            continue;
+        }
+        if let Some(path) = message_attachment_image_file(attachment, Some(bucket)) {
+            let file_uri = url::Url::from_file_path(&path)
+                .map(|url| url.to_string())
+                .unwrap_or_else(|_| format!("file://{}", path.to_string_lossy()));
+            attachment.uri = Some(file_uri);
+        }
+    }
+}
+
 /// Write picture bytes into the clipboard attachment bucket and answer the
 /// path they now have.
 ///
@@ -128131,7 +129475,11 @@ fn timeline_item_needs_inline_attachment_detail(item: &vibex_core::TimelineItem)
 /// clients — writes one file, and bounded, because these bytes arrived over a
 /// wire and a message cannot be allowed to fill the disk.
 fn persist_clipboard_image(root: &Path, image: &Image) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+    static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
     if image.bytes().is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -128155,7 +129503,21 @@ fn persist_clipboard_image(root: &Path, image: &Image) -> std::io::Result<PathBu
         image.format().extension()
     ));
     if !destination.exists() {
-        std::fs::write(&destination, image.bytes())?;
+        let nonce = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let temporary = root.join(format!(
+            ".clipboard-image-{digest}-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        if let Err(error) = std::fs::write(&temporary, image.bytes()) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&temporary, &destination) {
+            let _ = std::fs::remove_file(&temporary);
+            if !destination.is_file() {
+                return Err(error);
+            }
+        }
     }
     Ok(destination)
 }
@@ -132018,6 +133380,8 @@ fn workbench_window_controls(
     controls: &[WindowControl],
     wide: bool,
     maximized: bool,
+    transparent_bg: bool,
+    window_radii: gpui::Corners<Pixels>,
     cx: &App,
 ) -> AnyElement {
     let control_width = if wide {
@@ -132035,15 +133399,17 @@ fn workbench_window_controls(
         .h_full()
         .flex_none()
         .items_stretch()
-        .when(side == WindowControlSide::Left, |this| this.border_r_1())
-        .when(side == WindowControlSide::Right, |this| this.border_l_1())
+        .when(side == WindowControlSide::Left, |this| {
+            this.border_r_1().rounded_tl(window_radii.top_left)
+        })
+        .when(side == WindowControlSide::Right, |this| {
+            this.border_l_1().rounded_tr(window_radii.top_right)
+        })
         .border_color(cx.theme().border)
-        .bg(cx.theme().background)
-        .children(
-            controls
-                .iter()
-                .map(|control| window_control_button(*control, control_width, maximized, cx)),
-        )
+        .when(!transparent_bg, |this| this.bg(cx.theme().background))
+        .children(controls.iter().map(|control| {
+            window_control_button(*control, control_width, maximized, transparent_bg, cx)
+        }))
         .into_any_element()
 }
 
@@ -132074,9 +133440,9 @@ pub(crate) fn render_onboarding_window_controls(
         .flex_none()
         .items_stretch()
         .children(
-            controls
-                .iter()
-                .map(|control| window_control_button(*control, control_width, maximized, cx)),
+            controls.iter().map(|control| {
+                window_control_button(*control, control_width, maximized, false, cx)
+            }),
         )
         .into_any_element()
 }
@@ -132085,9 +133451,11 @@ fn window_control_button(
     control: WindowControl,
     width: f32,
     maximized: bool,
+    frosted_surface: bool,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let is_dark = theme.is_dark();
     let label = match control {
         WindowControl::Minimize => locale::text("Minimize", "最小化", "最小化"),
         WindowControl::Maximize if maximized => locale::text("Restore", "还原", "還原"),
@@ -132098,6 +133466,8 @@ fn window_control_button(
     let foreground = theme.foreground.opacity(0.7);
     let hover_background = if closes_window {
         theme.danger
+    } else if frosted_surface {
+        theme::sidebar_frosted_control_hover(is_dark)
     } else {
         theme.sidebar_accent
     };
@@ -132108,6 +133478,8 @@ fn window_control_button(
     };
     let active_background = if closes_window {
         theme.danger
+    } else if frosted_surface {
+        theme::sidebar_frosted_control_surface(is_dark)
     } else {
         theme.sidebar_accent.opacity(0.8)
     };
@@ -134172,10 +135544,16 @@ impl FoundationSettings {
         self.open_seq = self.open_seq.wrapping_add(1);
         self.shortcut_note = None;
         self.scroll_to_target = None;
+        self.theme_palette_cards = build_theme_palette_cards();
         self.operator_access.reset_loaded();
         self.im_channels.reset_loaded();
         self.phone_devices.stop_polling();
         self.activate_settings_section(SettingsSection::General, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reload_theme_palette_cards(&mut self, cx: &mut Context<Self>) {
+        self.theme_palette_cards = build_theme_palette_cards();
         cx.notify();
     }
 
@@ -138308,7 +139686,9 @@ impl FoundationSettings {
                             this.handle_nsh_command(cmd, window, cx);
                         })
                     });
-                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                    if (updated.is_err() || matches!(updated, Ok(Err(_))))
+                        && this.upgrade().is_none()
+                    {
                         break;
                     }
                 }
@@ -138516,6 +139896,18 @@ impl FoundationSettings {
             SettingsCommand::SetBackgroundImageDimPercent(percent) => {
                 let _ = self.workbench.update(cx, |wb, cx| {
                     wb.set_background_image_dim(u16::from(percent), window, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetBackgroundImageBlurPercent(percent) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_background_image_blur(u16::from(percent), window, cx);
+                });
+                cx.notify();
+            }
+            SettingsCommand::SetSidebarFrostedGlass(enabled) => {
+                let _ = self.workbench.update(cx, |wb, cx| {
+                    wb.set_sidebar_frosted_glass(enabled, window, cx);
                 });
                 cx.notify();
             }
@@ -139894,6 +141286,9 @@ fn new_session_agent_mark(
 fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> AnyElement {
     let base = cx.theme().muted_foreground.opacity(0.75);
     let glow = cx.theme().foreground;
+    let brand_mark_path =
+        crate::plugin_theme_visuals::themed_icon_path("brand_mark", cx.theme().is_dark())
+            .unwrap_or_else(|| "icons/vibex/vibex-mark.svg".to_owned());
     let wordmark = move |scan_position: Option<f32>| {
         let color_at = |position| {
             scan_position.map_or(glow, |scan_position| {
@@ -139905,7 +141300,7 @@ fn startup_loading_wordmark(show_shimmer: bool, cx: &App) -> AnyElement {
             .gap(px(1.0))
             .child(
                 Icon::default()
-                    .path("icons/vibex/vibex-mark.svg")
+                    .path(brand_mark_path.clone())
                     .w(px(46.0))
                     .h(px(45.0))
                     .mt(px(2.0))
@@ -140087,6 +141482,7 @@ impl Render for VibexWorkbench {
             let appearance = self.ui_state.appearance.clone();
             let backdrop = self.backdrop();
             theme::apply_appearance(&appearance, backdrop, Some(window), cx);
+            self.sync_workbench_window_backdrop(window, cx);
             locale::apply_locale(appearance.locale);
             self.sync_locale_dependents(window, cx);
             self.settings_view.update(cx, |settings, cx| {
@@ -140299,17 +141695,40 @@ impl Render for VibexWorkbench {
         // plate of the theme's own page color, so the window is never
         // translucent to whatever sits behind it. A `Contain` fit's letterbox
         // lands on that plate, which is the same color the veil is mixed from.
+        let is_dark = cx.theme().is_dark();
         let wallpaper_layer = (!opaque_cover_active)
-            .then(|| self.background_image_path())
+            .then(|| self.effective_wallpaper(is_dark))
             .flatten()
-            .map(|path| {
-                appearance_background::wallpaper_layer(
-                    &self.ui_state.appearance.background_image,
-                    &path,
-                    cx.theme().is_dark(),
-                )
+            .map(|(original_path, wp_state)| {
+                let render_path = if wp_state.file.is_some() && wp_state.blur_percent > 0 {
+                    self.resolve_blurred_wallpaper_path(wp_state.blur_percent, cx)
+                        .unwrap_or(original_path)
+                } else {
+                    original_path
+                };
+                appearance_background::wallpaper_layer(&wp_state, &render_path, is_dark)
             });
-        let page_background = if wallpaper_layer.is_some() || opaque_cover_active {
+        let ambient_effect_layer = (!opaque_cover_active)
+            .then(|| {
+                crate::plugin_theme_visuals::render_ambient_effect_layer(
+                    is_dark,
+                    self.plugin_reduced_motion(),
+                    window,
+                    cx,
+                )
+            })
+            .flatten();
+        let frosted_window_shell =
+            theme::sidebar_window_blur_active(&self.ui_state.appearance, wallpaper_layer.is_some())
+                && !opaque_cover_active
+                && matches!(
+                    self.runtime_status,
+                    RuntimeStatus::Starting | RuntimeStatus::Ready
+                );
+        let window_radii = gpui_component::window_corner_radii(window, cx);
+        let page_background = if frosted_window_shell {
+            gpui::transparent_black()
+        } else if wallpaper_layer.is_some() || opaque_cover_active {
             theme::page_plate(cx.theme().is_dark())
         } else {
             cx.theme().background
@@ -140613,12 +142032,24 @@ impl Render for VibexWorkbench {
             .relative()
             .min_w_0()
             .min_h_0()
+            .when(!frosted_window_shell, |this| {
+                this.rounded_tl(window_radii.top_left)
+                    .rounded_tr(window_radii.top_right)
+                    .rounded_bl(window_radii.bottom_left)
+                    .rounded_br(window_radii.bottom_right)
+            })
             .bg(page_background)
             .text_color(cx.theme().foreground)
             .font_weight(FontWeight(
                 self.ui_state.appearance.interface_font.weight as f32,
             ))
             .when_some(wallpaper_layer, |this, layer| this.child(layer))
+            .when_some(ambient_effect_layer, |this, layer| this.child(layer))
+            .when(!opaque_cover_active, |this| {
+                this.children(
+                    crate::plugin_theme_visuals::render_window_top_right_decorations(is_dark),
+                )
+            })
             .when_some(content, |this, content| this.child(content))
             // The chrome floats over the shell, so it paints after it — and
             // before the overlay layers, which still cover the bar.
@@ -141555,7 +142986,7 @@ pub fn open_workbench_window(cx: &mut App) -> Result<Task<Result<(), String>>, S
             cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
         }
         window.on_window_should_close(cx, crate::system_tray::handle_window_close);
-        cx.new(|cx| Root::new(workbench, window, cx))
+        cx.new(|cx| Root::new(workbench, window, cx).bg(gpui::transparent_black()))
     });
     Ok(cx.spawn(async move |_| {
         open_task
@@ -142794,7 +144225,7 @@ pub(super) fn file_url_to_path(url: &url::Url) -> Option<std::path::PathBuf> {
 
 fn agent_file_operation_platform_path(path: &str) -> Option<std::path::PathBuf> {
     let path = path.trim();
-    if path.is_empty() {
+    if path.is_empty() || vibex_core::is_data_uri(path) {
         return None;
     }
     match url::Url::parse(path) {
@@ -180198,6 +181629,170 @@ Intro paragraph.
     }
 
     #[test]
+    fn attachment_local_path_fast_rejects_data_and_remote_uris_and_parses_file_uris() {
+        assert_eq!(
+            attachment_local_path("file:///tmp/vibex%20shot.png"),
+            Some("/tmp/vibex shot.png".to_string())
+        );
+        assert_eq!(
+            attachment_local_path("FILE:///tmp/upper.png"),
+            Some("/tmp/upper.png".to_string())
+        );
+        assert_eq!(
+            attachment_local_path("/tmp/direct.png"),
+            Some("/tmp/direct.png".to_string())
+        );
+        assert_eq!(
+            attachment_local_path("C:\\Users\\demo\\shot.png"),
+            Some("C:\\Users\\demo\\shot.png".to_string())
+        );
+        assert_eq!(attachment_local_path("https://example.com/shot.png"), None);
+        assert_eq!(attachment_local_path("vibex-inline-attachment://0"), None);
+        let large_data_uri = format!("data:image/png;base64,{}", "A".repeat(4 * 1024 * 1024));
+        assert_eq!(attachment_local_path(&large_data_uri), None);
+        assert_eq!(agent_file_operation_platform_path(&large_data_uri), None);
+        assert_eq!(
+            generated_image_preview_source(&large_data_uri, Some("/work")),
+            None
+        );
+    }
+
+    #[test]
+    fn materialize_remote_timeline_item_images_writes_cache_file_and_rewrites_uri() {
+        let home = tempfile::tempdir().unwrap();
+        let bucket = home.path().join("clipboard-attachments");
+        let encoded = BASE64_STANDARD.encode([137_u8, 80, 78, 71, 13, 10, 26, 10]);
+        let data_uri = format!("data:image/png;base64,{encoded}");
+        let make_item = || vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 7,
+            timestamp_ms: 100,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "看截图".into(),
+                attachments: vec![
+                    MessageAttachment {
+                        label: "shot.png".into(),
+                        mime_type: Some("image/png".into()),
+                        uri: Some(data_uri.clone()),
+                        inline_text_offset: Some(0),
+                    },
+                    MessageAttachment {
+                        label: "notes.md".into(),
+                        mime_type: Some("text/markdown".into()),
+                        uri: Some("/work/notes.md".into()),
+                        inline_text_offset: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+        };
+
+        // Without a cache bucket, the inline data URI stays intact as a fallback.
+        let mut fallback_item = make_item();
+        materialize_remote_timeline_item_images(&mut fallback_item, None);
+        assert!(timeline_item_has_data_image_attachment(&fallback_item));
+
+        // With a cache bucket, the base64 payload is written once to disk and
+        // replaced with a lightweight `file://` URI.
+        let mut hydrated_item = make_item();
+        materialize_remote_timeline_item_images(&mut hydrated_item, Some(&bucket));
+        assert!(!timeline_item_has_data_image_attachment(&hydrated_item));
+        assert!(!timeline_item_needs_inline_attachment_detail(
+            &hydrated_item
+        ));
+
+        let vibex_core::TimelinePayload::UserMessage(message) = &hydrated_item.payload else {
+            panic!("expected UserMessage");
+        };
+        let rewritten_uri = message.attachments[0]
+            .uri
+            .as_deref()
+            .expect("rewritten file URI");
+        assert!(
+            rewritten_uri.starts_with("file://"),
+            "expected file:// URI, got {rewritten_uri}"
+        );
+        let local_path = attachment_local_path(rewritten_uri).expect("local path");
+        assert!(Path::new(&local_path).starts_with(&bucket));
+        assert_eq!(
+            std::fs::read(&local_path).unwrap(),
+            [137_u8, 80, 78, 71, 13, 10, 26, 10]
+        );
+        // Non-image attachments stay untouched.
+        assert_eq!(
+            message.attachments[1].uri.as_deref(),
+            Some("/work/notes.md")
+        );
+    }
+
+    #[test]
+    fn remote_data_uri_render_hotspots_avoid_eager_clipboard_and_full_uri_scans() {
+        let source = include_str!("app.rs");
+
+        let attachment_local = source
+            .split_once("fn attachment_local_path(")
+            .and_then(|(_, tail)| tail.split_once("\nfn composer_attachment_from_message("))
+            .map(|(body, _)| body)
+            .expect("attachment_local_path should remain inspectable");
+        let file_prefix_pos = attachment_local
+            .find("eq_ignore_ascii_case(b\"file:\")")
+            .expect("attachment_local_path must gate Url::parse on the file: prefix");
+        let url_parse_pos = attachment_local
+            .find("url::Url::parse(")
+            .expect("attachment_local_path should still parse file: URLs");
+        assert!(
+            file_prefix_pos < url_parse_pos,
+            "file: prefix guard must run before url::Url::parse"
+        );
+
+        let thumbnail = source
+            .split_once("    fn user_message_attachment_thumbnail(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn user_message_body_max_width("))
+            .map(|(body, _)| body)
+            .expect("user_message_attachment_thumbnail should remain inspectable");
+        assert!(
+            !thumbnail.contains("to_ascii_lowercase"),
+            "user_message_attachment_thumbnail must not lowercase full data URIs"
+        );
+        assert!(thumbnail.contains("vibex_core::is_data_image_uri"));
+
+        let user_row = source
+            .split_once("    fn render_user_message_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_child_agent_user_message_row("))
+            .map(|(body, _)| body)
+            .expect("render_user_message_row should remain inspectable");
+        let on_click_pos = user_row
+            .find(".on_click(move |_, _, cx| {\n                                    let copy_item = user_message_clipboard_item_with_mentions(")
+            .expect("copy button should build clipboard item lazily inside on_click");
+        assert_eq!(
+            user_row
+                .matches("user_message_clipboard_item_with_mentions(")
+                .count(),
+            1,
+            "render_user_message_row must not eagerly serialize clipboard metadata during render"
+        );
+        assert!(on_click_pos > 0);
+
+        let child_user_row = source
+            .split_once("    fn render_child_agent_user_message_row(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_user_message_attachment_strip("))
+            .map(|(body, _)| body)
+            .expect("render_child_agent_user_message_row should remain inspectable");
+        assert!(
+            !child_user_row.contains("user_message_clipboard_item_with_mentions("),
+            "render_child_agent_user_message_row must defer clipboard construction to the context menu"
+        );
+    }
+
+    #[test]
     fn timeline_body_height_estimate_expands_for_long_markdown() {
         assert_eq!(estimated_wrapped_lines("", 72), 1);
         assert_eq!(estimated_wrapped_lines("short", 72), 1);
@@ -182561,6 +184156,195 @@ Intro paragraph.
     }
 
     #[test]
+    fn agent_file_diff_virtual_window_bounds_mounted_rows_with_hysteresis() {
+        assert_eq!(agent_file_diff_virtual_window(20, px(0.0)), 0..20);
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            20,
+            &(0..20),
+            px(-160.0)
+        ));
+
+        let total = 161;
+        let top_window = agent_file_diff_virtual_window(total, px(0.0));
+        assert_eq!(top_window.start, 0);
+        assert!(top_window.len() <= 32, "top window: {top_window:?}");
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &top_window,
+            px(0.0)
+        ));
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &top_window,
+            px(-60.0)
+        ));
+        assert!(agent_file_diff_virtual_window_needs_update(
+            total,
+            &top_window,
+            px(-260.0)
+        ));
+
+        let mid_window = agent_file_diff_virtual_window(total, px(-800.0));
+        assert!(mid_window.start > 20 && mid_window.end < total);
+        assert!(mid_window.len() <= 32, "mid window: {mid_window:?}");
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &mid_window,
+            px(-800.0)
+        ));
+        assert!(!agent_file_diff_virtual_window_needs_update(
+            total,
+            &mid_window,
+            px(-840.0)
+        ));
+
+        let bottom_window = agent_file_diff_virtual_window(total, px(-3_200.0));
+        assert_eq!(bottom_window.end, total);
+        assert!(
+            bottom_window.len() <= 32,
+            "bottom window: {bottom_window:?}"
+        );
+    }
+
+    #[test]
+    fn file_operation_diff_pipeline_avoids_per_frame_payload_clones_and_spurious_shell_notifies() {
+        let source = include_str!("app.rs");
+        let entry = source
+            .split_once("    fn render_file_operation_entry(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_agent_file_diff_preview("))
+            .map(|(body, _)| body)
+            .expect("render_file_operation_entry should remain inspectable");
+        assert!(entry.contains("agent_file_diff_preview_cached_for_row"));
+        assert!(
+            !entry.contains("operation.clone()"),
+            "file operation rendering must not deep-clone old_text/new_text payloads per frame"
+        );
+
+        let settled = source
+            .split_once("    fn try_render_settled_timeline_turn_cached(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    fn timeline_turn_has_pending_markdown_parse(")
+            })
+            .map(|(body, _)| body)
+            .expect("try_render_settled_timeline_turn_cached should remain inspectable");
+        assert!(settled.contains("timeline_turn_uses_windowed_process_rows(turn)"));
+        assert!(
+            settled.contains("|| (process_expanded\n            && turn.process_rows.iter().any(")
+        );
+
+        let signals = source
+            .split_once("RuntimeUiSignal::SidebarInvalidated => {")
+            .and_then(|(_, tail)| tail.split_once("RuntimeUiSignal::GitInvalidated => {"))
+            .map(|(body, _)| body)
+            .expect("SidebarInvalidated arm should remain inspectable");
+        assert!(
+            !signals.contains("RuntimeUiRepaint::shell()"),
+            "SidebarInvalidated only schedules a coalesced async overview read and must not force synchronous shell rebuilds"
+        );
+    }
+
+    #[gpui::test]
+    fn multi_file_edit_turn_folds_earlier_diff_cards_and_updates_turn_signatures(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let operations = (0..10)
+            .map(|index| FileOperationPayload {
+                operation: FileOperationKind::Edit,
+                path: format!("src/module_{index}.rs"),
+                summary: format!("Edit module_{index}.rs"),
+                old_text: Some(format!("fn v{index}() {{ 1 }}\n")),
+                new_text: Some(format!("fn v{index}() {{ 2 }}\n")),
+                patch: None,
+                raw_extension: None,
+            })
+            .collect::<Vec<_>>();
+        let (_items, turn) = completed_turn_with_file_operations(operations);
+        assert_eq!(turn_file_operation_row_count(&turn), 10);
+
+        let (workbench, cx) = cx.add_window_view(|window, cx| {
+            VibexWorkbench::with_initial_state(None, DesktopUiStateV1::default(), None, window, cx)
+        });
+        let file_rows = turn
+            .process_rows
+            .iter()
+            .filter(|row| row.kind == TimelineRowKind::FileOperation)
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(file_rows.len(), 10);
+
+        workbench.update(cx, |this, _| {
+            for row in &file_rows[..4] {
+                assert!(
+                    this.timeline_file_operation_row_is_folded(&turn, row),
+                    "earlier file edit {} should fold by default",
+                    row.id
+                );
+            }
+            for row in &file_rows[4..] {
+                assert!(
+                    !this.timeline_file_operation_row_is_folded(&turn, row),
+                    "latest 6 file edits ({}) should stay active",
+                    row.id
+                );
+            }
+
+            let shape_folded = this.timeline_turn_shape_key(&turn, Some(true));
+            let layout_folded = this.timeline_turn_layout_signature(&turn, Some(true));
+            let estimate_folded = this.timeline_turn_estimate_signature(&turn, Some(true));
+            let height_exceeds_small_budget = {
+                let units = [
+                    TimelineProcessUnit {
+                        rows: 0..1,
+                        id: "u1".into(),
+                        revision: 1,
+                        streaming: false,
+                        estimated_height: 360.0,
+                        kind: TimelineProcessUnitKind::Row,
+                    },
+                    TimelineProcessUnit {
+                        rows: 1..2,
+                        id: "u2".into(),
+                        revision: 2,
+                        streaming: false,
+                        estimated_height: 380.0,
+                        kind: TimelineProcessUnitKind::Row,
+                    },
+                ];
+                this.timeline_process_units_exceed_flow_budget(&units)
+            };
+            assert!(
+                height_exceeds_small_budget,
+                "2 tall expanded diff cards (>720px) must activate TimelineProcessRun windowing"
+            );
+
+            // Expanding a single folded row promotes only that row.
+            this.set_timeline_disclosure(file_rows[0].id.clone(), Some(&turn.id), true);
+            assert!(!this.timeline_file_operation_row_is_folded(&turn, &file_rows[0]));
+            assert!(this.timeline_file_operation_row_is_folded(&turn, &file_rows[1]));
+
+            // Unfolding at the turn level unfolds all rows and invalidates turn signatures.
+            let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
+            this.set_timeline_disclosure(fold_key, Some(&turn.id), true);
+            for row in &file_rows {
+                assert!(!this.timeline_file_operation_row_is_folded(&turn, row));
+            }
+            assert_ne!(
+                shape_folded,
+                this.timeline_turn_shape_key(&turn, Some(true))
+            );
+            assert_ne!(
+                layout_folded,
+                this.timeline_turn_layout_signature(&turn, Some(true))
+            );
+            assert_ne!(
+                estimate_folded,
+                this.timeline_turn_estimate_signature(&turn, Some(true))
+            );
+        });
+    }
+
+    #[test]
     fn generated_image_preview_accepts_http_and_workspace_local_sources_only() {
         assert!(matches!(
             generated_image_preview_source("https://example.com/result.png", Some("/workspace")),
@@ -184343,7 +186127,7 @@ mod route_picker_tests {
             .and_then(|(_, tail)| tail.split_once("\n    fn build_agent_message_context_menu("))
             .map(|(body, _)| body)
             .expect("the user message menu should remain inspectable");
-        assert!(user_menu.contains("let copy_item = context.copy_item.clone();"));
+        assert!(user_menu.contains("user_message_clipboard_item_with_mentions("));
 
         let turn = source
             .split_once("    fn render_timeline_turn(")
@@ -185842,6 +187626,8 @@ mod route_picker_tests {
             added_at_ms: 100,
             last_connected_at_ms: None,
             auto_connect: false,
+            trust_tier: vibex_core::PeerTrustTier::SameOwner,
+            default_peer_link_preset: vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
         }
     }
 
@@ -189448,6 +191234,7 @@ mod route_picker_tests {
                     accepted_offers: Vec::new(),
                     memory_config: Default::default(),
                     look_around: Default::default(),
+                    peer_link_preset: Default::default(),
                     created_at_ms: 100,
                     updated_at_ms: 200,
                     archived_at_ms: None,
@@ -189672,6 +191459,7 @@ mod route_picker_tests {
                     accepted_offers: Vec::new(),
                     memory_config: Default::default(),
                     look_around: Default::default(),
+                    peer_link_preset: Default::default(),
                     created_at_ms: 100,
                     updated_at_ms: 200,
                     archived_at_ms: None,

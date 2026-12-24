@@ -93,6 +93,7 @@ mod bot;
 pub use bot::RemoteBotService;
 mod forge;
 pub use forge::RemoteForgeService;
+mod plugin;
 mod team;
 pub use team::RemoteTeamService;
 
@@ -1630,6 +1631,23 @@ impl RemoteTrustService {
                 ttl_ms,
             },
             RemoteDeviceRole::PeerInstance,
+        )
+    }
+
+    /// Mints a colleague Bot-only pairing code scoped strictly to
+    /// `(RemoteDeviceRole::PeerInstance, RemoteDevicePermissionLevel::PeerBotOnly)`.
+    ///
+    /// Colleague peers paired through this path receive only `PeerBotCollaborate`
+    /// and tenant-filtered `bot_events.v1` — zero project, file, Git, terminal,
+    /// provider, or local session reads.
+    pub fn create_colleague_peer_pairing_code(
+        conn: &DbConnection,
+        ttl_ms: Option<u32>,
+    ) -> VibexResult<RemoteCreatePairingCodeResponse> {
+        Self::create_peer_instance_pairing_code(
+            conn,
+            RemoteDevicePermissionLevel::PeerBotOnly,
+            ttl_ms,
         )
     }
 
@@ -5995,6 +6013,7 @@ async fn dispatch_agent_request(
         | RemoteAgentRequest::AcknowledgeTeamEvents(..)
         | RemoteAgentRequest::BotRpc(..)
         | RemoteAgentRequest::ForgeRpc(..)
+        | RemoteAgentRequest::PluginRpc(..)
         | RemoteAgentRequest::ListSessions(..)
         | RemoteAgentRequest::ListSessionsSince(..)
         | RemoteAgentRequest::ListArchivedSessions(..)
@@ -6389,9 +6408,14 @@ async fn dispatch_agent_request_part_1(
                     "peer instances may only invoke federated Bot actions via BotRpc",
                 ));
             }
-            if is_peer_action {
-                let verified_origin = resolve_verified_peer_origin(&manager, &auth);
-                stamp_verified_peer_origin(&mut request.request, &verified_origin);
+            let verified_origin =
+                if is_peer_action || auth.device_role == RemoteDeviceRole::PeerInstance {
+                    Some(resolve_verified_peer_origin(&manager, &auth))
+                } else {
+                    None
+                };
+            if is_peer_action && let Some(origin) = verified_origin.as_deref() {
+                stamp_verified_peer_origin(&mut request.request, origin);
             }
             let service = state.bot_service.as_ref().ok_or_else(|| {
                 VibexError::capability(
@@ -6400,7 +6424,14 @@ async fn dispatch_agent_request_part_1(
                 )
             })?;
             let actor_label = if auth.device_role == RemoteDeviceRole::PeerInstance {
-                format!("peer:device:{}", auth.device_id)
+                let origin = verified_origin
+                    .as_deref()
+                    .unwrap_or_else(|| auth.device_id.as_str());
+                if auth.permission_level == RemoteDevicePermissionLevel::PeerBotOnly {
+                    format!("peer:colleague:{origin}")
+                } else {
+                    format!("peer:origin:{origin}")
+                }
             } else {
                 format!("human:device:{}", auth.device_id)
             };
@@ -6455,6 +6486,36 @@ async fn dispatch_agent_request_part_1(
                     RemoteAuditTargetKind::AgentSession,
                     "forge",
                     "Forge request from a paired device",
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
+        }
+        RemoteAgentRequest::PluginRpc(request) => {
+            let is_mutation = request.request.is_mutation();
+            let action_class = if is_mutation {
+                RemoteActionClass::MutateAgentSession
+            } else {
+                RemoteActionClass::ReadAgentSession
+            };
+            let auth = authorize_agent_action(
+                &manager,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let db_path = manager.database_path().to_path_buf();
+            let result = plugin::execute_plugin_action(db_path, request.request).await;
+            if is_mutation {
+                audit_agent_mutation(
+                    &manager,
+                    Some(auth.device_id),
+                    RemoteAuditTargetKind::AgentSession,
+                    "plugin",
+                    "Plugin request from a paired device",
                     result.is_ok(),
                     Some(request_id),
                     correlation_id,
@@ -10166,9 +10227,19 @@ fn authorize_agent_action(
 
 /// Resolves the authoritative origin instance ID for an authenticated remote
 /// peer device so inbound federation envelopes can never spoof another peer.
-fn resolve_verified_peer_origin(manager: &AgentManager, auth: &RemoteAuthContext) -> String {
+pub(crate) fn resolve_verified_peer_origin(
+    manager: &AgentManager,
+    auth: &RemoteAuthContext,
+) -> String {
+    resolve_verified_peer_origin_from_db(manager.database_path(), auth)
+}
+
+pub(crate) fn resolve_verified_peer_origin_from_db(
+    database_path: &std::path::Path,
+    auth: &RemoteAuthContext,
+) -> String {
     let device_id_str = auth.device_id.as_str();
-    if let Ok(conn) = open_migrated_database(manager.database_path())
+    if let Ok(conn) = open_migrated_database(database_path)
         && let Ok(peers) = vibex_db::PeerInstanceRepository::list(&conn, false)
         && let Some(peer) = peers.into_iter().find(|peer| {
             peer.enabled
@@ -10178,6 +10249,35 @@ fn resolve_verified_peer_origin(manager: &AgentManager, auth: &RemoteAuthContext
         return peer.instance_id;
     }
     format!("peer:device:{device_id_str}")
+}
+
+/// Returns whether a connected `PeerInstance` must be tenant-filtered on
+/// `bot_events.v1` (always true for `PeerBotOnly`, or when the peer is
+/// registered as `RestrictedPeer` / not registered as `SameOwner`).
+pub(crate) fn peer_requires_colleague_event_isolation(
+    database_path: Option<&std::path::Path>,
+    auth: &RemoteAuthContext,
+) -> bool {
+    if auth.device_role != RemoteDeviceRole::PeerInstance {
+        return false;
+    }
+    if auth.permission_level == RemoteDevicePermissionLevel::PeerBotOnly {
+        return true;
+    }
+    let Some(db_path) = database_path else {
+        return true;
+    };
+    let device_id_str = auth.device_id.as_str();
+    if let Ok(conn) = open_migrated_database(db_path)
+        && let Ok(peers) = vibex_db::PeerInstanceRepository::list(&conn, false)
+        && let Some(peer) = peers.into_iter().find(|peer| {
+            peer.enabled
+                && (peer.credential_ref == device_id_str || peer.server_id == device_id_str)
+        })
+    {
+        return peer.trust_tier != vibex_core::PeerTrustTier::SameOwner;
+    }
+    true
 }
 
 /// Overwrites caller-supplied origin fields on inbound peer federation actions
@@ -10192,6 +10292,11 @@ fn stamp_verified_peer_origin(action: &mut vibex_core::RemoteBotAction, verified
             }
         }
         vibex_core::RemoteBotAction::ReceivePeerCollaborationResult {
+            origin_instance_id, ..
+        } => {
+            *origin_instance_id = Some(verified_origin.to_string());
+        }
+        vibex_core::RemoteBotAction::SendPeerNegotiationTurn {
             origin_instance_id, ..
         } => {
             *origin_instance_id = Some(verified_origin.to_string());
@@ -13201,6 +13306,153 @@ mod tests {
                 "PeerInstance steer must never reach RemoteBotService::steer_bot_message"
             );
 
+            // 2c. Colleague PeerBotOnly pairing must deny ListSessions, ListBots,
+            //     and SetBotPeerLinkPreset, while allowing ListDiscoverablePeerBots
+            //     and tagging actor_label as `peer:colleague:<origin>`.
+            let colleague_code =
+                RemoteTrustService::create_colleague_peer_pairing_code(&conn, Some(60_000))
+                    .unwrap();
+            let colleague_claimed = RemoteTrustService::claim_peer_instance_pairing_code(
+                &conn,
+                RemoteClaimPairingCodeRequest {
+                    pairing_code: colleague_code.pairing_code,
+                    display_name: "colleague-wang".to_string(),
+                    public_key: Some("peer-key-colleague".to_string()),
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                colleague_claimed.device.permission_level,
+                RemoteDevicePermissionLevel::PeerBotOnly
+            );
+            let colleague_auth = RemoteAuthProof {
+                device_id: colleague_claimed.device.device_id.clone(),
+                auth_token: colleague_claimed.auth_token,
+            };
+
+            let list_sessions_resp = post_agent(
+                router.clone(),
+                RemoteAgentRequest::ListSessions(RemoteAgentSessionListRequest {
+                    auth: colleague_auth.clone(),
+                    include_archived: Some(false),
+                    timeline_limit: Some(0),
+                }),
+            )
+            .await;
+            assert_eq!(list_sessions_resp.status, RemoteEnvelopeStatus::Error);
+            assert_eq!(
+                list_sessions_resp.error.as_ref().map(|e| e.code.as_str()),
+                Some("remote_permission_denied"),
+                "PeerBotOnly colleague must not list local sessions"
+            );
+
+            let list_bots_resp = post_agent(
+                router.clone(),
+                RemoteAgentRequest::BotRpc(vibex_core::RemoteBotRpcRequest {
+                    auth: colleague_auth.clone(),
+                    request: vibex_core::RemoteBotAction::ListBots {
+                        include_archived: false,
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(list_bots_resp.status, RemoteEnvelopeStatus::Error);
+            assert_eq!(
+                list_bots_resp.error.as_ref().map(|e| e.code.as_str()),
+                Some("remote_permission_denied"),
+                "PeerBotOnly colleague must not invoke non-federation ListBots"
+            );
+
+            let set_preset_resp = post_agent(
+                router.clone(),
+                RemoteAgentRequest::BotRpc(vibex_core::RemoteBotRpcRequest {
+                    auth: colleague_auth.clone(),
+                    request: vibex_core::RemoteBotAction::SetBotPeerLinkPreset {
+                        bot_id: vibex_core::BotId::new(),
+                        preset: vibex_core::BotPeerLinkPreset::TrustedAuto,
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(set_preset_resp.status, RemoteEnvelopeStatus::Error);
+            assert_eq!(
+                set_preset_resp.error.as_ref().map(|e| e.code.as_str()),
+                Some("remote_permission_denied"),
+                "PeerBotOnly colleague must never mutate host Bot peer link presets"
+            );
+
+            for owner_only_action in [
+                vibex_core::RemoteBotAction::ListPeerInboundCollaborations {
+                    bot_id: vibex_core::BotId::new(),
+                    include_terminal: true,
+                },
+                vibex_core::RemoteBotAction::ResolvePeerInboundCollaboration {
+                    collaboration_id: "pic_forged".to_string(),
+                    action: vibex_core::ResolvePeerInboundAction::SendReply {
+                        text: "Forged reply".to_string(),
+                    },
+                },
+                vibex_core::RemoteBotAction::CancelPeerCollaboration {
+                    delegation_id: "brc_forged".to_string(),
+                },
+                vibex_core::RemoteBotAction::ApproveOutboundPeerConsensus {
+                    delegation_id: "brc_forged".to_string(),
+                    approved: true,
+                },
+                vibex_core::RemoteBotAction::PromotePeerCollaborationToRoom {
+                    delegation_id: "brc_forged".to_string(),
+                    title: None,
+                },
+                vibex_core::RemoteBotAction::ListBotRoomSharedItems {
+                    room_id: "room_forged".to_string(),
+                },
+                vibex_core::RemoteBotAction::UpsertBotRoomSharedItem(
+                    vibex_core::UpsertBotRoomSharedItemRequest {
+                        id: None,
+                        room_id: "room_forged".to_string(),
+                        title: "Injected item".to_string(),
+                        assignee_instance_id: None,
+                        assignee_bot_id: None,
+                        assignee_label: None,
+                        status: vibex_core::BotRoomSharedItemStatus::Open,
+                        linked_pr_url: None,
+                    },
+                ),
+                vibex_core::RemoteBotAction::DeleteBotRoomSharedItem {
+                    room_id: "room_forged".to_string(),
+                    item_id: "brsi_forged".to_string(),
+                },
+            ] {
+                let denied_resp = post_agent(
+                    router.clone(),
+                    RemoteAgentRequest::BotRpc(vibex_core::RemoteBotRpcRequest {
+                        auth: colleague_auth.clone(),
+                        request: owner_only_action,
+                    }),
+                )
+                .await;
+                assert_eq!(denied_resp.status, RemoteEnvelopeStatus::Error);
+                assert_eq!(
+                    denied_resp.error.as_ref().map(|e| e.code.as_str()),
+                    Some("remote_permission_denied"),
+                    "PeerBotOnly colleague must never invoke owner-only inbound/cancel peer actions"
+                );
+            }
+
+            let discover_resp = post_agent(
+                router.clone(),
+                RemoteAgentRequest::BotRpc(vibex_core::RemoteBotRpcRequest {
+                    auth: colleague_auth,
+                    request: vibex_core::RemoteBotAction::ListDiscoverablePeerBots,
+                }),
+            )
+            .await;
+            assert_eq!(
+                discover_resp.status,
+                RemoteEnvelopeStatus::Ok,
+                "PeerBotOnly colleague must be permitted to call ListDiscoverablePeerBots"
+            );
+
             // Fail-closed check when `bot_service` is None on a DB-linked Bot session.
             let now_ms = unix_timestamp_ms();
             let bot_id = vibex_core::BotId::new();
@@ -13230,6 +13482,7 @@ mod tests {
                     accepted_offers: Vec::new(),
                     memory_config: vibex_core::BotMemoryConfig::default(),
                     look_around: vibex_core::BotLookAroundConfig::default(),
+                    peer_link_preset: vibex_core::BotPeerLinkPreset::Off,
                     created_at_ms: now_ms,
                     updated_at_ms: now_ms,
                     archived_at_ms: None,

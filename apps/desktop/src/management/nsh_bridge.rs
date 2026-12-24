@@ -33,9 +33,10 @@ use vibex_management_ui::{
     AgentProviderModalTab, AgentProviderModalView, AgentProviderProfileItem, AgentRouteGroupItem,
     AgentSidebarItem, AgentTargetInfo, AgentsSlice, GatewayLiveSlice, ManagementBridge,
     ManagementCommand, ManagementRoot, ManagementSnapshot, McpEditorDraftInit, McpSlice,
-    NativeImportCandidateView, NativeImportSourceGroupView, NavSummarySlice, PromptEditorDraftInit,
-    PromptsSlice, ProviderHealthTone, ProviderModelImportModalView, ProviderNativeImportModalView,
-    ProvidersSlice, SelectedAgentDetailView, SkillEditorDraftInit, SkillsSlice,
+    NativeImportCandidateView, NativeImportSourceGroupView, NavSummarySlice, PluginsSlice,
+    PromptEditorDraftInit, PromptsSlice, ProviderHealthTone, ProviderModelImportModalView,
+    ProviderNativeImportModalView, ProvidersSlice, SelectedAgentDetailView, SkillEditorDraftInit,
+    SkillsSlice,
 };
 use vibex_nsh_ui::NshLocale;
 
@@ -167,6 +168,7 @@ pub(super) struct ManagementNshState {
     cached_mcp: Option<Arc<McpSlice>>,
     cached_skills: Option<Arc<SkillsSlice>>,
     cached_prompts: Option<Arc<PromptsSlice>>,
+    cached_plugins: Option<Arc<PluginsSlice>>,
 }
 
 impl ManagementNshState {
@@ -413,7 +415,9 @@ impl ManagementCenter {
                             this.handle_nsh_management_command(cmd, window, cx);
                         })
                     });
-                    if updated.is_err() || matches!(updated, Ok(Err(_))) {
+                    if (updated.is_err() || matches!(updated, Ok(Err(_))))
+                        && this.upgrade().is_none()
+                    {
                         break;
                     }
                 }
@@ -463,7 +467,6 @@ impl ManagementCenter {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(cx.theme().background)
             .child(view.cached(gpui::StyleRefinement::default().size_full()))
             .children(auth_terminal_overlay)
             .into_any_element()
@@ -530,12 +533,15 @@ impl ManagementCenter {
             None
         };
 
+        let (plugins_count, plugins_attention) = self.plugins_nav_counts();
         let nav_slice = NavSummarySlice {
             agents_count: visible_agents.iter().filter(|a| a.added).count(),
             providers_count: self.providers.len(),
             mcp_count: self.snapshot.mcp_servers.len(),
             skills_count: self.snapshot.skills.len(),
             prompts_count: self.snapshot.prompts.len(),
+            plugins_count,
+            plugins_attention,
             gateway_running,
             gateway_port,
             remote_label,
@@ -653,6 +659,9 @@ impl ManagementCenter {
             ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_skills, skills_slice);
         let prompts =
             ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_prompts, prompts_slice);
+        let plugins_slice = self.build_plugins_slice();
+        let plugins =
+            ManagementNshState::reuse_or_update_arc(&mut self.nsh.cached_plugins, plugins_slice);
 
         let native_import_modal = self.build_native_import_modal_view();
         let agent_provider_modal = self.build_agent_provider_modal_view(locale);
@@ -676,6 +685,7 @@ impl ManagementCenter {
             mcp,
             skills,
             prompts,
+            plugins,
             native_import_modal,
             agent_provider_modal,
         }

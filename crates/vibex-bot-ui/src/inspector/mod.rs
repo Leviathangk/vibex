@@ -11,7 +11,11 @@ mod room;
 mod settings;
 mod workspace_tab;
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use nsh_core::prelude::*;
 use vibex_core::{
@@ -144,6 +148,12 @@ pub struct BotInspectorSignals {
     pub handover_expanded: Signal<bool>,
     pub files_expanded: Signal<bool>,
     pub managed_expanded: Signal<bool>,
+    pub peer_reply_drafts: Signal<HashMap<String, String>>,
+    pub peer_handoff_projects: Signal<HashMap<String, Option<vibex_core::ProjectId>>>,
+    pub peer_consensus_feedback: Signal<HashMap<String, String>>,
+    pub peer_consensus_edit_open: Signal<HashSet<String>>,
+    pub expanded_visit_ids: Signal<HashSet<String>>,
+    pub room_checklist_title: Signal<String>,
 }
 
 impl BotInspectorSignals {
@@ -242,6 +252,12 @@ impl BotInspectorSignals {
             handover_expanded: signal(false),
             files_expanded: signal(false),
             managed_expanded: signal(false),
+            peer_reply_drafts: signal(HashMap::new()),
+            peer_handoff_projects: signal(HashMap::new()),
+            peer_consensus_feedback: signal(HashMap::new()),
+            peer_consensus_edit_open: signal(HashSet::new()),
+            expanded_visit_ids: signal(HashSet::new()),
+            room_checklist_title: signal(String::new()),
         }
     }
 
@@ -965,6 +981,7 @@ mod tests {
             accepted_offers: Vec::new(),
             memory_config: BotMemoryConfig::default(),
             look_around: BotLookAroundConfig::default(),
+            peer_link_preset: Default::default(),
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
             archived_at_ms: None,
@@ -2366,12 +2383,13 @@ mod tests {
         let mut mounted = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
             Some(
                 view()
                     .w(px(340.0))
                     .h(px(720.0))
                     .child(render_room_inspector(
-                        &snap_c, &room_c, theme, bridge_c, sig,
+                        &snap_c, &room_c, theme, bridge_c, sig, clock,
                     )),
             )
         })
@@ -2447,6 +2465,7 @@ mod tests {
         let mounted_dd = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
             sig.room_synced_id.set(Some(room_dd.id.clone()));
             sig.room_member_dropdown_open.set(true);
             Some(
@@ -2454,7 +2473,7 @@ mod tests {
                     .w(px(340.0))
                     .h(px(720.0))
                     .child(render_room_inspector(
-                        &snap_dd, &room_dd, theme, bridge_dd, sig,
+                        &snap_dd, &room_dd, theme, bridge_dd, sig, clock,
                     )),
             )
         })
@@ -2472,6 +2491,7 @@ mod tests {
         let mounted_cfg = mount_optional_card(move || {
             let theme = SpaceTheme::for_mode(false);
             let sig = BotInspectorSignals::new();
+            let clock = crate::avatar::use_avatar_clock();
             sig.room_synced_id.set(Some(room_cfg.id.clone()));
             sig.room_title.set(room_cfg.title.clone());
             sig.room_settings_open.set(true);
@@ -2480,7 +2500,7 @@ mod tests {
                     .w(px(340.0))
                     .h(px(720.0))
                     .child(render_room_inspector(
-                        &snap_cfg, &room_cfg, theme, bridge_cfg, sig,
+                        &snap_cfg, &room_cfg, theme, bridge_cfg, sig, clock,
                     )),
             )
         })

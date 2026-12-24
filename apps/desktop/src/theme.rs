@@ -92,6 +92,22 @@ static ACTIVE_DARK: AtomicUsize = AtomicUsize::new(UNSET);
 /// panel behind it lets the image through.
 static WALLPAPER: AtomicBool = AtomicBool::new(false);
 
+/// Whether the docked left sidebar currently uses a frosted-glass / acrylic
+/// surface. Mirrored here so paint helpers without `VibexWorkbench` access
+/// (selected-row and sidebar button variants) stay aligned with the active
+/// appearance.
+static SIDEBAR_FROSTED_GLASS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the docked left sidebar currently renders on a frosted-glass surface.
+pub fn sidebar_frosted_glass_enabled() -> bool {
+    SIDEBAR_FROSTED_GLASS.load(Ordering::Relaxed)
+}
+
+/// Synchronizes the process-wide frosted-sidebar flag.
+pub fn set_sidebar_frosted_glass_active(enabled: bool) {
+    SIDEBAR_FROSTED_GLASS.store(enabled, Ordering::Relaxed);
+}
+
 /// Active unscaled window zoom (`window_scale_percent`, 75–200) and unscaled
 /// typography sizes mirrored whenever [`apply_appearance`] runs, so embedded
 /// `nsh_platform_gpui::AppView` hosts can separate `set_ui_scale` (interface
@@ -313,27 +329,301 @@ fn shared_code_font_family() -> gpui::SharedString {
 /// compile is reported and skipped — it never keeps the app from starting, and
 /// never hides the themes in its valid siblings.
 pub fn install_user_themes(home: &std::path::Path) {
+    let _ = reload_installed_themes(home);
+}
+
+/// Reloads user theme files from `home` alongside every enabled theme plugin
+/// persisted in `home/vibex.db` into the shared hot-reloadable catalog.
+pub fn reload_installed_themes(home: &std::path::Path) -> vibex_ui::ThemeCatalogReloadSummary {
+    let (registrations, visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    reload_user_and_plugin_themes(home, registrations)
+}
+
+static LAST_APPLIED_APPEARANCE: std::sync::LazyLock<
+    std::sync::Mutex<Option<(AppearanceUiState, Backdrop)>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+static ACTIVE_LIVE_PREVIEW_PAIR: std::sync::LazyLock<std::sync::Mutex<Option<(String, String)>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Returns `true` while a transient plugin theme try-on preview is active.
+pub fn has_live_plugin_theme_preview() -> bool {
+    ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
+/// Re-synchronizes system Light/Dark mode while keeping an active live plugin
+/// theme preview (and its staged Theme Pack v2 visuals) intact, while updating
+/// the remembered saved appearance so reverting later restores cleanly.
+pub fn resync_live_plugin_theme_preview_system_appearance(
+    saved_appearance: &AppearanceUiState,
+    backdrop: Backdrop,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    *LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((saved_appearance.clone(), backdrop));
+    let preview_pair = ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((light_id, dark_id)) = preview_pair {
+        let mut appearance = saved_appearance.clone();
+        appearance.theme_selection.light = Some(light_id);
+        appearance.theme_selection.dark = Some(dark_id);
+        apply_appearance_inner(&appearance, backdrop, Some(window), cx, false);
+    } else {
+        apply_appearance_inner(saved_appearance, backdrop, Some(window), cx, true);
+    }
+}
+
+/// Reloads user + enabled plugin themes from disk and immediately reapplies
+/// the active desktop appearance across GPUI and all mounted NSH views.
+pub fn reapply_installed_themes(home: &std::path::Path, window: Option<&mut Window>, cx: &mut App) {
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let _ = reload_installed_themes(home);
+    let saved = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((appearance, backdrop)) = saved {
+        apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    }
+}
+
+/// Temporarily paints a candidate plugin theme live across the desktop without
+/// persisting changes to SQLite, including Theme Pack v2 wallpapers,
+/// decorations, effects, and icon overrides when `visuals_source` is provided.
+///
+/// Returns the resolved `(light_id, dark_id)` pair applied for the preview.
+/// Call [`revert_live_plugin_theme_preview`] to restore the saved theme cleanly.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_live_plugin_theme(
+    home: &std::path::Path,
+    plugin_id: &vibex_core::PluginId,
+    plugin_slug: &str,
+    theme_id: &str,
+    theme_json: &str,
+    visuals_source: Option<(
+        Option<&std::path::Path>,
+        &vibex_core::PluginThemeContribution,
+    )>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) -> Result<(String, String), String> {
+    let (compiled, errors) =
+        vibex_ui::load_plugin_themes_str(plugin_id.as_str(), plugin_slug, "preview", theme_json)
+            .map_err(|error| error.to_string())?;
+    if compiled.is_empty() {
+        let reason = errors
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "theme preview contained no valid palettes".to_owned());
+        return Err(reason);
+    }
+
+    // When a theme pack ships paired Light and Dark palettes, match each mode
+    // to its corresponding palette so "Try theme" looks right immediately in
+    // either desktop appearance.
+    let light_id = compiled
+        .iter()
+        .find(|r| r.definition.id == theme_id && r.definition.mode == GpuiThemeMode::Light)
+        .or_else(|| {
+            compiled
+                .iter()
+                .find(|r| r.definition.mode == GpuiThemeMode::Light)
+        })
+        .map(|r| r.definition.id.to_owned())
+        .unwrap_or_else(|| theme_id.to_owned());
+    let dark_id = compiled
+        .iter()
+        .find(|r| r.definition.id == theme_id && r.definition.mode == GpuiThemeMode::Dark)
+        .or_else(|| {
+            compiled
+                .iter()
+                .find(|r| r.definition.mode == GpuiThemeMode::Dark)
+        })
+        .map(|r| r.definition.id.to_owned())
+        .unwrap_or_else(|| theme_id.to_owned());
+
+    let (mut registrations, mut visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    // Replace any existing registrations from the same plugin so previewing a
+    // newer release never loses to an already-installed version in the catalog.
+    registrations.retain(|reg| reg.plugin_id != plugin_id.as_str());
+    if let Some((asset_dir, contribution)) = visuals_source {
+        crate::plugin_theme_visuals::collect_visuals_for_optional_source(
+            &mut visuals_batch,
+            asset_dir,
+            contribution,
+            &compiled,
+        );
+    }
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    registrations.extend(compiled);
+    let _ = reload_user_and_plugin_themes(home, registrations);
+
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some((light_id.clone(), dark_id.clone()));
+
+    let (mut appearance, backdrop) = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| (AppearanceUiState::default(), Backdrop::Theme));
+    appearance.theme_selection.light = Some(light_id.clone());
+    appearance.theme_selection.dark = Some(dark_id.clone());
+    apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    Ok((light_id, dark_id))
+}
+
+/// Resolves the installed Light and Dark palette IDs belonging to a plugin
+/// slug from the live theme catalog (used when committing "Install & apply" or
+/// "Apply theme").
+pub fn resolved_plugin_theme_pair(plugin_slug: &str) -> (Option<String>, Option<String>) {
+    let prefix = format!("{plugin_slug}--");
+    let light_id = vibex_ui::themes_for(GpuiThemeMode::Light)
+        .find(|def| def.id.starts_with(&prefix))
+        .map(|def| def.id.to_owned());
+    let dark_id = vibex_ui::themes_for(GpuiThemeMode::Dark)
+        .find(|def| def.id.starts_with(&prefix))
+        .map(|def| def.id.to_owned());
+    (light_id, dark_id)
+}
+
+/// Restores the saved desktop theme and removes any transient preview palette.
+pub fn revert_live_plugin_theme_preview(
+    home: &std::path::Path,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    reapply_installed_themes(home, window, cx);
+}
+
+/// Injects a transient candidate theme plugin payload into the live catalog so
+/// users can try on a marketplace or local theme without modifying persisted
+/// SQLite state. Call [`reload_installed_themes`] to revert cleanly.
+pub fn apply_plugin_theme_preview(
+    home: &std::path::Path,
+    plugin_id: &vibex_core::PluginId,
+    plugin_slug: &str,
+    theme_json: &str,
+) -> Result<vibex_ui::ThemeCatalogReloadSummary, String> {
+    let (compiled, errors) =
+        vibex_ui::load_plugin_themes_str(plugin_id.as_str(), plugin_slug, "preview", theme_json)
+            .map_err(|error| error.to_string())?;
+    if compiled.is_empty() {
+        let reason = errors
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "theme preview contained no valid palettes".to_owned());
+        return Err(reason);
+    }
+    let (mut registrations, visuals_batch) = collect_enabled_plugin_themes_and_visuals(home);
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    registrations.extend(compiled);
+    Ok(reload_user_and_plugin_themes(home, registrations))
+}
+
+fn collect_enabled_plugin_themes_and_visuals(
+    home: &std::path::Path,
+) -> (
+    Vec<vibex_ui::PluginThemeRegistration>,
+    crate::plugin_theme_visuals::ThemeVisualsRegistry,
+) {
+    let db_path = home.join("vibex.db");
+    if !db_path.is_file() {
+        return (
+            Vec::new(),
+            crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
+        );
+    }
+    let service = vibex_config_switch::PluginConfigService::new(home, db_path);
+    let sources = match service.collect_enabled_plugin_themes() {
+        Ok(sources) => sources,
+        Err(error) => {
+            tracing::warn!(
+                code = %error.code,
+                "failed to collect enabled plugin themes: {error}"
+            );
+            return (
+                Vec::new(),
+                crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
+            );
+        }
+    };
+    let mut registrations = Vec::new();
+    let mut visuals_batch = crate::plugin_theme_visuals::ThemeVisualsRegistry::default();
+    for source in sources {
+        match vibex_ui::load_plugin_themes_str(
+            source.plugin_id.as_str(),
+            &source.plugin_slug,
+            &source.version,
+            &source.theme_json,
+        ) {
+            Ok((compiled, errors)) => {
+                for error in &errors {
+                    tracing::warn!(
+                        plugin = %source.plugin_id,
+                        code = error.stable_code(),
+                        "plugin theme entry skipped: {error}"
+                    );
+                }
+                crate::plugin_theme_visuals::collect_visuals_for_source(
+                    &mut visuals_batch,
+                    &source.install_dir,
+                    &source.contribution,
+                    &compiled,
+                );
+                registrations.extend(compiled);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %source.plugin_id,
+                    code = error.stable_code(),
+                    "plugin theme file skipped: {error}"
+                );
+            }
+        }
+    }
+    (registrations, visuals_batch)
+}
+
+/// Reloads user theme files from `home` alongside enabled plugin themes into
+/// the shared hot-reloadable catalog without requiring a desktop restart.
+pub fn reload_user_and_plugin_themes(
+    home: &std::path::Path,
+    plugin_themes: Vec<vibex_ui::PluginThemeRegistration>,
+) -> vibex_ui::ThemeCatalogReloadSummary {
     let directory = vibex_ui::theme_directory(home);
-    let (themes, errors) = vibex_ui::load_directory(&directory);
+    let (user_themes, errors) = vibex_ui::load_directory(&directory);
     for (path, error) in &errors {
         tracing::warn!(
             code = error.stable_code(),
             path = %path.display(),
-            "user theme skipped: {error}"
+            "user theme skipped during reload: {error}"
         );
     }
-    if themes.is_empty() {
-        return;
-    }
-    let count = themes.len();
-    match vibex_ui::install_custom_themes(themes) {
-        Ok(()) => tracing::info!(
-            count,
+    let summary = vibex_ui::reload_dynamic_themes(user_themes, plugin_themes);
+    if summary.user_theme_count > 0 || summary.plugin_theme_count > 0 {
+        tracing::info!(
+            generation = summary.generation,
+            user_count = summary.user_theme_count,
+            plugin_count = summary.plugin_theme_count,
+            skipped = summary.skipped_invalid_plugin_ids,
             directory = %directory.display(),
-            "user themes installed"
-        ),
-        Err(error) => tracing::warn!("user themes were not installed: {error}"),
+            "theme catalog reloaded"
+        );
     }
+    summary
 }
 
 fn shared_highlight_theme(mode: GpuiThemeMode) -> Arc<HighlightTheme> {
@@ -592,12 +882,42 @@ pub fn apply_appearance(
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
+    apply_appearance_inner(appearance, backdrop, window, cx, true);
+}
+
+fn apply_appearance_inner(
+    appearance: &AppearanceUiState,
+    backdrop: Backdrop,
+    window: Option<&mut Window>,
+    cx: &mut App,
+    remember: bool,
+) {
+    if remember {
+        *ACTIVE_LIVE_PREVIEW_PAIR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *LAST_APPLIED_APPEARANCE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((appearance.clone(), backdrop));
+    }
     // Pin the native chrome to the theme before anything reads the appearance.
     pin_native_appearance(appearance.theme, cx);
     match appearance.theme {
         ThemeMode::Light => Theme::change(ComponentThemeMode::Light, window, cx),
         ThemeMode::Dark => Theme::change(ComponentThemeMode::Dark, window, cx),
-        ThemeMode::System => Theme::sync_system_appearance(window, cx),
+        ThemeMode::System => {
+            if window.is_some() || !cx.has_global::<Theme>() {
+                Theme::sync_system_appearance(window, cx);
+            } else {
+                // On Linux `cx.window_appearance()` falls back to Light when no
+                // `Window` handle is supplied, which would spuriously flip a
+                // Dark Wayland/X11 session into Light during background theme
+                // reloads or plugin previews. Preserve the already-resolved mode.
+                let current_mode = Theme::global(cx).mode;
+                Theme::change(current_mode, None, cx);
+            }
+        }
     }
     // Install the selection before any token is read: everything below — the
     // highlight theme, the component colors, the washes — resolves against the
@@ -605,7 +925,15 @@ pub fn apply_appearance(
     // goes with it, because whether a container lets an image through is part
     // of the color it resolves to.
     set_active_selection(&appearance.theme_selection);
-    set_wallpaper_backdrop(backdrop);
+    let effective_backdrop = if backdrop.is_wallpaper()
+        || crate::plugin_theme_visuals::active_wallpaper(Theme::global(cx).is_dark()).is_some()
+    {
+        Backdrop::Wallpaper
+    } else {
+        backdrop
+    };
+    set_wallpaper_backdrop(effective_backdrop);
+    set_sidebar_frosted_glass_active(appearance.sidebar_frosted_glass);
     // Keep gpui's global animation flag in step with the user preference: the
     // vendored gpui snaps every `with_animation` element (modal slides, menu
     // fades, entrance lifts) to its end state and schedules no frames while it
@@ -748,7 +1076,7 @@ pub fn apply_appearance(
         // own container roles from the ones mapped above. The roles the catalog
         // owns rather than the framework have already faded, on the way through
         // `semantic_color`; setting the same alpha again lands on one color.
-        if backdrop.is_wallpaper() {
+        if effective_backdrop.is_wallpaper() {
             vibex_ui::let_wallpaper_through(theme, is_dark);
         }
         // Unified modal entrance & exit motion: calm 220ms quintic ease-out
@@ -759,7 +1087,7 @@ pub fn apply_appearance(
             .expect("static dialog enter curve is valid");
         theme.motion.distance_short = gpui::rems(0.375);
     });
-    if backdrop.is_wallpaper() {
+    if effective_backdrop.is_wallpaper() {
         restore_window_plate(cx);
     }
     apply_code_font_weight(appearance.code_font.weight, cx);
@@ -782,6 +1110,154 @@ pub fn apply_appearance(
 fn restore_window_plate(cx: &mut App) {
     let authored = page_plate(Theme::global(cx).is_dark());
     Theme::global_mut(cx).tokens.background = authored.into();
+}
+
+/// Whether the main workbench window should expose OS window blur behind its
+/// docked left sidebar.
+///
+/// When a custom wallpaper is active, the wallpaper layer owns the window's
+/// backdrop (including a blurred frosted pass behind the sidebar), so the OS
+/// window stays opaque to what sits behind Vibex.
+pub fn sidebar_window_blur_active(appearance: &AppearanceUiState, has_wallpaper: bool) -> bool {
+    appearance.sidebar_frosted_glass && !has_wallpaper
+}
+
+/// Platform window background appearance for the main workbench window.
+///
+/// Enables `WindowBackgroundAppearance::Blurred` on all desktop platforms when
+/// frosted glass is active without a wallpaper:
+/// - macOS: native `NSVisualEffectView` vibrancy behind the window
+/// - Windows 11 22H2+: native DWM Acrylic (`DWMSBT_TRANSIENTWINDOW`)
+/// - Linux Wayland: `ext-background-effect` / `kde-blur` where supported,
+///   staying softly translucent on compositors without blur (e.g. GNOME)
+/// - Linux X11: transparent visual with soft translucency
+pub fn workbench_window_background(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+) -> gpui::WindowBackgroundAppearance {
+    if sidebar_window_blur_active(appearance, has_wallpaper) {
+        gpui::WindowBackgroundAppearance::Blurred
+    } else if cfg!(target_os = "linux") {
+        gpui::WindowBackgroundAppearance::Transparent
+    } else {
+        gpui::WindowBackgroundAppearance::Opaque
+    }
+}
+
+/// Synchronizes the main workbench window's OS background appearance at
+/// runtime (hot-toggleable on macOS, Windows, and Linux without recreating the
+/// window).
+pub fn apply_workbench_window_backdrop(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+    window: &mut Window,
+) {
+    set_sidebar_frosted_glass_active(appearance.sidebar_frosted_glass);
+    window.set_background_appearance(workbench_window_background(appearance, has_wallpaper));
+}
+
+/// Recessed translucent glass track behind segmented controls (such as the
+/// `Projects | Bots` switcher) over the frosted sidebar.
+pub fn sidebar_frosted_track_surface(is_dark: bool) -> Hsla {
+    if is_dark {
+        gpui::black().opacity(0.24)
+    } else {
+        semantic_color_for(active_theme(GpuiThemeMode::Light), "foreground").alpha(0.065)
+    }
+}
+
+/// Elevated translucent glass fill for active tabs, active segmented thumbs,
+/// and selected/pressed controls over the frosted sidebar.
+pub fn sidebar_frosted_control_surface(is_dark: bool) -> Hsla {
+    if is_dark {
+        semantic_color_for(active_theme(GpuiThemeMode::Dark), "foreground").alpha(0.14)
+    } else {
+        page_plate(false).alpha(0.68)
+    }
+}
+
+/// Translucent hover wash for icon/toolbar buttons sitting on the frosted
+/// sidebar.
+pub fn sidebar_frosted_control_hover(is_dark: bool) -> Hsla {
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
+        0.09
+    } else {
+        0.075
+    })
+}
+
+/// Subtle specular hairline border for elevated glass pills and tracks on the
+/// frosted sidebar.
+pub fn sidebar_frosted_control_border(is_dark: bool) -> Hsla {
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(if is_dark {
+        0.13
+    } else {
+        0.10
+    })
+}
+
+/// Translucent section header surface for grouped multi-instance headers over
+/// the frosted sidebar.
+pub fn sidebar_frosted_section_surface(is_dark: bool, is_focal: bool, hovered: bool) -> Hsla {
+    let alpha = if hovered {
+        if is_dark { 0.125 } else { 0.085 }
+    } else if is_focal {
+        if is_dark { 0.09 } else { 0.06 }
+    } else if is_dark {
+        0.055
+    } else {
+        0.035
+    };
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
+}
+
+/// Translucent glass highlight for selected and move-selected session rows
+/// over the frosted sidebar.
+pub fn sidebar_frosted_selection_surface(is_dark: bool, move_selected: bool) -> Hsla {
+    let alpha = match (is_dark, move_selected) {
+        (true, false) => 0.12,
+        (true, true) => 0.18,
+        (false, false) => 0.09,
+        (false, true) => 0.14,
+    };
+    semantic_color_for(active_theme(model_mode(is_dark)), "foreground").alpha(alpha)
+}
+
+/// Surface fill for the docked inline left sidebar.
+///
+/// Keeps the standard theme sidebar fill when frosted glass is off. When
+/// frosted glass is on, applies a calibrated translucent tint so native
+/// vibrancy / Windows Acrylic / blurred wallpaper shines through while keeping
+/// labels, icons, and badges crisp across light, dark, and high-contrast modes.
+pub fn inline_sidebar_surface(
+    appearance: &AppearanceUiState,
+    has_wallpaper: bool,
+    is_dark: bool,
+) -> Hsla {
+    if !appearance.sidebar_frosted_glass {
+        return semantic_color("sidebar", is_dark);
+    }
+    let authored = semantic_color_for(active_theme(model_mode(is_dark)), "sidebar");
+    let alpha = if has_wallpaper {
+        if appearance.high_contrast {
+            if is_dark { 0.78 } else { 0.74 }
+        } else if is_dark {
+            0.50
+        } else {
+            0.42
+        }
+    } else if appearance.high_contrast {
+        if is_dark { 0.88 } else { 0.90 }
+    } else if cfg!(target_os = "linux") {
+        // Slightly firmer tint on Linux so compositors without blur (such as
+        // GNOME Mutter or X11) stay softly translucent yet easily readable.
+        if is_dark { 0.72 } else { 0.78 }
+    } else if is_dark {
+        0.62
+    } else {
+        0.68
+    };
+    authored.alpha(alpha)
 }
 
 pub fn scaled_font_size(size: u16, window_scale_percent: u16) -> gpui::Pixels {
@@ -872,6 +1348,7 @@ mod tests {
         light: usize,
         dark: usize,
         wallpaper: bool,
+        frosted_sidebar: bool,
     }
 
     impl SlotRestore {
@@ -880,6 +1357,7 @@ mod tests {
                 light: mode_slot(GpuiThemeMode::Light).load(Ordering::Relaxed),
                 dark: mode_slot(GpuiThemeMode::Dark).load(Ordering::Relaxed),
                 wallpaper: wallpaper_backdrop(),
+                frosted_sidebar: sidebar_frosted_glass_enabled(),
             }
         }
     }
@@ -889,6 +1367,7 @@ mod tests {
             mode_slot(GpuiThemeMode::Light).store(self.light, Ordering::Relaxed);
             mode_slot(GpuiThemeMode::Dark).store(self.dark, Ordering::Relaxed);
             WALLPAPER.store(self.wallpaper, Ordering::Relaxed);
+            SIDEBAR_FROSTED_GLASS.store(self.frosted_sidebar, Ordering::Relaxed);
         }
     }
 
@@ -1557,5 +2036,316 @@ mod tests {
             resolve_interface_font_family_with(Some("Inter Variable"), false, &[]).as_ref(),
             "Inter Variable"
         );
+    }
+
+    #[test]
+    fn sidebar_frosted_glass_policy_covers_os_blur_and_wallpaper_modes() {
+        let mut appearance = AppearanceUiState::default();
+        assert!(appearance.sidebar_frosted_glass);
+        assert!(sidebar_window_blur_active(&appearance, false));
+        assert_eq!(
+            workbench_window_background(&appearance, false),
+            gpui::WindowBackgroundAppearance::Blurred
+        );
+        // Custom wallpaper keeps the window opaque to the desktop behind it
+        // while the sidebar renders over a blurred wallpaper layer instead.
+        assert!(!sidebar_window_blur_active(&appearance, true));
+        assert_ne!(
+            workbench_window_background(&appearance, true),
+            gpui::WindowBackgroundAppearance::Blurred
+        );
+
+        let dark_os = inline_sidebar_surface(&appearance, false, true);
+        let light_os = inline_sidebar_surface(&appearance, false, false);
+        assert!(dark_os.a > 0.5 && dark_os.a < 0.85);
+        assert!(light_os.a > 0.5 && light_os.a < 0.85);
+
+        let dark_wp = inline_sidebar_surface(&appearance, true, true);
+        let light_wp = inline_sidebar_surface(&appearance, true, false);
+        assert!(dark_wp.a > 0.35 && dark_wp.a < dark_os.a);
+        assert!(light_wp.a > 0.35 && light_wp.a < light_os.a);
+
+        appearance.high_contrast = true;
+        assert!(inline_sidebar_surface(&appearance, false, true).a > dark_os.a);
+        assert!(inline_sidebar_surface(&appearance, false, false).a > light_os.a);
+
+        appearance.sidebar_frosted_glass = false;
+        assert!(!sidebar_window_blur_active(&appearance, false));
+        assert!(!sidebar_window_blur_active(&appearance, true));
+
+        // Frosted sidebar controls stay genuinely translucent in both modes so
+        // the underlying blur/wallpaper remains visible through tabs & pills.
+        for is_dark in [true, false] {
+            assert!(sidebar_frosted_track_surface(is_dark).a < 0.4);
+            assert!(sidebar_frosted_control_surface(is_dark).a < 0.8);
+            assert!(sidebar_frosted_control_hover(is_dark).a < 0.2);
+            assert!(sidebar_frosted_control_border(is_dark).a < 0.25);
+            assert!(
+                sidebar_frosted_selection_surface(is_dark, true).a
+                    > sidebar_frosted_selection_surface(is_dark, false).a
+            );
+            assert!(
+                sidebar_frosted_section_surface(is_dark, true, true).a
+                    > sidebar_frosted_section_surface(is_dark, true, false).a
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn system_theme_without_window_preserves_resolved_dark_mode(cx: &mut gpui::TestAppContext) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let _native = NativeAppearanceRestore::capture();
+        cx.update(gpui_component::init);
+
+        cx.update(|cx| {
+            Theme::change(ComponentThemeMode::Dark, None, cx);
+            assert!(Theme::global(cx).is_dark());
+
+            let system_appearance = AppearanceUiState {
+                theme: ThemeMode::System,
+                ..Default::default()
+            };
+            apply_appearance(&system_appearance, Backdrop::Theme, None, cx);
+            assert!(
+                Theme::global(cx).is_dark(),
+                "background system-mode reapply without a window must not flip Dark to Light"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn plugin_theme_wallpaper_activates_and_reverts_backdrop_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        let _native = NativeAppearanceRestore::capture();
+        cx.update(gpui_component::init);
+
+        let dir = tempfile::tempdir().unwrap();
+        let wp_path = dir.path().join("wp.png");
+        std::fs::write(&wp_path, b"fake-png").unwrap();
+
+        let (compiled, errs) = vibex_ui::load_plugin_themes_str(
+            "vibex-ai.wp-test",
+            "wp-test",
+            "0.1.0",
+            r##"{"schemaVersion":"vibex-theme-file.v1","themes":[{"id":"pine-dark","name":"Pine Dark","mode":"dark","semanticColors":{"background":"#0d1612","foreground":"#f4efe4"}}]}"##,
+        )
+        .unwrap();
+        assert!(errs.is_empty());
+
+        let contrib = vibex_core::PluginThemeContribution {
+            path: "themes/pine.json".to_owned(),
+            wallpaper: Some(vibex_core::PluginThemeWallpaper {
+                dark: Some("wp.png".to_owned()),
+                dim_percent: Some(50),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut visuals = crate::plugin_theme_visuals::ThemeVisualsRegistry::default();
+        crate::plugin_theme_visuals::collect_visuals_for_source(
+            &mut visuals,
+            dir.path(),
+            &contrib,
+            &compiled,
+        );
+        let _ = vibex_ui::reload_dynamic_themes(Vec::new(), compiled);
+        crate::plugin_theme_visuals::replace_all_visuals(visuals);
+
+        let mut appearance = AppearanceUiState {
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        appearance.theme_selection.select_dark("wp-test--pine-dark");
+
+        cx.update(|cx| {
+            apply_appearance(&appearance, Backdrop::Theme, None, cx);
+            assert!(
+                wallpaper_backdrop(),
+                "plugin wallpaper must activate wallpaper backdrop even without a personal wallpaper"
+            );
+            let theme = Theme::global(cx);
+            assert!(
+                theme.background.a < 1.0,
+                "page container should fade to reveal the plugin wallpaper"
+            );
+            assert_eq!(
+                theme.tokens.background.color.a, 1.0,
+                "window base plate must stay opaque via restore_window_plate"
+            );
+        });
+
+        // Clearing plugin visuals and reapplying saved Backdrop::Theme must
+        // restore opaque surfaces immediately without lingering translucency.
+        crate::plugin_theme_visuals::replace_all_visuals(
+            crate::plugin_theme_visuals::ThemeVisualsRegistry::default(),
+        );
+        let _ = vibex_ui::reload_dynamic_themes(Vec::new(), Vec::new());
+
+        cx.update(|cx| {
+            reapply_installed_themes(dir.path(), None, cx);
+            assert!(
+                !wallpaper_backdrop(),
+                "uninstalling the wallpaper plugin must clear wallpaper backdrop"
+            );
+            assert_eq!(
+                Theme::global(cx).background.a,
+                1.0,
+                "page background must return to full opacity after plugin uninstall"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn preview_live_plugin_theme_activates_full_v2_visuals_and_reverts_cleanly(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let _guard = slot_guard();
+        let _slots = SlotRestore::capture();
+        cx.update(gpui_component::init);
+
+        let home = tempfile::tempdir().unwrap();
+        let preview_assets = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(preview_assets.path().join("assets/icons")).unwrap();
+        std::fs::write(
+            preview_assets.path().join("assets/wallpaper-dark.jpg"),
+            b"fake-dark-wp",
+        )
+        .unwrap();
+        std::fs::write(
+            preview_assets.path().join("assets/hat.png"),
+            b"\x89PNG\r\n\x1a\nfake-hat",
+        )
+        .unwrap();
+        let svg_bytes =
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"><circle cx=\"8\" cy=\"8\" r=\"5\"/></svg>";
+        std::fs::write(
+            preview_assets.path().join("assets/icons/send.svg"),
+            svg_bytes,
+        )
+        .unwrap();
+
+        let theme_json = r##"{
+            "schemaVersion": "vibex-theme-file.v1",
+            "themes": [
+                {
+                    "id": "holiday-dark",
+                    "name": "Holiday Dark",
+                    "mode": "dark",
+                    "semanticColors": {
+                        "background": "#0d1612",
+                        "foreground": "#f4efe4",
+                        "primary": "#d64545"
+                    }
+                },
+                {
+                    "id": "holiday-light",
+                    "name": "Holiday Light",
+                    "mode": "light",
+                    "semanticColors": {
+                        "background": "#fcf9f2",
+                        "foreground": "#1a261f",
+                        "primary": "#b91c1c"
+                    }
+                }
+            ]
+        }"##;
+        let contrib = vibex_core::PluginThemeContribution {
+            path: "themes/holiday.json".to_owned(),
+            wallpaper: Some(vibex_core::PluginThemeWallpaper {
+                dark: Some("assets/wallpaper-dark.jpg".to_owned()),
+                dim_percent: Some(36),
+                ..Default::default()
+            }),
+            icon_overrides: std::collections::BTreeMap::from([(
+                "composer_send".to_owned(),
+                "assets/icons/send.svg".to_owned(),
+            )]),
+            decorations: vec![vibex_core::PluginThemeDecoration {
+                slot: vibex_core::PluginThemeDecorationSlot::ComposerTopLeft,
+                asset: "assets/hat.png".to_owned(),
+                width: 48.0,
+                height: 44.0,
+                offset_x: -10.0,
+                offset_y: -20.0,
+                opacity: Some(0.95),
+                mode: None,
+            }],
+            effects: Some(vibex_core::PluginThemeEffects {
+                composer_border: Some(vibex_core::PluginComposerBorderEffect {
+                    kind: "festive_shimmer".to_owned(),
+                    colors: vec!["#c7343a".to_owned(), "#e6b85c".to_owned()],
+                    intensity: Some(0.78),
+                    animated: true,
+                }),
+                ambient: Some(vibex_core::PluginAmbientEffect {
+                    kind: "snowfall".to_owned(),
+                    colors: vec!["#ffffff".to_owned()],
+                    density: Some(0.55),
+                    speed: Some(0.8),
+                    opacity: Some(0.45),
+                }),
+            }),
+        };
+
+        let saved_appearance = AppearanceUiState {
+            theme: ThemeMode::Dark,
+            ..Default::default()
+        };
+        let plugin_id = vibex_core::PluginId::parse("acme.holiday-preview").unwrap();
+
+        cx.update(|cx| {
+            apply_appearance(&saved_appearance, Backdrop::Theme, None, cx);
+            assert!(!has_live_plugin_theme_preview());
+            assert!(!wallpaper_backdrop());
+
+            let (light_id, dark_id) = preview_live_plugin_theme(
+                home.path(),
+                &plugin_id,
+                "holiday-preview",
+                "holiday-preview--holiday-dark",
+                theme_json,
+                Some((Some(preview_assets.path()), &contrib)),
+                None,
+                cx,
+            )
+            .expect("live theme v2 preview should succeed");
+            assert_eq!(light_id, "holiday-preview--holiday-light");
+            assert_eq!(dark_id, "holiday-preview--holiday-dark");
+            assert!(has_live_plugin_theme_preview());
+            assert!(
+                wallpaper_backdrop(),
+                "uninstalled Theme Pack v2 live try-on must activate wallpaper backdrop"
+            );
+            assert!(
+                Theme::global(cx).background.a < 1.0,
+                "page background should fade to show the preview wallpaper"
+            );
+            let (wp_path, _) = crate::plugin_theme_visuals::active_wallpaper(true)
+                .expect("preview wallpaper must resolve for dark mode");
+            assert!(wp_path.ends_with("assets/wallpaper-dark.jpg"));
+            let icon_key = crate::plugin_theme_visuals::themed_icon_path("composer_send", true)
+                .expect("preview icon override must resolve");
+            assert_eq!(
+                crate::plugin_theme_visuals::load_dynamic_asset(&icon_key).as_deref(),
+                Some(svg_bytes.as_slice())
+            );
+            assert!(crate::plugin_theme_visuals::composer_glow_shadows(true, true).is_some());
+            assert_eq!(
+                crate::plugin_theme_visuals::render_composer_decorations(true).len(),
+                1
+            );
+
+            revert_live_plugin_theme_preview(home.path(), None, cx);
+            assert!(!has_live_plugin_theme_preview());
+            assert!(!wallpaper_backdrop());
+            assert_eq!(Theme::global(cx).background.a, 1.0);
+            assert!(crate::plugin_theme_visuals::active_wallpaper(true).is_none());
+            assert!(crate::plugin_theme_visuals::themed_icon_path("composer_send", true).is_none());
+            assert!(crate::plugin_theme_visuals::composer_glow_shadows(true, true).is_none());
+        });
     }
 }

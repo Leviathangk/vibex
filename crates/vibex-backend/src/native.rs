@@ -167,6 +167,7 @@ impl NativeBackend {
         )
         .with_bot(self.clone())
         .with_forge(self.clone())
+        .with_plugin(self.clone())
     }
 }
 
@@ -7516,6 +7517,179 @@ impl crate::BotBackend for NativeBackend {
         })
     }
 
+    fn set_bot_peer_link_preset(
+        &self,
+        bot_id: vibex_core::BotId,
+        preset: vibex_core::BotPeerLinkPreset,
+    ) -> BackendFuture<'_, vibex_core::BotRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .set_bot_peer_link_preset(&bot_id, preset)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_bot_peer_link_overrides(
+        &self,
+        bot_id: vibex_core::BotId,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerLinkOverride>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_bot_peer_link_overrides(&bot_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn upsert_bot_peer_link_override(
+        &self,
+        request: vibex_core::UpsertBotPeerLinkOverrideRequest,
+    ) -> BackendFuture<'_, vibex_core::BotPeerLinkOverride> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .upsert_bot_peer_link_override(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn remove_bot_peer_link_override(
+        &self,
+        bot_id: vibex_core::BotId,
+        instance_id: String,
+    ) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .remove_bot_peer_link_override(&bot_id, &instance_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_peer_inbound_collaborations(
+        &self,
+        bot_id: vibex_core::BotId,
+        include_terminal: bool,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotPeerInboundCollaborationRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_peer_inbound_collaborations(&bot_id, include_terminal)
+                .map_err(Into::into)
+        })
+    }
+
+    fn resolve_peer_inbound_collaboration(
+        &self,
+        collaboration_id: String,
+        action: vibex_core::ResolvePeerInboundAction,
+    ) -> BackendFuture<'_, vibex_core::BotPeerInboundCollaborationRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .resolve_peer_inbound_collaboration(&collaboration_id, action)
+                .await
+                .map_err(Into::into)
+        })
+    }
+
+    fn cancel_peer_collaboration(
+        &self,
+        delegation_id: String,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .cancel_peer_collaboration(&delegation_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn approve_outbound_peer_consensus(
+        &self,
+        delegation_id: String,
+        approved: bool,
+    ) -> BackendFuture<'_, vibex_core::BotRemoteDelegationRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .approve_outbound_peer_consensus(&delegation_id, approved)
+                .map_err(Into::into)
+        })
+    }
+
+    fn promote_peer_collaboration_to_room(
+        &self,
+        delegation_id: String,
+        title: Option<String>,
+    ) -> BackendFuture<'_, vibex_core::BotRoomRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .promote_peer_collaboration_to_room(&delegation_id, title)
+                .map_err(Into::into)
+        })
+    }
+
+    fn list_bot_room_shared_items(
+        &self,
+        room_id: String,
+    ) -> BackendFuture<'_, Vec<vibex_core::BotRoomSharedItemRecord>> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime
+                .bots()
+                .list_bot_room_shared_items(&room_id)
+                .map_err(Into::into)
+        })
+    }
+
+    fn upsert_bot_room_shared_item(
+        &self,
+        request: vibex_core::UpsertBotRoomSharedItemRequest,
+    ) -> BackendFuture<'_, vibex_core::BotRoomSharedItemRecord> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .upsert_bot_room_shared_item(request)
+                .map_err(Into::into)
+        })
+    }
+
+    fn delete_bot_room_shared_item(
+        &self,
+        room_id: String,
+        item_id: String,
+    ) -> BackendFuture<'_, bool> {
+        let runtime = self.runtime.clone();
+        Box::pin(async move {
+            runtime.ensure_accepting_actions()?;
+            runtime
+                .bots()
+                .delete_bot_room_shared_item(&room_id, &item_id)
+                .map_err(Into::into)
+        })
+    }
+
     fn list_remote_delegations(
         &self,
         bot_id: Option<vibex_core::BotId>,
@@ -8562,6 +8736,523 @@ impl crate::ForgeBackend for NativeBackend {
     }
 }
 
+async fn run_plugin_service_blocking<T, F>(
+    home_dir: std::path::PathBuf,
+    db_path: std::path::PathBuf,
+    operation: F,
+) -> BackendResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(vibex_config_switch::PluginConfigService) -> vibex_core::VibexResult<T>
+        + Send
+        + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let service = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+        operation(service)
+    })
+    .await
+    .map_err(|error| {
+        BackendError::failed(
+            "plugin_service_task_failed",
+            format!("the plugin service task did not complete: {error}"),
+        )
+    })?
+    .map_err(Into::into)
+}
+
+#[cfg(test)]
+fn plugin_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+impl crate::PluginBackend for NativeBackend {
+    fn list_installed_plugins(&self) -> BackendFuture<'_, vibex_core::PluginInstalledListResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.list_installed_plugins()
+            })
+            .await
+        })
+    }
+
+    fn get_plugin_detail(
+        &self,
+        request: vibex_core::PluginDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginDetailResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.get_plugin_detail(&request.plugin_id)
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_enabled(
+        &self,
+        request: MutationRequest<vibex_core::PluginSetEnabledRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_enabled(payload)
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_settings(
+        &self,
+        request: MutationRequest<vibex_core::PluginSettingsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_settings(payload)
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_secret(
+        &self,
+        request: MutationRequest<vibex_core::PluginSecretSetRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginSecretStatus> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_secret(payload)
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_permissions(
+        &self,
+        request: MutationRequest<vibex_core::PluginPermissionsUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_permissions(payload)
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_auto_update(
+        &self,
+        request: MutationRequest<vibex_core::PluginAutoUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_auto_update(payload)
+            })
+            .await
+        })
+    }
+
+    fn set_plugin_tools_exposed(
+        &self,
+        request: MutationRequest<vibex_core::PluginToolsExposedRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_plugin_tools_exposed(payload)
+            })
+            .await
+        })
+    }
+
+    fn mark_plugins_kept(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.mark_plugins_kept(payload)
+            })
+            .await
+        })
+    }
+
+    fn batch_disable_plugins(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.batch_disable_plugins(payload)
+            })
+            .await
+        })
+    }
+
+    fn batch_uninstall_plugins(
+        &self,
+        request: MutationRequest<vibex_core::PluginBatchIdsRequest>,
+    ) -> BackendFuture<'_, vibex_core::PluginBatchResult> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.batch_uninstall_plugins(payload)
+            })
+            .await
+        })
+    }
+
+    fn search_plugin_market(
+        &self,
+        request: vibex_core::PluginMarketSearchRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketSearchResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.search_plugin_market(request)
+            })
+            .await
+        })
+    }
+
+    fn get_plugin_market_detail(
+        &self,
+        request: vibex_core::PluginMarketDetailRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginMarketDetail> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.get_plugin_market_detail(request)
+            })
+            .await
+        })
+    }
+
+    fn get_plugin_market_icon(
+        &self,
+        plugin_id: vibex_core::PluginId,
+    ) -> BackendFuture<'_, MarketIcon> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.get_plugin_market_icon(&plugin_id)
+            })
+            .await
+        })
+    }
+
+    fn inspect_plugin_install(
+        &self,
+        request: vibex_core::PluginInstallInspectRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginInstallPlan> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.inspect_plugin_install(request)
+            })
+            .await
+        })
+    }
+
+    fn install_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginInstallRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let idempotency_key = request.idempotency_key;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.install_plugin(payload, idempotency_key.as_deref())
+            })
+            .await
+        })
+    }
+
+    fn check_plugin_updates(&self) -> BackendFuture<'_, vibex_core::PluginUpdateCheckResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| service.check_plugin_updates())
+                .await
+        })
+    }
+
+    fn update_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginUpdateRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let idempotency_key = request.idempotency_key;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.update_plugin(payload, idempotency_key.as_deref())
+            })
+            .await
+        })
+    }
+
+    fn switch_plugin_version(
+        &self,
+        request: MutationRequest<vibex_core::PluginSwitchVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let idempotency_key = request.idempotency_key;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.switch_plugin_version(payload, idempotency_key.as_deref())
+            })
+            .await
+        })
+    }
+
+    fn pin_plugin_version(
+        &self,
+        request: MutationRequest<vibex_core::PluginPinVersionRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.pin_plugin_version(payload)
+            })
+            .await
+        })
+    }
+
+    fn uninstall_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginUninstallRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.uninstall_plugin(payload)
+            })
+            .await
+        })
+    }
+
+    fn check_local_plugin(
+        &self,
+        request: vibex_core::PluginLocalCheckRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginCheckReport> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.check_local_plugin(std::path::Path::new(&request.directory))
+            })
+            .await
+        })
+    }
+
+    fn attach_local_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginLocalAttachRequest>,
+    ) -> BackendFuture<'_, vibex_core::InstalledPlugin> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            request.validate()?;
+            let payload = request.payload;
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.attach_local_plugin(payload)
+            })
+            .await
+        })
+    }
+
+    fn preview_plugin_theme(
+        &self,
+        request: vibex_core::PluginThemePreviewRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginThemePreviewPayload> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.preview_plugin_theme(request)
+            })
+            .await
+        })
+    }
+
+    fn get_publisher_account(
+        &self,
+    ) -> BackendFuture<'_, Option<vibex_core::PluginPublisherAccount>> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.get_publisher_account()
+            })
+            .await
+        })
+    }
+
+    fn start_publisher_device_auth(
+        &self,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthChallenge> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.start_publisher_device_auth()
+            })
+            .await
+        })
+    }
+
+    fn poll_publisher_device_auth(
+        &self,
+        request: vibex_core::PluginPublisherDeviceAuthPollRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginPublisherDeviceAuthStatus> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.poll_publisher_device_auth(request)
+            })
+            .await
+        })
+    }
+
+    fn sign_out_publisher(&self, _request: MutationRequest<()>) -> BackendFuture<'_, ()> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| service.sign_out_publisher())
+                .await
+        })
+    }
+
+    fn list_my_published_plugins(&self) -> BackendFuture<'_, vibex_core::PublishedPluginsResponse> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, |service| {
+                service.list_published_plugins_full()
+            })
+            .await
+        })
+    }
+
+    fn publish_plugin(
+        &self,
+        request: MutationRequest<vibex_core::PluginPublishRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginVersion> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        let idem = request.idempotency_key.clone();
+        let payload = request.payload;
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.publish_plugin(payload, idem.as_deref())
+            })
+            .await
+        })
+    }
+
+    fn set_published_visibility(
+        &self,
+        request: MutationRequest<vibex_core::PluginVisibilityRequest>,
+    ) -> BackendFuture<'_, vibex_core::PublishedPluginSummary> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        let payload = request.payload;
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.set_published_visibility(payload)
+            })
+            .await
+        })
+    }
+
+    fn withdraw_published_version(
+        &self,
+        request: MutationRequest<vibex_core::PluginWithdrawVersionRequest>,
+    ) -> BackendFuture<'_, ()> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        let payload = request.payload;
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.withdraw_published_version(payload)
+            })
+            .await
+        })
+    }
+
+    fn fetch_plugin_ui_bundle(
+        &self,
+        request: vibex_core::PluginUiBundleRequest,
+    ) -> BackendFuture<'_, vibex_core::PluginUiBundleBytes> {
+        let home_dir = self.runtime.config().home_dir.clone();
+        let db_path = self.runtime.config().database_path.clone();
+        Box::pin(async move {
+            run_plugin_service_blocking(home_dir, db_path, move |service| {
+                service.fetch_plugin_ui_bundle(request)
+            })
+            .await
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8792,5 +9483,161 @@ mod tests {
             .expect("summary returned");
         assert_eq!(summary.end_reason, "test_done");
         assert!(backend.get_bot_live_snapshot().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_plugin_backend_round_trips_persisted_state() {
+        let root = tempfile::tempdir().expect("temp runtime home");
+        let runtime = DesktopRuntime::start(
+            vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(root.path()),
+        )
+        .await
+        .expect("isolated runtime starts");
+        let backend = Arc::new(NativeBackend::new(runtime));
+        let facade = backend.facade();
+        let db_path = backend.runtime().config().database_path.clone();
+
+        let plugin_id = vibex_core::PluginId::parse("acme.midnight-theme").expect("valid id");
+        let stale_ts = plugin_now_ms() - vibex_core::PLUGIN_IDLE_SUGGESTION_MS - 10_000;
+        let manifest = vibex_core::PluginManifest {
+            schema_version: vibex_core::PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            id: plugin_id.clone(),
+            slug: "midnight-theme".to_owned(),
+            name: "Midnight Theme".to_owned(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: None,
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "High-contrast dark theme pack".to_owned(),
+            description_locales: std::collections::BTreeMap::new(),
+            category: vibex_core::PluginCategory::Theme,
+            tags: vec!["theme".to_owned()],
+            icon: None,
+            homepage: None,
+            repository: None,
+            contributes: vibex_core::PluginContributes::default(),
+            capabilities: vibex_core::PluginCapabilities::default(),
+        };
+        let record = vibex_core::InstalledPlugin {
+            plugin_id: plugin_id.clone(),
+            slug: "midnight-theme".to_owned(),
+            display_name: "Midnight Theme".to_owned(),
+            source_kind: vibex_core::PluginSourceKind::Marketplace,
+            trust_tier: vibex_core::PluginTrustTier::Verified,
+            category: vibex_core::PluginCategory::Theme,
+            lifecycle_state: vibex_core::PluginLifecycleState::Enabled,
+            installed_version: "1.0.0".to_owned(),
+            pinned_version: None,
+            auto_update_policy: vibex_core::PluginAutoUpdatePolicy::Default,
+            expose_tools_to_agents: false,
+            idle_keep_forever: false,
+            source_uri: Some("https://github.com/acme/vibex-plugin-midnight-theme".to_owned()),
+            created_by_session_id: None,
+            active_content_sha256: "a".repeat(64),
+            manifest,
+            last_used_at_ms: Some(stale_ts),
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: stale_ts,
+            updated_at_ms: stale_ts,
+        };
+        {
+            let conn = vibex_db::open_database(&db_path).expect("open db");
+            vibex_db::PluginRepository::upsert_plugin(&conn, &record).expect("seed plugin");
+        }
+
+        let listed = facade
+            .plugin()
+            .list_installed_plugins()
+            .await
+            .expect("list plugins");
+        assert_eq!(listed.plugins.len(), 1);
+        assert_eq!(listed.idle_plugin_ids, vec![plugin_id.clone()]);
+
+        facade
+            .plugin()
+            .mark_plugins_kept(MutationRequest::new(vibex_core::PluginBatchIdsRequest {
+                plugin_ids: vec![plugin_id.clone()],
+            }))
+            .await
+            .expect("mark kept");
+        let after_keep = facade
+            .plugin()
+            .list_installed_plugins()
+            .await
+            .expect("list after keep");
+        assert!(after_keep.idle_plugin_ids.is_empty());
+
+        let pinned = facade
+            .plugin()
+            .pin_plugin_version(MutationRequest::new(vibex_core::PluginPinVersionRequest {
+                plugin_id: plugin_id.clone(),
+                pinned_version: Some("1.0.0".to_owned()),
+            }))
+            .await
+            .expect("pin version");
+        assert_eq!(pinned.pinned_version.as_deref(), Some("1.0.0"));
+
+        let mut settings = std::collections::BTreeMap::new();
+        settings.insert("accentMode".to_owned(), serde_json::json!("vivid"));
+        facade
+            .plugin()
+            .set_plugin_settings(MutationRequest::new(
+                vibex_core::PluginSettingsUpdateRequest {
+                    plugin_id: plugin_id.clone(),
+                    values: settings,
+                },
+            ))
+            .await
+            .expect("save settings");
+
+        let detail = facade
+            .plugin()
+            .get_plugin_detail(vibex_core::PluginDetailRequest {
+                plugin_id: plugin_id.clone(),
+            })
+            .await
+            .expect("load detail");
+        assert_eq!(detail.settings.len(), 1);
+        assert_eq!(detail.settings[0].setting_key, "accentMode");
+
+        // Security advisory quarantine cannot be bypassed via set_plugin_enabled.
+        {
+            let conn = vibex_db::open_database(&db_path).expect("open db");
+            vibex_db::PluginRepository::set_lifecycle_state(
+                &conn,
+                &plugin_id,
+                vibex_core::PluginLifecycleState::DisabledByAdvisory,
+                Some("plugin_blocked_by_advisory"),
+                Some("revoked"),
+                plugin_now_ms(),
+            )
+            .expect("quarantine plugin");
+        }
+        let blocked_err = facade
+            .plugin()
+            .set_plugin_enabled(MutationRequest::new(vibex_core::PluginSetEnabledRequest {
+                plugin_id: plugin_id.clone(),
+                enabled: true,
+            }))
+            .await
+            .expect_err("advisory-blocked plugin cannot be enabled");
+        assert_eq!(blocked_err.code, "plugin_blocked_by_advisory");
+
+        facade
+            .plugin()
+            .uninstall_plugin(MutationRequest::new(vibex_core::PluginUninstallRequest {
+                plugin_id: plugin_id.clone(),
+                purge_settings: true,
+            }))
+            .await
+            .expect("uninstall plugin");
+        let final_list = facade
+            .plugin()
+            .list_installed_plugins()
+            .await
+            .expect("list after uninstall");
+        assert!(final_list.plugins.is_empty());
     }
 }

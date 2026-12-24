@@ -18,11 +18,11 @@ use std::rc::Rc;
 
 use nsh_base::text_view::{
     Block, Document, Inline, ListItem, MarkdownOptions, MarkdownStream, Parser, Table, TableCell,
-    TextViewSelectionEvent,
+    TextViewLinkPressEvent, TextViewLinks, TextViewSelectionEvent,
 };
 use nsh_core::{element::TextSelectionEvent, prelude::*};
 
-use crate::theme;
+use crate::{theme, ui::markdown};
 
 /// Byte ranges of the case-insensitive occurrences of `query` in `text`.
 ///
@@ -202,10 +202,8 @@ pub fn marked_document(document: Document, query: &str, color: &str) -> Document
 /// The document `source` reads, with its matches marked.
 #[cfg(test)]
 fn marked_markdown(source: &str, query: &str, color: &str, options: MarkdownOptions) -> Document {
-    let prepared = vibex_ui::markdown::prepare_cjk_emphasis(source);
-    let document = Parser::new()
-        .options(options)
-        .markdown(prepared.text.as_ref());
+    let prepared = markdown::prepare_markdown(source);
+    let document = Parser::new().options(options).markdown(&prepared);
     marked_document(document, query, color)
 }
 
@@ -260,10 +258,7 @@ fn parse_incremental_markdown(
     source: String,
     is_streaming: bool,
 ) -> Document {
-    let prepared = match vibex_ui::markdown::prepare_cjk_emphasis(&source).text {
-        std::borrow::Cow::Borrowed(_) => source,
-        std::borrow::Cow::Owned(rewritten) => rewritten,
-    };
+    let prepared = markdown::prepare_markdown_streaming(&source, is_streaming);
     let mut slot = cache.borrow_mut();
     let stream = match slot.as_mut() {
         Some((cached_streaming, stream)) if *cached_streaming == is_streaming => stream,
@@ -312,6 +307,11 @@ pub fn marked_markdown_view(
                 streaming: streaming.get(),
                 ..MarkdownOptions::default()
             })
+            .links(TextViewLinks::Report)
+            .code_block_actions(markdown::default_code_block_actions)
+            .on_link_press(|event: &TextViewLinkPressEvent| {
+                markdown::open_external_link_if_allowed(&event.url);
+            })
             .on_selection_change(move |event: &TextViewSelectionEvent| {
                 selection.set_active(!event.text.is_empty());
             }),
@@ -352,6 +352,11 @@ pub fn marked_markdown_view_with_tokens(
             .options(move || MarkdownOptions {
                 streaming: streaming.get(),
                 ..MarkdownOptions::default()
+            })
+            .links(TextViewLinks::Report)
+            .code_block_actions(markdown::default_code_block_actions)
+            .on_link_press(|event: &TextViewLinkPressEvent| {
+                markdown::open_external_link_if_allowed(&event.url);
             })
             .render_custom(move |node| {
                 known.with_untracked(|entities| {
@@ -438,8 +443,17 @@ pub fn marked_user_message_view(
         let document = marked_document(doc, &query, &color);
         let activate = on_activate.clone();
         nsh_base::text_view::text_view()
+            .w_full()
+            .min_w(px(0.0))
             .document(Some(document))
+            .links(TextViewLinks::Report)
             .selectable(true)
+            .text_size(px(theme::font_body()))
+            .line_height(theme::line_height_for(theme::font_body()))
+            .text_color(theme::foreground)
+            .on_link_press(|event: &TextViewLinkPressEvent| {
+                markdown::open_external_link_if_allowed(&event.url);
+            })
             .on_selection_change(move |event: &TextViewSelectionEvent| {
                 selection.set_active(!event.text.is_empty());
             })
