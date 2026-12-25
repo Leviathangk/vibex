@@ -700,6 +700,138 @@ pub(crate) enum CodeWorkbenchEvent {
     DeleteSideChatRequested {
         session_id: String,
     },
+    /// A workspace file buffer finished saving to the active backend.
+    FileSaved {
+        workspace_id: WorkspaceId,
+        path: String,
+    },
+    /// Open a workspace file using a plugin-contributed `CustomEditor`.
+    OpenPluginCustomEditor {
+        workspace_id: WorkspaceId,
+        plugin_id: vibex_core::PluginId,
+        editor_id: String,
+        path: String,
+    },
+    /// Execute a plugin-contributed `file_tree_context` command for a file/dir.
+    RunPluginFileMenuCommand {
+        workspace_id: WorkspaceId,
+        plugin_id: vibex_core::PluginId,
+        command_id: String,
+        path: String,
+        is_directory: bool,
+    },
+}
+
+/// Plugin custom editor registration synced from `PluginSlotManager`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginCustomEditorDescriptor {
+    pub plugin_id: vibex_core::PluginId,
+    pub plugin_name: String,
+    pub editor_id: String,
+    pub title: String,
+    pub file_patterns: Vec<String>,
+    pub priority: vibex_core::PluginCustomEditorPriority,
+}
+
+impl PluginCustomEditorDescriptor {
+    pub(crate) fn matches_path(&self, relative_path: &str) -> bool {
+        let normalized = relative_path.trim().replace('\\', "/");
+        let file_name = std::path::Path::new(&normalized)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&normalized);
+        self.file_patterns.iter().any(|pat| {
+            glob::Pattern::new(pat).is_ok_and(|g| g.matches(&normalized) || g.matches(file_name))
+        })
+    }
+}
+
+/// Plugin `file_tree_context` menu entry synced from `PluginSlotManager`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginFileMenuEntry {
+    pub plugin_id: vibex_core::PluginId,
+    pub command_id: String,
+    pub title: String,
+    pub when: Option<String>,
+}
+
+/// Snapshot of enabled plugin custom editors and file-tree context menu items
+/// mirrored into `CodeWorkbench` / `CodeRightRail`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PluginWorkbenchExtensionsSnapshot {
+    pub custom_editors: Vec<PluginCustomEditorDescriptor>,
+    pub file_tree_menus: Vec<PluginFileMenuEntry>,
+}
+
+impl PluginWorkbenchExtensionsSnapshot {
+    pub(crate) fn matching_custom_editors(
+        &self,
+        relative_path: &str,
+    ) -> Vec<&PluginCustomEditorDescriptor> {
+        let mut matched: Vec<&PluginCustomEditorDescriptor> = self
+            .custom_editors
+            .iter()
+            .filter(|e| e.matches_path(relative_path))
+            .collect();
+        matched.sort_by_key(|e| match e.priority {
+            vibex_core::PluginCustomEditorPriority::Default => 0u8,
+            vibex_core::PluginCustomEditorPriority::Option => 1u8,
+        });
+        matched
+    }
+
+    pub(crate) fn default_custom_editor(
+        &self,
+        relative_path: &str,
+    ) -> Option<&PluginCustomEditorDescriptor> {
+        self.matching_custom_editors(relative_path)
+            .into_iter()
+            .find(|e| e.priority == vibex_core::PluginCustomEditorPriority::Default)
+    }
+
+    pub(crate) fn matching_file_menus(
+        &self,
+        relative_path: &str,
+        is_directory: bool,
+    ) -> Vec<&PluginFileMenuEntry> {
+        self.file_tree_menus
+            .iter()
+            .filter(|entry| {
+                plugin_file_menu_matches_when(entry.when.as_deref(), relative_path, is_directory)
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn plugin_file_menu_matches_when(
+    when: Option<&str>,
+    relative_path: &str,
+    is_directory: bool,
+) -> bool {
+    let Some(expr) = when.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if expr.eq_ignore_ascii_case("explorerResourceIsFolder") {
+        return is_directory;
+    }
+    if expr.eq_ignore_ascii_case("!explorerResourceIsFolder") {
+        return !is_directory;
+    }
+    if let Some(expected_ext) = expr
+        .strip_prefix("resourceExtname ==")
+        .or_else(|| expr.strip_prefix("resourceExtname=="))
+        .map(|s| s.trim().trim_matches(|c| c == '\'' || c == '"'))
+    {
+        if is_directory {
+            return false;
+        }
+        let ext = std::path::Path::new(relative_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"));
+        return ext.is_some_and(|actual| actual.eq_ignore_ascii_case(expected_ext));
+    }
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -2321,6 +2453,7 @@ pub struct CodeWorkbench {
     /// Monotonic counter used for LRU eviction of inline UI browser surfaces.
     inline_ui_browser_seq: u64,
     workspace: Option<WorkbenchWorkspace>,
+    plugin_extensions: PluginWorkbenchExtensionsSnapshot,
     /// Whether the currently installed backend authority runs locally on this
     /// machine. When false (paired remote runtime), `local_workspace_root` must
     /// stay `None` even if an identical path happens to exist on local disk.
@@ -2404,6 +2537,11 @@ pub struct CodeWorkbench {
     /// active Side Chat button without calling `code_workbench.read(cx)`
     /// (which would pull `CodeWorkbench` into `VibexWorkbench::own_dependencies`).
     active_side_chat_session_ids: SharedActiveSideChatSessionIds,
+    /// Whether the active view supports Side Chat (false on the New Session
+    /// home or whenever no main session is selected). When false, every Side
+    /// Chat entry point in the editor header, "+" menu, and empty state is
+    /// hidden rather than rendered disabled.
+    side_chat_supported: bool,
     active_browser_surface_ids: BTreeSet<String>,
     selected_file_path: Option<String>,
     selected_git_path: Option<String>,
@@ -2692,6 +2830,7 @@ impl CodeWorkbench {
             deferred_adopted_tabs: Vec::new(),
             inline_ui_browser_seq: 0,
             workspace: None,
+            plugin_extensions: PluginWorkbenchExtensionsSnapshot::default(),
             is_local_authority: true,
             local_workspace_root: None,
             pending_workspace: None,
@@ -2730,6 +2869,7 @@ impl CodeWorkbench {
             browser_texture_orphans: OrphanTextures::default(),
             git_status_snapshot: SharedGitStatusSnapshot::default(),
             active_side_chat_session_ids: SharedActiveSideChatSessionIds::default(),
+            side_chat_supported: true,
             active_browser_surface_ids: BTreeSet::new(),
             selected_file_path,
             selected_git_path,
@@ -4875,6 +5015,56 @@ impl CodeWorkbench {
         self.terminal_transport.clone()
     }
 
+    pub(crate) fn set_plugin_extensions(
+        &mut self,
+        extensions: PluginWorkbenchExtensionsSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plugin_extensions == extensions {
+            return;
+        }
+        self.plugin_extensions = extensions;
+        cx.notify();
+    }
+
+    pub(crate) fn request_plugin_custom_editor(
+        &mut self,
+        plugin_id: vibex_core::PluginId,
+        editor_id: String,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        cx.emit(CodeWorkbenchEvent::OpenPluginCustomEditor {
+            workspace_id: workspace.id.clone(),
+            plugin_id,
+            editor_id,
+            path,
+        });
+    }
+
+    pub(crate) fn request_plugin_file_menu_command(
+        &mut self,
+        plugin_id: vibex_core::PluginId,
+        command_id: String,
+        path: String,
+        is_directory: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        cx.emit(CodeWorkbenchEvent::RunPluginFileMenuCommand {
+            workspace_id: workspace.id.clone(),
+            plugin_id,
+            command_id,
+            path,
+            is_directory,
+        });
+    }
+
     pub(crate) fn set_local_authority(&mut self, is_local: bool, cx: &mut Context<Self>) {
         if self.is_local_authority == is_local {
             return;
@@ -5132,6 +5322,30 @@ impl CodeWorkbench {
     /// authority).
     pub(crate) fn detach_workspace(&mut self, cx: &mut Context<Self>) {
         self.detach_workspace_inner(false, cx);
+        self.retire_browser_surfaces(cx);
+        self.clear_inline_ui_surface_browsers(cx);
+        self.active_browser_surface_ids.clear();
+        self.browser_restores.clear();
+        self.local_previews.clear();
+        cx.notify();
+    }
+
+    /// Parks the active scope's layout and detaches the current workspace while
+    /// preserving the installed backend and transports (for example when the
+    /// New Session home targets a temporary session with no workspace).
+    pub(crate) fn park_and_detach_workspace(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.is_none() {
+            return;
+        }
+        if self.editors.dirty_paths().next().is_some() {
+            self.pending_error = Some(
+                "Workspace switch is waiting because one or more editor buffers are dirty"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.detach_workspace_inner(true, cx);
         self.retire_browser_surfaces(cx);
         self.clear_inline_ui_surface_browsers(cx);
         self.active_browser_surface_ids.clear();
@@ -8133,6 +8347,17 @@ impl CodeWorkbench {
             self.open_local_page(path, pane_id, window, cx);
             return;
         }
+        if let Some(workspace) = self.workspace.as_ref()
+            && let Some(editor) = self.plugin_extensions.default_custom_editor(&path)
+        {
+            cx.emit(CodeWorkbenchEvent::OpenPluginCustomEditor {
+                workspace_id: workspace.id.clone(),
+                plugin_id: editor.plugin_id.clone(),
+                editor_id: editor.editor_id.clone(),
+                path,
+            });
+            return;
+        }
         self.open_editor_tab_in_pane(path, pane_id, temporary, window, cx);
     }
 
@@ -9083,6 +9308,7 @@ impl CodeWorkbench {
             self.pending_error = Some("Terminal session is no longer available".into());
             return false;
         };
+        let workbench = cx.entity().downgrade();
         self.terminal_surfaces.insert(
             terminal_id.as_str().to_string(),
             cx.new(|cx| {
@@ -9093,6 +9319,13 @@ impl CodeWorkbench {
                     window,
                     cx,
                 )
+                .with_open_url_handler(move |url, window, cx| {
+                    workbench
+                        .update(cx, |workbench, cx| {
+                            workbench.open_web_link(url.to_string(), window, cx)
+                        })
+                        .unwrap_or(false)
+                })
             }),
         );
         self.sync_terminal_surface_activity(cx);
@@ -9937,7 +10170,9 @@ impl CodeWorkbench {
             .on_click(move |_, window, cx| {
                 let origin = opened.clone();
                 let _ = workbench.update(cx, |workbench, cx| {
-                    workbench.open_browser(Some(origin), window, cx);
+                    if !workbench.open_web_link(origin.clone(), window, cx) {
+                        workbench.open_web_external(origin, cx);
+                    }
                 });
             }),
             cx,
@@ -10201,7 +10436,25 @@ impl CodeWorkbench {
             .collect()
     }
 
+    pub(crate) fn set_side_chat_supported(&mut self, supported: bool, cx: &mut Context<Self>) {
+        if self.side_chat_supported == supported {
+            return;
+        }
+        self.side_chat_supported = supported;
+        if !supported {
+            self.close_other_side_chat_tabs(None, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn selected_file_path(&self) -> Option<&str> {
+        self.selected_file_path.as_deref()
+    }
+
     fn request_open_side_chat(&mut self, pane_id: Option<String>, cx: &mut Context<Self>) {
+        if !self.side_chat_supported {
+            return;
+        }
         cx.emit(CodeWorkbenchEvent::OpenSideChatRequested { pane_id });
     }
 
@@ -10699,18 +10952,25 @@ impl CodeWorkbench {
         cx.notify();
     }
 
-    /// Opens an `http`/`https` address in the embedded browser.
+    /// Opens an `http`/`https` address in the embedded browser when browser
+    /// preferences allow it.
     ///
-    /// Returns `false` when this workbench cannot host a page — no transport, or
-    /// no workspace — so the caller can fall back to the system browser instead
-    /// of losing the click.
+    /// Returns `false` when the user chose the local default app, or when this
+    /// workbench cannot host a page (no transport or no workspace), so the
+    /// caller can open the link in the local default app instead.
     pub(crate) fn open_web_link(
         &mut self,
         url: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.browser_transport.is_none() || self.workspace.is_none() {
+        if !self
+            .browser_preferences
+            .link_open_mode
+            .uses_embedded_browser()
+            || self.browser_transport.is_none()
+            || self.workspace.is_none()
+        {
             return false;
         }
         self.open_browser(Some(url), window, cx);
@@ -12290,6 +12550,7 @@ impl CodeWorkbench {
             return false;
         };
         let request_id = ticket.request_id;
+        let workspace_id_for_event = workspace.id.clone();
         let request = ticket.into_request(workspace.id);
         let task_path = path.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
@@ -12333,6 +12594,10 @@ impl CodeWorkbench {
                     this.conflict_diff_tasks.remove(&task_path);
                     this.editor_blames.remove(&task_path);
                     this.blame_tasks.remove(&task_path);
+                    cx.emit(CodeWorkbenchEvent::FileSaved {
+                        workspace_id: workspace_id_for_event.clone(),
+                        path: task_path.clone(),
+                    });
                 }
                 // An autosave only closes the gap it was scheduled for: edits
                 // made while the write was in flight stay unsaved and either
@@ -17464,7 +17729,9 @@ impl CodeWorkbench {
         let tabs_menu_pane_id = pane_id.clone();
         let terminal_available = self.workspace.is_some() && self.terminal_transport.is_some();
         let browser_available = self.workspace.is_some() && self.browser_transport.is_some();
-        let side_chat_available = self.parent.is_some() && self.workspace.is_some();
+        let show_side_chat = self.side_chat_supported;
+        let side_chat_available =
+            show_side_chat && self.parent.is_some() && self.workspace.is_some();
         let is_detached = self.preview_detached;
         let is_fullscreen = self.preview_panel_fullscreen;
         let new_browser_label = locale::text("New browser", "新建浏览器", "新增瀏覽器");
@@ -17657,9 +17924,9 @@ impl CodeWorkbench {
                                 let file_pane_id = open_file_pane_id.clone();
                                 let sc_entity = side_chat_entity.clone();
                                 let sc_pane_id = side_chat_pane_id.clone();
-                                menu.min_w(px(176.0))
-                                    .max_w(px(176.0))
-                                    .item(
+                                let mut menu = menu.min_w(px(176.0)).max_w(px(176.0));
+                                if show_side_chat {
+                                    menu = menu.item(
                                         PopupMenuItem::new(locale::text(
                                             "Side Chat",
                                             "侧聊",
@@ -17679,68 +17946,69 @@ impl CodeWorkbench {
                                                 });
                                             },
                                         ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "New terminal",
-                                            "新建终端",
-                                            "新增終端",
-                                        ))
-                                        .icon(IconName::SquareTerminal)
-                                        .disabled(!terminal_available)
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                let _ = terminal_entity.update(cx, |this, cx| {
-                                                    this.request_new_preview_terminal(
-                                                        window.window_handle(),
-                                                        Some(terminal_pane_id.clone()),
-                                                        None,
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "New browser",
-                                            "新建浏览器",
-                                            "新增瀏覽器",
-                                        ))
-                                        .icon(IconName::Globe)
-                                        .disabled(!browser_available)
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                let _ = browser_entity.update(cx, |this, cx| {
-                                                    this.open_browser_new_tab(
-                                                        Some(browser_pane_id.clone()),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new(locale::text(
-                                            "Open file",
-                                            "打开文件",
-                                            "開啟檔案",
-                                        ))
-                                        .icon(IconName::File)
-                                        .disabled(!file_browser_available)
-                                        .on_click(
-                                            move |_, window, cx| {
-                                                let _ = file_entity.update(cx, |this, cx| {
-                                                    this.open_preview_file_picker(
-                                                        Some(file_pane_id.clone()),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                            },
-                                        ),
-                                    )
+                                    );
+                                }
+                                menu.item(
+                                    PopupMenuItem::new(locale::text(
+                                        "New terminal",
+                                        "新建终端",
+                                        "新增終端",
+                                    ))
+                                    .icon(IconName::SquareTerminal)
+                                    .disabled(!terminal_available)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = terminal_entity.update(cx, |this, cx| {
+                                                this.request_new_preview_terminal(
+                                                    window.window_handle(),
+                                                    Some(terminal_pane_id.clone()),
+                                                    None,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "New browser",
+                                        "新建浏览器",
+                                        "新增瀏覽器",
+                                    ))
+                                    .icon(IconName::Globe)
+                                    .disabled(!browser_available)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = browser_entity.update(cx, |this, cx| {
+                                                this.open_browser_new_tab(
+                                                    Some(browser_pane_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
+                                .item(
+                                    PopupMenuItem::new(locale::text(
+                                        "Open file",
+                                        "打开文件",
+                                        "開啟檔案",
+                                    ))
+                                    .icon(IconName::File)
+                                    .disabled(!file_browser_available)
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            let _ = file_entity.update(cx, |this, cx| {
+                                                this.open_preview_file_picker(
+                                                    Some(file_pane_id.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        },
+                                    ),
+                                )
                             }),
                     )
                     // The strip's own actions stay pinned to its end, so the
@@ -17883,26 +18151,29 @@ impl CodeWorkbench {
                                 .gap_1()
                                 .pr_1p5()
                                 .child(div().mx_0p5().h(px(16.0)).w(px(1.0)).bg(cx.theme().border))
-                                .child(
-                                    Button::new("preview-open-side-chat")
-                                        .xsmall()
-                                        .ghost()
-                                        .compact()
-                                        .size(px(26.0))
-                                        .icon(
-                                            Icon::default().path("icons/vibex/message-square.svg"),
-                                        )
-                                        .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
-                                        .accessibility_label(locale::text(
-                                            "Side Chat",
-                                            "侧聊",
-                                            "側聊",
-                                        ))
-                                        .disabled(!side_chat_available)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.request_open_side_chat(None, cx)
-                                        })),
-                                )
+                                .when(show_side_chat, |this| {
+                                    this.child(
+                                        Button::new("preview-open-side-chat")
+                                            .xsmall()
+                                            .ghost()
+                                            .compact()
+                                            .size(px(26.0))
+                                            .icon(
+                                                Icon::default()
+                                                    .path("icons/vibex/message-square.svg"),
+                                            )
+                                            .tooltip(locale::text("Side Chat", "侧聊", "側聊"))
+                                            .accessibility_label(locale::text(
+                                                "Side Chat",
+                                                "侧聊",
+                                                "側聊",
+                                            ))
+                                            .disabled(!side_chat_available)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.request_open_side_chat(None, cx)
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("preview-new-terminal")
                                         .xsmall()
@@ -18106,7 +18377,8 @@ impl CodeWorkbench {
         let workspace_available = self.workspace.is_some();
         let terminal_available = workspace_available && self.terminal_transport.is_some();
         let browser_available = workspace_available && self.browser_transport.is_some();
-        let side_chat_available = workspace_available && self.parent.is_some();
+        let show_side_chat = self.side_chat_supported;
+        let side_chat_available = show_side_chat && workspace_available && self.parent.is_some();
         let file_browser_available = self.local_workspace_root.is_some();
         let git_available = workspace_available && self.git_repository_available;
         let is_detached = self.preview_detached;
@@ -18139,23 +18411,25 @@ impl CodeWorkbench {
         let mut actions = v_flex()
             .w_full()
             .gap_2()
-            .child(Self::render_preview_empty_action_row(
-                format!("preview-empty-side-chat:{pane_id}"),
-                Icon::default().path("icons/vibex/message-square.svg"),
-                locale::text("Side Chat", "侧聊", "側聊"),
-                if side_chat_available {
-                    PreviewEmptyTrailing::None
-                } else {
-                    PreviewEmptyTrailing::Hint(no_workspace_hint)
-                },
-                side_chat_available,
-                Rc::new(move |_, cx| {
-                    let _ = side_chat_entity.update(cx, |this, cx| {
-                        this.request_open_side_chat(Some(side_chat_pane_id.clone()), cx);
-                    });
-                }),
-                cx,
-            ))
+            .when(show_side_chat, |this| {
+                this.child(Self::render_preview_empty_action_row(
+                    format!("preview-empty-side-chat:{pane_id}"),
+                    Icon::default().path("icons/vibex/message-square.svg"),
+                    locale::text("Side Chat", "侧聊", "側聊"),
+                    if side_chat_available {
+                        PreviewEmptyTrailing::None
+                    } else {
+                        PreviewEmptyTrailing::Hint(no_workspace_hint)
+                    },
+                    side_chat_available,
+                    Rc::new(move |_, cx| {
+                        let _ = side_chat_entity.update(cx, |this, cx| {
+                            this.request_open_side_chat(Some(side_chat_pane_id.clone()), cx);
+                        });
+                    }),
+                    cx,
+                ))
+            })
             .child(Self::render_preview_empty_action_row(
                 format!("preview-empty-new-terminal:{pane_id}"),
                 Icon::new(IconName::SquareTerminal),
@@ -28509,10 +28783,31 @@ impl CodeRightRail {
         // from the menu instead of guessing.
         let browser_available = target.kind == FileEntryKind::File
             && crate::local_preview::renders_in_browser(&target.path);
-        let submenu_controller = controller;
-        let submenu_path = target.path;
+        let plugin_extensions = controller
+            .upgrade()
+            .map(|wb| wb.read(cx).plugin_extensions.clone())
+            .unwrap_or_default();
+        let target_is_dir = target.kind == FileEntryKind::Directory;
+        let plugin_custom_editors: Vec<PluginCustomEditorDescriptor> = if !target_is_dir {
+            plugin_extensions
+                .matching_custom_editors(&target.path)
+                .into_iter()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let plugin_file_menus: Vec<PluginFileMenuEntry> = plugin_extensions
+            .matching_file_menus(&target.path, target_is_dir)
+            .into_iter()
+            .cloned()
+            .collect();
+        let submenu_controller = controller.clone();
+        let submenu_path = target.path.clone();
         let target_kind = target.kind;
-        menu.submenu_with_icon(
+        let menu_plugin_controller = controller;
+        let menu_plugin_path = target.path;
+        let mut menu = menu.submenu_with_icon(
             Some(Icon::new(IconName::ExternalLink)),
             locale::text("Open In", "打开方式", "開啟方式"),
             window,
@@ -28562,7 +28857,38 @@ impl CodeRightRail {
                                 workbench.open_file(browser_path.clone(), false, window, cx)
                             });
                         }),
-                    )
+                    );
+                if !plugin_custom_editors.is_empty() {
+                    submenu = submenu
+                        .separator()
+                        .item(open_tool_menu_section_label(locale::text(
+                            "Plugin Editors",
+                            "插件编辑器",
+                            "外掛編輯器",
+                        )));
+                    for editor in &plugin_custom_editors {
+                        let plugin_ctrl = submenu_controller.clone();
+                        let plugin_path = submenu_path.clone();
+                        let plugin_id = editor.plugin_id.clone();
+                        let editor_id = editor.editor_id.clone();
+                        let label = format!("{} ({})", editor.title, editor.plugin_name);
+                        submenu = submenu.item(
+                            PopupMenuItem::new(label)
+                                .icon(Icon::default().path("icons/vibex/file-text.svg"))
+                                .on_click(move |_, _, cx| {
+                                    let _ = plugin_ctrl.update(cx, |workbench, cx| {
+                                        workbench.request_plugin_custom_editor(
+                                            plugin_id.clone(),
+                                            editor_id.clone(),
+                                            plugin_path.clone(),
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                }
+                submenu = submenu
                     .item(
                         PopupMenuItem::new(locale::text("Default App", "默认应用", "預設應用程式"))
                             .icon(IconName::ExternalLink)
@@ -28641,7 +28967,28 @@ impl CodeRightRail {
                 }
                 submenu
             },
-        )
+        );
+        if !plugin_file_menus.is_empty() {
+            menu = menu.separator();
+            for entry in plugin_file_menus {
+                let cmd_controller = menu_plugin_controller.clone();
+                let cmd_path = menu_plugin_path.clone();
+                let plugin_id = entry.plugin_id;
+                let command_id = entry.command_id;
+                menu = menu.item(PopupMenuItem::new(entry.title).on_click(move |_, _, cx| {
+                    let _ = cmd_controller.update(cx, |workbench, cx| {
+                        workbench.request_plugin_file_menu_command(
+                            plugin_id.clone(),
+                            command_id.clone(),
+                            cmd_path.clone(),
+                            target_is_dir,
+                            cx,
+                        );
+                    });
+                }));
+            }
+        }
+        menu
     }
 
     fn render_file_search_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -29296,9 +29643,9 @@ impl CodeRightRail {
         if !self.projection.files.workspace_available {
             return rail_empty(
                 locale::text(
-                    "Select an Agent session to load workspace files",
-                    "选择 Agent 会话以加载工作区文件",
-                    "選擇 Agent 會話以載入工作區檔案",
+                    "Select a project or session to load workspace files",
+                    "选择项目或会话以加载工作区文件",
+                    "選擇專案或會話以載入工作區檔案",
                 ),
                 cx,
             );
@@ -42048,6 +42395,61 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn a_web_link_skips_the_embedded_browser_when_configured_for_system_default(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let transport = std::sync::Arc::new(IdleBrowserTransport::default());
+        let urls = transport.created_urls.clone();
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_preview_visible(true, cx);
+            workbench.set_browser_transport(Some(transport), cx);
+            workbench.set_browser_preferences(
+                BrowserUiState {
+                    link_open_mode: vibex_desktop_model::BrowserLinkOpenMode::SystemDefault,
+                    ..BrowserUiState::default()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let opened_in_embedded = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_web_link("https://example.com/docs".to_string(), window, cx)
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !opened_in_embedded,
+            "system-default mode must decline embedded-browser handling"
+        );
+        assert!(
+            urls.lock().unwrap().is_empty(),
+            "no embedded browser tab should be created when system-default mode is active"
+        );
+
+        workbench.update(cx, |workbench, cx| {
+            workbench.set_browser_preferences(
+                BrowserUiState {
+                    link_open_mode: vibex_desktop_model::BrowserLinkOpenMode::EmbeddedBrowser,
+                    ..BrowserUiState::default()
+                },
+                cx,
+            );
+        });
+        let opened_after_switch = workbench.update_in(cx, |workbench, window, cx| {
+            workbench.open_web_link("https://example.com/docs".to_string(), window, cx)
+        });
+        cx.run_until_parked();
+
+        assert!(opened_after_switch);
+        assert_eq!(
+            urls.lock().unwrap().clone(),
+            vec![Some("https://example.com/docs".to_string())]
+        );
+    }
+
     // The address bar searches with the engine the settings chose, and a change
     // reaches surfaces that are already open.
     #[gpui::test]
@@ -45334,6 +45736,111 @@ mod tests {
     }
 
     #[gpui::test]
+    fn park_and_detach_workspace_parks_layout_and_protects_dirty_buffers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+        let (original_workspace_id, initial_generation) = workbench.read_with(cx, |this, _| {
+            let workspace = this.workspace.as_ref().expect("fixture workspace");
+            (workspace.id.clone(), this.workspace_generation)
+        });
+
+        // A dirty editor buffer blocks detaching so unsaved edits are never lost.
+        workbench.update(cx, |this, cx| {
+            this.editors.insert_read(vibex_core::FileReadResponse {
+                workspace_id: original_workspace_id.clone(),
+                path: "src/main.rs".to_string(),
+                name: "main.rs".to_string(),
+                preview_kind: vibex_core::FilePreviewKind::Text,
+                content: Some("fn main() {}\n".to_string()),
+                size_bytes: 13,
+                modified_at_ms: Some(1),
+                language: Some("rust".to_string()),
+                truncated: false,
+                encoding: vibex_core::FileEncoding::Utf8,
+                line_ending: vibex_core::FileLineEnding::Lf,
+                content_revision: "rev-1".to_string(),
+            });
+            this.editors
+                .buffers
+                .get_mut("src/main.rs")
+                .expect("loaded buffer")
+                .update_content("fn main() { /* dirty */ }\n");
+            this.park_and_detach_workspace(cx);
+            assert!(this.workspace.is_some());
+            assert!(this.pending_error.is_some());
+        });
+        workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_some());
+        });
+
+        // Once clean, detaching parks the outgoing scope's tabs and clears the workspace.
+        workbench.update(cx, |this, cx| {
+            this.editors
+                .buffers
+                .get_mut("src/main.rs")
+                .expect("loaded buffer")
+                .update_content("fn main() {}\n");
+            this.state_owner = Some(original_workspace_id.as_str().to_string());
+            this.preview.open(
+                PreviewTarget::File {
+                    path: "src/lib.rs".to_string(),
+                },
+                None,
+                1,
+            );
+            this.park_and_detach_workspace(cx);
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(this.workspace.is_none());
+            assert!(this.workspace_generation > initial_generation);
+            assert!(this.pending_error.is_none());
+            assert!(this.preview.tabs.is_empty());
+            let parked = this
+                .parked_states
+                .get(original_workspace_id.as_str())
+                .expect("outgoing scope layout should be parked rather than discarded");
+            assert!(parked.preview.tabs.contains_key("file:src/lib.rs"));
+        });
+    }
+
+    #[gpui::test]
+    fn side_chat_entries_are_hidden_and_tabs_closed_when_unsupported(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (workbench, cx) = fixture_workbench(cx);
+
+        workbench.update(cx, |this, cx| {
+            assert!(this.side_chat_supported);
+            this.open_side_chat_tab("side-chat-1".to_string(), None, cx);
+            assert!(this.is_side_chat_tab_active("side-chat-1"));
+            this.set_side_chat_supported(false, cx);
+        });
+
+        workbench.read_with(cx, |this, _| {
+            assert!(!this.side_chat_supported);
+            assert!(this.open_side_chat_session_ids().is_empty());
+        });
+
+        let source = include_str!("code_workbench.rs");
+        let pane_header = source
+            .split_once("    fn render_preview_pane(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_preview_empty_state("))
+            .map(|(body, _)| body)
+            .expect("preview pane should remain inspectable");
+        assert!(pane_header.contains("if show_side_chat {"));
+        assert!(pane_header.contains(".when(show_side_chat, |this| {"));
+
+        let empty_state = source
+            .split_once("    fn render_preview_empty_state(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_preview_empty_action_row("))
+            .map(|(body, _)| body)
+            .expect("preview empty state should remain inspectable");
+        assert!(empty_state.contains(".when(show_side_chat, |this| {"));
+    }
+
+    #[gpui::test]
     fn handle_missing_workspace_detaches_silently_without_queuing_toast(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -45625,5 +46132,62 @@ mod tests {
         assert!(source.contains("git-stash-push-toolbar"));
         assert!(source.contains("git-stashes-overflow"));
         assert!(source.contains("\"储藏\""));
+    }
+
+    #[test]
+    fn plugin_workbench_extensions_match_custom_editors_and_file_tree_menus() {
+        let snapshot = PluginWorkbenchExtensionsSnapshot {
+            custom_editors: vec![
+                PluginCustomEditorDescriptor {
+                    plugin_id: vibex_core::PluginId::parse("acme.option-csv").unwrap(),
+                    plugin_name: "CSV Option".to_owned(),
+                    editor_id: "opt".to_owned(),
+                    title: "Table Option".to_owned(),
+                    file_patterns: vec!["*.csv".to_owned()],
+                    priority: vibex_core::PluginCustomEditorPriority::Option,
+                },
+                PluginCustomEditorDescriptor {
+                    plugin_id: vibex_core::PluginId::parse("acme.default-csv").unwrap(),
+                    plugin_name: "CSV Default".to_owned(),
+                    editor_id: "def".to_owned(),
+                    title: "Table Default".to_owned(),
+                    file_patterns: vec!["*.csv".to_owned()],
+                    priority: vibex_core::PluginCustomEditorPriority::Default,
+                },
+            ],
+            file_tree_menus: vec![
+                PluginFileMenuEntry {
+                    plugin_id: vibex_core::PluginId::parse("acme.http").unwrap(),
+                    command_id: "run".to_owned(),
+                    title: "Send HTTP Request".to_owned(),
+                    when: Some("resourceExtname == .http".to_owned()),
+                },
+                PluginFileMenuEntry {
+                    plugin_id: vibex_core::PluginId::parse("acme.folder").unwrap(),
+                    command_id: "inspect".to_owned(),
+                    title: "Inspect Folder".to_owned(),
+                    when: Some("explorerResourceIsFolder".to_owned()),
+                },
+            ],
+        };
+
+        let matched = snapshot.matching_custom_editors("data/report.csv");
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[0].editor_id, "def");
+        assert_eq!(
+            snapshot
+                .default_custom_editor("data/report.csv")
+                .map(|e| e.editor_id.as_str()),
+            Some("def")
+        );
+        assert!(snapshot.default_custom_editor("src/main.rs").is_none());
+
+        let http_menus = snapshot.matching_file_menus("api/users.http", false);
+        assert_eq!(http_menus.len(), 1);
+        assert_eq!(http_menus[0].command_id, "run");
+
+        let dir_menus = snapshot.matching_file_menus("api", true);
+        assert_eq!(dir_menus.len(), 1);
+        assert_eq!(dir_menus[0].command_id, "inspect");
     }
 }

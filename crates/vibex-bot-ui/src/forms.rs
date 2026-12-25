@@ -32,396 +32,14 @@ use crate::{
 /// suitable for a personal assistant chat. Returns `None` for silent UI-only
 /// helpers (such as input-prediction placeholders) that should never surface as
 /// visible tool chatter.
+#[cfg(test)]
 pub(crate) fn humanize_tool_activity(
     tool_name: &str,
     summary: &str,
     running: bool,
     locale: BotSpaceLocale,
 ) -> Option<String> {
-    let raw = tool_name.trim();
-    let lower = raw.to_ascii_lowercase();
-
-    // Suppress silent host-side UI helpers.
-    if lower.contains("vibex_predict_input") || lower.contains("predict_input") {
-        return None;
-    }
-
-    let friendly = if lower.contains("vibex_react") {
-        if running {
-            locale.tr(
-                "Reacting to your message…",
-                "正在给你的消息回应表情…",
-                "正在給你的訊息回應表情…",
-            )
-        } else {
-            locale.tr(
-                "Reacted to your message",
-                "已给你的消息回应表情",
-                "已給你的訊息回應表情",
-            )
-        }
-    } else if lower.contains("set_session_title") {
-        if running {
-            locale.tr(
-                "Tidying up the chat title…",
-                "正在整理对话标题…",
-                "正在整理對話標題…",
-            )
-        } else {
-            locale.tr("Updated chat title", "已更新对话标题", "已更新對話標題")
-        }
-    } else if lower.contains("vibex_delegate") || lower.contains("delegate_to_agent") {
-        if running {
-            locale.tr(
-                "Handing off work to a coding Agent…",
-                "正在派发任务给后台工程 Agent…",
-                "正在派發任務給後台工程 Agent…",
-            )
-        } else {
-            locale.tr(
-                "Delegated work to a coding Agent",
-                "已派发任务给后台工程 Agent",
-                "已派發任務給後台工程 Agent",
-            )
-        }
-    } else if lower.contains("vibex_wait")
-        || lower.contains("vibex_get_tasks")
-        || lower.contains("vibex_get_operation")
-        || lower.contains("get_delegation_status")
-    {
-        if running {
-            locale.tr(
-                "Checking in on background Agents…",
-                "正在跟进后台 Agent 进度…",
-                "正在跟進後台 Agent 進度…",
-            )
-        } else {
-            locale.tr(
-                "Checked background Agent progress",
-                "已跟进后台 Agent 进度",
-                "已跟進後台 Agent 進度",
-            )
-        }
-    } else if lower.contains("vibex_render_html") {
-        if running {
-            locale.tr(
-                "Building an interactive canvas for you…",
-                "正在为你生成交互画布…",
-                "正在為你產生互動畫布…",
-            )
-        } else {
-            locale.tr(
-                "Prepared an interactive canvas",
-                "已为你准备好交互画布",
-                "已為你準備好互動畫布",
-            )
-        }
-    } else if lower.contains("vibex_render_ui") || lower.contains("vibex_update_ui") {
-        if running {
-            locale.tr(
-                "Preparing an interactive card for you…",
-                "正在为你准备交互卡片…",
-                "正在為你準備互動卡片…",
-            )
-        } else {
-            locale.tr(
-                "Prepared an interactive card",
-                "已为你准备好交互卡片",
-                "已為你準備好互動卡片",
-            )
-        }
-    } else if lower.contains("bot_memory_save") || lower.contains("bot_memory_forget") {
-        if running {
-            locale.tr(
-                "Updating long-term memory…",
-                "正在更新长期记忆…",
-                "正在更新長期記憶…",
-            )
-        } else {
-            locale.tr(
-                "Updated long-term memory",
-                "已更新长期记忆",
-                "已更新長期記憶",
-            )
-        }
-    } else if lower.contains("bot_update_avatar") {
-        if running {
-            locale.tr(
-                "Sculpting a new 3D look…",
-                "正在重塑 3D 形象…",
-                "正在重塑 3D 形象…",
-            )
-        } else {
-            locale.tr("Updated 3D avatar", "已更新 3D 形象", "已更新 3D 形象")
-        }
-    } else if lower.contains("bot_routine_list") {
-        if running {
-            locale.tr(
-                "Checking your scheduled routines…",
-                "正在查看定时任务列表…",
-                "正在檢視定時任務清單…",
-            )
-        } else {
-            locale.tr(
-                "Checked scheduled routines",
-                "已查看定时任务列表",
-                "已檢視定時任務清單",
-            )
-        }
-    } else if lower.contains("bot_routine_update") {
-        if running {
-            locale.tr(
-                "Updating a scheduled routine…",
-                "正在更新定时任务…",
-                "正在更新定時任務…",
-            )
-        } else {
-            locale.tr(
-                "Updated scheduled routine",
-                "已更新定时任务",
-                "已更新定時任務",
-            )
-        }
-    } else if lower.contains("bot_routine_delete") {
-        if running {
-            locale.tr(
-                "Removing a scheduled routine…",
-                "正在删除定时任务…",
-                "正在刪除定時任務…",
-            )
-        } else {
-            locale.tr(
-                "Removed scheduled routine",
-                "已删除定时任务",
-                "已刪除定時任務",
-            )
-        }
-    } else if lower.contains("bot_routine") || lower.contains("bot_check_back") {
-        if running {
-            locale.tr(
-                "Scheduling a routine reminder…",
-                "正在为你安排定时提醒…",
-                "正在為你安排定時提醒…",
-            )
-        } else {
-            locale.tr(
-                "Scheduled a routine reminder",
-                "已安排好定时提醒",
-                "已安排好定時提醒",
-            )
-        }
-    } else if lower.contains("bot_create") {
-        if running {
-            locale.tr(
-                "Recruiting a collaborator Bot…",
-                "正在创建新的协作 Bot…",
-                "正在建立新的協作 Bot…",
-            )
-        } else {
-            locale.tr(
-                "Created a collaborator Bot",
-                "已创建协作 Bot",
-                "已建立協作 Bot",
-            )
-        }
-    } else if lower.contains("bot_message_peer") {
-        if running {
-            locale.tr(
-                "Checking in with a teammate Bot…",
-                "正在联系其他协作 Bot…",
-                "正在聯繫其他協作 Bot…",
-            )
-        } else {
-            locale.tr(
-                "Coordinated with a teammate Bot",
-                "已与其他协作 Bot 沟通",
-                "已與其他協作 Bot 溝通",
-            )
-        }
-    } else if lower.contains("bot_item_list") {
-        if running {
-            locale.tr(
-                "Checking your work items…",
-                "正在查看工作事项列表…",
-                "正在檢視工作事項清單…",
-            )
-        } else {
-            locale.tr(
-                "Checked work items",
-                "已查看工作事项列表",
-                "已檢視工作事項清單",
-            )
-        }
-    } else if lower.contains("bot_item_get") {
-        if running {
-            locale.tr(
-                "Checking work item details…",
-                "正在查看工作事项详情…",
-                "正在檢視工作事項詳情…",
-            )
-        } else {
-            locale.tr(
-                "Checked work item details",
-                "已查看工作事项详情",
-                "已檢視工作事項詳情",
-            )
-        }
-    } else if lower.contains("bot_item_upsert") {
-        if running {
-            locale.tr(
-                "Updating your work item list…",
-                "正在更新工作事项…",
-                "正在更新工作事項…",
-            )
-        } else {
-            locale.tr("Updated work item", "已更新工作事项", "已更新工作事項")
-        }
-    } else if lower.contains("bot_watch_pr") {
-        if running {
-            locale.tr(
-                "Setting up PR monitoring…",
-                "正在设置 PR 盯盘…",
-                "正在設定 PR 追蹤…",
-            )
-        } else {
-            locale.tr("Set up PR monitoring", "已开启 PR 盯盘", "已開啟 PR 追蹤")
-        }
-    } else if lower.contains("bot_topic_list") {
-        if running {
-            locale.tr(
-                "Checking your direct topics…",
-                "正在查看直聊话题列表…",
-                "正在檢視直聊話題清單…",
-            )
-        } else {
-            locale.tr(
-                "Checked direct topics",
-                "已查看直聊话题列表",
-                "已檢視直聊話題清單",
-            )
-        }
-    } else if lower.contains("bot_topic_create") {
-        if running {
-            locale.tr(
-                "Opening a parallel side topic…",
-                "正在新开一个并行旁聊…",
-                "正在新開一個並行旁聊…",
-            )
-        } else {
-            locale.tr(
-                "Opened a parallel side topic",
-                "已新开并行旁聊",
-                "已新開並行旁聊",
-            )
-        }
-    } else if lower.contains("bot_topic_rename") {
-        if running {
-            locale.tr(
-                "Renaming a direct topic…",
-                "正在重命名直聊话题…",
-                "正在重新命名直聊話題…",
-            )
-        } else {
-            locale.tr(
-                "Renamed direct topic",
-                "已重命名直聊话题",
-                "已重新命名直聊話題",
-            )
-        }
-    } else if lower.contains("bot_topic_archive") {
-        if running {
-            locale.tr(
-                "Updating side topic archive status…",
-                "正在更新旁聊归档状态…",
-                "正在更新旁聊封存狀態…",
-            )
-        } else {
-            locale.tr(
-                "Updated side topic archive status",
-                "已更新旁聊归档状态",
-                "已更新旁聊封存狀態",
-            )
-        }
-    } else if lower.starts_with("browser_") || lower.contains("_browser_") {
-        if running {
-            locale.tr(
-                "Browsing the web page…",
-                "正在查看网页内容…",
-                "正在檢視網頁內容…",
-            )
-        } else {
-            locale.tr("Checked the web page", "已查看网页内容", "已檢視網頁內容")
-        }
-    } else if lower.starts_with("phone_") || lower.contains("_phone_") {
-        if running {
-            locale.tr(
-                "Checking the phone screen…",
-                "正在查看手机画面…",
-                "正在檢視手機畫面…",
-            )
-        } else {
-            locale.tr(
-                "Checked the phone screen",
-                "已查看手机画面",
-                "已檢視手機畫面",
-            )
-        }
-    } else if lower.contains("read") || lower.contains("view_file") || lower.contains("cat") {
-        if running {
-            locale.tr("Reading files…", "正在查阅相关文件…", "正在查閱相關檔案…")
-        } else {
-            locale.tr("Read files", "已查阅相关文件", "已查閱相關檔案")
-        }
-    } else if lower.contains("search") || lower.contains("grep") || lower.contains("find") {
-        if running {
-            locale.tr(
-                "Searching for details…",
-                "正在检索相关线索…",
-                "正在檢索相關線索…",
-            )
-        } else {
-            locale.tr("Finished searching", "已完成内容检索", "已完成內容檢索")
-        }
-    } else if lower.contains("edit") || lower.contains("write") || lower.contains("replace") {
-        if running {
-            locale.tr(
-                "Updating notes or files…",
-                "正在整理并写入内容…",
-                "正在整理並寫入內容…",
-            )
-        } else {
-            locale.tr("Saved updates", "已完成内容更新", "已完成內容更新")
-        }
-    } else if lower.contains("bash") || lower.contains("command") || lower.contains("shell") {
-        if running {
-            locale.tr(
-                "Running a quick check…",
-                "正在运行一条检查命令…",
-                "正在執行一條檢查命令…",
-            )
-        } else {
-            locale.tr("Ran a check command", "已完成命令检查", "已完成命令檢查")
-        }
-    } else {
-        let cleaned = clean_tool_label(raw, summary);
-        return Some(if running {
-            locale.tr_fmt(
-                "Working on {label}…",
-                "正在处理 {label}…",
-                "正在處理 {label}…",
-                &[("label", cleaned)],
-            )
-        } else {
-            locale.tr_fmt(
-                "Finished {label}",
-                "已完成 {label}",
-                "已完成 {label}",
-                &[("label", cleaned)],
-            )
-        });
-    };
-
-    Some(friendly.to_string())
+    vibex_ui::bot::humanize_bot_tool_activity(tool_name, summary, running, locale.shared())
 }
 
 /// Converts raw tool approval titles/details (such as `Agent-delegation_vibex_react`
@@ -711,23 +329,7 @@ pub(crate) fn humanize_permission_card(
 }
 
 fn clean_tool_label(raw_name: &str, summary: &str) -> String {
-    let summary = summary.trim();
-    if !summary.is_empty() && summary.chars().count() <= 48 && !summary.contains('{') {
-        return summary.to_string();
-    }
-    let stripped = raw_name
-        .trim()
-        .strip_prefix("Agent-delegation_")
-        .or_else(|| raw_name.trim().strip_prefix("agent-delegation_"))
-        .or_else(|| raw_name.trim().strip_prefix("mcp_"))
-        .or_else(|| raw_name.trim().strip_prefix("vibex_"))
-        .unwrap_or(raw_name.trim());
-    let readable = stripped.replace(['_', '-'], " ").trim().to_string();
-    if readable.is_empty() {
-        "action".to_string()
-    } else {
-        readable
-    }
+    vibex_ui::bot::clean_bot_tool_label(raw_name, summary)
 }
 
 /// Renders a conversational Bot question/form card for an `ElicitationRequest`
@@ -1718,6 +1320,8 @@ pub(crate) fn render_bot_ui_surface_card(
         theme.border
     };
 
+    let b_card_sel = bridge.clone();
+    let card_sel_key = format!("form-card:{sid_key}");
     let mut card = view()
         .key(format!("bot-uisurf-card-{sid_key}"))
         .flex_shrink(1.0)
@@ -1730,6 +1334,10 @@ pub(crate) fn render_bot_ui_surface_card(
         .border(px(1.0))
         .border_color(border_col)
         .gap(px(12.0))
+        .selectable(true)
+        .on_text_selection_change(move |ev: &TextSelectionEvent| {
+            b_card_sel.set_active_bubble_selection(&card_sel_key, &ev.text);
+        })
         .child(
             view()
                 .w_full()
@@ -1761,28 +1369,19 @@ pub(crate) fn render_bot_ui_surface_card(
         };
         card = card.child(render_ui_node(&spec.root, &ctx));
     } else if !surface.fallback_markdown.trim().is_empty() {
-        let b_sel = bridge.clone();
-        let sel_key = format!("form-fallback:{sid_key}");
         let normalized_fallback =
             vibex_ui::markdown::normalize_emphasized_autolinks(&surface.fallback_markdown, false);
         card = card.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .selectable(true)
-                .on_text_selection_change(move |ev: &TextSelectionEvent| {
-                    b_sel.set_active_bubble_selection(&sel_key, &ev.text);
-                })
-                .child(
-                    text_view()
-                        .markdown(Some(SharedString::from(normalized_fallback)))
-                        .options(MarkdownOptions::default())
-                        .selectable(false)
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_size(px(13.0))
-                        .text_color(theme.fg),
-                ),
+            view().w_full().min_w(px(0.0)).child(
+                text_view()
+                    .markdown(Some(SharedString::from(normalized_fallback)))
+                    .options(MarkdownOptions::default())
+                    .selectable(false)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(13.0))
+                    .text_color(theme.fg),
+            ),
         );
     }
 
@@ -2123,6 +1722,7 @@ fn render_bot_html_ui_surface_card(
                     .child(svg(icons::play()).size(px(11.0)).text_color(fg_act))
                     .child(
                         text(locale.tr("Interactive", "加载交互", "載入互動"))
+                            .selectable(false)
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg_act),
@@ -2189,6 +1789,7 @@ fn render_bot_html_ui_surface_card(
             .child(svg(icons::panel_right()).size(px(12.0)).text_color(btn_fg))
             .child(
                 text(open_label)
+                    .selectable(false)
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(btn_fg),
@@ -2205,6 +1806,8 @@ fn render_bot_html_ui_surface_card(
         theme.border
     };
 
+    let b_card_sel = bridge.clone();
+    let card_sel_key = format!("form-html-card:{sid_key}");
     let mut card = view()
         .key(format!("bot-uisurf-card-{sid_key}"))
         .flex_shrink(1.0)
@@ -2217,6 +1820,10 @@ fn render_bot_html_ui_surface_card(
         .border(px(1.0))
         .border_color(border_col)
         .gap(px(10.0))
+        .selectable(true)
+        .on_text_selection_change(move |ev: &TextSelectionEvent| {
+            b_card_sel.set_active_bubble_selection(&card_sel_key, &ev.text);
+        })
         .child(
             view()
                 .w_full()
@@ -2568,28 +2175,19 @@ fn render_bot_html_ui_surface_card(
     }
 
     if !is_inline_live && !summary_excerpt.is_empty() {
-        let b_sel = bridge.clone();
-        let sel_key = format!("form-canvas-summary:{sid_key}");
         let normalized_summary =
             vibex_ui::markdown::normalize_emphasized_autolinks(&summary_excerpt, false);
         card = card.child(
-            view()
-                .w_full()
-                .min_w(px(0.0))
-                .selectable(true)
-                .on_text_selection_change(move |ev: &TextSelectionEvent| {
-                    b_sel.set_active_bubble_selection(&sel_key, &ev.text);
-                })
-                .child(
-                    text_view()
-                        .markdown(Some(SharedString::from(normalized_summary)))
-                        .options(MarkdownOptions::default())
-                        .selectable(false)
-                        .w_full()
-                        .min_w(px(0.0))
-                        .text_size(px(12.5))
-                        .text_color(theme.fg_secondary),
-                ),
+            view().w_full().min_w(px(0.0)).child(
+                text_view()
+                    .markdown(Some(SharedString::from(normalized_summary)))
+                    .options(MarkdownOptions::default())
+                    .selectable(false)
+                    .w_full()
+                    .min_w(px(0.0))
+                    .text_size(px(12.5))
+                    .text_color(theme.fg_secondary),
+            ),
         );
     }
 
@@ -2730,6 +2328,7 @@ fn compact_canvas_action_btn(
         .child(svg(icon).size(px(11.0)).text_color(theme.fg_secondary))
         .child(
             text(label)
+                .selectable(false)
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.fg_secondary),
@@ -3252,6 +2851,7 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 )
                                 .child(
                                     text(ctx.locale.tr("Quote row", "引用此行", "引用此列"))
+                                        .selectable(false)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg_secondary),
@@ -3280,6 +2880,7 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 )
                                 .child(
                                     text(ctx.locale.tr("Copy", "复制", "複製"))
+                                        .selectable(false)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg_secondary),
@@ -3305,6 +2906,7 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 .hover(move |s| s.bg(theme.surface_hover))
                                 .child(
                                     text(ctx.locale.tr("Collapse", "收起", "收合"))
+                                        .selectable(false)
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.fg_muted),
@@ -3335,7 +2937,6 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                                 )
                                 .child(
                                     text(raw_value.to_string())
-                                        .selectable(true)
                                         .w_full()
                                         .min_w(px(0.0))
                                         .whitespace_normal()
@@ -4100,7 +3701,12 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .child(text("−").text_size(px(13.0)).text_color(theme.fg)),
+                            .child(
+                                text("−")
+                                    .selectable(false)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.fg),
+                            ),
                     )
                     .child(
                         view()
@@ -4140,7 +3746,12 @@ fn render_ui_node(node: &UiNode, ctx: &UiNodeRenderCtx<'_>) -> AnyElement {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .child(text("+").text_size(px(13.0)).text_color(theme.fg)),
+                            .child(
+                                text("+")
+                                    .selectable(false)
+                                    .text_size(px(13.0))
+                                    .text_color(theme.fg),
+                            ),
                     )
                     .child(
                         text(formatted)
@@ -5177,6 +4788,175 @@ mod tests {
         assert!(
             !all_text.iter().any(|t| t == "Export PNG"),
             "Export PNG should be hidden when no snapshot artifact exists"
+        );
+    }
+
+    #[test]
+    fn bot_ui_surface_card_enables_selection_and_forwards_selection_events() {
+        use crate::bridge::BotSpaceSnapshot;
+        use nsh_core::{
+            AttributedText, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Size,
+            TextEngine, TextLayout,
+            element::{IntoElement, Root, component},
+        };
+        use std::cell::RefCell;
+        use vibex_core::{
+            UiGap, UiInteractionMode, UiNode, UiNodeKind, UiSemanticTone, UiSpecDocument,
+            UiStackDirection, UiSurfaceId, UiSurfaceMode, UiSurfacePayload, UiSurfaceStatus,
+        };
+
+        #[derive(Default)]
+        struct FixedTextEngine;
+        impl TextEngine for FixedTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let w = (chars as f32) * 8.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && w > max => Size {
+                        width: Points(max),
+                        height: Points((w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let surface = ResolvedUiSurface {
+            payload: UiSurfacePayload {
+                surface_id: UiSurfaceId::new(),
+                revision: 1,
+                mode: UiSurfaceMode::Spec,
+                interaction: UiInteractionMode::Passive,
+                status: UiSurfaceStatus::Active,
+                title: "Selectable Card".to_string(),
+                subtitle: Some("Subtitle copy".to_string()),
+                origin_label: "Agent UI".to_string(),
+                fallback_markdown: "Selectable Card body".to_string(),
+                spec: Some(UiSpecDocument {
+                    version: 1,
+                    root: UiNode {
+                        id: "root".to_string(),
+                        kind: UiNodeKind::Stack {
+                            direction: UiStackDirection::Vertical,
+                            gap: UiGap::Sm,
+                            children: vec![UiNode {
+                                id: "body".to_string(),
+                                kind: UiNodeKind::Text {
+                                    text: "Copyable Agent UI paragraph".to_string(),
+                                    tone: UiSemanticTone::Neutral,
+                                    emphasis: false,
+                                    monospace: false,
+                                },
+                            }],
+                        },
+                    },
+                }),
+                html_meta: None,
+                pinned: false,
+            },
+            effective_status: UiSurfaceStatus::Active,
+            action: None,
+            latest_sequence: 1,
+        };
+
+        thread_local! {
+            static SEL_SETUP: RefCell<Option<(ResolvedUiSurface, Arc<BotSpaceBridge>)>> =
+                const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn SelectableCardHarness() -> impl IntoElement {
+            let (surface, bridge) = SEL_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("selection setup populated");
+            let forms = signal(HashMap::<String, UiSurfaceFormState>::new());
+            let reply_quote = signal(Option::<(String, String)>::None);
+            let snap = BotSpaceSnapshot::default();
+            let theme = SpaceTheme::from_snapshot(&snap);
+            let appearance = snap.appearance.clone();
+            let pal = crate::theme::bot_palette(vibex_core::BotAvatarColor::Teal, theme.dark);
+            let bot_id = BotId::new();
+            dynamic(move || {
+                render_bot_ui_surface_card(
+                    &surface,
+                    None,
+                    bot_id.clone(),
+                    pal,
+                    theme,
+                    &appearance,
+                    BotSpaceLocale::En,
+                    px(600.0).into(),
+                    bridge.clone(),
+                    forms,
+                    reply_quote,
+                    None,
+                    None,
+                    false,
+                    false,
+                )
+            })
+        }
+
+        let mut core = Core::new(
+            FixedTextEngine,
+            Size {
+                width: Points(640.0),
+                height: Points(480.0),
+            },
+        );
+        let (bridge, _rx) = BotSpaceBridge::new(BotSpaceSnapshot::default());
+        SEL_SETUP.with(|slot| *slot.borrow_mut() = Some((surface, bridge.clone())));
+        let root = Root::new::<SelectableCardHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut selectable_card_ids: Vec<NodeId> = Vec::new();
+        let mut selection_listener_ids: Vec<NodeId> = Vec::new();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                match item {
+                    MountItem::ViewProps { id, props } if props.selectable_view => {
+                        selectable_card_ids.push(id);
+                    }
+                    MountItem::Events { id, events }
+                        if events.contains(EventKind::SelectionChange) =>
+                    {
+                        selection_listener_ids.push(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !selectable_card_ids.is_empty(),
+            "Bot Agent UI card must set selectable_view = true"
+        );
+        let listener_id = selectable_card_ids
+            .iter()
+            .copied()
+            .find(|id| selection_listener_ids.contains(id))
+            .expect("selectable Bot Agent UI card must listen to SelectionChange");
+
+        core.component_event(
+            listener_id,
+            EventKind::SelectionChange,
+            &EventPayload::Map(vec![
+                ("text", PayloadValue::Str("Copyable Agent UI".to_string())),
+                ("start", PayloadValue::Number(0.0)),
+                ("dragging", PayloadValue::Bool(false)),
+            ]),
+        );
+        assert_eq!(
+            bridge.active_bubble_selection().as_deref(),
+            Some("Copyable Agent UI")
         );
     }
 }

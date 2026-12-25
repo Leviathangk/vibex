@@ -3288,6 +3288,10 @@ fn tool_input_schema_part_6(tool: VibexUseTool) -> Value {
 pub type VibexUseToolFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Value, crate::VibexError>> + Send + 'a>>;
 
+/// Boxed future returned by [`VibexUseToolHost::call_dynamic_tool`].
+pub type VibexUseDynamicToolFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Value>, crate::VibexError>> + Send + 'a>>;
+
 /// The one entry point the protocol adapter knows about.
 ///
 /// The MCP sidecar owns framing only: it derives the actor from its scoped
@@ -3333,6 +3337,56 @@ pub trait VibexUseToolHost: Send + Sync + 'static {
     fn tool_definitions(&self, actor: &VibexUseActor) -> Vec<VibexUseToolDefinition> {
         let _ = actor;
         Vec::new()
+    }
+
+    /// Additional runtime-supplied tools (such as enabled JS plugin
+    /// `contributes.agentTools`) surfaced alongside built-in delegation tools.
+    fn dynamic_tool_definitions(&self, actor: &VibexUseActor) -> Vec<VibexUseToolDefinition> {
+        let _ = actor;
+        Vec::new()
+    }
+
+    /// Dispatches a dynamic runtime tool call (e.g. `plugin__<slug>__<tool>`).
+    /// Returning `Ok(None)` indicates the tool name is not handled dynamically.
+    fn call_dynamic_tool<'a>(
+        &'a self,
+        actor: VibexUseActor,
+        name: &'a str,
+        arguments: Value,
+    ) -> VibexUseDynamicToolFuture<'a> {
+        let _ = (actor, name, arguments);
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Returns session-scoped Git author/committer and credential-helper
+    /// environment variables when `session_id` belongs to a Bot or
+    /// Bot-delegated coding worker operating on a repository whose Repo Steward
+    /// authenticates via a GitHub App. Human sessions always return empty.
+    fn session_git_identity_env(
+        &self,
+        session_id: &VibexSessionId,
+        credential_helper_executable: Option<&std::path::Path>,
+    ) -> Vec<(String, String)> {
+        let _ = (session_id, credential_helper_executable);
+        Vec::new()
+    }
+
+    /// Mints or fetches a cached ephemeral Git HTTPS credential (`username`,
+    /// `password`) for an authorized Bot / Bot-delegated Worker session running
+    /// the `--forge-git-credential` helper over the loopback broker.
+    fn resolve_git_credential(
+        &self,
+        actor: VibexUseActor,
+        host: String,
+        path: Option<String>,
+    ) -> VibexUseToolFuture<'_> {
+        let _ = (actor, host, path);
+        Box::pin(async {
+            Err(crate::VibexError::capability(
+                "forge_git_credential_unsupported",
+                "Git credential resolution is not available in this runtime",
+            ))
+        })
     }
 }
 

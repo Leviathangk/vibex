@@ -24,6 +24,7 @@ pub mod elicitation;
 pub mod error;
 pub mod event;
 pub mod file;
+pub mod file_uri;
 pub mod forge;
 pub mod git;
 pub mod goal;
@@ -269,6 +270,10 @@ pub use file::{
     FileEncoding, FileEntryKind, FileLineEnding, FileMutationRequest, FilePreviewKind,
     FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
     FileTreeRequest, FileWriteRequest,
+};
+pub use file_uri::{
+    decode_file_uri_or_path, decode_file_uri_or_str, is_file_uri, local_path_from_file_uri,
+    local_path_string_from_file_uri,
 };
 pub use forge::*;
 pub use git::{
@@ -778,9 +783,11 @@ pub use timeline::{
     TurnExecutionAttributionView, UserMessageDelivery, UserMessagePayload, WebSearchPayload,
     claude_subagent_message_correlation_id, host_local_image_attachment_mime,
     infer_image_mime_from_path, inline_attachment_index, is_agent_initiated_turn_notice,
-    is_data_image_uri, is_data_uri, is_runtime_startup_message,
-    latest_timeline_turn_ended_normally, latest_timeline_turn_was_explicitly_cancelled,
-    turn_startup_notice, user_message_display_text, utf16_offset_to_byte,
+    is_auto_continue_terminal_error_code, is_data_image_uri, is_data_uri,
+    is_runtime_startup_message, latest_timeline_turn_blocks_auto_continue,
+    latest_timeline_turn_ended_normally, latest_timeline_turn_error_code,
+    latest_timeline_turn_was_explicitly_cancelled, turn_startup_notice, user_message_display_text,
+    utf16_offset_to_byte,
 };
 pub use ui_surface::*;
 pub use usage::{
@@ -820,14 +827,14 @@ pub use vibex_use::{
     VIBEX_USE_ROOT_EXECUTION_BUDGET, VIBEX_USE_SERVER_NAME, VIBEX_USE_SUMMARY_CHARS,
     VIBEX_USE_TITLE_CHARS, VIBEX_USE_WIRE_SERVER_ID, VibexUseActor, VibexUseBudgetPolicy,
     VibexUseBudgetPreset, VibexUseBudgetSettings, VibexUseCapabilitySnapshot, VibexUseDelivery,
-    VibexUseGroupSummary, VibexUseMention, VibexUseMentionKind, VibexUseOperation,
-    VibexUseOperationResource, VibexUseOperationState, VibexUsePresentationCapability, VibexUseRef,
-    VibexUseResourceKind, VibexUseRuntimeOption, VibexUseScope, VibexUseSendDelivery,
-    VibexUseSessionSummary, VibexUseTool, VibexUseToolDefinition, VibexUseToolFuture,
-    VibexUseToolHost, VibexUseUnavailableReason, VibexUseWorkspaceOption, WaitOutcome,
-    WaitResponse, bounded_chars, codes as vibex_use_codes, fence_untrusted_approval, optional_bool,
-    optional_string, parse_optional_ref, parse_ref, required_string, vibex_use_route_note,
-    vibex_use_tool_definitions,
+    VibexUseDynamicToolFuture, VibexUseGroupSummary, VibexUseMention, VibexUseMentionKind,
+    VibexUseOperation, VibexUseOperationResource, VibexUseOperationState,
+    VibexUsePresentationCapability, VibexUseRef, VibexUseResourceKind, VibexUseRuntimeOption,
+    VibexUseScope, VibexUseSendDelivery, VibexUseSessionSummary, VibexUseTool,
+    VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost, VibexUseUnavailableReason,
+    VibexUseWorkspaceOption, WaitOutcome, WaitResponse, bounded_chars, codes as vibex_use_codes,
+    fence_untrusted_approval, optional_bool, optional_string, parse_optional_ref, parse_ref,
+    required_string, vibex_use_route_note, vibex_use_tool_definitions,
 };
 pub use workbench::{WorkbenchPanel, WorkbenchTabKind};
 pub use workspace::{

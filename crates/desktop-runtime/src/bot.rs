@@ -4082,6 +4082,7 @@ pub(crate) async fn execute_forge_write_approval(
     idempotency_key: &str,
     payload: &serde_json::Value,
 ) -> VibexResult<Option<vibex_core::ForgeActionReceipt>> {
+    let forge = forge.for_steward();
     let Some(action_kind) = payload
         .get("actionKind")
         .and_then(serde_json::Value::as_str)
@@ -5912,9 +5913,17 @@ impl BotService {
 
         let session_id = VibexSessionId::new();
         let agent_id_str = runtime.agent_id.as_str().to_string();
+        let link = BotSessionLink {
+            bot_id: bot.id.clone(),
+            session_id: session_id.clone(),
+            kind: BotSessionKind::StandbyTopic,
+            external_ref: Some(fingerprint.clone()),
+            is_home: false,
+            created_at_ms: now_ms,
+        };
         let session = match self
             .manager
-            .create_owned_session_with_id_unlocked_title(
+            .create_owned_session_with_id_unlocked_title_and_bot_link(
                 CreateAgentSessionRequest {
                     runtime,
                     workspace_root: paths.home_dir.to_string_lossy().to_string(),
@@ -5927,15 +5936,16 @@ impl BotService {
                     side_chat_parent_session_id: None,
                 },
                 session_id.clone(),
+                link,
             )
             .await
         {
             Ok(session) => session,
             Err(err) => {
-                // `create_owned_session_with_id_unlocked_title` inserts the
-                // `agent_sessions` row before deferred initialization; clean it
-                // up so failed pre-warms never leak orphaned Error rows into
-                // session listings or catalog counts.
+                // `create_owned_session_with_id_unlocked_title_and_bot_link`
+                // atomically inserts both `agent_sessions` and its hidden
+                // `standby_topic` link before deferred initialization; clean it
+                // up so failed pre-warms never leak orphaned Error rows.
                 let _ = self
                     .runtime_selection
                     .cancel_non_terminal_switches_for_session(&session_id)
@@ -5961,26 +5971,6 @@ impl BotService {
                 .await;
             let _ = self.manager.delete_session_silent(&session.id).await;
             return Ok(false);
-        }
-
-        let link = BotSessionLink {
-            bot_id: bot.id.clone(),
-            session_id: session.id.clone(),
-            kind: BotSessionKind::StandbyTopic,
-            external_ref: Some(fingerprint.clone()),
-            is_home: false,
-            created_at_ms: now_ms,
-        };
-        if let Err(err) = self
-            .open()
-            .and_then(|conn| BotSessionRepository::link(&conn, &link))
-        {
-            let _ = self
-                .runtime_selection
-                .cancel_non_terminal_switches_for_session(&session.id)
-                .await;
-            let _ = self.manager.delete_session_silent(&session.id).await;
-            return Err(err);
         }
 
         {
@@ -8649,6 +8639,7 @@ impl BotService {
             && let Some(forge) = self.forge_handle()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
+            let forge = forge.for_steward();
             let idempotency_key = format!("bot-offer:{offer_id}");
             let bot_service = Arc::clone(self);
             let accepted_bot_id = bot.id.clone();
@@ -11860,7 +11851,8 @@ impl BotService {
         now_ms: i64,
         forge_timeout: Duration,
     ) {
-        let active_bot_login = forge.bound_account_login_for_repo(&repo);
+        let forge = forge.for_steward();
+        let active_bot_login = forge.effective_steward_actor_login_for_repo(&repo);
         let detail_res = match tokio::time::timeout(
             forge_timeout,
             forge.get_change_request_detail(None, Some(repo.clone()), trigger.pr_number),

@@ -8,13 +8,14 @@ use std::sync::{
 
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use vibex_core::{
-    BotId, ChangeRequestDetail, ChangeRequestSummary, CiTriageOutcome, ForgeAutomationRun,
-    ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeIssueDetail, ForgeIssueSummary,
-    ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail, ForgeReleaseSummary,
-    ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft, ForgeStewardWorkflow,
-    ForgeWorkflowDefinition, ForgeWorkflowRun, GitBranchSummary, GitCommitDetail, GitCommitSummary,
-    GitRemoteSummary, MergeMethod, PreviewPrOutcome, RedactedLogTail, RepoAutomationPolicy,
-    RepoStewardBinding, ReviewEvent, VibexSessionId, WorkspaceId,
+    BotAvatar, BotId, ChangeRequestDetail, ChangeRequestSummary, CiTriageOutcome,
+    ForgeAutomationRun, ForgeCapabilities, ForgeCiJob, ForgeDiffFile, ForgeGitHubAppProfile,
+    ForgeIssueDetail, ForgeIssueSummary, ForgeProjectBoard, ForgeReadiness, ForgeReleaseDetail,
+    ForgeReleaseSummary, ForgeRepoConventions, ForgeRepoRef, ForgeReviewDraft,
+    ForgeStewardWorkflow, ForgeWorkflowDefinition, ForgeWorkflowRun, GitBranchSummary,
+    GitCommitDetail, GitCommitSummary, GitRemoteSummary, MergeMethod, PreviewPrOutcome,
+    RedactedLogTail, RepoAutomationPolicy, RepoStewardBinding, ReviewEvent, StewardAuthIdentity,
+    VibexSessionId, WorkspaceId,
 };
 use vibex_ui::{RepoHubTab, StewardPendingOffer};
 
@@ -232,11 +233,12 @@ pub struct PendingForkPreviewConfirmation {
 }
 
 /// Lightweight Bot descriptor projected into the Repo Hub Steward picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ForgeStewardBotOption {
     pub id: BotId,
     pub name: String,
     pub slug: String,
+    pub avatar: BotAvatar,
     pub paused: bool,
     pub is_repo_steward_template: bool,
 }
@@ -348,6 +350,11 @@ pub struct ForgeHubSnapshot {
     pub steward_active_worker_count: usize,
     pub steward_quota_resume_at_ms: Option<i64>,
     pub steward_bots: Vec<ForgeStewardBotOption>,
+    pub github_app_profiles: Vec<ForgeGitHubAppProfile>,
+    pub pending_steward_auth_identity: Option<StewardAuthIdentity>,
+    pub github_app_modal_open: bool,
+    pub github_app_saving: bool,
+    pub github_app_error: Option<String>,
     pub steward_loading: bool,
     pub steward_saving: bool,
 
@@ -441,6 +448,11 @@ impl Default for ForgeHubSnapshot {
             steward_active_worker_count: 0,
             steward_quota_resume_at_ms: None,
             steward_bots: Vec::new(),
+            github_app_profiles: Vec::new(),
+            pending_steward_auth_identity: None,
+            github_app_modal_open: false,
+            github_app_saving: false,
+            github_app_error: None,
             steward_loading: false,
             steward_saving: false,
             create_mode: CreateComposerMode::None,
@@ -643,6 +655,21 @@ pub enum ForgeHubCommand {
     UnbindRepoSteward,
     SetRepoStewardEnabled(bool),
     RefreshSteward,
+    OpenGitHubAppModal,
+    CloseGitHubAppModal,
+    SaveGitHubAppProfile {
+        host: String,
+        app_id: u64,
+        private_key_path: Option<String>,
+        private_key_pem: Option<String>,
+    },
+    DeleteGitHubAppProfile {
+        profile_id: String,
+    },
+    SelectStewardGitHubApp {
+        profile_id: String,
+    },
+    SelectStewardInheritedCli,
     AcceptStewardOffer {
         bot_id: BotId,
         offer_id: String,

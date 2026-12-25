@@ -43,13 +43,13 @@ use vibex_core::{
     VIBEX_USE_PREDICTED_INPUT_CORRELATION_PREFIX, VIBEX_USE_REACTION_CORRELATION_PREFIX,
     VIBEX_USE_REACTION_MAX_CHARS, VIBEX_USE_SUMMARY_CHARS, VIBEX_USE_TITLE_CHARS, VibexError,
     VibexExecutionId, VibexOperationId, VibexResult, VibexSessionId, VibexUseActor,
-    VibexUseCapabilitySnapshot, VibexUseDelivery, VibexUseGroupSummary, VibexUseMention,
-    VibexUseMentionKind, VibexUseOperation, VibexUseOperationResource, VibexUseOperationState,
-    VibexUsePresentationCapability, VibexUseRef, VibexUseResourceKind, VibexUseRuntimeOption,
-    VibexUseScope, VibexUseSendDelivery, VibexUseSessionSummary, VibexUseTool,
-    VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost, VibexUseUnavailableReason,
-    VibexUseWorkspaceOption, WaitOutcome, WaitResponse, WorkspaceRecord, bounded_chars,
-    unix_timestamp_ms, vibex_use_codes as use_codes,
+    VibexUseCapabilitySnapshot, VibexUseDelivery, VibexUseDynamicToolFuture, VibexUseGroupSummary,
+    VibexUseMention, VibexUseMentionKind, VibexUseOperation, VibexUseOperationResource,
+    VibexUseOperationState, VibexUsePresentationCapability, VibexUseRef, VibexUseResourceKind,
+    VibexUseRuntimeOption, VibexUseScope, VibexUseSendDelivery, VibexUseSessionSummary,
+    VibexUseTool, VibexUseToolDefinition, VibexUseToolFuture, VibexUseToolHost,
+    VibexUseUnavailableReason, VibexUseWorkspaceOption, WaitOutcome, WaitResponse, WorkspaceRecord,
+    bounded_chars, unix_timestamp_ms, vibex_use_codes as use_codes,
 };
 use vibex_db::{
     AgentDelegationRepository, AgentSessionRuntimeRepository, DbConnection, ElicitationRepository,
@@ -99,6 +99,21 @@ const WAIT_FALLBACK_POLL: std::time::Duration = std::time::Duration::from_millis
 /// schema, so an Agent has no reason to send it.
 pub(crate) const HUMAN_DIRECT_DELEGATION: &str = "humanDirectDelegation";
 
+/// Host-side execution bridge for enabled `nsh(js)` plugin `contributes.agentTools`.
+///
+/// Installed on [`VibexUseService`] by the desktop shell so any Agent (Claude,
+/// Codex, Gemini, Antigravity, etc.) connected to `Agent-delegation` discovers
+/// and invokes `plugin__<slug>__<tool>` tools without external stdio servers.
+pub trait PluginAgentToolRuntime: Send + Sync + 'static {
+    fn list_exposed_tools(&self) -> Vec<VibexUseToolDefinition>;
+
+    fn invoke_tool<'a>(
+        &'a self,
+        tool_name: &'a str,
+        arguments: serde_json::Value,
+    ) -> VibexUseDynamicToolFuture<'a>;
+}
+
 pub struct VibexUseService {
     db_path: PathBuf,
     authority: String,
@@ -120,6 +135,7 @@ pub struct VibexUseService {
     forge: std::sync::OnceLock<crate::ForgeHandle>,
     peer_pool: std::sync::OnceLock<crate::PeerPoolHandle>,
     compute: std::sync::OnceLock<Arc<crate::ComputeRuntime>>,
+    plugin_tools: std::sync::OnceLock<Arc<dyn PluginAgentToolRuntime>>,
 }
 
 impl VibexUseService {
@@ -148,6 +164,7 @@ impl VibexUseService {
             forge: std::sync::OnceLock::new(),
             peer_pool: std::sync::OnceLock::new(),
             compute: std::sync::OnceLock::new(),
+            plugin_tools: std::sync::OnceLock::new(),
         })
     }
 
@@ -169,6 +186,10 @@ impl VibexUseService {
 
     pub fn attach_compute(&self, compute: Arc<crate::ComputeRuntime>) {
         let _ = self.compute.set(compute);
+    }
+
+    pub fn attach_plugin_tools(&self, runtime: Arc<dyn PluginAgentToolRuntime>) {
+        let _ = self.plugin_tools.set(runtime);
     }
 
     /// Restores retained definitions into a connected client's registry. The
@@ -6839,6 +6860,52 @@ impl VibexUseToolHost for VibexUseService {
             return Vec::new();
         };
         vibex_core::vibex_use_tool_definitions(&capability)
+    }
+
+    fn dynamic_tool_definitions(&self, actor: &VibexUseActor) -> Vec<VibexUseToolDefinition> {
+        if self.authorize_actor(actor).is_err() {
+            return Vec::new();
+        }
+        self.plugin_tools
+            .get()
+            .map(|rt| rt.list_exposed_tools())
+            .unwrap_or_default()
+    }
+
+    fn call_dynamic_tool<'a>(
+        &'a self,
+        actor: VibexUseActor,
+        name: &'a str,
+        arguments: serde_json::Value,
+    ) -> VibexUseDynamicToolFuture<'a> {
+        Box::pin(async move {
+            self.authorize_actor(&actor)?;
+            let Some(rt) = self.plugin_tools.get() else {
+                return Ok(None);
+            };
+            rt.invoke_tool(name, arguments).await
+        })
+    }
+
+    fn session_git_identity_env(
+        &self,
+        session_id: &VibexSessionId,
+        credential_helper_executable: Option<&std::path::Path>,
+    ) -> Vec<(String, String)> {
+        VibexUseService::session_git_identity_env(self, session_id, credential_helper_executable)
+    }
+
+    fn resolve_git_credential(
+        &self,
+        actor: VibexUseActor,
+        host: String,
+        path: Option<String>,
+    ) -> VibexUseToolFuture<'_> {
+        Box::pin(async move {
+            self.authorize_actor(&actor)?;
+            VibexUseService::resolve_session_git_credential(self, &actor, &host, path.as_deref())
+                .await
+        })
     }
 }
 

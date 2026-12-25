@@ -4,18 +4,18 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nsh_core::prelude::*;
+use nsh_core::{element::ImageSrc, prelude::*};
 use serde_json::Value;
 use vibex_core::{
     InstalledPlugin, PluginAutoUpdatePolicy, PluginDetailResponse, PluginLifecycleState,
-    PluginManifest, PluginMarketDetail, PluginTrustTier,
+    PluginManifest, PluginMarketDetail, PluginResolvedScreenshot, PluginTrustTier,
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, UnderlineTabItem, accent_cta_btn, callout_banner, centered_stage,
-    danger_btn, empty_state, format_compact_number, ghost_btn, icons, kv_row, markdown_view,
-    muted_pill, secondary_btn, secret_field, section_card, setting_row, skeleton_bar, status_badge,
-    status_pill, text_field, toggle_switch, tonal_tile, workbench_breadcrumb_bar,
-    workbench_underline_tabs,
+    danger_btn, empty_state, format_compact_number, ghost_btn, icons, kv_row,
+    markdown_view_with_image_press, muted_pill, secondary_btn, secret_field, section_card,
+    setting_row, skeleton_bar, status_badge, status_pill, text_field, toggle_switch, tonal_tile,
+    workbench_breadcrumb_bar, workbench_underline_tabs,
 };
 
 use crate::{
@@ -43,14 +43,26 @@ pub fn render_plugin_detail_workbench(
     let market_detail = plugins.market_detail.as_ref();
 
     let display_name = installed_detail
-        .map(|d| d.plugin.display_name.clone())
-        .or_else(|| market_detail.map(|m| m.entry.name.clone()))
+        .map(|d| {
+            super::localized_plugin_text(
+                &d.plugin.display_name,
+                &d.plugin.manifest.name_locales,
+                locale,
+            )
+            .to_owned()
+        })
+        .or_else(|| {
+            market_detail.map(|m| {
+                super::localized_plugin_text(&m.entry.name, &m.entry.name_locales, locale)
+                    .to_owned()
+            })
+        })
         .or_else(|| plugins.selected_detail_id.clone())
-        .unwrap_or_else(|| i18n::nav_plugins_label(locale).to_string());
+        .unwrap_or_else(|| i18n::plugins_section_title(locale).to_string());
 
     let b_back = bridge.clone();
     let breadcrumb = workbench_breadcrumb_bar(
-        i18n::nav_plugins_label(locale),
+        i18n::plugins_section_title(locale),
         display_name,
         installed_detail.map(|d| {
             status_pill(
@@ -101,7 +113,7 @@ pub fn render_plugin_detail_workbench(
                 DETAIL_STAGE_MAX_WIDTH,
                 STAGE_HORIZONTAL_PADDING,
                 empty_state(
-                    icons::package(),
+                    icons::extension_puzzle(),
                     locale.tr(
                         "Plugin details unavailable",
                         "无法加载插件详情",
@@ -183,6 +195,7 @@ pub fn render_plugin_detail_workbench(
         ),
         PluginDetailTab::Settings => render_settings_tab(
             installed_detail.expect("settings tab requires installed detail"),
+            plugins.is_local_authority,
             local,
             locale,
             theme,
@@ -263,7 +276,7 @@ fn render_identity_plate(
     let fallback_icon = if !manifest.contributes.themes.is_empty() {
         icons::palette()
     } else {
-        icons::package()
+        icons::extension_puzzle()
     };
     let icon_tile = resource_mark_slot(icon_uri, fallback_icon, 48.0, theme).into_element();
 
@@ -399,8 +412,8 @@ fn render_identity_plate(
             } else {
                 icons::trash()
             }),
-            any_busy,
             false,
+            any_busy,
             30.0,
             theme,
             move || {
@@ -453,11 +466,10 @@ fn render_identity_plate(
             30.0,
             theme,
             move || {
-                bridge.send(ManagementCommand::InstallPlugin {
+                bridge.send(ManagementCommand::RequestPluginInstall {
                     plugin_id: Some(pid.clone()),
                     version: None,
                     source_uri: None,
-                    approved_permissions: Vec::new(),
                     apply_theme: false,
                 })
             },
@@ -505,7 +517,7 @@ fn render_identity_plate(
 
     detail_identity_plate_with_extras(
         icon_tile,
-        manifest.name.clone(),
+        super::localized_plugin_text(&manifest.name, &manifest.name_locales, locale).to_owned(),
         Some(
             status_badge(i18n::plugin_trust_label(trust_tier, locale), trust_color).into_element(),
         ),
@@ -587,70 +599,186 @@ fn render_overview_tab(
                 },
             ));
         }
-        col = col.child(
-            tonal_tile(theme).p(px(14.0)).child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                text(locale.tr(
-                                    "Zero-restart Theme Pack",
-                                    "零重启热插拔主题包",
-                                    "零重啟熱插拔主題包",
-                                ))
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                            )
-                            .child(
-                                text(locale.tr(
-                                    "Validated against WCAG 4.5:1 foreground contrast floor. Try live before committing.",
-                                    "已通过 WCAG 4.5:1 文本对比度校验，支持安装前实时试穿。",
-                                    "已通過 WCAG 4.5:1 文字對比度驗證，支援安裝前即時試套。",
-                                ))
-                                .text_size(px(12.0))
+        let resolved_swatch = market_detail
+            .and_then(|d| d.entry.theme_swatch.as_ref())
+            .or_else(|| {
+                plugins
+                    .market_entries
+                    .iter()
+                    .find(|e| e.plugin_id == manifest.id)
+                    .and_then(|e| e.theme_swatch.as_ref())
+            });
+        let mut swatch_row_items: Vec<View> = Vec::new();
+        if let Some(swatch) = resolved_swatch {
+            if let Some(dark_bar) =
+                super::render_theme_palette_swatch_stops(&swatch.dark, 18.0, theme)
+            {
+                swatch_row_items.push(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr("Dark palette", "深色配色", "深色配色"))
+                                .text_size(px(11.0))
                                 .text_color(theme.fg_muted),
-                            ),
-                    )
-                    .child(theme_btns),
-            ),
+                        )
+                        .child(dark_bar),
+                );
+            }
+            if let Some(light_bar) =
+                super::render_theme_palette_swatch_stops(&swatch.light, 18.0, theme)
+            {
+                swatch_row_items.push(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr("Light palette", "浅色配色", "淺色配色"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted),
+                        )
+                        .child(light_bar),
+                );
+            }
+        }
+        let mut theme_card_body = view().w_full().flex_col().gap(px(12.0)).child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            text(locale.tr(
+                                "Zero-restart Theme Pack",
+                                "零重启热插拔主题包",
+                                "零重啟熱插拔主題包",
+                            ))
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg),
+                        )
+                        .child(
+                            text(locale.tr(
+                                "Validated against WCAG 4.5:1 foreground contrast floor. Try live before committing.",
+                                "已通过 WCAG 4.5:1 文本对比度校验，支持安装前实时试穿。",
+                                "已通過 WCAG 4.5:1 文字對比度驗證，支援安裝前即時試套。",
+                            ))
+                            .text_size(px(12.0))
+                            .text_color(theme.fg_muted),
+                        ),
+                )
+                .child(theme_btns),
         );
+        if !swatch_row_items.is_empty() {
+            let mut row = view().w_full().flex_row().gap(px(12.0));
+            for item in swatch_row_items {
+                row = row.child(item);
+            }
+            theme_card_body = theme_card_body.child(row);
+        }
+        col = col.child(tonal_tile(theme).p(px(14.0)).child(theme_card_body));
     }
 
     // Included assets summary strip.
     let c = &manifest.contributes;
     let mut asset_pills: Vec<AnyElement> = Vec::new();
     if !c.views.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} UI Views", c.views.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} UI views",
+                    "{count} 个原生视图",
+                    "{count} 個原生檢視",
+                    &[("count", c.views.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.themes.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} Themes", c.themes.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} themes",
+                    "{count} 套主题",
+                    "{count} 套主題",
+                    &[("count", c.themes.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.mcp_servers.is_empty() {
         asset_pills.push(
-            muted_pill(format!("{} MCP Servers", c.mcp_servers.len()), false, theme).into_element(),
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} MCP servers",
+                    "{count} 个 MCP 服务",
+                    "{count} 個 MCP 服務",
+                    &[("count", c.mcp_servers.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
         );
     }
     if !c.skills.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} Skills", c.skills.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} Skills",
+                    "{count} 个 Skill",
+                    "{count} 個 Skill",
+                    &[("count", c.skills.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.prompts.is_empty() {
-        asset_pills
-            .push(muted_pill(format!("{} Prompts", c.prompts.len()), false, theme).into_element());
+        asset_pills.push(
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} Prompts",
+                    "{count} 条提示词",
+                    "{count} 條提示詞",
+                    &[("count", c.prompts.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
+        );
     }
     if !c.agent_tools.is_empty() {
         asset_pills.push(
-            muted_pill(format!("{} Agent Tools", c.agent_tools.len()), false, theme).into_element(),
+            muted_pill(
+                locale.tr_fmt(
+                    "{count} Agent tools",
+                    "{count} 个 Agent 工具",
+                    "{count} 個 Agent 工具",
+                    &[("count", c.agent_tools.len().to_string())],
+                ),
+                false,
+                theme,
+            )
+            .into_element(),
         );
     }
     if !asset_pills.is_empty() {
@@ -708,10 +836,88 @@ fn render_overview_tab(
         ));
     }
 
-    // README Markdown.
-    let readme = installed_detail
-        .and_then(|d| d.readme_markdown.as_deref())
-        .or_else(|| market_detail.and_then(|m| m.readme_markdown.as_deref()));
+    // Preview screenshots gallery (installed local files or marketplace CDN).
+    let screenshots: &[PluginResolvedScreenshot] = installed_detail
+        .filter(|d| !d.screenshots.is_empty())
+        .map(|d| d.screenshots.as_slice())
+        .or_else(|| market_detail.map(|m| m.screenshots.as_slice()))
+        .unwrap_or(&[]);
+    if !screenshots.is_empty() {
+        let lightbox_items: Vec<(String, Option<String>)> = screenshots
+            .iter()
+            .map(|shot| {
+                let cap = shot.caption.as_deref().map(|c| {
+                    super::localized_plugin_text(c, &shot.caption_locales, locale).to_owned()
+                });
+                (shot.url.clone(), cap)
+            })
+            .collect();
+
+        let mut gallery = view()
+            .w_full()
+            .p(px(14.0))
+            .flex_row()
+            .flex_wrap()
+            .gap(px(12.0));
+        for (idx, shot) in screenshots.iter().enumerate() {
+            let cap_text = shot
+                .caption
+                .as_deref()
+                .map(|c| super::localized_plugin_text(c, &shot.caption_locales, locale).to_owned());
+            let items_for_click = lightbox_items.clone();
+            let mut card = view()
+                .flex_1()
+                .min_w(px(260.0))
+                .max_w(px(420.0))
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .bg(theme.tile_surface)
+                .border_1()
+                .border_color(theme.card_border)
+                .flex_col()
+                .cursor_pointer()
+                .on_press(move |_: &PressEvent| {
+                    local
+                        .screenshot_lightbox
+                        .set(Some((items_for_click.clone(), idx)));
+                })
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(184.0))
+                        .bg(theme.surface_subtle)
+                        .overflow_hidden()
+                        .child(
+                            image(ImageSrc::from(shot.url.clone()))
+                                .w_full()
+                                .h_full()
+                                .object_fit(ResizeMode::Cover)
+                                .fade_duration(120.0),
+                        ),
+                );
+            if let Some(caption) = cap_text.filter(|c| !c.trim().is_empty()) {
+                card = card.child(
+                    view().w_full().px(px(10.0)).py(px(8.0)).child(
+                        text(caption)
+                            .text_size(px(11.5))
+                            .text_color(theme.fg_secondary)
+                            .truncate(),
+                    ),
+                );
+            }
+            gallery = gallery.child(card);
+        }
+        col = col.child(section_card(
+            Some(locale.tr("Screenshots", "效果预览", "效果預覽")),
+            None,
+            None,
+            vec![gallery.into_element()],
+            theme,
+        ));
+    }
+
+    // Localized README Markdown with relative images rewritten and click-to-zoom.
+    let readme = resolve_localized_readme(installed_detail, market_detail, locale);
     if let Some(md) = readme.filter(|s| !s.trim().is_empty()) {
         col = col.child(section_card(
             Some("README"),
@@ -720,9 +926,18 @@ fn render_overview_tab(
             vec![
                 view()
                     .p(px(14.0))
-                    .child(markdown_view(md.to_owned(), "", theme, move |url| {
-                        local.external_link_confirm.set(Some(url));
-                    }))
+                    .child(markdown_view_with_image_press(
+                        md.to_owned(),
+                        "",
+                        theme,
+                        move |url| {
+                            local.external_link_confirm.set(Some(url));
+                        },
+                        move |src, alt| {
+                            let cap = (!alt.trim().is_empty()).then_some(alt);
+                            local.screenshot_lightbox.set(Some((vec![(src, cap)], 0)));
+                        },
+                    ))
                     .into_element(),
             ],
             theme,
@@ -784,6 +999,7 @@ fn render_overview_tab(
 
 fn render_settings_tab(
     detail: &PluginDetailResponse,
+    is_local: bool,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -885,6 +1101,112 @@ fn render_settings_tab(
         theme,
     ));
 
+    // Plugin-level OAuth 2.0 connection card when declared in `contributes.oauth`.
+    if let Some(oauth) = &plugin.manifest.contributes.oauth {
+        let connected = detail
+            .oauth_status
+            .as_ref()
+            .is_some_and(|status| status.connected);
+        let account_label = detail
+            .oauth_status
+            .as_ref()
+            .and_then(|s| s.account_label.as_deref())
+            .filter(|s| !s.trim().is_empty());
+        let subtitle = if !is_local {
+            locale.tr_fmt(
+                "Browser OAuth authorization for {provider} is only available on a local Vibex runtime. You can still configure an API token below.",
+                "{provider} 的浏览器 OAuth 授权仅支持本地 Vibex 运行时；你仍可在下方手动配置 API Token。",
+                "{provider} 的瀏覽器 OAuth 授權僅支援本機 Vibex 執行環境；你仍可在下方手動設定 API Token。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else if connected {
+            match account_label {
+                Some(label) => locale.tr_fmt(
+                    "Connected as {label}. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
+                    "已连接账号 {label}。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
+                    "已連線帳號 {label}。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
+                    &[("label", label.to_owned())],
+                ),
+                None => locale
+                    .tr(
+                        "Connected. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
+                        "已连接。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
+                        "已連線。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
+                    )
+                    .to_owned(),
+            }
+        } else {
+            locale.tr_fmt(
+                "Authorize {provider} via your browser (local loopback callback) or configure an API token below.",
+                "通过浏览器完成 {provider} 授权（本地回环回调），或在下方手动配置 API Token。",
+                "透過瀏覽器完成 {provider} 授權（本機迴圈回呼），或在下方手動設定 API Token。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        };
+        let pid_oauth = pid.clone();
+        let b_oauth = bridge.clone();
+        let oauth_control = if connected {
+            let pid_disc = pid_oauth.clone();
+            let b_disc = b_oauth.clone();
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(status_pill(
+                    locale.tr("Connected", "已连接", "已連線"),
+                    theme.success,
+                    true,
+                    theme,
+                ))
+                .child(secondary_btn(
+                    locale.tr("Disconnect", "断开连接", "中斷連線"),
+                    None,
+                    !is_local,
+                    false,
+                    28.0,
+                    theme,
+                    move || {
+                        b_disc.send(ManagementCommand::DisconnectPluginOAuth {
+                            plugin_id: pid_disc.clone(),
+                        });
+                    },
+                ))
+                .into_element()
+        } else {
+            accent_cta_btn(
+                locale.tr_fmt(
+                    "Connect {provider}",
+                    "连接 {provider}",
+                    "連線 {provider}",
+                    &[("provider", oauth.provider_name.clone())],
+                ),
+                Some(icons::check()),
+                !is_local,
+                28.0,
+                theme,
+                move || {
+                    b_oauth.send(ManagementCommand::ConnectPluginOAuth {
+                        plugin_id: pid_oauth.clone(),
+                    });
+                },
+            )
+        };
+        col = col.child(section_card(
+            Some(locale.tr("OAuth connection", "OAuth 账号授权", "OAuth 帳號授權")),
+            None,
+            None,
+            vec![setting_row(
+                oauth.provider_name.clone(),
+                Some(subtitle),
+                oauth_control,
+                false,
+                false,
+                theme,
+            )],
+            theme,
+        ));
+    }
+
     // Auto-generated schema settings form (non-secret + OS keychain secret fields).
     if let Some(properties) = plugin
         .manifest
@@ -897,15 +1219,9 @@ fn render_settings_tab(
     {
         let mut form_rows: Vec<AnyElement> = Vec::new();
         for (key, prop) in properties {
-            let title = prop
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or(key.as_str())
-                .to_string();
-            let desc = prop
-                .get("description")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let title = localized_schema_string(prop, "title", "titleLocales", locale)
+                .unwrap_or_else(|| key.clone());
+            let desc = localized_schema_string(prop, "description", "descriptionLocales", locale);
             let is_secret = prop.get("format").and_then(Value::as_str) == Some("secret");
             let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
 
@@ -913,23 +1229,32 @@ fn render_settings_tab(
                 let existing_secret = detail.secrets.iter().find(|s| s.setting_key == *key);
                 let hint = existing_secret
                     .filter(|s| s.setup_state == "configured")
-                    .map(|s| format!("OS Keychain ({})", s.redacted_hint))
+                    .map(|s| {
+                        locale.tr_fmt(
+                            "OS Keychain ({hint})",
+                            "系统密钥链 ({hint})",
+                            "系統鑰匙圈 ({hint})",
+                            &[("hint", s.redacted_hint.clone())],
+                        )
+                    })
                     .unwrap_or_else(|| {
                         locale
                             .tr("Not configured", "未配置密钥", "未設定金鑰")
                             .to_string()
                     });
-                let k_change = key.clone();
+                let scoped = scoped_setting_key(&pid, key);
+                let scoped_change = scoped.clone();
+                let scoped_save = scoped.clone();
                 let k_save = key.clone();
                 let pid_sec = pid.clone();
                 let b_sec = bridge.clone();
                 let draft_val = local
                     .secret_drafts
                     .get()
-                    .get(key)
+                    .get(&scoped)
                     .cloned()
                     .unwrap_or_default();
-                let reveal = signal(false);
+                let reveal = local.secret_reveal_signal(&scoped);
                 let control = view()
                     .flex_row()
                     .items_center()
@@ -943,7 +1268,7 @@ fn render_settings_tab(
                         theme,
                         move |v| {
                             let mut map = local.secret_drafts.get_untracked();
-                            map.insert(k_change.clone(), v);
+                            map.insert(scoped_change.clone(), v);
                             local.secret_drafts.set(map);
                         },
                         None,
@@ -956,12 +1281,10 @@ fn render_settings_tab(
                         28.0,
                         theme,
                         move || {
-                            let val = local
-                                .secret_drafts
-                                .get_untracked()
-                                .get(&k_save)
-                                .cloned()
-                                .filter(|s| !s.trim().is_empty());
+                            let mut map = local.secret_drafts.get_untracked();
+                            let val = map.remove(&scoped_save).filter(|s| !s.trim().is_empty());
+                            local.secret_drafts.set(map);
+                            reveal.set(false);
                             b_sec.send(ManagementCommand::SavePluginSecret {
                                 plugin_id: pid_sec.clone(),
                                 setting_key: k_save.clone(),
@@ -1013,33 +1336,88 @@ fn render_settings_tab(
                         })
                     })
                     .unwrap_or_default();
+
+                // Render compact selector pills when a string setting declares a
+                // short JSON Schema `enum` list.
+                let enum_choices: Option<Vec<String>> = (prop_type == "string")
+                    .then(|| prop.get("enum").and_then(Value::as_array))
+                    .flatten()
+                    .and_then(|arr| {
+                        if arr.is_empty() || arr.len() > 6 {
+                            return None;
+                        }
+                        arr.iter()
+                            .map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    });
+
+                if let Some(choices) = enum_choices {
+                    let mut pills = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                    for choice in choices {
+                        let active = choice == saved_str;
+                        let k_e = key.clone();
+                        let pid_e = pid.clone();
+                        let b_e = bridge.clone();
+                        let val_e = choice.clone();
+                        pills = pills.child(if active {
+                            accent_cta_btn(choice, None, false, 26.0, theme, || {})
+                        } else {
+                            secondary_btn(choice, None, false, false, 26.0, theme, move || {
+                                let mut values = BTreeMap::new();
+                                values.insert(k_e.clone(), Value::String(val_e.clone()));
+                                b_e.send(ManagementCommand::SavePluginSettings {
+                                    plugin_id: pid_e.clone(),
+                                    values,
+                                });
+                            })
+                        });
+                    }
+                    form_rows.push(setting_row(
+                        title,
+                        desc,
+                        pills.into_element(),
+                        false,
+                        false,
+                        theme,
+                    ));
+                    continue;
+                }
+
+                let scoped = scoped_setting_key(&pid, key);
                 let current_str = local
                     .settings_drafts
                     .get()
-                    .get(key)
+                    .get(&scoped)
                     .cloned()
-                    .unwrap_or(saved_str);
-                let k_change = key.clone();
+                    .unwrap_or_else(|| saved_str.clone());
+                let field_error = local.settings_errors.get().get(&scoped).cloned();
+                let scoped_change = scoped.clone();
+                let scoped_save = scoped.clone();
                 let k_save = key.clone();
                 let pid_s = pid.clone();
-                let p_type = prop_type.to_owned();
+                let saved_fallback = saved_str;
+                let prop_schema = prop.clone();
                 let b_s = bridge.clone();
-                let control = view()
+                let row_controls = view()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .child(text_field(
                         current_str,
                         key.clone(),
-                        p_type == "integer" || p_type == "number",
+                        prop_type == "integer" || prop_type == "number",
                         false,
                         false,
                         Some(210.0),
                         theme,
                         move |v| {
                             let mut map = local.settings_drafts.get_untracked();
-                            map.insert(k_change.clone(), v);
+                            map.insert(scoped_change.clone(), v);
                             local.settings_drafts.set(map);
+                            let mut errs = local.settings_errors.get_untracked();
+                            if errs.remove(&scoped_change).is_some() {
+                                local.settings_errors.set(errs);
+                            }
                         },
                     ))
                     .child(secondary_btn(
@@ -1053,34 +1431,47 @@ fn render_settings_tab(
                             let raw = local
                                 .settings_drafts
                                 .get_untracked()
-                                .get(&k_save)
+                                .get(&scoped_save)
                                 .cloned()
-                                .unwrap_or_default();
-                            let typed_val = match p_type.as_str() {
-                                "integer" => raw
-                                    .trim()
-                                    .parse::<i64>()
-                                    .map(Value::from)
-                                    .unwrap_or(Value::String(raw)),
-                                "number" => raw
-                                    .trim()
-                                    .parse::<f64>()
-                                    .ok()
-                                    .and_then(serde_json::Number::from_f64)
-                                    .map(Value::Number)
-                                    .unwrap_or(Value::String(raw)),
-                                _ => Value::String(raw),
-                            };
-                            let mut values = BTreeMap::new();
-                            values.insert(k_save.clone(), typed_val);
-                            b_s.send(ManagementCommand::SavePluginSettings {
-                                plugin_id: pid_s.clone(),
-                                values,
-                            });
+                                .unwrap_or_else(|| saved_fallback.clone());
+                            match parse_schema_setting_value(&prop_schema, &raw, locale) {
+                                Ok(typed_val) => {
+                                    let mut errs = local.settings_errors.get_untracked();
+                                    if errs.remove(&scoped_save).is_some() {
+                                        local.settings_errors.set(errs);
+                                    }
+                                    let mut values = BTreeMap::new();
+                                    values.insert(k_save.clone(), typed_val);
+                                    b_s.send(ManagementCommand::SavePluginSettings {
+                                        plugin_id: pid_s.clone(),
+                                        values,
+                                    });
+                                }
+                                Err(err_msg) => {
+                                    let mut errs = local.settings_errors.get_untracked();
+                                    errs.insert(scoped_save.clone(), err_msg);
+                                    local.settings_errors.set(errs);
+                                }
+                            }
                         },
-                    ))
-                    .into_element();
-                form_rows.push(setting_row(title, desc, control, false, false, theme));
+                    ));
+                let mut control_col = view()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(4.0))
+                    .child(row_controls);
+                if let Some(err_msg) = field_error {
+                    control_col = control_col
+                        .child(text(err_msg).text_size(px(11.0)).text_color(theme.danger));
+                }
+                form_rows.push(setting_row(
+                    title,
+                    desc,
+                    control_col.into_element(),
+                    false,
+                    false,
+                    theme,
+                ));
             }
         }
         col = col.child(section_card(
@@ -1303,11 +1694,10 @@ fn render_versions_tab(
                     26.0,
                     theme,
                     move || {
-                        b.send(ManagementCommand::InstallPlugin {
+                        b.send(ManagementCommand::RequestPluginInstall {
                             plugin_id: Some(pid.clone()),
                             version: Some(target.clone()),
                             source_uri: None,
-                            approved_permissions: Vec::new(),
                             apply_theme: false,
                         })
                     },
@@ -1449,7 +1839,15 @@ fn render_diagnostics_tab(
     if let Some(rt) = runtime_diagnostics {
         rows.push(kv_row(
             locale.tr("Active mounted views", "活跃视图数", "活躍檢視數"),
-            format!("{} (total {})", rt.active_mounts, rt.total_mounts),
+            locale.tr_fmt(
+                "{active} (total {total})",
+                "{active}（累计 {total}）",
+                "{active}（累計 {total}）",
+                &[
+                    ("active", rt.active_mounts.to_string()),
+                    ("total", rt.total_mounts.to_string()),
+                ],
+            ),
             true,
             theme,
         ));
@@ -1459,9 +1857,14 @@ fn render_diagnostics_tab(
                 "HostChannel RPC 统计",
                 "HostChannel RPC 統計",
             ),
-            format!(
-                "{} allowed / {} denied",
-                rt.rpc_allowed_count, rt.rpc_denied_count
+            locale.tr_fmt(
+                "{allowed} allowed / {denied} denied",
+                "{allowed} 次放行 / {denied} 次拒绝",
+                "{allowed} 次放行 / {denied} 次拒絕",
+                &[
+                    ("allowed", rt.rpc_allowed_count.to_string()),
+                    ("denied", rt.rpc_denied_count.to_string()),
+                ],
             ),
             true,
             theme,
@@ -1472,7 +1875,15 @@ fn render_diagnostics_tab(
                 "热重载 / 异常次数",
                 "熱重載 / 異常次數",
             ),
-            format!("{} reloads / {} errors", rt.reload_count, rt.error_count),
+            locale.tr_fmt(
+                "{reloads} reloads / {errors} errors",
+                "{reloads} 次重载 / {errors} 次异常",
+                "{reloads} 次重載 / {errors} 次異常",
+                &[
+                    ("reloads", rt.reload_count.to_string()),
+                    ("errors", rt.error_count.to_string()),
+                ],
+            ),
             true,
             theme,
         ));
@@ -1556,5 +1967,193 @@ fn lifecycle_color(state: PluginLifecycleState, theme: NshTheme) -> Hsla {
         PluginLifecycleState::Disabled => theme.fg_muted,
         PluginLifecycleState::PendingApproval | PluginLifecycleState::Incompatible => theme.warning,
         PluginLifecycleState::DisabledByAdvisory | PluginLifecycleState::Error => theme.danger,
+    }
+}
+
+fn resolve_localized_readme<'a>(
+    installed_detail: Option<&'a PluginDetailResponse>,
+    market_detail: Option<&'a PluginMarketDetail>,
+    locale: NshLocale,
+) -> Option<&'a str> {
+    let pick_from = |default_md: Option<&'a str>, locales: &'a BTreeMap<String, String>| {
+        if !locales.is_empty() {
+            let localized = super::localized_plugin_text("", locales, locale);
+            if !localized.trim().is_empty() {
+                return Some(localized);
+            }
+        }
+        default_md.filter(|s| !s.trim().is_empty())
+    };
+    installed_detail
+        .and_then(|d| pick_from(d.readme_markdown.as_deref(), &d.readme_locales))
+        .or_else(|| {
+            market_detail.and_then(|m| pick_from(m.readme_markdown.as_deref(), &m.readme_locales))
+        })
+}
+
+fn localized_schema_string(
+    prop: &Value,
+    base_key: &str,
+    locales_key: &str,
+    locale: NshLocale,
+) -> Option<String> {
+    let x_key = format!("x-{locales_key}");
+    let map = prop
+        .get(locales_key)
+        .or_else(|| prop.get(&x_key))
+        .and_then(Value::as_object);
+    if let Some(obj) = map {
+        let mut locales = BTreeMap::new();
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                locales.insert(k.clone(), s.to_owned());
+            }
+        }
+        let localized = super::localized_plugin_text("", &locales, locale);
+        if !localized.trim().is_empty() {
+            return Some(localized.to_owned());
+        }
+    }
+    prop.get(base_key)
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn scoped_setting_key(plugin_id: &str, setting_key: &str) -> String {
+    format!("{plugin_id}\0{setting_key}")
+}
+
+fn format_schema_bound(bound: f64) -> String {
+    if bound.fract() == 0.0 {
+        format!("{bound:.0}")
+    } else {
+        bound.to_string()
+    }
+}
+
+fn parse_schema_setting_value(prop: &Value, raw: &str, locale: NshLocale) -> Result<Value, String> {
+    let prop_type = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+    match prop_type {
+        "integer" => {
+            let trimmed = raw.trim();
+            let parsed = trimmed.parse::<i64>().map_err(|_| {
+                locale
+                    .tr("Enter a whole number", "请输入有效整数", "請輸入有效整數")
+                    .to_string()
+            })?;
+            if let Some(min) = prop.get("minimum").and_then(Value::as_f64)
+                && (parsed as f64) < min
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at least {min}",
+                    "不能小于 {min}",
+                    "不能小於 {min}",
+                    &[("min", format_schema_bound(min))],
+                ));
+            }
+            if let Some(max) = prop.get("maximum").and_then(Value::as_f64)
+                && (parsed as f64) > max
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at most {max}",
+                    "不能大于 {max}",
+                    "不能大於 {max}",
+                    &[("max", format_schema_bound(max))],
+                ));
+            }
+            Ok(Value::from(parsed))
+        }
+        "number" => {
+            let trimmed = raw.trim();
+            let parsed = trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| {
+                    locale
+                        .tr("Enter a valid number", "请输入有效数字", "請輸入有效數字")
+                        .to_string()
+                })?;
+            if let Some(min) = prop.get("minimum").and_then(Value::as_f64)
+                && parsed < min
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at least {min}",
+                    "不能小于 {min}",
+                    "不能小於 {min}",
+                    &[("min", format_schema_bound(min))],
+                ));
+            }
+            if let Some(max) = prop.get("maximum").and_then(Value::as_f64)
+                && parsed > max
+            {
+                return Err(locale.tr_fmt(
+                    "Must be at most {max}",
+                    "不能大于 {max}",
+                    "不能大於 {max}",
+                    &[("max", format_schema_bound(max))],
+                ));
+            }
+            let number = serde_json::Number::from_f64(parsed).ok_or_else(|| {
+                locale
+                    .tr("Enter a valid number", "请输入有效数字", "請輸入有效數字")
+                    .to_string()
+            })?;
+            Ok(Value::Number(number))
+        }
+        _ => {
+            if let Some(allowed) = prop.get("enum").and_then(Value::as_array) {
+                let choices: Vec<&str> = allowed.iter().filter_map(Value::as_str).collect();
+                if !choices.is_empty() && !choices.contains(&raw) {
+                    return Err(locale.tr_fmt(
+                        "Must be one of: {choices}",
+                        "必须是以下可选值之一：{choices}",
+                        "必須是以下可選值之一：{choices}",
+                        &[("choices", choices.join(", "))],
+                    ));
+                }
+            }
+            Ok(Value::String(raw.to_owned()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scoped_setting_keys_isolate_identical_field_names_across_plugins() {
+        let a = scoped_setting_key("acme.alpha", "apiKey");
+        let b = scoped_setting_key("acme.beta", "apiKey");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn parse_schema_setting_value_validates_integers_numbers_and_enums() {
+        let int_schema = json!({ "type": "integer", "minimum": 1, "maximum": 60 });
+        assert_eq!(
+            parse_schema_setting_value(&int_schema, " 15 ", NshLocale::En).unwrap(),
+            json!(15)
+        );
+        assert!(parse_schema_setting_value(&int_schema, "abc", NshLocale::En).is_err());
+        assert!(parse_schema_setting_value(&int_schema, "0", NshLocale::En).is_err());
+        assert!(parse_schema_setting_value(&int_schema, "61", NshLocale::En).is_err());
+
+        let num_schema = json!({ "type": "number", "minimum": 0.0, "maximum": 1.0 });
+        assert_eq!(
+            parse_schema_setting_value(&num_schema, "0.75", NshLocale::En).unwrap(),
+            json!(0.75)
+        );
+        assert!(parse_schema_setting_value(&num_schema, "NaN", NshLocale::En).is_err());
+        assert!(parse_schema_setting_value(&num_schema, "1.5", NshLocale::En).is_err());
+
+        let enum_schema = json!({ "type": "string", "enum": ["fast", "balanced", "accurate"] });
+        assert_eq!(
+            parse_schema_setting_value(&enum_schema, "balanced", NshLocale::En).unwrap(),
+            json!("balanced")
+        );
+        assert!(parse_schema_setting_value(&enum_schema, "bogus", NshLocale::En).is_err());
     }
 }

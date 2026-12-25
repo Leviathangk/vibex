@@ -4,6 +4,7 @@
 //! using a typed bidirectional [`ForgeHubBridge`]. Owns zero runtime or GPUI
 //! dependencies and renders a calm, Apple / Linear-grade master–detail workbench.
 
+pub mod bot_avatar;
 pub mod branches;
 pub mod bridge;
 pub mod ci_release;
@@ -223,6 +224,10 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let release_title_draft = signal(String::new());
     let release_notes_draft = signal(String::new());
     let release_prerelease_draft = signal(false);
+    let github_app_host_draft = signal("github.com".to_string());
+    let github_app_id_draft = signal(String::new());
+    let github_app_pem_path_draft = signal(String::new());
+    let github_app_pem_draft = signal(String::new());
 
     let last_workspace_id = stored(Option::<vibex_core::WorkspaceId>::None);
     let last_pr = stored(Option::<u64>::None);
@@ -233,6 +238,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
     let last_create_mode = stored(CreateComposerMode::None);
     let last_dispatch_open = stored(false);
     let last_release_draft_open = stored(false);
+    let last_github_app_modal_open = stored(false);
     let last_drafted_pr_rev = stored(0_u64);
     let last_steward_sync = stored((
         Option::<String>::None,
@@ -355,6 +361,21 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             release_title_draft.set(String::new());
             release_notes_draft.set(String::new());
             release_prerelease_draft.set(false);
+        }
+        let github_app_open = snap_ref.github_app_modal_open;
+        let prev_github_app_open =
+            last_github_app_modal_open.with(|slot| std::mem::replace(slot, github_app_open));
+        if github_app_open && !prev_github_app_open {
+            let default_host = snap_ref
+                .repo
+                .as_ref()
+                .map(|r| r.host.clone())
+                .filter(|h| !h.trim().is_empty())
+                .unwrap_or_else(|| "github.com".to_string());
+            github_app_host_draft.set(default_host);
+            github_app_id_draft.set(String::new());
+            github_app_pem_path_draft.set(String::new());
+            github_app_pem_draft.set(String::new());
         }
     });
 
@@ -644,11 +665,7 @@ pub fn ForgeHubRoot() -> impl IntoElement {
             .pointer_events(PointerEvents::None);
 
         let has_popover = header_popover.get() != HeaderPopover::None;
-        let has_modal = snap.create_mode != CreateComposerMode::None
-            || snap.pending_merge.is_some()
-            || snap.pending_fork_preview.is_some()
-            || snap.dispatch_workflow_open
-            || snap.create_release_draft_open;
+        let has_modal = has_active_modal(&snap);
 
         if !has_popover && !has_modal {
             return stack.into_element();
@@ -709,6 +726,17 @@ pub fn ForgeHubRoot() -> impl IntoElement {
                 release_title_draft,
                 release_notes_draft,
                 release_prerelease_draft,
+            ));
+        }
+        if snap.github_app_modal_open {
+            stack = stack.child(overlays::render_github_app_modal(
+                &snap,
+                theme,
+                b_overlays.clone(),
+                github_app_host_draft,
+                github_app_id_draft,
+                github_app_pem_path_draft,
+                github_app_pem_draft,
             ));
         }
         stack.into_element()
@@ -920,9 +948,35 @@ fn compact_toast_message(raw: &str, max_chars: usize) -> String {
     cut.trim_end().to_string()
 }
 
+fn has_active_modal(snap: &ForgeHubSnapshot) -> bool {
+    snap.create_mode != CreateComposerMode::None
+        || snap.pending_merge.is_some()
+        || snap.pending_fork_preview.is_some()
+        || snap.dispatch_workflow_open
+        || snap.create_release_draft_open
+        || snap.github_app_modal_open
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn has_active_modal_tracks_github_app_and_other_modals() {
+        let mut snap = ForgeHubSnapshot::default();
+        assert!(!has_active_modal(&snap));
+
+        snap.github_app_modal_open = true;
+        assert!(has_active_modal(&snap));
+
+        snap.github_app_modal_open = false;
+        snap.dispatch_workflow_open = true;
+        assert!(has_active_modal(&snap));
+
+        snap.dispatch_workflow_open = false;
+        snap.create_release_draft_open = true;
+        assert!(has_active_modal(&snap));
+    }
 
     #[test]
     fn clamp_list_pane_width_enforces_bounds_and_detail_minimum() {

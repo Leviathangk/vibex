@@ -225,7 +225,8 @@ pub use storage::{StorageCleanupKind, StorageCleanupReport};
 pub use timeline_display_settings::TimelineDisplaySettingsBridge;
 pub use usage::AgentUsageService;
 pub use vibex_use::{
-    LOCAL_AUTHORITY, VibexUseService, fingerprint_of, runtime_option_ref, selection_fingerprint,
+    LOCAL_AUTHORITY, PluginAgentToolRuntime, VibexUseService, fingerprint_of, runtime_option_ref,
+    selection_fingerprint,
 };
 pub use worktree::{WorktreeCoordinator, WorktreeCreateContext};
 
@@ -3381,6 +3382,16 @@ impl vibex_remote::RemoteBotService for DesktopRemoteBotService {
     }
 }
 
+/// Background governance event emitted after a periodic plugin advisory and
+/// auto-update patrol discovers newly quarantined plugins, applies safe
+/// automatic updates, or finds pending manual updates.
+#[derive(Debug, Clone, Default)]
+pub struct PluginGovernancePollEvent {
+    pub newly_quarantined: Vec<vibex_core::PluginAdvisory>,
+    pub applied_updates: Vec<vibex_core::InstalledPlugin>,
+    pub pending_candidates: Vec<vibex_core::PluginUpdateCandidate>,
+}
+
 pub struct DesktopRuntime {
     config: DesktopRuntimeConfig,
     app_update: AppUpdateService,
@@ -3432,6 +3443,7 @@ pub struct DesktopRuntime {
     mcp_app_bridge: Arc<McpAppBridgeService>,
     polling: DesktopPollingPolicy,
     events: broadcast::Sender<DesktopEvent>,
+    plugin_governance_events: broadcast::Sender<PluginGovernancePollEvent>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     home_lock: Mutex<Option<DesktopHomeLock>>,
     shutting_down: AtomicBool,
@@ -3787,6 +3799,21 @@ impl DesktopRuntime {
             Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
         let bot_live_remote_cell =
             Arc::new(std::sync::OnceLock::<Arc<BotLiveCoPilotRuntime>>::new());
+        let plugin_change_cell = Arc::new(std::sync::OnceLock::<(
+            broadcast::Sender<DesktopEvent>,
+            RemoteGateway,
+        )>::new());
+        struct DesktopRemotePluginChangeObserver {
+            sink: Arc<std::sync::OnceLock<(broadcast::Sender<DesktopEvent>, RemoteGateway)>>,
+        }
+        impl vibex_remote::RemotePluginChangeObserver for DesktopRemotePluginChangeObserver {
+            fn on_plugin_changed(&self, event: vibex_core::RemotePluginChangedEvent) {
+                if let Some((events, gateway)) = self.sink.get() {
+                    let _ = events.send(DesktopEvent::PluginsChanged(event.clone()));
+                    let _ = gateway.publish_plugin_invalidation(&event);
+                }
+            }
+        }
         let remote_dispatcher = remote_dispatcher
             // The same service the desktop writes through, listeners and all.
             // Without this a paired client's Provider write lands in the
@@ -3867,6 +3894,10 @@ impl DesktopRuntime {
                 bot_live: Arc::clone(&bot_live_remote_cell),
             }))
             .with_forge_service(Arc::new(forge.clone()))
+            .with_plugin_home_dir(config.home_dir.clone())
+            .with_plugin_change_observer(Arc::new(DesktopRemotePluginChangeObserver {
+                sink: Arc::clone(&plugin_change_cell),
+            }))
             .with_timeline_display_settings_source(timeline_display_settings.clone())
             .with_composer_draft_source(composer_drafts.clone());
         // The broker is started here, after the service it forwards to. A
@@ -3945,6 +3976,8 @@ impl DesktopRuntime {
             AppUpdateService::unavailable(app_update_config, error)
         });
         let (events, _) = broadcast::channel(config.event_capacity);
+        let (plugin_governance_events, _) = broadcast::channel(16);
+        let _ = plugin_change_cell.set((events.clone(), remote.gateway.clone()));
         // The gateway's event sink outlives this scope, so it gets its own
         // handle rather than borrowing the one moved into the runtime.
         let gateway_events = events.clone();
@@ -4124,6 +4157,7 @@ impl DesktopRuntime {
             im_channels: Arc::clone(&im_channels),
             operator: Arc::clone(&operator),
             events,
+            plugin_governance_events,
             tasks: Mutex::new(Vec::new()),
             home_lock: Mutex::new(home_lock),
             shutting_down: AtomicBool::new(false),
@@ -4475,6 +4509,9 @@ impl DesktopRuntime {
         startup_stage("agent_quota_refresh_spawn", || {
             runtime.spawn_agent_quota_refresh_loop()
         })?;
+        startup_stage("plugin_governance_refresh_spawn", || {
+            runtime.spawn_plugin_governance_loop()
+        })?;
         startup_stage("native_config_watch_spawn", || {
             runtime.spawn_native_config_watch()
         })?;
@@ -4621,6 +4658,110 @@ impl DesktopRuntime {
         tasks.push(crate::native_config_watch::spawn_native_config_watcher(
             Arc::downgrade(self),
         ));
+        Ok(())
+    }
+
+    /// Periodically refreshes signed plugin security advisories, quarantines
+    /// affected plugins, and silently applies safe `auto_eligible` updates
+    /// (unpinned, zero escalated permissions, permitted by auto-update policy)
+    /// without requiring the user to open the Marketplace view. Performs zero
+    /// network I/O when no plugins are installed, and is disabled in unit or
+    /// isolated test runtimes.
+    fn spawn_plugin_governance_loop(self: &Arc<Self>) -> VibexResult<()> {
+        if cfg!(test) || self.config.is_isolated_test() {
+            return Ok(());
+        }
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let weak_runtime = Arc::downgrade(self);
+        tasks.push(tokio::spawn(async move {
+            const STARTUP_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+            const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+            tokio::time::sleep(STARTUP_DELAY).await;
+            let mut interval = tokio::time::interval(POLL_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                interval.tick().await;
+                let Some(runtime) = weak_runtime.upgrade() else {
+                    break;
+                };
+                if runtime.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let home_dir = runtime.config.home_dir.clone();
+                let db_path = runtime.providers.service().database_path().to_path_buf();
+                let poll_res = tokio::task::spawn_blocking(move || {
+                    let svc = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+                    svc.poll_and_apply_auto_updates()
+                })
+                .await;
+                match poll_res {
+                    Ok(Ok(outcome)) => {
+                        if !outcome.newly_quarantined.is_empty() {
+                            tracing::warn!(
+                                target: "vibex_plugins",
+                                count = outcome.newly_quarantined.len(),
+                                "Background security advisory check quarantined installed plugin(s)"
+                            );
+                        }
+                        if !outcome.applied_updates.is_empty() {
+                            tracing::info!(
+                                target: "vibex_plugins",
+                                count = outcome.applied_updates.len(),
+                                "Background plugin patrol silently updated eligible plugin(s)"
+                            );
+                        }
+                        if !outcome.failed_updates.is_empty() {
+                            tracing::warn!(
+                                target: "vibex_plugins",
+                                failed = ?outcome.failed_updates,
+                                "Some auto-eligible plugin updates failed and remain pending"
+                            );
+                        }
+                        if !outcome.newly_quarantined.is_empty()
+                            || !outcome.applied_updates.is_empty()
+                            || !outcome.pending_candidates.is_empty()
+                        {
+                            let mutated_catalog = !outcome.newly_quarantined.is_empty()
+                                || !outcome.applied_updates.is_empty();
+                            let _ =
+                                runtime
+                                    .plugin_governance_events
+                                    .send(PluginGovernancePollEvent {
+                                        newly_quarantined: outcome.newly_quarantined,
+                                        applied_updates: outcome.applied_updates,
+                                        pending_candidates: outcome.pending_candidates,
+                                    });
+                            if mutated_catalog {
+                                runtime.publish_remote_plugin_changed(
+                                    &vibex_core::RemotePluginChangedEvent::CatalogChanged,
+                                );
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        tracing::debug!(
+                            target: "vibex_plugins",
+                            error_code = %error.code,
+                            "Background plugin governance poll skipped or failed: {error}"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "vibex_plugins",
+                            %error,
+                            "Background plugin governance poll task panicked"
+                        );
+                    }
+                }
+            }
+        }));
         Ok(())
     }
 
@@ -6144,6 +6285,18 @@ impl DesktopRuntime {
         &self.config
     }
 
+    /// Broadcasts an authoritative plugin change event to connected Remote v2
+    /// clients without duplicating local Desktop UI refresh work.
+    pub fn publish_remote_plugin_changed(&self, event: &vibex_core::RemotePluginChangedEvent) {
+        if let Err(error) = self.remote.gateway.publish_plugin_invalidation(event) {
+            tracing::warn!(
+                target: "vibex_plugins",
+                error_code = %error.code,
+                "Remote plugin change invalidation broadcast failed"
+            );
+        }
+    }
+
     /// The Desktop shell claims this to answer compact-client sidebar requests
     /// from the state it is rendering.
     pub fn sidebar_organization_bridge(&self) -> Arc<SidebarOrganizationBridge> {
@@ -6347,6 +6500,14 @@ impl DesktopRuntime {
 
     pub fn agent_updates(&self) -> Arc<AgentUpdateMonitor> {
         Arc::clone(&self.agent_updates)
+    }
+
+    /// Subscribes to background plugin governance events (newly quarantined
+    /// advisories, silently applied updates, and pending manual updates).
+    pub fn subscribe_plugin_governance_events(
+        &self,
+    ) -> broadcast::Receiver<PluginGovernancePollEvent> {
+        self.plugin_governance_events.subscribe()
     }
 
     pub fn ui_state_path(&self) -> PathBuf {

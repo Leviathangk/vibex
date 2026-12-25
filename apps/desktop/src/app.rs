@@ -68,6 +68,8 @@ mod timeline_phone;
 mod timeline_tool_detail;
 #[path = "ui_surface_card.rs"]
 mod ui_surface_card;
+#[path = "user_message_thumbnails.rs"]
+mod user_message_thumbnails;
 use gpui::{
     AccessibleAction, Anchor, AnimationExt as _, AnyElement, AnyWindowHandle, App, AvailableSpace,
     Bounds, BoxShadow, ClickEvent, ClipboardEntry, ClipboardItem, Context, Decorations,
@@ -205,7 +207,8 @@ use vibex_core::{
     TimelineTurnStart, UserMessageDelivery, UserMessagePayload, VIBEX_USE_MAX_MENTIONS,
     VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, VibexUseMention,
     VibexUsePresentationCapability, VibexUseUnavailableReason, WorkspaceMode, WorkspaceRecord,
-    agent_session_turn_requires_continuation, latest_timeline_turn_ended_normally,
+    agent_session_turn_requires_continuation, is_auto_continue_terminal_error_code,
+    latest_timeline_turn_blocks_auto_continue, latest_timeline_turn_ended_normally,
     latest_timeline_turn_was_explicitly_cancelled, managed_worktree_name_slug,
     normalize_agent_session_title, unix_timestamp_ms,
 };
@@ -215,21 +218,21 @@ use vibex_desktop_model::{
     AgentOrderEntry, AgentOrdering, AgentPlanProjection, AgentSortStrategy,
     BACKGROUND_IMAGE_EXTENSIONS, BACKGROUND_IMAGE_MAX_BLUR_PERCENT,
     BACKGROUND_IMAGE_MAX_DIM_PERCENT, BACKGROUND_IMAGE_MIN_BLUR_PERCENT,
-    BACKGROUND_IMAGE_MIN_DIM_PERCENT, BackgroundImageFit, BrowserSearchEngine, BrowserStartPage,
-    BrowserUiState, CloseBehavior, ComposerAttachment, ComposerQueueCommand, ComposerQueueEntry,
-    ComposerQueueSendMode, ComposerSuggestionSelection, ComposerTrigger, ComputerPanelMode,
-    ComputerUiState, DesktopBehaviorUiState, DesktopUiStateV1, EditorAutosaveMode, GitSelectionKey,
-    LocaleMode, MessageSendKey, NavigationHistory, NetworkProxyMode, NetworkProxyUiState,
-    NewSessionLocation, NewSessionProjectTicket, NewSessionSubmissionStage, NewSessionTransport,
-    NewSessionWorkspaceState, Pane, PaneLayout, PaneTree, PhoneUiState, PredictedSessionInput,
-    PreviewWindowMode, RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode,
-    ReasoningExpansionMode, RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection,
-    RuntimeModelFavorite, SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS,
-    SUBAGENT_NESTING_LIMIT, SessionContentWidthMode, SessionGroupSplitPosition,
-    SessionGroupUiState, SessionUiState, SidebarHierarchyMode, SidebarModeTabOrder,
-    SidebarMutationOutcome, SidebarMutationRejection, SidebarOrganizationItem,
-    SidebarOrganizationScope, SidebarOrganizationState, SidebarOrganizationView,
-    SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
+    BACKGROUND_IMAGE_MIN_DIM_PERCENT, BackgroundImageFit, BrowserLinkOpenMode, BrowserSearchEngine,
+    BrowserStartPage, BrowserUiState, CloseBehavior, ComposerAttachment, ComposerQueueCommand,
+    ComposerQueueEntry, ComposerQueueSendMode, ComposerSuggestionSelection, ComposerTrigger,
+    ComputerPanelMode, ComputerUiState, DesktopBehaviorUiState, DesktopUiStateV1,
+    EditorAutosaveMode, GitSelectionKey, LocaleMode, MessageSendKey, NavigationHistory,
+    NetworkProxyMode, NetworkProxyUiState, NewSessionLocation, NewSessionProjectTicket,
+    NewSessionSubmissionStage, NewSessionTransport, NewSessionWorkspaceState, Pane, PaneLayout,
+    PaneTree, PhoneUiState, PredictedSessionInput, PreviewWindowMode,
+    RUNTIME_SELECTION_PREFERENCE_LIMIT, ReasoningDisplayMode, ReasoningExpansionMode,
+    RepoHubDefaultTab, RuntimeCascadeChoice, RuntimeCascadeProjection, RuntimeModelFavorite,
+    SESSION_GROUP_SPLIT_SCALE, SIDEBAR_AUTO_ARCHIVE_MAX_DAYS, SUBAGENT_NESTING_LIMIT,
+    SessionContentWidthMode, SessionGroupSplitPosition, SessionGroupUiState, SessionUiState,
+    SidebarHierarchyMode, SidebarModeTabOrder, SidebarMutationOutcome, SidebarMutationRejection,
+    SidebarOrganizationItem, SidebarOrganizationScope, SidebarOrganizationState,
+    SidebarOrganizationView, SidebarProjectAppearance, SidebarProjectLogo, SidebarProjectLogoColor,
     SidebarProjectProjection, SidebarQueuedSend, SidebarRuntimeScope, SidebarScheduledSend,
     SidebarSessionSort, SidebarState, SidebarTopNavItem, SidebarTopNavMoveAction, SidebarUiState,
     SidebarWorkspaceProjection, StartupDestination, SubagentCardFacts, TerminalOpenMode,
@@ -282,7 +285,7 @@ use vibex_ui::{
 
 use crate::markdown::{
     MarkdownLinkKind, MarkdownPresentation, RangeHighlight, RenderedText, TextView, TextViewState,
-    data_url_image, escape_markdown_literal, is_file_url, is_windows_drive_path, local_file_path,
+    escape_markdown_literal, is_file_url, is_windows_drive_path, local_file_path,
     markdown_link_kind, plain_text as markdown_plain_text, resolve_workspace_path,
     resources as markdown_resources, text_view_style, utf8_prefix,
 };
@@ -1476,22 +1479,6 @@ const TIMELINE_PROCESS_UNIT_GAP: f32 = 12.0;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_LIMIT: usize = 256;
 const TIMELINE_TURN_FILE_CHANGES_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const TURN_FILE_CHANGES_VISIBLE_COUNT: usize = 3;
-/// Maximum number of full inline file-diff cards kept active by default in a
-/// single turn before earlier file operations fold into lightweight one-line
-/// entries (click any folded line to open its diff, or unfold all cards from
-/// the turn's process fold bar).
-const TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT: usize = 6;
-
-fn timeline_turn_file_edits_fold_key(turn_id: &str) -> String {
-    format!("turn-file-edits-unfolded:{turn_id}")
-}
-
-fn turn_file_operation_row_count(turn: &TimelineConversationTurn) -> usize {
-    turn.process_rows
-        .iter()
-        .filter(|row| row.kind == TimelineRowKind::FileOperation)
-        .count()
-}
 const AGENT_TIMELINE_IDLE_POLL_THRESHOLD: u16 = 4;
 const AGENT_TIMELINE_IDLE_POLL_MAX_MS: u64 = 2_000;
 const AGENT_TURN_PREVIEW_EDGE_TRIGGER_WIDTH: f32 = 18.0;
@@ -1690,6 +1677,15 @@ const AUTO_CONTINUE_PROBE_MAX_ATTEMPTS: u8 = 3;
 const RUNTIME_CASCADE_PROJECTION_MEMO_LIMIT: usize = 8;
 const AUTO_CONTINUE_COUNTDOWN_SECONDS: u8 = 5;
 const AUTO_CONTINUE_TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum consecutive failed auto-continue attempts with the same error code
+/// before the circuit breaker stops retrying automatically.
+const AUTO_CONTINUE_MAX_CONSECUTIVE_IDENTICAL_FAILURES: u8 = 3;
+/// Maximum total consecutive failed auto-continue attempts across alternating
+/// error codes before the circuit breaker stops retrying automatically.
+const AUTO_CONTINUE_MAX_TOTAL_CONSECUTIVE_FAILURES: u8 = 6;
+/// Backoff countdown durations (seconds) indexed by consecutive failed
+/// auto-continue attempts.
+const AUTO_CONTINUE_FAILURE_BACKOFF_SECONDS: &[u8] = &[AUTO_CONTINUE_COUNTDOWN_SECONDS, 15, 45];
 const SIDEBAR_AUTO_ARCHIVE_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Archived sessions one page of the archived-sessions page holds.
 ///
@@ -2194,6 +2190,55 @@ struct AutoContinueTurnStatus {
     /// treat the revision as unjudged rather than auto-dispatching.
     confirmed_no_turn: bool,
     explicitly_cancelled: bool,
+    /// Whether the latest unfinished turn ended in a non-recoverable or
+    /// turn-fence error that automatic continuation must not retry.
+    blocked_by_terminal_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct AutoContinueFailureState {
+    last_error_code: Option<String>,
+    consecutive_same_error: u8,
+    total_consecutive_failures: u8,
+    circuit_broken: bool,
+}
+
+impl AutoContinueFailureState {
+    fn record_failure(&mut self, error_code: Option<&str>) {
+        let normalized = error_code
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(str::to_ascii_lowercase);
+        self.total_consecutive_failures = self.total_consecutive_failures.saturating_add(1);
+        if normalized.is_some() && self.last_error_code == normalized {
+            self.consecutive_same_error = self.consecutive_same_error.saturating_add(1);
+        } else {
+            self.last_error_code = normalized;
+            self.consecutive_same_error = 1;
+        }
+        let terminal = self
+            .last_error_code
+            .as_deref()
+            .is_some_and(is_auto_continue_terminal_error_code);
+        if terminal
+            || self.consecutive_same_error >= AUTO_CONTINUE_MAX_CONSECUTIVE_IDENTICAL_FAILURES
+            || self.total_consecutive_failures >= AUTO_CONTINUE_MAX_TOTAL_CONSECUTIVE_FAILURES
+        {
+            self.circuit_broken = true;
+        }
+    }
+
+    fn next_countdown_seconds(&self) -> u8 {
+        let index = usize::from(self.total_consecutive_failures).min(
+            AUTO_CONTINUE_FAILURE_BACKOFF_SECONDS
+                .len()
+                .saturating_sub(1),
+        );
+        AUTO_CONTINUE_FAILURE_BACKOFF_SECONDS
+            .get(index)
+            .copied()
+            .unwrap_or(AUTO_CONTINUE_COUNTDOWN_SECONDS)
+    }
 }
 
 impl AutoContinueTurnStatus {
@@ -3708,15 +3753,46 @@ enum UserMessageInlineSegment {
     Attachment(MessageAttachment),
 }
 
+enum UserMessageInlineSegmentRef<'t, 'a> {
+    Text(&'t str),
+    Attachment {
+        index: usize,
+        attachment: &'a MessageAttachment,
+    },
+}
+
+/// Identifies a user message attachment without cloning potentially multi-MB
+/// inline `data:` URIs while building display elements during `List::prepaint`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UserMessageImagePreviewTarget {
+    /// Index into the owning user message's `attachments` vector, resolved on
+    /// click from the timeline or optimistic queue.
+    AttachmentIndex(usize),
+    /// Standalone attachment for non-indexed callers and unit tests.
+    Owned(MessageAttachment),
+}
+
+/// Lightweight pointer back to a rendered user message row so click handlers
+/// (preview, copy, edit, context menu) resolve attachments on demand instead of
+/// cloning raw `MessageAttachment` URIs on every frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UserMessageRowAttachmentLocator {
+    row_id: String,
+    item_ids: Vec<String>,
+    first_sequence: i64,
+    last_sequence: i64,
+    session_id: Option<VibexSessionId>,
+    child_session: Option<VibexSessionId>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UserMessageAttachmentAction {
     /// A picture a message carries, opened in the image preview.
     ///
-    /// The message's own attachment travels with the action rather than an
-    /// already-resolved [`ComposerAttachment`]: a picture another client wrote
-    /// has no path yet — its URI is a `data:` URL — so the bytes have to be
-    /// written down before the preview pipeline can read them.
-    PreviewImage(MessageAttachment),
+    /// Indexed timeline rows carry only the attachment slot index so rendering
+    /// avoids cloning multi-megabyte `data:` URIs; standalone callers keep an
+    /// owned attachment directly.
+    PreviewImage(UserMessageImagePreviewTarget),
     OpenFile(String),
     RevealUiSurface(String),
 }
@@ -4983,13 +5059,17 @@ fn insert_bounded_session_view_with_pins<T>(
     budget: SessionViewBudget,
     weight: impl Fn(&T) -> usize,
     pinned: &BTreeSet<String>,
-) {
+) -> Vec<T> {
+    let mut evicted = Vec::new();
     let SessionViewBudget { limit, max_bytes } = budget;
     let entry_bytes = weight(&entry);
-    cache.remove(&key);
+    if let Some(previous) = cache.remove(&key) {
+        evicted.push(previous);
+    }
     lru.retain(|cached| cached != &key);
     if limit == 0 || entry_bytes > max_bytes {
-        return;
+        evicted.push(entry);
+        return evicted;
     }
     cache.insert(key.clone(), entry);
     touch_session_view_lru(lru, &key);
@@ -5015,8 +5095,10 @@ fn insert_bounded_session_view_with_pins<T>(
         lru.remove(index);
         if let Some(entry) = cache.remove(&candidate) {
             total_bytes = total_bytes.saturating_sub(weight(&entry));
+            evicted.push(entry);
         }
     }
+    evicted
 }
 
 fn insert_bounded_timeline_projection<T>(
@@ -6900,6 +6982,26 @@ fn right_rail_activity_button(id: impl Into<ElementId>, icon: Icon) -> Button {
         .icon(icon)
 }
 
+fn right_rail_plugin_activity_button(
+    id: impl Into<ElementId>,
+    custom_icon: Option<Arc<gpui::RenderImage>>,
+) -> Button {
+    if let Some(icon_img) = custom_icon {
+        Button::new(id)
+            .ghost()
+            .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
+            .p_0()
+            .child(
+                gpui::img(icon_img)
+                    .size(px(18.0))
+                    .rounded(px(4.5))
+                    .object_fit(gpui::ObjectFit::Contain),
+            )
+    } else {
+        right_rail_activity_button(id, Icon::default().path("icons/vibex/puzzle.svg"))
+    }
+}
+
 /// One button in the right rail's activity bar.
 ///
 /// The ids are the keys of the persisted activity order, so they must stay
@@ -6956,6 +7058,23 @@ impl RightRailActivity {
     }
 }
 
+/// One draggable slot in the right-rail activity bar: either a built-in
+/// workbench activity or an enabled `RightRail` plugin view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RightRailBarItem {
+    Builtin(RightRailActivity),
+    Plugin(crate::plugin_slots::PluginSlotKey),
+}
+
+impl RightRailBarItem {
+    fn id(&self) -> String {
+        match self {
+            Self::Builtin(activity) => activity.id().to_string(),
+            Self::Plugin(key) => key.persisted_id(),
+        }
+    }
+}
+
 /// Which side of the button under the pointer a dragged activity would land on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightRailActivityDropPosition {
@@ -6966,18 +7085,39 @@ enum RightRailActivityDropPosition {
 /// The place a dragged activity button would land.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RightRailActivityDropTarget {
-    activity: RightRailActivity,
+    item: RightRailBarItem,
     position: RightRailActivityDropPosition,
 }
 
-/// An activity button being dragged along the bar.
+/// An activity button (built-in or installed plugin) being dragged along the bar.
 #[derive(Clone)]
 struct RightRailActivityDrag {
-    activity: RightRailActivity,
+    item: RightRailBarItem,
+    plugin_icon: Option<Arc<gpui::RenderImage>>,
 }
 
 impl Render for RightRailActivityDrag {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let icon_el: AnyElement = match &self.item {
+            RightRailBarItem::Builtin(activity) => activity
+                .icon()
+                .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
+                .into_any_element(),
+            RightRailBarItem::Plugin(_) => {
+                if let Some(icon_img) = self.plugin_icon.clone() {
+                    gpui::img(icon_img)
+                        .size(px(18.0))
+                        .rounded(px(4.5))
+                        .object_fit(gpui::ObjectFit::Contain)
+                        .into_any_element()
+                } else {
+                    Icon::default()
+                        .path("icons/vibex/puzzle.svg")
+                        .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75))
+                        .into_any_element()
+                }
+            }
+        };
         div()
             .size(px(RIGHT_ACTIVITY_BUTTON_SIZE))
             .flex()
@@ -6991,11 +7131,7 @@ impl Render for RightRailActivityDrag {
             .text_color(cx.theme().foreground)
             .shadow_lg()
             .opacity(0.94)
-            .child(
-                self.activity
-                    .icon()
-                    .size(px(RIGHT_ACTIVITY_BUTTON_SIZE * 0.75)),
-            )
+            .child(icon_el)
     }
 }
 
@@ -7018,11 +7154,93 @@ fn right_rail_activity_drop_line(position: RightRailActivityDropPosition, cx: &A
         .into_any_element()
 }
 
+fn resolved_right_rail_bar_order(
+    persisted: &[String],
+    plugin_keys: &[crate::plugin_slots::PluginSlotKey],
+) -> Vec<RightRailBarItem> {
+    let mut order = Vec::with_capacity(RightRailActivity::ALL.len() + plugin_keys.len());
+    for id in persisted {
+        if let Some(activity) = RightRailActivity::ALL
+            .into_iter()
+            .find(|activity| activity.id() == id)
+        {
+            let item = RightRailBarItem::Builtin(activity);
+            if !order.contains(&item) {
+                order.push(item);
+            }
+            continue;
+        }
+        if let Some(key) = plugin_keys.iter().find(|key| key.persisted_id() == *id) {
+            let item = RightRailBarItem::Plugin(key.clone());
+            if !order.contains(&item) {
+                order.push(item);
+            }
+        }
+    }
+    for activity in RightRailActivity::ALL {
+        let item = RightRailBarItem::Builtin(activity);
+        if !order.contains(&item) {
+            order.push(item);
+        }
+    }
+    for key in plugin_keys {
+        let item = RightRailBarItem::Plugin(key.clone());
+        if !order.contains(&item) {
+            order.push(item);
+        }
+    }
+    order
+}
+
+/// Moves `dragged` beside `target` across the unified built-in + plugin order,
+/// preserving persisted `plugin:*` positions for inactive or remote-authority
+/// plugins while dropping retired built-in activity IDs.
+fn reordered_right_rail_bar_ids(
+    persisted: &[String],
+    current_items: &[RightRailBarItem],
+    dragged: &RightRailBarItem,
+    target: &RightRailBarItem,
+    position: RightRailActivityDropPosition,
+) -> Vec<String> {
+    let active_ids: Vec<String> = current_items.iter().map(RightRailBarItem::id).collect();
+    let mut ids: Vec<String> = Vec::with_capacity(active_ids.len() + persisted.len());
+    for id in persisted {
+        if (active_ids.contains(id) || id.starts_with("plugin:")) && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    for id in active_ids {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let dragged_id = dragged.id();
+    let target_id = target.id();
+    if dragged_id == target_id {
+        return ids;
+    }
+    let Some(from) = ids.iter().position(|id| *id == dragged_id) else {
+        return ids;
+    };
+    let moved = ids.remove(from);
+    let Some(target_idx) = ids.iter().position(|id| *id == target_id) else {
+        ids.insert(from, moved);
+        return ids;
+    };
+    let insert_at = match position {
+        RightRailActivityDropPosition::Before => target_idx,
+        RightRailActivityDropPosition::After => target_idx + 1,
+    };
+    ids.insert(insert_at, moved);
+    ids
+}
+
 /// The activity bar buttons in the reader's order.
 ///
 /// The persisted order leads; a button it does not name — a fresh install, or
 /// one that predates the button — keeps its built-in place after the named
 /// ones.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolved_right_rail_activity_order(persisted: &[String]) -> Vec<RightRailActivity> {
     let mut order = Vec::with_capacity(RightRailActivity::ALL.len());
     for id in persisted {
@@ -7043,6 +7261,7 @@ fn resolved_right_rail_activity_order(persisted: &[String]) -> Vec<RightRailActi
 }
 
 /// Moves `dragged` beside `target`, returning the bar's new order.
+#[cfg_attr(not(test), allow(dead_code))]
 fn reordered_right_rail_activities(
     order: &[RightRailActivity],
     dragged: RightRailActivity,
@@ -8190,6 +8409,7 @@ fn map_backend_event(event: BackendEvent) -> Option<DesktopEvent> {
                 },
             ))
         }
+        BackendEvent::PluginsChanged(event) => Some(DesktopEvent::PluginsChanged(event)),
         BackendEvent::ProjectionInvalidated(BackendProjection::Usage) => {
             Some(DesktopEvent::UsageInvalidated)
         }
@@ -9312,19 +9532,14 @@ pub struct SessionView {
     composer_plan_expanded: Option<ComposerPlanIdentity>,
     dismissed_composer_plans: BTreeSet<ComposerPlanIdentity>,
     attachment_image_preview: Option<AttachmentImagePreviewState>,
-    /// Decoded `data:` pictures used as message attachment thumbnails.
+    /// Bounded LRU cache of compact off-UI-thread downscaled `RenderImage`
+    /// thumbnails for this session's 64x64 user message attachment tiles.
     ///
-    /// A message's picture can arrive as a multi-megabyte base64 URI, and the
-    /// strip above its bubble is drawn whenever the row is on screen. Decoding
-    /// that URI every frame would spend the frame's budget on one thumbnail, so
-    /// the decoded bytes stay here. The key fingerprints the URI cheaply; the
-    /// value keeps a failed decode too, so a broken picture is retried only when
-    /// the message that carried it changes. Bounded, and never notifies: it is a
-    /// decode memo, not interface state.
-    user_message_thumbnail_cache: BTreeMap<u64, Option<Arc<gpui::Image>>>,
-    /// Working-image textures whose replacement frame has been presented, kept
-    /// here when the preview closes so the atlas entry can still be released.
-    preview_texture_graveyard: Vec<Arc<RenderImage>>,
+    /// Thumbnails never enter GPUI's unbounded `loading_assets` cache; every
+    /// eviction or session switch drains retired `RenderImage`s into the
+    /// workbench's texture graveyard so `Window::drop_image` frees their GPU
+    /// atlas tiles cleanly.
+    user_message_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache,
     composer_queue_editing_id: Option<u64>,
     composer_queue_edit_attachments: Vec<InlineComposerAttachment>,
     composer_queue_edit_geometry: ComposerGeometry,
@@ -9503,8 +9718,9 @@ impl SessionView {
             composer_plan_expanded: None,
             dismissed_composer_plans: BTreeSet::new(),
             attachment_image_preview: None,
-            user_message_thumbnail_cache: BTreeMap::new(),
-            preview_texture_graveyard: Vec::new(),
+            user_message_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache::new(
+                USER_MESSAGE_THUMBNAIL_CACHE_LIMIT,
+            ),
             composer_queue_editing_id: None,
             composer_queue_edit_attachments: Vec::new(),
             composer_queue_edit_geometry: ComposerGeometry::default(),
@@ -9752,6 +9968,7 @@ impl SessionView {
                     .map(String::len)
                     .sum::<usize>(),
             )
+            .saturating_add(self.user_message_thumbnail_cache.estimated_bytes())
     }
 }
 
@@ -11064,7 +11281,7 @@ struct UserMessageMenuContext {
     edit_action_state: UserMessageEditActionState,
     row_is_live_view: bool,
     child_session: Option<String>,
-    attachments: Arc<[MessageAttachment]>,
+    has_attachments: bool,
     mentions: Vec<VibexUseMention>,
     timestamp: Option<i64>,
     foldable: bool,
@@ -15502,6 +15719,9 @@ enum CommandPaletteEntry {
     /// whether it can run right now. The row dispatches its own Action, so
     /// confirming it only has to dismiss the palette.
     Action(&'static str, bool),
+    /// A command contributed by an enabled Vibex plugin (`contributes.commands`
+    /// or `vibex.ui.registerCommand`).
+    PluginCommand(crate::plugin_slots::PluginCommandItem),
 }
 
 /// One Agent the palette can hand over to the Config Center.
@@ -16141,6 +16361,7 @@ pub struct VibexWorkbench {
     agent_update_snapshot: AgentUpdateSummarySnapshot,
     agent_update_status_task: Option<Task<()>>,
     agent_update_action_task: Option<Task<()>>,
+    plugin_advisory_task: Option<Task<()>>,
     agent_update_last_handled_notice_seq: u64,
     /// Timestamp when clicking outside the title-bar update panel just closed
     /// it, preventing a click directly on the trigger arrow from closing on
@@ -16165,6 +16386,7 @@ pub struct VibexWorkbench {
     elicitation_drafts: BTreeMap<String, ElicitationFormDraft>,
     ui_surface_inputs: BTreeMap<String, ui_surface_card::UiSurfaceInputEntity>,
     ui_surface_forms: BTreeMap<String, vibex_ui::UiSurfaceFormState>,
+    ui_surface_selection_handles: BTreeMap<String, ui_surface_card::UiSurfaceSelectionHandles>,
     ui_surface_snapshots: BTreeMap<String, ui_surface_card::UiSurfaceSnapshotEntry>,
     ui_surface_html_cache: BTreeMap<String, String>,
     ui_surface_measured_heights: BTreeMap<String, u32>,
@@ -16437,6 +16659,7 @@ pub struct VibexWorkbench {
     code_preview_visible: bool,
     code_files_surface_visible: bool,
     code_git_surface_visible: bool,
+    code_side_chat_supported: bool,
     right_rail_mode: RightRailMode,
     /// Scope whose right-hand column is on screen, keyed the same way as
     /// `ui_state.workspace_layouts`.
@@ -16530,6 +16753,14 @@ pub struct VibexWorkbench {
     /// reading `self.code_workbench` (which would otherwise bind every
     /// `CodeWorkbench` notify to `VibexWorkbench::own_dependencies`).
     browser_texture_orphans: crate::browser_surface::OrphanTextures,
+    /// Retired preview and thumbnail `RenderImage`s waiting for
+    /// `Window::drop_image` on the next frame. Kept on the workbench rather
+    /// than on `SessionView` so parking or evicting a session never strands
+    /// GPU sprite-atlas tiles.
+    preview_texture_graveyard: Vec<Arc<RenderImage>>,
+    /// Compact thumbnail cache for user messages painted inside the child
+    /// Agent rail, cleared whenever child Agent context is torn down.
+    child_agent_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache,
     /// Shared read-only mirror of `code_workbench`'s latest `GitStatusSummary`
     /// so `ComposerView::render_agent_generation_status` does not read
     /// `Entity<CodeWorkbench>` into `ComposerView::own_dependencies`.
@@ -16796,6 +17027,12 @@ pub struct VibexWorkbench {
     /// pane id. The session the draft creates is placed in that pane.
     new_session_pane_target: Option<(PaneHostKey, String)>,
     new_session_open: bool,
+    /// Ephemeral right-rail and editor expansion state while the New Session
+    /// home is on screen. Entering the home always resets both to `false` so
+    /// only the slim right activity bar shows by default without clobbering
+    /// the persisted layout of any existing session.
+    new_session_right_rail_open: bool,
+    new_session_preview_open: bool,
     new_session_draft_initialized: bool,
     new_session_project_menu_open: bool,
     new_session_project_menu_mounted: bool,
@@ -17280,6 +17517,9 @@ pub struct VibexWorkbench {
     auto_continue_paused_turn_session_ids: BTreeSet<String>,
     auto_continue_handled_turns: BTreeMap<String, i64>,
     auto_continue_turn_statuses: BTreeMap<String, AutoContinueTurnStatus>,
+    /// Consecutive automatic continuation failures per session, used to back
+    /// off retry countdowns and circuit-break repeated identical failures.
+    auto_continue_failure_states: BTreeMap<String, AutoContinueFailureState>,
     /// The revision each session's last completion probe was issued for, when,
     /// and how many attempts that revision has spent. A probe that cannot
     /// answer for a revision must be retried on a backoff rather than re-issued
@@ -17505,8 +17745,9 @@ impl VibexWorkbench {
             return false;
         }
         let request_session_id = session_id.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            match runtime {
+            let outcome = match runtime {
                 Some(runtime) => {
                     fetch_timeline_page_before_window(
                         runtime,
@@ -17533,6 +17774,25 @@ impl VibexWorkbench {
                     )
                     .await
                 }
+            };
+            match (outcome, clipboard_bucket) {
+                (Ok(mut page), Some(bucket))
+                    if timeline_items_have_data_image_attachment(&page.items) =>
+                {
+                    match tokio::task::spawn_blocking(move || {
+                        materialize_timeline_items_images(&mut page.items, Some(&bucket));
+                        page
+                    })
+                    .await
+                    {
+                        Ok(page) => Ok(page),
+                        Err(error) => Err(vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )),
+                    }
+                }
+                (outcome, _) => outcome,
             }
         });
         cx.spawn(
@@ -18553,6 +18813,7 @@ impl VibexWorkbench {
             .clone()
             .unwrap_or_else(|| crate::theme::default_mono_font_family().to_string());
         let code_font_size = ui_state.appearance.code_font.size;
+        let initial_browser_preferences = ui_state.browser.clone();
         let initial_repo_hub_git_card = ui_state.workbench.repo_hub_git_branch_card;
         let initial_repo_hub_default_tab =
             repo_hub_tab_from_default(ui_state.workbench.repo_hub_default_tab);
@@ -18575,6 +18836,7 @@ impl VibexWorkbench {
                 cx,
             );
             workbench.right_rail_mode = restored_right_rail_mode;
+            workbench.set_browser_preferences(initial_browser_preferences, cx);
             workbench.set_repo_hub_enabled(initial_repo_hub_git_card, cx);
             workbench
         });
@@ -18709,10 +18971,57 @@ impl VibexWorkbench {
                     }
                 }
                 CodeWorkbenchEvent::OpenSideChatRequested { pane_id } => {
-                    this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
+                    if !this.new_session_open {
+                        this.open_side_chat_for_selected(None, pane_id.clone(), window, cx);
+                    }
                 }
                 CodeWorkbenchEvent::DeleteSideChatRequested { session_id } => {
                     this.confirm_or_delete_side_chat(session_id, window, cx);
+                }
+                CodeWorkbenchEvent::FileSaved { workspace_id, path } => {
+                    this.dispatch_plugin_hook_event(
+                        "file.saved",
+                        serde_json::json!({
+                            "workspaceId": workspace_id.as_str(),
+                            "path": path,
+                        }),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::OpenPluginCustomEditor {
+                    workspace_id,
+                    plugin_id,
+                    editor_id,
+                    path,
+                } => {
+                    this.open_custom_editor_for_file(
+                        plugin_id.clone(),
+                        editor_id.clone(),
+                        workspace_id.clone(),
+                        path.clone(),
+                        window,
+                        cx,
+                    );
+                }
+                CodeWorkbenchEvent::RunPluginFileMenuCommand {
+                    workspace_id,
+                    plugin_id,
+                    command_id,
+                    path,
+                    is_directory,
+                } => {
+                    this.dispatch_plugin_command(
+                        plugin_id,
+                        command_id,
+                        serde_json::json!({
+                            "workspaceId": workspace_id.as_str(),
+                            "path": path,
+                            "isDirectory": is_directory,
+                        }),
+                        window,
+                        cx,
+                    );
                 }
             },
         ));
@@ -18728,7 +19037,15 @@ impl VibexWorkbench {
                 ManagementEvent::OpenComputerSettings => {}
                 ManagementEvent::OpenPluginView { .. } => {}
                 ManagementEvent::PluginsCatalogChanged => {
-                    this.refresh_plugin_slots(cx);
+                    if this.management_matches_active_authority() {
+                        this.refresh_plugin_slots(cx);
+                    }
+                }
+                ManagementEvent::PluginSettingsChanged { plugin_id } => {
+                    if this.management_matches_active_authority() {
+                        this.plugin_slots
+                            .notify_plugin_settings_changed(plugin_id, cx);
+                    }
                 }
                 ManagementEvent::ThemeAppearanceChanged
                 | ManagementEvent::ApplyPluginTheme { .. } => {}
@@ -18790,6 +19107,7 @@ impl VibexWorkbench {
                 ManagementEvent::OpenPluginView { plugin_id, view_id } => {
                     this.open_plugin_view_by_id(plugin_id, view_id, window, cx);
                 }
+                ManagementEvent::PluginSettingsChanged { .. } => {}
                 ManagementEvent::PluginsCatalogChanged
                 | ManagementEvent::ThemeAppearanceChanged => {
                     this.sync_workbench_window_backdrop(window, cx);
@@ -19126,6 +19444,7 @@ impl VibexWorkbench {
             agent_update_snapshot: AgentUpdateSummarySnapshot::default(),
             agent_update_status_task: None,
             agent_update_action_task: None,
+            plugin_advisory_task: None,
             agent_update_last_handled_notice_seq: 0,
             update_panel_dismissed_by_mouse_down_out_at: None,
             rc_import_task: None,
@@ -19134,6 +19453,7 @@ impl VibexWorkbench {
             elicitation_drafts: BTreeMap::new(),
             ui_surface_inputs: BTreeMap::new(),
             ui_surface_forms: BTreeMap::new(),
+            ui_surface_selection_handles: BTreeMap::new(),
             ui_surface_snapshots: BTreeMap::new(),
             ui_surface_html_cache: BTreeMap::new(),
             ui_surface_measured_heights: BTreeMap::new(),
@@ -19259,6 +19579,7 @@ impl VibexWorkbench {
             code_preview_visible: false,
             code_files_surface_visible: false,
             code_git_surface_visible: false,
+            code_side_chat_supported: true,
             right_rail_mode: restored_right_rail_mode,
             workspace_layout_owner: None,
             git_pending_commit_count: 0,
@@ -19309,6 +19630,10 @@ impl VibexWorkbench {
             session_companion_lane_mirror,
             secondary_session_companions: BTreeMap::new(),
             browser_texture_orphans,
+            preview_texture_graveyard: Vec::new(),
+            child_agent_thumbnail_cache: user_message_thumbnails::UserMessageThumbnailCache::new(
+                USER_MESSAGE_THUMBNAIL_CACHE_LIMIT,
+            ),
             code_git_status_snapshot,
             code_active_side_chat_session_ids,
             title_bar_drag_move: Rc::new(Cell::new(false)),
@@ -19413,6 +19738,8 @@ impl VibexWorkbench {
             new_session_group_id: None,
             new_session_pane_target: None,
             new_session_open: false,
+            new_session_right_rail_open: false,
+            new_session_preview_open: false,
             new_session_draft_initialized: false,
             new_session_project_menu_open: false,
             new_session_project_menu_mounted: false,
@@ -19593,6 +19920,7 @@ impl VibexWorkbench {
             auto_continue_paused_turn_session_ids: auto_continue_stopped_session_ids,
             auto_continue_handled_turns: BTreeMap::new(),
             auto_continue_turn_statuses: BTreeMap::new(),
+            auto_continue_failure_states: BTreeMap::new(),
             auto_continue_probe_attempts: BTreeMap::new(),
             auto_continue_probe_tasks: BTreeMap::new(),
             auto_continue_countdowns: BTreeMap::new(),
@@ -19838,6 +20166,72 @@ impl VibexWorkbench {
         self.backend.clone().map(Arc::new)
     }
 
+    /// Submits a rate-limited, attributed message from an enabled plugin into
+    /// the active (or targeted) Agent/Bot session via `vibex.agent.sendMessage`.
+    pub(crate) fn submit_plugin_agent_message(
+        &mut self,
+        plugin_name: &str,
+        text: String,
+        target_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = target_session_id
+            .as_deref()
+            .and_then(|id| self.registered_session(id).map(|s| s.id.clone()))
+            .or_else(|| self.view_session_id.clone());
+        let Some(session_id) = session_id else {
+            window.push_notification(
+                (
+                    NotificationType::Warning,
+                    locale::text(
+                        "Open an Agent session before sending a message from a plugin",
+                        "请先打开一个 Agent 会话，再由插件发送消息",
+                        "請先開啟一個 Agent 會話，再由外掛傳送訊息",
+                    )
+                    .to_string(),
+                ),
+                cx,
+            );
+            return;
+        };
+        let Some(selection) = self.view_runtime_selection() else {
+            window.push_notification(
+                (
+                    NotificationType::Warning,
+                    locale::text(
+                        "Agent runtime selection is not ready yet",
+                        "Agent 运行时配置尚未就绪",
+                        "Agent 執行環境設定尚未就緒",
+                    )
+                    .to_string(),
+                ),
+                cx,
+            );
+            return;
+        };
+        let attributed_text = format!("[Plugin: {plugin_name}]\n\n{}", text.trim());
+        self.composer_queue_serial = self.composer_queue_serial.saturating_add(1).max(1);
+        let message = ComposerQueueMessage {
+            id: self.composer_queue_serial,
+            session_id,
+            desired_runtime: selection,
+            text: attributed_text,
+            attachments: Vec::new(),
+            command_invocation: None,
+            scheduled_at_ms: None,
+            mentions: Vec::new(),
+            dispatch_key: mint_composer_queue_dispatch_key(),
+        };
+        self.dispatch_composer_message(
+            message,
+            ComposerQueueDispatchBehavior::ExplicitSend,
+            window,
+            cx,
+        );
+        self.composer_queue_changed();
+    }
+
     pub(crate) fn plugin_tokio_handle(&self, cx: &App) -> Option<tokio::runtime::Handle> {
         gpui_tokio::Tokio::initialized(cx)
             .then(|| gpui_tokio::Tokio::handle(cx))
@@ -19845,6 +20239,9 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn plugin_runtime(&self) -> Option<&Arc<DesktopRuntime>> {
+        if self.remote_client.is_some() || self.local_attached.is_some() {
+            return None;
+        }
         self.runtime.as_ref()
     }
 
@@ -19856,6 +20253,151 @@ impl VibexWorkbench {
         self.right_rail_panel_open()
     }
 
+    pub(crate) fn plugin_settings_open(&self) -> bool {
+        self.settings_open
+    }
+
+    pub(crate) fn sync_code_workbench_plugin_extensions(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.plugin_slots.workbench_extensions_snapshot();
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_plugin_extensions(snapshot, cx);
+        });
+    }
+
+    /// Synchronizes live workspace, session, and theme snapshots into
+    /// `PluginSlotManager` so `@vibex/api` HostChannel RPCs and change events
+    /// always reflect the active workbench context.
+    pub(crate) fn sync_plugin_shared_runtime_state(&self, cx: &App) {
+        let bot_active_session = if self.bot_shell.bot_mode
+            && let Some(bot_wiring::BotSpaceTarget::Bot(bot_id)) =
+                self.bot_shell.space_target.as_ref()
+            && let Some(active_sid) = self.bot_shell.active_session_id_for_bot(bot_id)
+        {
+            Some((
+                active_sid.clone(),
+                self.registered_session(active_sid.as_str()),
+            ))
+        } else {
+            None
+        };
+
+        let on_new_session_home = !self.bot_shell.bot_mode && self.new_session_open;
+
+        let active_session = if let Some((active_sid, reg)) = &bot_active_session {
+            Some(crate::plugin_host::PluginSessionSnapshot {
+                session_id: active_sid.as_str().to_owned(),
+                mode: "bot".to_owned(),
+                title: reg.map(|s| s.title.clone()).unwrap_or_default(),
+                workspace_id: reg.map(|s| s.workspace_id.as_str().to_owned()),
+            })
+        } else if on_new_session_home {
+            None
+        } else {
+            self.selected_session()
+                .map(|s| crate::plugin_host::PluginSessionSnapshot {
+                    session_id: s.id.as_str().to_owned(),
+                    mode: "agent".to_owned(),
+                    title: s.title.clone(),
+                    workspace_id: Some(s.workspace_id.as_str().to_owned()),
+                })
+        };
+
+        let workspace_source_session = bot_active_session
+            .as_ref()
+            .and_then(|(_, reg)| *reg)
+            .or_else(|| {
+                (!on_new_session_home)
+                    .then(|| self.selected_session())
+                    .flatten()
+            });
+
+        let active_workspace = if on_new_session_home {
+            self.new_session_target_workspace().map(|ws| {
+                let project_name = self
+                    .workspaces
+                    .iter()
+                    .find(|(_, candidate)| candidate.id == ws.id)
+                    .map(|(proj, _)| proj.name.clone())
+                    .unwrap_or_else(|| {
+                        std::path::Path::new(&ws.root_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default()
+                            .to_owned()
+                    });
+                crate::plugin_host::PluginWorkspaceSnapshot {
+                    workspace_id: ws.id,
+                    project_name,
+                    root_path: std::path::PathBuf::from(ws.root_path),
+                }
+            })
+        } else {
+            workspace_source_session
+                .map(|session| {
+                    let project_name = self
+                        .workspaces
+                        .iter()
+                        .find(|(_, ws)| ws.id == session.workspace_id)
+                        .map(|(proj, _)| proj.name.clone())
+                        .unwrap_or_else(|| {
+                            std::path::Path::new(&session.workspace_root)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or_default()
+                                .to_owned()
+                        });
+                    crate::plugin_host::PluginWorkspaceSnapshot {
+                        workspace_id: session.workspace_id.clone(),
+                        project_name,
+                        root_path: std::path::PathBuf::from(&session.workspace_root),
+                    }
+                })
+                .or_else(|| {
+                    let selected_id = self.ui_state.workbench.selected_workspace_id.as_deref()?;
+                    self.workspaces
+                        .iter()
+                        .find(|(_, ws)| ws.id.as_str() == selected_id)
+                        .map(|(proj, ws)| crate::plugin_host::PluginWorkspaceSnapshot {
+                            workspace_id: ws.id.clone(),
+                            project_name: proj.name.clone(),
+                            root_path: std::path::PathBuf::from(&ws.root_path),
+                        })
+                })
+        };
+
+        let is_dark = cx.theme().is_dark();
+        let mode = if is_dark {
+            GpuiThemeMode::Dark
+        } else {
+            GpuiThemeMode::Light
+        };
+        let active_theme = theme::active_theme(mode);
+        let theme_snapshot = crate::plugin_host::PluginThemeSnapshot {
+            theme_id: active_theme.id.to_string(),
+            mode: if is_dark { "dark" } else { "light" }.to_owned(),
+            is_dark,
+            catalog_generation: vibex_ui::catalog_generation(),
+            reduced_motion: self.ui_state.appearance.reduced_motion,
+        };
+
+        self.plugin_slots.set_active_workspace(active_workspace, cx);
+        self.plugin_slots.set_active_session(active_session, cx);
+        self.plugin_slots
+            .set_current_theme(Some(theme_snapshot), cx);
+
+        // Keep actively selected Light/Dark theme plugins out of the 30-day
+        // idle cleanup bucket (throttled to at most one write per 30m).
+        for slot_mode in GpuiThemeMode::ALL {
+            let slot_theme = theme::active_theme(slot_mode);
+            if let Some(vibex_ui::ThemeOrigin::Plugin { plugin_id, .. }) =
+                vibex_ui::theme_origin(&slot_theme.id)
+                && let Ok(parsed_id) = vibex_core::PluginId::parse(&plugin_id)
+            {
+                self.touch_plugin_last_used_async(parsed_id, cx);
+            }
+        }
+    }
+
     pub(crate) fn open_right_rail_for_plugin(&mut self, cx: &mut Context<Self>) {
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
@@ -19864,8 +20406,7 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn set_right_rail_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let changed = self.ui_state.workbench.right_rail_visible != visible;
-        self.ui_state.workbench.right_rail_visible = visible;
+        let changed = self.set_right_rail_visible_flag(visible);
         if visible {
             if !self.right_rail_docks_when_open(cx) {
                 self.right_rail_overlay_open = true;
@@ -20080,6 +20621,7 @@ impl VibexWorkbench {
         }
 
         self.child_agent_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         self.computer_panel_active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
@@ -20562,6 +21104,7 @@ impl VibexWorkbench {
 
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.phone_panel_active = true;
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
@@ -26553,6 +27096,121 @@ impl VibexWorkbench {
                 let _ = agent_runner.await;
             },
         ));
+
+        let mut governance_rx = runtime.subscribe_plugin_governance_events();
+        let governance_home_dir = runtime.config().home_dir.clone();
+        let (governance_signal_tx, mut governance_signal_rx) = mpsc::channel(4);
+        let governance_runner = gpui_tokio::Tokio::spawn(cx, async move {
+            loop {
+                match governance_rx.recv().await {
+                    Ok(event) => {
+                        if governance_signal_tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        self.plugin_advisory_task = Some(cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                while let Some(event) = governance_signal_rx.recv().await {
+                    let home_dir = governance_home_dir.clone();
+                    if entity
+                        .update(cx, |this, cx| {
+                            this.handle_plugin_governance_event(event, home_dir, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                drop(governance_signal_rx);
+                let _ = governance_runner.await;
+            },
+        ));
+    }
+
+    fn handle_plugin_governance_event(
+        &mut self,
+        event: vibex_desktop_runtime::PluginGovernancePollEvent,
+        home_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let has_quarantines = !event.newly_quarantined.is_empty();
+        let has_updates = !event.applied_updates.is_empty();
+
+        if has_quarantines {
+            for advisory in &event.newly_quarantined {
+                self.plugin_slots.dispose_plugin(&advisory.plugin_id, cx);
+            }
+        }
+        if has_quarantines || has_updates {
+            self.refresh_plugin_slots(cx);
+            theme::reapply_installed_themes(&home_dir, None, cx);
+            self.reload_settings_theme_palette_cards(cx);
+            self.sync_workbench_window_backdrop_from_handle(cx);
+        }
+
+        let pending_candidates = event.pending_candidates;
+        if self.management_targets_local_runtime() {
+            self.management_view.update(cx, |management, cx| {
+                management.apply_background_plugin_governance(
+                    pending_candidates,
+                    has_quarantines || has_updates,
+                    cx,
+                );
+            });
+        }
+
+        if has_quarantines {
+            let summary_list = event
+                .newly_quarantined
+                .iter()
+                .map(|adv| format!("{} ({})", adv.plugin_id.as_str(), adv.advisory_id))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let title = locale::text(
+                "Plugin disabled by security advisory",
+                "安全通告已自动禁用插件",
+                "安全通告已自動停用外掛",
+            );
+            let body = format!("{summary_list} — {}", event.newly_quarantined[0].reason);
+            let message = format!("{title}: {body}");
+            if cx.active_window().is_some() {
+                let hint = hint_notification(NotificationType::Error, message);
+                let _ = self.push_hint_to_mounted_window(hint, false, cx);
+            } else if self.ui_state.desktop_behavior.notifications_enabled {
+                cx.show_system_notification(SystemNotification {
+                    tag: SharedString::from(format!(
+                        "plugin-advisory:{}",
+                        event.newly_quarantined[0].advisory_id
+                    )),
+                    title: SharedString::from(title),
+                    body: SharedString::from(body),
+                    actions: Vec::new(),
+                });
+            }
+        } else if has_updates {
+            let updated_list = event
+                .applied_updates
+                .iter()
+                .map(|p| format!("{} v{}", p.display_name, p.installed_version))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let title = locale::text(
+                "Plugins updated automatically",
+                "插件已自动更新",
+                "外掛已自動更新",
+            );
+            let message = format!("{title}: {updated_list}");
+            if cx.active_window().is_some() {
+                let hint = hint_notification(NotificationType::Info, message);
+                let _ = self.push_hint_to_mounted_window(hint, false, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn apply_update_snapshot(&mut self, snapshot: UpdateSnapshot, cx: &mut Context<Self>) {
@@ -27037,12 +27695,28 @@ impl VibexWorkbench {
         let mut events = runtime.subscribe();
         let (signal_tx, mut signal_rx) = mpsc::channel(RUNTIME_UI_SIGNAL_QUEUE_CAPACITY);
         let agent_streaming_surface_visible = self.agent_streaming_surface_visible.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            while let Ok(event) = events.recv().await {
+            while let Ok(mut event) = events.recv().await {
                 if !agent_streaming_surface_visible.load(Ordering::Acquire)
                     && matches!(&event, DesktopEvent::Timeline(event) if timeline_live_event_is_streaming_only(event))
                 {
                     continue;
+                }
+                if let (DesktopEvent::Timeline(timeline_event), Some(bucket)) =
+                    (&mut event, clipboard_bucket.as_ref())
+                    && timeline_item_has_data_image_attachment(&timeline_event.item)
+                {
+                    let bucket = bucket.clone();
+                    let mut item = timeline_event.item.clone();
+                    if let Ok(materialized) = tokio::task::spawn_blocking(move || {
+                        materialize_timeline_item_images(&mut item, Some(&bucket));
+                        item
+                    })
+                    .await
+                    {
+                        timeline_event.item = materialized;
+                    }
                 }
                 let shutdown = matches!(&event, DesktopEvent::Shutdown);
                 let signal = if shutdown {
@@ -30383,6 +31057,7 @@ impl VibexWorkbench {
         );
         self.ensure_pooled_sidebar_pump(runtime_id.clone(), client.clone(), cx);
         self.disconnect_remote_client(cx);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
         // The Relay pays for every frame against the room's byte budget, so
         // background passes run further apart while it carries the link. The
         // route is read when each pass is scheduled, not here: a pairing with
@@ -30448,6 +31123,7 @@ impl VibexWorkbench {
         self.backend = Some(facade);
         self.sync_bots_from_backend(cx);
         self.attach_remote_event_stream(backend, cx);
+        self.refresh_plugin_slots(cx);
         self.load_agent_overview(cx);
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = Some(
@@ -31923,10 +32599,16 @@ impl VibexWorkbench {
         self.bump_boot_generation();
         self.boot_task = None;
         self.disconnect_local_attached(cx);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = None;
         self.runtime = Some(runtime.clone());
+        runtime
+            .vibex_use()
+            .attach_plugin_tools(self.plugin_slots.host.tool_bridge.clone());
+        self.plugin_slots
+            .set_home_dir(Some(runtime.config().home_dir.clone()));
         {
             let peer_pool = self.runtime_pool.peer_pool();
             let rt_weak = Arc::downgrade(&runtime);
@@ -31947,6 +32629,10 @@ impl VibexWorkbench {
         self.start_sidebar_organization_bridge(&runtime, cx);
         self.start_session_group_presentation_bridge(&runtime, cx);
         let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
+        self.plugin_slots
+            .host
+            .tool_bridge
+            .set_runtime_handles(Some(Arc::new(facade.clone())), self.plugin_tokio_handle(cx));
         self.shared_workflow = Some(AgentFileGitController::from_facade(&facade));
         self.shared_terminal = Some(TerminalWorkflowController::new(
             facade.terminal().clone(),
@@ -31997,6 +32683,7 @@ impl VibexWorkbench {
         self.sync_bots_from_backend(cx);
         self.attach_update_status(runtime.clone(), cx);
         self.attach_event_stream(runtime.clone(), cx);
+        self.refresh_plugin_slots(cx);
         self.load_local_runtime_name(runtime.clone(), cx);
         self.load_agent_overview(cx);
         self.finish_startup_loading(cx);
@@ -32388,6 +33075,7 @@ impl VibexWorkbench {
         self.update_status_task = None;
         self.agent_update_status_task = None;
         self.agent_update_action_task = None;
+        self.plugin_advisory_task = None;
         self.agent_update_snapshot = AgentUpdateSummarySnapshot::default();
         self.agent_update_last_handled_notice_seq = 0;
         self.sync_update_panel(cx);
@@ -32738,6 +33426,7 @@ impl VibexWorkbench {
         self.boot_task = None;
         self.disconnect_remote_client(cx);
         self.disconnect_local_attached(cx);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
         self.timeline_inline_attachment_detail_failed.clear();
         let backend = attached.backend.clone();
         let facade = attached.facade.clone();
@@ -32788,6 +33477,7 @@ impl VibexWorkbench {
         self.backend = Some(facade);
         self.sync_bots_from_backend(cx);
         self.attach_remote_event_stream(backend, cx);
+        self.refresh_plugin_slots(cx);
         self.load_agent_overview(cx);
         self.runtime_status = RuntimeStatus::Ready;
         self.runtime_note = Some(format!(
@@ -33119,6 +33809,8 @@ impl VibexWorkbench {
         self.computer_panel_embedded = None;
         self.computer_panel_active = false;
         self.drop_embedded_phone_panel(true);
+        self.plugin_slots.clear_all_for_authority_switch(cx);
+        self.sync_code_workbench_plugin_extensions(cx);
         self.sessions.clear();
         self.delegated_sessions.clear();
         self.side_chat_sessions_by_id.clear();
@@ -33199,13 +33891,21 @@ impl VibexWorkbench {
         self.notified_config_degradations.clear();
         self.notified_timeline_sequences.clear();
         self.turn_stall_watches.clear();
-        self.session_views.clear();
+        let retired_views: Vec<SessionView> = std::mem::take(&mut self.session_views)
+            .into_values()
+            .collect();
+        for mut view in retired_views {
+            self.release_session_view_image_resources(&mut view, Some(cx));
+        }
         self.session_view_lru.clear();
         self.view_session_id = None;
         let composer_input = self.view.composer_input.clone();
         let mut fresh_view = SessionView::new(self.ui_state.session.content_width);
         fresh_view.composer_input = composer_input;
-        self.view = fresh_view;
+        let mut previous_view = std::mem::replace(&mut self.view, fresh_view);
+        self.release_session_view_image_resources(&mut previous_view, Some(cx));
+        let child_retired = self.child_agent_thumbnail_cache.clear();
+        self.retire_render_images(child_retired);
         self.session_terminal_surfaces.clear();
         self.active_session_terminal_ids.clear();
         self.session_terminal_view = None;
@@ -37642,6 +38342,20 @@ impl VibexWorkbench {
         }
     }
 
+    fn management_matches_active_authority(&self) -> bool {
+        let config_target = self
+            .config_bound_runtime_id
+            .as_deref()
+            .unwrap_or(LOCAL_RUNTIME_ID);
+        config_target == self.runtime_registry.active_runtime_id()
+    }
+
+    fn management_targets_local_runtime(&self) -> bool {
+        self.config_bound_runtime_id
+            .as_deref()
+            .is_none_or(|id| id == LOCAL_RUNTIME_ID)
+    }
+
     /// Rebinds Management Center, Forge Hub, and Instance-Scoped Settings
     /// subviews to the currently resolved configuration target runtime.
     fn sync_config_target_views(&mut self, cx: &mut Context<Self>) {
@@ -37661,29 +38375,37 @@ impl VibexWorkbench {
                 && self.local_attached.is_none()
             {
                 let facade = Arc::new(NativeBackend::new(runtime.clone())).facade();
+                self.plugin_slots.host.tool_bridge.set_runtime_handles(
+                    Some(Arc::new(facade.clone())),
+                    self.plugin_tokio_handle(cx),
+                );
+                self.config_bound_runtime_id = binding_key;
+                self.sync_management_pairing_context_inner(false, cx);
                 self.management_view
                     .update(cx, |management, cx| management.set_runtime(runtime, cx));
                 self.forge_hub_view
                     .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
-                self.config_bound_runtime_id = binding_key;
             } else if let Some(facade) = self.backend_facade_for_runtime(LOCAL_RUNTIME_ID) {
+                self.config_bound_runtime_id = binding_key;
+                self.sync_management_pairing_context_inner(false, cx);
                 self.management_view.update(cx, |management, cx| {
                     management.set_backend(facade.clone(), cx)
                 });
                 self.forge_hub_view
                     .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
-                self.config_bound_runtime_id = binding_key;
             }
         } else if let Some(facade) = self.backend_facade_for_runtime(&target_id) {
+            self.config_bound_runtime_id = binding_key;
+            self.sync_management_pairing_context_inner(false, cx);
             self.management_view.update(cx, |management, cx| {
                 management.set_backend(facade.clone(), cx)
             });
             self.forge_hub_view
                 .update(cx, |hub, cx| hub.set_backend(Arc::new(facade), cx));
-            self.config_bound_runtime_id = binding_key;
         }
 
         if self.config_bound_runtime_id.as_deref() == Some(target_id.as_str()) {
+            self.sync_agent_tool_state(cx);
             // `sync_config_target_views` can run while `FoundationSettings` is
             // already leased on the call stack (e.g. navigating from Settings
             // to Management Center), so defer the settings refresh until the
@@ -39731,6 +40453,7 @@ impl VibexWorkbench {
 
         let (signal_tx, mut signal_rx) = mpsc::channel(RUNTIME_UI_SIGNAL_QUEUE_CAPACITY);
         let agent_streaming_surface_visible = self.agent_streaming_surface_visible.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let pump_backend = backend.clone();
         let pump_guard = AbortOnDrop(gpui_tokio::Tokio::handle(cx).spawn(async move {
             // This pump drives the overview, the consumer of the catalogue
@@ -39812,13 +40535,32 @@ impl VibexWorkbench {
                                 {
                                     return;
                                 }
-                                let Some(desktop_event) = map_backend_event(event) else {
+                                let Some(mut desktop_event) = map_backend_event(event) else {
                                     continue;
                                 };
                                 if !agent_streaming_surface_visible.load(Ordering::Acquire)
                                     && matches!(&desktop_event, DesktopEvent::Timeline(event) if timeline_live_event_is_streaming_only(event))
                                 {
                                     continue;
+                                }
+                                if let (DesktopEvent::Timeline(timeline_event), Some(bucket)) =
+                                    (&mut desktop_event, clipboard_bucket.as_ref())
+                                    && timeline_item_has_data_image_attachment(&timeline_event.item)
+                                {
+                                    let bucket = bucket.clone();
+                                    let mut item = timeline_event.item.clone();
+                                    if let Ok(materialized) =
+                                        tokio::task::spawn_blocking(move || {
+                                            materialize_timeline_item_images(
+                                                &mut item,
+                                                Some(&bucket),
+                                            );
+                                            item
+                                        })
+                                        .await
+                                    {
+                                        timeline_event.item = materialized;
+                                    }
                                 }
                                 if signal_tx
                                     .send(RuntimeUiSignal::Event(Box::new(desktop_event)))
@@ -40570,6 +41312,7 @@ impl VibexWorkbench {
                                 scoped_open_project_menu =
                                     std::mem::take(&mut this.pending_scoped_new_project_menu);
                                 this.new_session_open = true;
+                                this.reset_new_session_right_panels(cx);
                                 this.new_session_folder_id = None;
                                 this.new_session_group_id = None;
                                 this.ui_state.workbench.active_tab = "agent".to_string();
@@ -40819,6 +41562,7 @@ impl VibexWorkbench {
                                     this.new_session_workspace.origin_workspace_id = None;
                                     this.new_session_workspace.fixed_workspace = None;
                                     this.new_session_workspace.eligibility = None;
+                                    this.sync_code_workbench_for_new_session(cx);
                                 }
                                 if scoped_open_project_menu {
                                     this.pending_new_session_open_project_menu = true;
@@ -40837,6 +41581,7 @@ impl VibexWorkbench {
                                     this.new_session_workspace.origin_workspace_id = None;
                                     this.new_session_workspace.fixed_workspace = None;
                                     this.new_session_workspace.eligibility = None;
+                                    this.sync_code_workbench_for_new_session(cx);
                                 }
                             } else if this.new_session_open
                                 && this.new_session_workspace.project_id.is_some()
@@ -40849,6 +41594,7 @@ impl VibexWorkbench {
                                     this.new_session_workspace.origin_workspace_id = None;
                                     this.new_session_workspace.fixed_workspace = None;
                                     this.new_session_workspace.eligibility = None;
+                                    this.sync_code_workbench_for_new_session(cx);
                                 }
                             }
                             let focal_snapshot = this.snapshot_focal_sidebar_mirror();
@@ -40868,6 +41614,7 @@ impl VibexWorkbench {
                             }
                             if !this.initial_new_session_panel_handled {
                                 this.initial_new_session_panel_handled = true;
+                                let was_new_session = this.new_session_open;
                                 this.new_session_open = resolve_initial_new_session_open(
                                     this.new_session_open,
                                     sessions_empty,
@@ -40875,6 +41622,8 @@ impl VibexWorkbench {
                                 );
                                 if !this.new_session_open {
                                     this.home_arena.update(cx, |arena, cx| arena.close(cx));
+                                } else if !was_new_session {
+                                    this.reset_new_session_right_panels(cx);
                                 }
                                 this.initial_new_session_setup_pending =
                                     this.new_session_open && !this.new_session_draft_initialized;
@@ -40891,6 +41640,11 @@ impl VibexWorkbench {
                                     this.invalidate_timeline_render_caches();
                                     this.runtime_selection = None;
                                     this.token_usage = None;
+                                }
+                                if this.pending_new_session_workspace_setup.is_none()
+                                    && !this.initial_new_session_setup_pending
+                                {
+                                    this.sync_code_workbench_for_new_session(cx);
                                 }
                                 this.agent_loading = false;
                                 this.finish_startup_loading(cx);
@@ -42533,12 +43287,27 @@ impl VibexWorkbench {
         ended_normally: Option<bool>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let (explicitly_cancelled, blocked_by_terminal_error) = if self
+            .timeline
+            .session_id
+            .as_ref()
+            .is_some_and(|timeline_session_id| {
+                timeline_session_id == session_id && !self.timeline.needs_authoritative_refetch
+            }) {
+            (
+                latest_timeline_turn_was_explicitly_cancelled(&self.timeline.items),
+                latest_timeline_turn_blocks_auto_continue(&self.timeline.items),
+            )
+        } else {
+            (false, false)
+        };
         self.cache_auto_continue_turn_status_detailed(
             session_id,
             session_updated_at_ms,
             ended_normally,
             false,
-            false,
+            explicitly_cancelled,
+            blocked_by_terminal_error,
             cx,
         )
     }
@@ -42558,10 +43327,12 @@ impl VibexWorkbench {
             ended_normally,
             false,
             explicitly_cancelled,
+            false,
             cx,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cache_auto_continue_turn_status_detailed(
         &mut self,
         session_id: &VibexSessionId,
@@ -42569,6 +43340,7 @@ impl VibexWorkbench {
         ended_normally: Option<bool>,
         confirmed_no_turn: bool,
         explicitly_cancelled: bool,
+        blocked_by_terminal_error: bool,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(session) = self.registered_session(session_id.as_str()) else {
@@ -42593,6 +43365,10 @@ impl VibexWorkbench {
         // because its next load ran before the next probe did.
         let judged_revision = ended_normally.is_some();
         let confirmed_no_turn = !judged_revision && confirmed_no_turn;
+        if ended_normally == Some(true) {
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
+        }
         let keeps_cached_verdict = !judged_revision
             && !confirmed_no_turn
             && self
@@ -42615,6 +43391,7 @@ impl VibexWorkbench {
                         ended_normally,
                         confirmed_no_turn,
                         explicitly_cancelled,
+                        blocked_by_terminal_error,
                     },
                 )
                 .is_none_or(|previous| {
@@ -42622,6 +43399,7 @@ impl VibexWorkbench {
                         || previous.ended_normally != ended_normally
                         || previous.confirmed_no_turn != confirmed_no_turn
                         || previous.explicitly_cancelled != explicitly_cancelled
+                        || previous.blocked_by_terminal_error != blocked_by_terminal_error
                 })
         };
         if judged_revision
@@ -42818,47 +43596,55 @@ impl VibexWorkbench {
                         }
                         this.auto_continue_probe_tasks.remove(&task_probe_key);
 
-                        let (ended_normally, confirmed_no_turn, explicitly_cancelled) =
-                            match outcome {
-                                Ok(Ok(page)) if page.session_id == probe_session_id => {
-                                    let ended = latest_timeline_turn_ended_normally(&page.items);
-                                    let confirmed_empty = ended.is_none() && !page.has_older;
+                        let (
+                            ended_normally,
+                            confirmed_no_turn,
+                            explicitly_cancelled,
+                            blocked_by_terminal_error,
+                        ) = match outcome {
+                            Ok(Ok(page)) if page.session_id == probe_session_id => {
+                                let ended = latest_timeline_turn_ended_normally(&page.items);
+                                let confirmed_empty = ended.is_none() && !page.has_older;
+                                (
+                                    ended,
+                                    confirmed_empty,
+                                    latest_timeline_turn_was_explicitly_cancelled(&page.items),
+                                    latest_timeline_turn_blocks_auto_continue(&page.items),
+                                )
+                            }
+                            _ => this
+                                .timeline
+                                .session_id
+                                .as_ref()
+                                .filter(|timeline_session_id| {
+                                    *timeline_session_id == &probe_session_id
+                                        && !this.timeline.needs_authoritative_refetch
+                                })
+                                .map(|_| {
+                                    let ended =
+                                        latest_timeline_turn_ended_normally(&this.timeline.items);
+                                    let confirmed_empty =
+                                        ended.is_none() && !this.timeline_has_older;
                                     (
                                         ended,
                                         confirmed_empty,
-                                        latest_timeline_turn_was_explicitly_cancelled(&page.items),
-                                    )
-                                }
-                                _ => this
-                                    .timeline
-                                    .session_id
-                                    .as_ref()
-                                    .filter(|timeline_session_id| {
-                                        *timeline_session_id == &probe_session_id
-                                            && !this.timeline.needs_authoritative_refetch
-                                    })
-                                    .map(|_| {
-                                        let ended = latest_timeline_turn_ended_normally(
+                                        latest_timeline_turn_was_explicitly_cancelled(
                                             &this.timeline.items,
-                                        );
-                                        let confirmed_empty =
-                                            ended.is_none() && !this.timeline_has_older;
-                                        (
-                                            ended,
-                                            confirmed_empty,
-                                            latest_timeline_turn_was_explicitly_cancelled(
-                                                &this.timeline.items,
-                                            ),
-                                        )
-                                    })
-                                    .unwrap_or((None, false, false)),
-                            };
+                                        ),
+                                        latest_timeline_turn_blocks_auto_continue(
+                                            &this.timeline.items,
+                                        ),
+                                    )
+                                })
+                                .unwrap_or((None, false, false, false)),
+                        };
                         let changed = this.cache_auto_continue_turn_status_detailed(
                             &probe_session_id,
                             session_updated_at_ms,
                             ended_normally,
                             confirmed_no_turn,
                             explicitly_cancelled,
+                            blocked_by_terminal_error,
                             cx,
                         );
                         this.schedule_composer_queue_flush(cx);
@@ -43055,6 +43841,8 @@ impl VibexWorkbench {
                 .remove(session_id.as_str());
             self.lift_auto_continue_stop(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
             self.auto_continue_paused_session_ids
                 .remove(session_id.as_str());
             if newly_enabled {
@@ -43066,6 +43854,8 @@ impl VibexWorkbench {
                 .remove(session_id.as_str());
             self.lift_auto_continue_stop(session_id.as_str());
             self.auto_continue_handled_turns.remove(session_id.as_str());
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
             self.auto_continue_paused_session_ids
                 .remove(session_id.as_str());
             self.auto_continue_probe_tasks.remove(session_id.as_str());
@@ -43121,8 +43911,15 @@ impl VibexWorkbench {
             .contains_key(session_id.as_str());
         let blocked_by_delegation = self.auto_continue_blocked_by_delegation(session_id);
         let explicitly_cancelled = cached_status.is_some_and(|status| status.explicitly_cancelled);
+        let blocked_by_terminal_error =
+            cached_status.is_some_and(|status| status.blocked_by_terminal_error);
+        let circuit_broken = self
+            .auto_continue_failure_states
+            .get(session_id.as_str())
+            .is_some_and(|state| state.circuit_broken);
         if self.auto_continue_enabled(session_id)
             && !blocked_by_delegation
+            && !circuit_broken
             && matches!(
                 session_state,
                 AgentSessionState::Idle | AgentSessionState::Error
@@ -43148,6 +43945,8 @@ impl VibexWorkbench {
         let should_start = !steering_dispatch_pending
             && !blocked_by_delegation
             && !explicitly_cancelled
+            && !blocked_by_terminal_error
+            && !circuit_broken
             && auto_continue_should_start(
                 self.auto_continue_enabled(session_id),
                 session_state,
@@ -43329,12 +44128,17 @@ impl VibexWorkbench {
     ) {
         self.cancel_auto_continue_countdown(&session_id);
         let session_key = session_id.as_str().to_string();
+        let remaining_seconds = self
+            .auto_continue_failure_states
+            .get(&session_key)
+            .map(AutoContinueFailureState::next_countdown_seconds)
+            .unwrap_or(AUTO_CONTINUE_COUNTDOWN_SECONDS);
         self.auto_continue_countdowns.insert(
             session_key.clone(),
             AutoContinueCountdown {
                 session_id: session_id.clone(),
                 session_updated_at_ms,
-                remaining_seconds: AUTO_CONTINUE_COUNTDOWN_SECONDS,
+                remaining_seconds,
             },
         );
         let timer_session_id = session_id.clone();
@@ -43376,8 +44180,15 @@ impl VibexWorkbench {
         let countdown_is_current = current_session.is_some_and(|session| {
             let cached_status =
                 self.cached_auto_continue_turn_status(session_id, session.updated_at_ms);
+            let circuit_broken = self
+                .auto_continue_failure_states
+                .get(session_id.as_str())
+                .is_some_and(|state| state.circuit_broken);
             !self.auto_continue_blocked_by_delegation(session_id)
-                && !cached_status.is_some_and(|status| status.explicitly_cancelled)
+                && !circuit_broken
+                && !cached_status.is_some_and(|status| {
+                    status.explicitly_cancelled || status.blocked_by_terminal_error
+                })
                 && auto_continue_should_start(
                     self.auto_continue_enabled(session_id),
                     session.state,
@@ -43545,6 +44356,8 @@ impl VibexWorkbench {
         // so the durably recorded hold goes with the in-memory one.
         self.lift_auto_continue_stop(session_id.as_str());
         self.auto_continue_handled_turns.remove(session_id.as_str());
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         self.queue_ui_state();
         self.invalidate_sidebar_projection_cache();
         self.publish_sidebar_invalidation();
@@ -49804,7 +50617,7 @@ impl VibexWorkbench {
         } else {
             BTreeSet::new()
         };
-        insert_bounded_session_view_with_pins(
+        let evicted = insert_bounded_session_view_with_pins(
             &mut self.session_views,
             &mut self.session_view_lru,
             key,
@@ -49816,6 +50629,7 @@ impl VibexWorkbench {
             |entry| entry.resident_bytes,
             &pinned,
         );
+        self.retire_evicted_session_views(evicted);
         if may_evict {
             self.pending_composer_geometries.retain(|session_id, _| {
                 self.session_views.contains_key(session_id)
@@ -49836,12 +50650,15 @@ impl VibexWorkbench {
     /// build the pinned set. The budget stays enforced by
     /// [`Self::store_session_view`], which is what the render pass hands every
     /// pane's view back through.
-    fn insert_session_view(&mut self, key: String, entry: SessionView) {
-        self.session_views.remove(&key);
+    fn insert_session_view(&mut self, key: String, mut entry: SessionView) {
+        if let Some(mut previous) = self.session_views.remove(&key) {
+            self.release_session_view_image_resources(&mut previous, None);
+        }
         self.session_view_lru.retain(|cached| cached != &key);
         if AGENT_SESSION_VIEW_CACHE_LIMIT == 0
             || entry.resident_bytes > AGENT_SESSION_VIEW_CACHE_BYTES
         {
+            self.release_session_view_image_resources(&mut entry, None);
             self.pending_composer_geometries.remove(&key);
             return;
         }
@@ -49884,13 +50701,98 @@ impl VibexWorkbench {
     /// Drops a session's stored view. The borrowed view is left alone; callers
     /// that need it gone borrow another session first.
     fn forget_session_view(&mut self, session_id: &str) {
-        self.session_views.remove(session_id);
+        if let Some(mut view) = self.session_views.remove(session_id) {
+            self.release_session_view_image_resources(&mut view, None);
+        }
         self.session_view_lru.retain(|cached| cached != session_id);
         self.pending_composer_geometries.remove(session_id);
         self.composer_views.remove(session_id);
         self.timeline_surface_views.remove(session_id);
         self.turn_preview_rail_views.remove(session_id);
         self.secondary_session_companions.remove(session_id);
+    }
+
+    fn clipboard_attachment_bucket(&self) -> Option<PathBuf> {
+        self.config
+            .as_ref()
+            .map(|config| config.home_dir.join("clipboard-attachments"))
+    }
+
+    fn retire_render_images(&mut self, images: impl IntoIterator<Item = Arc<RenderImage>>) {
+        self.preview_texture_graveyard.extend(images);
+    }
+
+    fn retire_render_images_with_cx(
+        &mut self,
+        images: impl IntoIterator<Item = Arc<RenderImage>>,
+        cx: &mut App,
+    ) {
+        for image in std::mem::take(&mut self.preview_texture_graveyard) {
+            cx.drop_image(image, None);
+        }
+        for image in images {
+            cx.drop_image(image, None);
+        }
+    }
+
+    fn retire_evicted_session_views(&mut self, evicted: Vec<SessionView>) {
+        for mut view in evicted {
+            self.release_session_view_image_resources(&mut view, None);
+        }
+    }
+
+    /// Release thumbnail and preview GPU textures held by a parked or evicted
+    /// `SessionView` into the workbench graveyard so the next frame drops them
+    /// from the sprite atlas and frees their CPU pixel buffers.
+    fn release_session_view_image_resources(
+        &mut self,
+        view: &mut SessionView,
+        cx: Option<&mut App>,
+    ) {
+        let retired_thumbnails = view.user_message_thumbnail_cache.clear();
+        let had_thumbnails = !retired_thumbnails.is_empty();
+        self.retire_render_images(retired_thumbnails);
+        if had_thumbnails {
+            // Cached turn views retain painted `RenderImage` references inside
+            // GPUI's retained element tree; dropping them guarantees no strong
+            // ref outlives the thumbnail cache clear.
+            view.timeline_turn_views.clear();
+        }
+        if let Some(mut preview) = view.attachment_image_preview.take() {
+            self.retire_render_images(preview.take_pending_textures());
+            if let Some(rendered) = preview.rendered.take() {
+                self.preview_texture_graveyard.push(rendered.render);
+            }
+            if let Some(cx) = cx {
+                gpui::ImageSource::Resource(gpui::Resource::Path(preview.image_source))
+                    .remove_asset(cx);
+            }
+        }
+        if had_thumbnails {
+            view.resident_bytes = view
+                .calculate_estimated_resident_bytes()
+                .saturating_mul(AGENT_SESSION_VIEW_ALLOCATION_OVERHEAD)
+                / 2;
+        }
+    }
+
+    /// Release cached thumbnail textures and preview assets for every parked
+    /// session view that is no longer visibly pinned on screen.
+    fn release_inactive_session_view_image_resources(&mut self, cx: &mut App) {
+        let pinned = self.pinned_session_view_ids();
+        let inactive_keys: Vec<String> = self
+            .session_views
+            .keys()
+            .filter(|key| !pinned.contains(key.as_str()))
+            .cloned()
+            .collect();
+        for key in inactive_keys {
+            if let Some(mut view) = self.session_views.remove(&key) {
+                self.release_session_view_image_resources(&mut view, Some(cx));
+                self.session_views.insert(key, view);
+            }
+        }
+        self.retire_render_images_with_cx(std::iter::empty(), cx);
     }
 
     /// Parks a Composer measurement for the session it was taken for.
@@ -52404,6 +53306,8 @@ impl VibexWorkbench {
     fn clear_child_agent_context(&mut self) {
         self.child_agent_timelines.clear();
         self.child_agent_markdown_states.clear();
+        let retired = self.child_agent_thumbnail_cache.clear();
+        self.retire_render_images(retired);
         self.child_agent_timeline_scrollers.clear();
         self.child_agent_timeline_scroller_revisions.clear();
         self.child_agent_expanded_delegations.clear();
@@ -52447,8 +53351,25 @@ impl VibexWorkbench {
             self.clear_sidebar_move_selection();
         }
         self.home_arena.update(cx, |arena, cx| arena.close(cx));
+        let was_new_session_open = self.new_session_open;
         self.new_session_open = false;
+        self.new_session_right_rail_open = false;
+        self.new_session_preview_open = false;
         self.new_session_error = None;
+        self.set_code_side_chat_supported(true, cx);
+        if was_new_session_open {
+            if self.preview_fullscreen_active {
+                self.code_workbench
+                    .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
+            }
+            let entering_pending_new_session = self
+                .pending_new_session
+                .as_ref()
+                .is_some_and(|pending| pending.session_id == session_id);
+            if !entering_pending_new_session {
+                self.plugin_slots.deactivate_right_rail(cx);
+            }
+        }
         self.sync_agent_streaming_surface_visibility();
         if self.mark_project_session_read_and_sync(&session_id, cx) {
             self.publish_sidebar_invalidation();
@@ -52474,8 +53395,27 @@ impl VibexWorkbench {
         let state_owner = self
             .registered_session(session_id.as_str())
             .map(|session| self.workspace_state_owner(session));
+        let owner_unchanged = self.workspace_layout_owner == state_owner;
         if let Some(owner) = state_owner.clone() {
             self.switch_workspace_layout_owner(Some(owner), cx);
+        }
+        if was_new_session_open && owner_unchanged {
+            let restored_mode = right_rail_mode_from_activity_id(
+                self.ui_state.right_rail.selected_activity_id.as_deref(),
+            );
+            if self.right_rail_mode != restored_mode {
+                self.right_rail_mode = restored_mode;
+                self.code_workbench.update(cx, |workbench, cx| {
+                    workbench.right_rail_mode = restored_mode;
+                    cx.notify();
+                });
+                self.code_right_rail
+                    .update(cx, |right_rail, cx| right_rail.set_mode(restored_mode, cx));
+            }
+            self.right_rail_overlay_open = !self.last_visibility.right_rail_docked
+                && self.ui_state.workbench.right_rail_visible;
+            self.preview_overlay_open =
+                !self.last_visibility.preview_docked && self.ui_state.workbench.preview_visible;
         }
         if let (Some(backend), Some(session)) = (
             self.backend.clone(),
@@ -52502,10 +53442,14 @@ impl VibexWorkbench {
         {
             self.refresh_deferred_child_agent_timelines(cx);
         }
+        let timeline_load_in_flight = self.view_session_id.as_ref() == Some(&session_id)
+            && (self.timeline_load_updates.upgrade().is_some()
+                || self.session_group_view_loads.contains(session_id.as_str()));
         if self.selected_session_id.as_ref() == Some(&session_id)
-            && self.timeline.session_id.as_ref() == Some(&session_id)
-            && (!self.timeline.needs_authoritative_refetch
-                || self.timeline_load_updates.upgrade().is_some())
+            && ((self.timeline.session_id.as_ref() == Some(&session_id)
+                && ((!self.agent_loading && !self.timeline.needs_authoritative_refetch)
+                    || timeline_load_in_flight))
+                || (self.timeline.session_id.is_none() && timeline_load_in_flight))
         {
             return;
         }
@@ -52541,6 +53485,13 @@ impl VibexWorkbench {
         // conversation. A session that was never opened gets a fresh view here
         // and is loaded below.
         let had_view = self.borrow_session_view(&session_id);
+        let had_loaded_view = had_view && !self.agent_loading;
+        if navigation_changed {
+            // Release cached thumbnail GPU textures and full-resolution preview
+            // assets for any parked session that is no longer visibly pinned on
+            // screen so RSS drops back cleanly after leaving an image-heavy session.
+            self.release_inactive_session_view_image_resources(cx);
+        }
         self.sync_management_pairing_context(cx);
         self.queue_agent_ui_state();
         if record_history && navigation_changed {
@@ -52567,7 +53518,7 @@ impl VibexWorkbench {
         self.composer_terminal_drop_target = None;
         self.composer_terminal_surfaces.clear();
         self.active_composer_terminal_surface_id = None;
-        if had_view {
+        if had_loaded_view {
             self.agent_loading = false;
             self.refresh_borrowed_view_geometry();
         } else if !self.pending_optimistic_user_messages().is_empty() {
@@ -52583,7 +53534,7 @@ impl VibexWorkbench {
         // settled turn before the live turn and re-read from that turn's user
         // message so the view never collapses to a cold window and pages back
         // in.
-        let resume = self.timeline_resume_plan_for_session(&session_id, had_view);
+        let resume = self.timeline_resume_plan_for_session(&session_id, had_loaded_view);
         if navigation_changed {
             self.clear_suggestions();
         } else {
@@ -52734,6 +53685,7 @@ impl VibexWorkbench {
         // had. Only the window a read fetches can move it.
         let resumed_starts_mid_turn = self.timeline_starts_mid_turn;
         let resumed_leading_turn_start = self.timeline.leading_turn_start;
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let (
                 items,
@@ -52798,7 +53750,7 @@ impl VibexWorkbench {
                     )
                 }
             };
-            PreparedTimeline::prepare_with_older(
+            PreparedTimeline::prepare_with_older_in(
                 request_session_id,
                 items,
                 timeline_has_older,
@@ -52808,6 +53760,7 @@ impl VibexWorkbench {
                 state,
                 pending,
                 reasoning,
+                clipboard_bucket,
             )
             .await
         });
@@ -52934,6 +53887,7 @@ impl VibexWorkbench {
         // had. Only the window a read fetches can move it.
         let resumed_starts_mid_turn = self.timeline_starts_mid_turn;
         let resumed_leading_turn_start = self.timeline.leading_turn_start;
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let (
                 items,
@@ -53001,7 +53955,7 @@ impl VibexWorkbench {
                     )
                 }
             };
-            PreparedTimeline::prepare_with_older(
+            PreparedTimeline::prepare_with_older_in(
                 request_session_id,
                 items,
                 timeline_has_older,
@@ -53011,6 +53965,7 @@ impl VibexWorkbench {
                 state,
                 pending,
                 reasoning,
+                clipboard_bucket,
             )
             .await
         });
@@ -53167,8 +54122,29 @@ impl VibexWorkbench {
             return;
         };
         let request_session_id = session_id.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            fetch_child_agent_session_snapshot_via_backend(backend, request_session_id).await
+            let outcome =
+                fetch_child_agent_session_snapshot_via_backend(backend, request_session_id).await;
+            match (outcome, clipboard_bucket) {
+                (Ok((session, mut items)), Some(bucket))
+                    if timeline_items_have_data_image_attachment(&items) =>
+                {
+                    match tokio::task::spawn_blocking(move || {
+                        materialize_timeline_items_images(&mut items, Some(&bucket));
+                        (session, items)
+                    })
+                    .await
+                    {
+                        Ok(result) => Ok(result),
+                        Err(error) => Err(vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )),
+                    }
+                }
+                (outcome, _) => outcome,
+            }
         });
         cx.spawn(
             async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
@@ -53667,6 +54643,7 @@ impl VibexWorkbench {
         let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
         let poll_session_id = session_id.clone();
         let runner_session_id = poll_session_id.clone();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let mut after_sequence = after_sequence;
             let mut idle_poll_count = 0_u16;
@@ -53690,7 +54667,7 @@ impl VibexWorkbench {
                     continue;
                 }
                 let mut received_items = false;
-                if let Ok(page) = runtime
+                if let Ok(mut page) = runtime
                     .agent()
                     .fetch_timeline(FetchTimelineRequest {
                         session_id: session_id.clone(),
@@ -53704,6 +54681,18 @@ impl VibexWorkbench {
                 {
                     after_sequence = page.end_sequence.or(after_sequence);
                     if !page.items.is_empty() {
+                        if let Some(bucket) = clipboard_bucket.as_ref()
+                            && timeline_items_have_data_image_attachment(&page.items)
+                        {
+                            let bucket = bucket.clone();
+                            let mut items = std::mem::take(&mut page.items);
+                            page.items = tokio::task::spawn_blocking(move || {
+                                materialize_timeline_items_images(&mut items, Some(&bucket));
+                                items
+                            })
+                            .await
+                            .unwrap_or_default();
+                        }
                         received_items = true;
                         let _ = signal_tx.send(AgentPollSignal::Timeline(page));
                         if let Ok(session) =
@@ -54689,11 +55678,32 @@ impl VibexWorkbench {
                 // repaint decide whether a countdown started. The sync only
                 // reads cached state and probes on a backoff, so an ordinary
                 // field change costs a couple of map lookups.
+                let turn_completed_hook_payload = (!hidden
+                    && previous_session.is_some_and(|existing| {
+                        existing.display_state() == AgentSessionState::Running
+                    })
+                    && matches!(
+                        session.display_state(),
+                        AgentSessionState::Idle
+                            | AgentSessionState::NeedsInput
+                            | AgentSessionState::Error
+                    ))
+                .then(|| {
+                    serde_json::json!({
+                        "sessionId": session.id.as_str(),
+                        "workspaceId": session.workspace_id.as_str(),
+                        "state": format!("{:?}", session.display_state()),
+                    })
+                });
                 let turn_revision_changed = !hidden
                     && previous_session.is_none_or(|existing| {
                         existing.state != session.state
                             || existing.updated_at_ms != session.updated_at_ms
                     });
+                if let Some(payload) = turn_completed_hook_payload {
+                    self.plugin_slots
+                        .enqueue_hook_event("session.turnCompleted", payload);
+                }
                 let bot_topic_changed =
                     !hidden && self.bot_shell.sync_home_session_snapshot(&session);
                 // A terminal turn that ended while the reader was elsewhere
@@ -54920,13 +55930,43 @@ impl VibexWorkbench {
                 }
                 false
             }
+            DesktopEvent::PluginsChanged(event) => {
+                match event {
+                    vibex_core::RemotePluginChangedEvent::CatalogChanged => {
+                        self.refresh_plugin_slots(cx);
+                        if let Some(runtime) = self.plugin_runtime() {
+                            let home_dir = runtime.config().home_dir.clone();
+                            theme::reapply_installed_themes(&home_dir, None, cx);
+                            self.reload_settings_theme_palette_cards(cx);
+                            self.sync_workbench_window_backdrop_from_handle(cx);
+                        }
+                        if self.management_matches_active_authority() {
+                            self.management_view.update(cx, |management, cx| {
+                                management.refresh_plugins_from_runtime_event(true, cx);
+                            });
+                        }
+                    }
+                    vibex_core::RemotePluginChangedEvent::SettingsChanged { plugin_id } => {
+                        self.plugin_slots
+                            .notify_plugin_settings_changed(plugin_id.as_str(), cx);
+                        if self.management_matches_active_authority() {
+                            self.management_view.update(cx, |management, cx| {
+                                management.refresh_plugins_from_runtime_event(false, cx);
+                            });
+                        }
+                    }
+                }
+                false
+            }
             DesktopEvent::ModelGateway(event) => {
                 // Only the Config Center draws a running request, so the work
-                // is forwarded there and the workbench itself does not repaint:
-                // a request starting is not a reason to redraw the timeline.
-                self.management_view.update(cx, |management, cx| {
-                    management.apply_gateway_event(event.clone(), cx)
-                });
+                // is forwarded there only when Config Center targets the same
+                // authority that emitted this event.
+                if self.management_matches_active_authority() {
+                    self.management_view.update(cx, |management, cx| {
+                        management.apply_gateway_event(event.clone(), cx)
+                    });
+                }
                 // A failover prompt is the one gateway event the conversation
                 // itself has to show: it is a question about the turn that is
                 // running, and its answer decides how that turn is served.
@@ -55888,10 +56928,6 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
-        self.timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
-            .copied()
-            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -55982,10 +57018,6 @@ impl VibexWorkbench {
                 .copied()
                 .unwrap_or(false))
         .hash(&mut hasher);
-        self.timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
-            .copied()
-            .hash(&mut hasher);
         self.ui_state
             .session
             .reasoning_display_mode
@@ -56124,10 +57156,6 @@ impl VibexWorkbench {
             .hash(&mut hasher);
         self.timeline_file_changes_expansion
             .get(&turn.id)
-            .copied()
-            .hash(&mut hasher);
-        self.timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
             .copied()
             .hash(&mut hasher);
         self.ui_state
@@ -56802,7 +57830,32 @@ impl VibexWorkbench {
             .step(remaining, viewport_h, now, motion::speed_scale())
         {
             crate::timeline_motion::SmoothScrollStep::Advance(delta) => {
-                self.timeline_scroll.scroll_by(px(delta));
+                // Advance via `scroll_to` (`Scroll::Jump`) rather than
+                // `scroll_by` (`Scroll::Continuous`): this chase runs inside
+                // `TimelineSurfaceView::render()` while live turns and 30Hz
+                // cached animations are actively rebuilding. Marking it as a
+                // continuous wheel scroll promotes `gpui::list` to a list
+                // layer mid-render, which triggers an inverted paint-range
+                // slice panic in `gpui-fast 0.1.24` on the next `splice_paint`.
+                let current = self.timeline_scroll.logical_scroll_top();
+                let mut remaining_delta = delta.max(0.0);
+                let mut item_ix = current.item_ix;
+                let mut offset_in_item = f32::from(current.offset_in_item).max(0.0);
+                while item_ix < self.timeline_row_sizes.len() {
+                    let row_h = f32::from(self.timeline_row_sizes[item_ix].height).max(0.0);
+                    let left_in_row = (row_h - offset_in_item).max(0.0);
+                    if remaining_delta < left_in_row {
+                        offset_in_item += remaining_delta;
+                        break;
+                    }
+                    remaining_delta -= left_in_row;
+                    item_ix += 1;
+                    offset_in_item = 0.0;
+                }
+                self.timeline_scroll.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: px(offset_in_item),
+                });
             }
             crate::timeline_motion::SmoothScrollStep::LandAtBottom => {
                 self.scroll_timeline_to_latest();
@@ -59570,6 +60623,8 @@ impl VibexWorkbench {
             provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         let turn_generation = self.begin_session_turn_generation(&session_id);
         if delivery == UserMessageDelivery::Resend {
             self.mark_pending_turn_awaits_running_admission(&session_id);
@@ -59900,6 +60955,8 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         let session_id = message.session_id.clone();
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         if self.try_dispatch_bot_composer_message(
             &session_id,
             &message.text,
@@ -59959,6 +61016,8 @@ impl VibexWorkbench {
             provenance: vibex_core::MessageProvenance::HumanInput,
         });
         self.set_session_turn_pending(&session_id, true);
+        self.auto_continue_failure_states
+            .remove(session_id.as_str());
         let turn_generation = self.begin_session_turn_generation(&session_id);
         if behavior == ComposerQueueDispatchBehavior::AfterInterrupt {
             self.mark_pending_turn_awaits_running_admission(&session_id);
@@ -60836,9 +61895,9 @@ impl VibexWorkbench {
             .items_center()
             .gap_1();
 
-        for segment in user_message_inline_segments(text, attachments) {
+        for segment in user_message_inline_segment_refs(text, attachments) {
             match segment {
-                UserMessageInlineSegment::Text(value) if !value.is_empty() => {
+                UserMessageInlineSegmentRef::Text(value) if !value.is_empty() => {
                     content = content.child(
                         div()
                             .min_w_0()
@@ -60848,30 +61907,29 @@ impl VibexWorkbench {
                             .line_height(gpui::relative(1.5))
                             .whitespace_normal()
                             .overflow_hidden()
-                            .child(value),
+                            .child(value.to_string()),
                     );
                 }
-                UserMessageInlineSegment::Attachment(attachment) => {
-                    let Some(attachment_index) =
-                        attachments
-                            .iter()
-                            .enumerate()
-                            .find_map(|(index, candidate)| {
-                                (!used_attachments[index] && candidate == &attachment)
-                                    .then_some(index)
-                            })
-                    else {
+                UserMessageInlineSegmentRef::Attachment {
+                    index: attachment_index,
+                    attachment,
+                } => {
+                    if used_attachments
+                        .get(attachment_index)
+                        .copied()
+                        .unwrap_or(true)
+                    {
                         continue;
-                    };
+                    }
                     used_attachments[attachment_index] = true;
                     content = content.child(self.render_composer_queue_attachment_chip(
                         message_id,
                         attachment_index,
-                        &attachment,
+                        attachment,
                         cx,
                     ));
                 }
-                UserMessageInlineSegment::Text(_) => {}
+                UserMessageInlineSegmentRef::Text(_) => {}
             }
         }
 
@@ -62266,13 +63324,171 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_user_message_attachment_for_row(None, action, window, cx);
+    }
+
+    fn open_user_message_attachment_for_row(
+        &mut self,
+        locator: Option<&UserMessageRowAttachmentLocator>,
+        action: UserMessageAttachmentAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             UserMessageAttachmentAction::PreviewImage(attachment) => {
-                self.open_message_attachment_preview(attachment, window, cx)
+                if let Some(attachment) =
+                    self.resolve_user_message_image_preview_target(locator, attachment)
+                {
+                    self.open_message_attachment_preview(attachment, window, cx);
+                }
             }
             UserMessageAttachmentAction::OpenFile(path) => self.open_code_file(path, window, cx),
             UserMessageAttachmentAction::RevealUiSurface(surface_id) => {
                 self.reveal_ui_surface_in_timeline(&surface_id, cx)
+            }
+        }
+    }
+
+    fn user_message_row_attachment_locator(
+        &self,
+        row: &TimelineRow,
+    ) -> UserMessageRowAttachmentLocator {
+        UserMessageRowAttachmentLocator {
+            row_id: row.id.clone(),
+            item_ids: row.item_ids.clone(),
+            first_sequence: row.first_sequence,
+            last_sequence: row.last_sequence,
+            session_id: self
+                .active_timeline()
+                .session_id
+                .clone()
+                .or_else(|| self.view_session_id.clone()),
+            child_session: self.child_agent_render_session.clone(),
+        }
+    }
+
+    fn resolve_user_message_attachments_slice_for_locator<'a>(
+        &'a self,
+        locator: &UserMessageRowAttachmentLocator,
+    ) -> &'a [MessageAttachment] {
+        if let Some(child_session_id) = locator.child_session.as_ref()
+            && let Some(state) = self.child_agent_timelines.get(child_session_id.as_str())
+        {
+            let referenced = |item: &&vibex_core::TimelineItem| {
+                locator.item_ids.iter().any(|id| id == item.id.as_str())
+            };
+            let matched = timeline_item_at_sequence(&state.timeline.items, locator.last_sequence)
+                .filter(referenced)
+                .or_else(|| {
+                    timeline_item_at_sequence(&state.timeline.items, locator.first_sequence)
+                        .filter(referenced)
+                })
+                .or_else(|| {
+                    locator
+                        .item_ids
+                        .iter()
+                        .filter_map(|id| {
+                            state
+                                .timeline
+                                .items
+                                .iter()
+                                .find(|item| item.id.as_str() == id)
+                        })
+                        .max_by_key(|item| item.sequence)
+                });
+            if let Some(vibex_core::TimelinePayload::UserMessage(message)) =
+                matched.map(|item| &item.payload)
+                && !message.attachments.is_empty()
+            {
+                return message.attachments.as_slice();
+            }
+        } else {
+            let timeline_items: Option<&[vibex_core::TimelineItem]> =
+                match locator.session_id.as_ref() {
+                    Some(session_id) if self.timeline.session_id.as_ref() == Some(session_id) => {
+                        Some(&self.timeline.items)
+                    }
+                    Some(session_id) => self
+                        .session_views
+                        .get(session_id.as_str())
+                        .map(|view| view.timeline.items.as_slice()),
+                    None => Some(&self.timeline.items),
+                };
+            if let Some(items) = timeline_items {
+                let referenced = |item: &&vibex_core::TimelineItem| {
+                    locator.item_ids.iter().any(|id| id == item.id.as_str())
+                };
+                let matched = timeline_item_at_sequence(items, locator.last_sequence)
+                    .filter(referenced)
+                    .or_else(|| {
+                        timeline_item_at_sequence(items, locator.first_sequence).filter(referenced)
+                    })
+                    .or_else(|| {
+                        locator.item_ids.iter().find_map(|id| {
+                            items.iter().find(|item| {
+                                item.id.as_str() == id
+                                    && matches!(
+                                        item.payload,
+                                        vibex_core::TimelinePayload::UserMessage(_)
+                                    )
+                            })
+                        })
+                    });
+                if let Some(vibex_core::TimelinePayload::UserMessage(message)) =
+                    matched.map(|item| &item.payload)
+                    && !message.attachments.is_empty()
+                {
+                    return message.attachments.as_slice();
+                }
+            }
+        }
+        let optimistic_session = locator
+            .session_id
+            .as_ref()
+            .or(locator.child_session.as_ref())
+            .or(self.view_session_id.as_ref())
+            .or(self.selected_session_id.as_ref());
+        if let Some(session_id) = optimistic_session
+            && let Some(rows) = self.optimistic_user_messages.get(session_id.as_str())
+            && let Some(message) = rows.iter().find(|message| {
+                locator
+                    .item_ids
+                    .iter()
+                    .any(|item_id| item_id == message.item_id.as_str())
+            })
+        {
+            return message.attachments.as_slice();
+        }
+        &[]
+    }
+
+    fn resolve_user_message_attachments_for_locator(
+        &self,
+        locator: &UserMessageRowAttachmentLocator,
+    ) -> Vec<MessageAttachment> {
+        self.resolve_user_message_attachments_slice_for_locator(locator)
+            .to_vec()
+    }
+
+    fn resolve_user_message_attachment_at(
+        &self,
+        locator: &UserMessageRowAttachmentLocator,
+        index: usize,
+    ) -> Option<MessageAttachment> {
+        self.resolve_user_message_attachments_slice_for_locator(locator)
+            .get(index)
+            .cloned()
+    }
+
+    fn resolve_user_message_image_preview_target(
+        &self,
+        locator: Option<&UserMessageRowAttachmentLocator>,
+        target: UserMessageImagePreviewTarget,
+    ) -> Option<MessageAttachment> {
+        match target {
+            UserMessageImagePreviewTarget::Owned(attachment) => Some(attachment),
+            UserMessageImagePreviewTarget::AttachmentIndex(index) => {
+                locator.and_then(|loc| self.resolve_user_message_attachment_at(loc, index))
             }
         }
     }
@@ -62359,6 +63575,8 @@ impl VibexWorkbench {
         // encode a PNG nobody asked for. Only the editor needs the decoded
         // working pixels.
         let intrinsic_size = image::image_dimensions(&path).ok();
+        let new_image_source =
+            Arc::<std::path::Path>::from(std::path::PathBuf::from(path).into_boxed_path());
         // Opening another picture replaces whatever preview was on screen; its
         // working texture still holds a sprite-atlas entry that only a window
         // can release, so it is parked for the next frame instead of dropped.
@@ -62368,12 +63586,14 @@ impl VibexWorkbench {
             if let Some(rendered) = previous.rendered.take() {
                 self.preview_texture_graveyard.push(rendered.render);
             }
+            if previous.image_source != new_image_source {
+                gpui::ImageSource::Resource(gpui::Resource::Path(previous.image_source))
+                    .remove_asset(cx);
+            }
         }
         self.attachment_image_preview = Some(AttachmentImagePreviewState {
             attachment,
-            image_source: Arc::<std::path::Path>::from(
-                std::path::PathBuf::from(path).into_boxed_path(),
-            ),
+            image_source: new_image_source,
             edit_buffer,
             edit_session: None,
             intrinsic_size,
@@ -63345,6 +64565,11 @@ impl VibexWorkbench {
             if let Some(rendered) = preview.rendered.take() {
                 self.preview_texture_graveyard.push(rendered.render);
             }
+            // Release the full-resolution preview asset from GPUI's unbounded
+            // `loading_assets` cache so closing a 4K preview frees its RGBA
+            // bitmap and lets the sprite atlas drop its tile on the next frame.
+            gpui::ImageSource::Resource(gpui::Resource::Path(preview.image_source))
+                .remove_asset(cx);
         }
         // The next frame's preview render drains the graveyard even while the
         // overlay is closed, so nothing is left holding an atlas entry.
@@ -63517,9 +64742,13 @@ impl VibexWorkbench {
         if self.ui_state.terminal.tab_order != previous_order {
             self.queue_ui_state();
         }
-        let workbench_changed = self.code_workbench.update(cx, |workbench, cx| {
-            workbench.sync_terminals(workbench_terminals, cx)
-        });
+        let workbench_changed = if self.new_session_open {
+            false
+        } else {
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.sync_terminals(workbench_terminals, cx)
+            })
+        };
         composer_changed
             || self.selected_composer_terminal_id != previous_selection
             || self.ui_state.terminal.tab_order != previous_order
@@ -63577,6 +64806,7 @@ impl VibexWorkbench {
             .filter(|session| session.workspace_id == terminal.workspace_id)
             .map(|session| std::path::PathBuf::from(&session.workspace_root))
             .unwrap_or_else(|| std::path::PathBuf::from(&terminal.cwd));
+        let workbench = cx.entity().downgrade();
         let surface = self
             .composer_terminal_surfaces
             .entry(terminal_id)
@@ -63589,6 +64819,13 @@ impl VibexWorkbench {
                         window,
                         cx,
                     )
+                    .with_open_url_handler(move |url, window, cx| {
+                        workbench
+                            .update(cx, |this, cx| {
+                                this.try_open_web_link_in_embedded_browser(url, window, cx)
+                            })
+                            .unwrap_or(false)
+                    })
                 })
             })
             .clone();
@@ -63873,6 +65110,16 @@ impl VibexWorkbench {
         });
     }
 
+    fn set_code_side_chat_supported(&mut self, supported: bool, cx: &mut Context<Self>) {
+        if self.code_side_chat_supported == supported {
+            return;
+        }
+        self.code_side_chat_supported = supported;
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.set_side_chat_supported(supported, cx)
+        });
+    }
+
     fn select_composer_terminal(
         &mut self,
         terminal_id: TerminalId,
@@ -64086,19 +65333,21 @@ impl VibexWorkbench {
         self.open_workspace_reference_in_tab(&path, window, cx);
     }
 
-    /// Opens a web address where the reader already is.
+    /// Opens a web address according to the configured Browser preference.
     ///
-    /// The embedded browser is part of this window, so a link in a conversation
-    /// opens in it rather than pulling the reader out to another application.
-    /// The system browser stays the fallback for a project whose runtime has no
-    /// panel to show the page in.
+    /// In embedded-browser mode, a link opens in this window's panel and falls
+    /// back to the local default application when the panel cannot host a page.
+    /// In system-default mode, the link goes directly to the local default
+    /// application.
     fn open_web_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let opened = self.code_workbench.update(cx, |workbench, cx| {
-            workbench.open_web_link(url.to_string(), window, cx)
-        });
-        if opened {
-            self.reveal_code_preview(cx);
-            return;
+        if self.ui_state.browser.link_open_mode.uses_embedded_browser() {
+            let opened = self.code_workbench.update(cx, |workbench, cx| {
+                workbench.open_web_link(url.to_string(), window, cx)
+            });
+            if opened {
+                self.reveal_code_preview(cx);
+                return;
+            }
         }
         if let Err(error) = validate_external_open_url(url)
             .and_then(|validated| crate::platform::open_external_url(&validated.url))
@@ -64162,7 +65411,9 @@ impl VibexWorkbench {
         else {
             return;
         };
-        if let Some(workspace) = self
+        if self.new_session_open {
+            self.sync_code_workbench_for_new_session(cx);
+        } else if let Some(workspace) = self
             .workspaces
             .iter()
             .find(|(_, workspace)| {
@@ -64613,6 +65864,29 @@ impl VibexWorkbench {
         }));
     }
 
+    fn preview_terminal_target(
+        &self,
+    ) -> Option<(vibex_core::WorkspaceId, String, WorkspaceMode, ProjectId)> {
+        if self.new_session_open {
+            return self.new_session_target_workspace().map(|workspace| {
+                (
+                    workspace.id,
+                    workspace.root_path,
+                    workspace.mode,
+                    workspace.project_id,
+                )
+            });
+        }
+        self.selected_session().map(|session| {
+            (
+                session.workspace_id.clone(),
+                session.workspace_root.clone(),
+                session.workspace_mode,
+                session.project_id.clone(),
+            )
+        })
+    }
+
     pub(crate) fn create_preview_terminal(
         &mut self,
         window_handle: AnyWindowHandle,
@@ -64623,38 +65897,60 @@ impl VibexWorkbench {
         if self.agent_action_pending {
             return;
         }
-        let (Some(transport), Some(session)) = (
-            self.terminal_transport(cx),
-            self.selected_session().cloned(),
-        ) else {
-            self.agent_error = Some("Select a session before creating a terminal".into());
+        let target = self.preview_terminal_target();
+        let (Some(transport), Some((workspace_id, workspace_root, workspace_mode, project_id))) =
+            (self.terminal_transport(cx), target)
+        else {
+            if self.new_session_open {
+                self.new_session_error =
+                    Some("Select a workspace before creating a terminal".into());
+            } else {
+                self.agent_error = Some("Select a session before creating a terminal".into());
+            }
             cx.notify();
             return;
         };
+        if self.new_session_open {
+            self.sync_code_workbench_for_new_session(cx);
+        }
         self.agent_action_pending = true;
-        self.agent_error = None;
+        if self.new_session_open {
+            self.new_session_error = None;
+        } else {
+            self.agent_error = None;
+        }
         let generation = self.session_generation;
-        let project_root = (session.workspace_mode == WorkspaceMode::CurrentCheckout)
+        let target_workspace_id = workspace_id.clone();
+        let project_root = (workspace_mode == WorkspaceMode::CurrentCheckout)
             .then(|| {
                 self.workspaces
                     .iter()
-                    .find(|(project, _)| project.id == session.project_id)
+                    .find(|(project, _)| project.id == project_id)
                     .map(|(project, _)| project.root_path.as_str())
             })
             .flatten();
-        let selected_file_path = self.ui_state.workbench.selected_file_path.clone();
+        let selected_file_path = self
+            .code_workbench
+            .read(cx)
+            .selected_file_path()
+            .map(str::to_owned)
+            .or_else(|| {
+                (!self.new_session_open)
+                    .then(|| self.ui_state.workbench.selected_file_path.clone())
+                    .flatten()
+            });
         let explicit_cwd = cwd_source
             .as_ref()
             .and_then(|(path, kind)| terminal_cwd_for_workspace_target(path, *kind));
         let (terminal_root, preferred_cwd) = terminal_preference_target(
-            &session.workspace_root,
+            &workspace_root,
             project_root,
             selected_file_path.as_deref(),
             &self.ui_state.terminal_preferences.working_directory,
         );
         let cwd = explicit_cwd.or(preferred_cwd);
         let request = TerminalCreateRequest {
-            workspace_id: session.workspace_id,
+            workspace_id,
             title: Some(PREVIEW_TERMINAL_TITLE.into()),
             shell: this_terminal_shell(&self.ui_state.terminal_preferences.shell),
             cwd,
@@ -64686,7 +65982,10 @@ impl VibexWorkbench {
                     match outcome {
                         Ok(Ok(terminal)) => {
                             let terminal_id = terminal.id.clone();
-                            this.code_workbench.update(cx, |workbench, cx| {
+                            let opened = this.code_workbench.update(cx, |workbench, cx| {
+                                if !workbench.workspace_is_active(&target_workspace_id) {
+                                    return false;
+                                }
                                 workbench.register_terminal(terminal, cx);
                                 workbench.open_terminal_in_pane(
                                     terminal_id,
@@ -64694,18 +65993,30 @@ impl VibexWorkbench {
                                     window,
                                     cx,
                                 );
+                                true
                             });
-                            this.reveal_code_preview(cx);
+                            if opened {
+                                this.reveal_code_preview(cx);
+                            }
                         }
                         Ok(Err(error)) => {
-                            this.agent_error = Some(format!(
+                            let message = format!(
                                 "terminal create failed: {}: {}",
                                 error.code, error.message
-                            ));
+                            );
+                            if this.new_session_open {
+                                this.new_session_error = Some(message);
+                            } else {
+                                this.agent_error = Some(message);
+                            }
                         }
                         Err(error) => {
-                            this.agent_error =
-                                Some(format!("terminal create task failed: {error}"));
+                            let message = format!("terminal create task failed: {error}");
+                            if this.new_session_open {
+                                this.new_session_error = Some(message);
+                            } else {
+                                this.agent_error = Some(message);
+                            }
                         }
                     }
                     cx.notify();
@@ -66060,6 +67371,7 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let is_automatic = expected_turn_updated_at_ms.is_some();
         self.cancel_auto_continue_countdown(&session_id);
         self.auto_continue_handled_turns
             .insert(session_id.as_str().to_string(), turn_updated_at_ms);
@@ -66068,6 +67380,10 @@ impl VibexWorkbench {
         self.set_session_turn_pending(&session_id, true);
         let turn_generation = self.begin_session_turn_generation(&session_id);
         // An explicit manual continuation is also a user reactivation.
+        if !is_automatic {
+            self.auto_continue_failure_states
+                .remove(session_id.as_str());
+        }
         if self.auto_continue_enabled(&session_id) {
             self.resume_auto_continue(&session_id, cx);
         }
@@ -66116,6 +67432,20 @@ impl VibexWorkbench {
                     if let Ok((_, Some(session))) = &outcome {
                         this.upsert_session_snapshot(session.clone());
                         this.reconcile_sidebar_state();
+                    }
+                    if continuation_completed {
+                        this.auto_continue_failure_states
+                            .remove(continued_session_id.as_str());
+                    } else if is_automatic {
+                        let error_code = match &outcome {
+                            Ok((Err(error), _)) => Some(error.code.as_str()),
+                            Err(_) => Some("agent_continue_task_failed"),
+                            _ => None,
+                        };
+                        this.auto_continue_failure_states
+                            .entry(continued_session_id.as_str().to_string())
+                            .or_default()
+                            .record_failure(error_code);
                     }
                     this.set_session_turn_pending(&continued_session_id, false);
                     this.sync_auto_continue_for_session(&continued_session_id, cx);
@@ -66763,6 +68093,9 @@ impl VibexWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_on_new_session_home = !self.bot_shell.bot_mode
+            && self.ui_state.workbench.active_tab == "agent"
+            && self.new_session_open;
         if self.bot_shell.bot_mode {
             self.bot_shell.bot_mode = false;
             self.bot_shell.nsh_subview = None;
@@ -66783,6 +68116,9 @@ impl VibexWorkbench {
         }
         let initialize_draft = !self.new_session_draft_initialized;
         self.new_session_open = true;
+        if !was_on_new_session_home {
+            self.reset_new_session_right_panels(cx);
+        }
         self.new_session_agent_tabs_revealed = None;
         // The session Composer is leaving the screen, so its schedule editor
         // goes with it; keeping the flag would reopen the panel on return.
@@ -66893,6 +68229,7 @@ impl VibexWorkbench {
         {
             self.select_new_session_target(target, window, cx);
         }
+        self.sync_code_workbench_for_new_session(cx);
         self.new_session_input
             .update(cx, |input, cx| input.focus(window, cx));
         self.sync_composer_command_entry(ComposerTarget::NewSession, cx);
@@ -67024,7 +68361,28 @@ impl VibexWorkbench {
             self.set_session_turn_pending(&session_id, true);
             self.begin_session_turn_generation(&session_id);
         }
+        let carry_right_rail = self.new_session_open && self.new_session_right_rail_open;
+        let carry_right_rail_mode = self.right_rail_mode;
+        let carry_plugin = self.plugin_slots.active_right_rail.is_some();
+        let carry_preview = self.new_session_open && self.new_session_preview_open;
         self.select_session_with_history(session_id, false, cx);
+        if carry_right_rail && !self.right_rail_panel_open() {
+            if carry_plugin {
+                self.open_right_rail_for_plugin(cx);
+            } else {
+                let mode = if carry_right_rail_mode == RightRailMode::Git
+                    && !self.selected_session_supports_git()
+                {
+                    RightRailMode::Files
+                } else {
+                    carry_right_rail_mode
+                };
+                self.open_right_rail_mode(mode, cx);
+            }
+        }
+        if carry_preview && !self.preview_panel_open() {
+            self.show_code_preview_inline(cx);
+        }
         if let Some(message) = optimistic_message {
             self.install_optimistic_user_message(message);
         }
@@ -67148,6 +68506,8 @@ impl VibexWorkbench {
                 self.queue_agent_ui_state();
             }
             self.new_session_open = true;
+            self.reset_new_session_right_panels(cx);
+            self.sync_code_workbench_for_new_session(cx);
             self.sync_agent_streaming_surface_visibility();
             self.new_session_input
                 .update(cx, |input, cx| input.focus(window, cx));
@@ -67293,6 +68653,7 @@ impl VibexWorkbench {
         self.new_session_eligibility_error = None;
         self.sync_new_session_worktree_inputs(window, cx);
         self.probe_new_session_eligibility(ticket, window, cx);
+        self.sync_code_workbench_for_new_session(cx);
         self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
         cx.notify();
     }
@@ -67320,6 +68681,7 @@ impl VibexWorkbench {
         self.new_session_error = None;
         self.new_session_eligibility_error = None;
         self.sync_new_session_worktree_inputs(window, cx);
+        self.sync_code_workbench_for_new_session(cx);
         self.refresh_active_suggestions(ComposerTarget::NewSession, cx);
         cx.notify();
     }
@@ -67396,6 +68758,7 @@ impl VibexWorkbench {
         });
         if self.new_session_group_id != next {
             self.new_session_group_id = next;
+            self.sync_code_workbench_for_new_session(cx);
             cx.notify();
         }
         // A group is single-Worktree, so joining one is a stronger placement
@@ -72248,6 +73611,10 @@ impl VibexWorkbench {
                 && session_removal_opens_new_session_home(&self.ui_state.workbench.active_tab)
             {
                 self.new_session_open = true;
+                self.new_session_right_rail_open = false;
+                self.new_session_preview_open = false;
+                self.right_rail_overlay_open = false;
+                self.preview_overlay_open = false;
                 self.session_removal_new_session_pending = true;
             }
         }
@@ -74425,6 +75792,16 @@ impl VibexWorkbench {
                 }
             }
             Some(CommandPaletteEntry::Action(_, false)) => {}
+            Some(CommandPaletteEntry::PluginCommand(cmd)) => {
+                self.close_command_palette(window, cx);
+                self.dispatch_plugin_command(
+                    &cmd.plugin_id,
+                    &cmd.command_id,
+                    serde_json::json!({ "source": "command_palette" }),
+                    window,
+                    cx,
+                );
+            }
             None => self.close_command_palette(window, cx),
         }
     }
@@ -75244,7 +76621,7 @@ impl VibexWorkbench {
 
     /// The width the window's right edge takes away from the preview panel.
     fn preview_right_edge_reservation(&self, visibility: WorkbenchVisibility) -> f32 {
-        if visibility.right_rail_docked && self.ui_state.workbench.right_rail_visible {
+        if visibility.right_rail_docked && self.right_rail_visible_flag() {
             self.right_rail_panel_width(visibility)
         } else {
             RIGHT_ACTIVITY_BAR_WIDTH
@@ -75285,23 +76662,22 @@ impl VibexWorkbench {
         visibility: WorkbenchVisibility,
         _cx: &Context<Self>,
     ) -> WorkbenchAutoCollapseState {
-        let new_session_open = self.new_session_open;
-        let preview_fullscreen = !new_session_open && self.preview_fullscreen_active;
-        let agent_workbench_active = self.ui_state.workbench.active_tab == "agent";
+        let preview_fullscreen = self.preview_fullscreen_active;
+        let agent_workbench_active = !(self.ui_state.bot_sidebar.enabled
+            && self.bot_shell.bot_mode)
+            && self.ui_state.workbench.active_tab == "agent";
         let management_open = self.ui_state.workbench.active_tab == "management";
         let usage_open = self.ui_state.workbench.active_tab == "usage";
         let forge_open = self.ui_state.workbench.active_tab == "forge";
         let preview_side_open = agent_workbench_active
             && visibility.preview_docked
-            && self.ui_state.workbench.preview_visible
-            && !preview_fullscreen
-            && !new_session_open;
+            && self.preview_visible_flag()
+            && !preview_fullscreen;
         // Full screen moves the panel into the workbench column, so the rail
         // keeps its width and the auto-collapse has to count it.
         let right_rail_open = agent_workbench_active
             && visibility.right_rail_docked
-            && self.ui_state.workbench.right_rail_visible
-            && !new_session_open;
+            && self.right_rail_visible_flag();
         let sidebar_open = (agent_workbench_active || management_open || usage_open || forge_open)
             && visibility.sidebar_docked
             && self.ui_state.workbench.sidebar_visible;
@@ -75321,10 +76697,9 @@ impl VibexWorkbench {
             self.last_visibility.layout.viewport_width,
             self.last_visibility.layout.viewport_height,
         );
-        let new_session_open = self.new_session_open;
         visibility.right_rail_docked
+            && !(self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode)
             && self.ui_state.workbench.active_tab == "agent"
-            && !new_session_open
     }
 
     fn sidebar_resize_limits(
@@ -75431,11 +76806,9 @@ impl VibexWorkbench {
         _cx: &Context<Self>,
     ) -> Option<(f32, f32)> {
         let panel_visible = match panel {
-            RightPanelKind::Preview => {
-                visibility.preview_docked && self.ui_state.workbench.preview_visible
-            }
+            RightPanelKind::Preview => visibility.preview_docked && self.preview_visible_flag(),
             RightPanelKind::RightRail => {
-                (visibility.right_rail_docked && self.ui_state.workbench.right_rail_visible)
+                (visibility.right_rail_docked && self.right_rail_visible_flag())
                     || (!visibility.right_rail_docked && self.right_rail_overlay_open)
             }
         };
@@ -75443,7 +76816,7 @@ impl VibexWorkbench {
         // resize handle is gone while the rail beside it keeps working.
         let preview_panel_fullscreen =
             matches!(panel, RightPanelKind::Preview) && self.preview_fullscreen_active;
-        if !panel_visible || self.new_session_open || preview_panel_fullscreen {
+        if !panel_visible || preview_panel_fullscreen {
             return None;
         }
         match panel {
@@ -76272,17 +77645,153 @@ impl VibexWorkbench {
         cx.notify();
     }
 
+    fn right_rail_visible_flag(&self) -> bool {
+        if self.new_session_open {
+            self.new_session_right_rail_open
+        } else {
+            self.ui_state.workbench.right_rail_visible
+        }
+    }
+
+    fn preview_visible_flag(&self) -> bool {
+        if self.new_session_open {
+            self.new_session_preview_open
+        } else {
+            self.ui_state.workbench.preview_visible
+        }
+    }
+
+    fn set_right_rail_visible_flag(&mut self, visible: bool) -> bool {
+        if self.new_session_open {
+            self.new_session_right_rail_open = visible;
+            false
+        } else {
+            let changed = self.ui_state.workbench.right_rail_visible != visible;
+            self.ui_state.workbench.right_rail_visible = visible;
+            changed
+        }
+    }
+
+    fn set_preview_visible_flag(&mut self, visible: bool) -> bool {
+        if self.new_session_open {
+            self.new_session_preview_open = visible;
+            false
+        } else {
+            let changed = self.ui_state.workbench.preview_visible != visible;
+            self.ui_state.workbench.preview_visible = visible;
+            changed
+        }
+    }
+
+    /// Resets the New Session home's right-hand panels to collapsed so entering
+    /// the home shows only the slim right activity bar by default without
+    /// altering any existing session's persisted layout.
+    pub(super) fn reset_new_session_right_panels(&mut self, cx: &mut Context<Self>) {
+        self.new_session_right_rail_open = false;
+        self.new_session_preview_open = false;
+        self.right_rail_overlay_open = false;
+        self.preview_overlay_open = false;
+        self.child_agent_panel_active = false;
+        self.computer_panel_active = false;
+        self.drop_embedded_phone_panel(true);
+        self.plugin_slots.deactivate_right_rail(cx);
+        self.set_code_side_chat_supported(false, cx);
+        if self.preview_fullscreen_active {
+            self.code_workbench
+                .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
+        }
+    }
+
+    fn new_session_target_workspace(&self) -> Option<WorkspaceRecord> {
+        if let Some(workspace) = self.new_session_workspace.selected_workspace() {
+            return Some(workspace.clone());
+        }
+        if let Some(origin_id) = self.new_session_workspace.origin_workspace_id.as_ref()
+            && let Some((_, workspace)) = self
+                .workspaces
+                .iter()
+                .find(|(_, workspace)| &workspace.id == origin_id)
+        {
+            return Some(workspace.clone());
+        }
+        if let Some(project_id) = self.new_session_workspace.project_id.as_ref()
+            && let Some((_, workspace)) = self.current_checkout_for_project(project_id)
+        {
+            return Some(workspace);
+        }
+        None
+    }
+
+    fn new_session_workspace_state_owner(
+        &self,
+        workspace_id: &vibex_core::WorkspaceId,
+    ) -> Option<String> {
+        let scope = self.ui_state.workbench.workspace_state_scope;
+        if scope.is_session() {
+            return None;
+        }
+        if scope.is_group()
+            && let Some(group_id) = self.new_session_group_id.as_ref()
+        {
+            return Some(format!("group:{group_id}"));
+        }
+        Some(workspace_id.as_str().to_string())
+    }
+
+    /// Keeps `CodeWorkbench` and `CodeRightRail` aligned with the project
+    /// selected on the New Session home, or detaches (after parking any
+    /// outgoing scope) when the draft targets a temporary session.
+    pub(super) fn sync_code_workbench_for_new_session(&mut self, cx: &mut Context<Self>) {
+        if !self.new_session_open || self.bot_shell.bot_mode {
+            return;
+        }
+        let Some(workspace) = self.new_session_target_workspace() else {
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.park_and_detach_workspace(cx);
+            });
+            if self.right_rail_mode == RightRailMode::Git {
+                self.fall_back_right_rail_to_files(cx);
+            }
+            return;
+        };
+        let workspace_id = workspace.id.clone();
+        if let Some(backend) = self.backend.clone() {
+            let state_owner = self.new_session_workspace_state_owner(&workspace.id);
+            self.code_workbench.update(cx, |workbench, cx| {
+                workbench.sync_workspace(
+                    backend,
+                    workspace.id,
+                    std::path::PathBuf::from(workspace.root_path),
+                    state_owner,
+                    cx,
+                );
+            });
+        }
+        if self.right_rail_mode == RightRailMode::Git
+            && self
+                .workspace_contexts
+                .get(workspace_id.as_str())
+                .is_some_and(|context| !context.git_available)
+        {
+            self.fall_back_right_rail_to_files(cx);
+        }
+    }
+
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
         if self.preview_panel_open() {
             self.collapse_code_preview(cx);
             return;
         }
         if self.last_visibility.preview_docked {
-            self.ui_state.workbench.preview_visible = true;
-            self.queue_ui_state();
+            if self.set_preview_visible_flag(true) {
+                self.queue_ui_state();
+            }
         } else {
             (self.preview_overlay_open, self.right_rail_overlay_open) =
                 toggle_exclusive_overlay(self.preview_overlay_open, self.right_rail_overlay_open);
+            if self.new_session_open {
+                self.new_session_preview_open = self.preview_overlay_open;
+            }
         }
         if self.ui_state.workbench.preview_window_mode.is_window()
             && let Some(window_handle) = self.window_handle
@@ -76308,8 +77817,7 @@ impl VibexWorkbench {
     /// decided where the panel lives, and re-reading the preference there would
     /// undo the move they are in the middle of.
     fn show_code_preview_inline(&mut self, cx: &mut Context<Self>) {
-        let visibility_changed = !self.ui_state.workbench.preview_visible;
-        self.ui_state.workbench.preview_visible = true;
+        let visibility_changed = self.set_preview_visible_flag(true);
         if !self.last_visibility.preview_docked {
             self.preview_overlay_open = true;
             self.right_rail_overlay_open = false;
@@ -76333,10 +77841,14 @@ impl VibexWorkbench {
             return;
         }
         if self.last_visibility.preview_docked {
-            self.ui_state.workbench.preview_visible = false;
-            self.queue_ui_state();
+            if self.set_preview_visible_flag(false) {
+                self.queue_ui_state();
+            }
         } else {
             self.preview_overlay_open = false;
+            if self.new_session_open {
+                self.new_session_preview_open = false;
+            }
         }
         self.code_workbench
             .update(cx, |workbench, cx| workbench.exit_fullscreen(cx));
@@ -76358,22 +77870,27 @@ impl VibexWorkbench {
         if self.right_rail_mode == RightRailMode::Git {
             self.right_rail_mode = RightRailMode::Files;
         }
-        self.ui_state.right_rail.selected_activity_id =
-            Some(right_rail_activity_id(RightRailMode::Files).to_string());
+        self.code_workbench.update(cx, |workbench, cx| {
+            workbench.right_rail_mode = RightRailMode::Files;
+            cx.notify();
+        });
         self.code_right_rail.update(cx, |right_rail, cx| {
             right_rail.set_mode(RightRailMode::Files, cx)
         });
-        self.queue_ui_state();
+        if !self.new_session_open {
+            self.ui_state.right_rail.selected_activity_id =
+                Some(right_rail_activity_id(RightRailMode::Files).to_string());
+            self.queue_ui_state();
+        }
         cx.notify();
     }
 
     pub(crate) fn close_right_rail(&mut self, cx: &mut Context<Self>) {
-        let visibility_changed = self.ui_state.workbench.right_rail_visible;
-        self.ui_state.workbench.right_rail_visible = false;
+        let visibility_changed = self.set_right_rail_visible_flag(false);
         self.right_rail_overlay_open = false;
         self.child_agent_panel_active = false;
         self.computer_panel_active = false;
-        self.plugin_slots.deactivate_right_rail(cx);
+        self.plugin_slots.begin_right_rail_close(false);
         self.drop_embedded_phone_panel(true);
         if visibility_changed {
             self.queue_ui_state();
@@ -76405,6 +77922,7 @@ impl VibexWorkbench {
         }
         self.child_agent_panel_active = true;
         self.computer_panel_active = false;
+        self.plugin_slots.deactivate_right_rail(cx);
         self.drop_embedded_phone_panel(true);
         let visibility_changed = !self.ui_state.workbench.right_rail_visible;
         self.ui_state.workbench.right_rail_visible = true;
@@ -76487,16 +78005,17 @@ impl VibexWorkbench {
         });
         self.code_right_rail
             .update(cx, |right_rail, cx| right_rail.set_mode(mode, cx));
-        self.ui_state.right_rail.selected_activity_id = Some(activity_id);
-        let visibility_changed = !self.ui_state.workbench.right_rail_visible;
-        self.ui_state.workbench.right_rail_visible = true;
+        if !self.new_session_open {
+            self.ui_state.right_rail.selected_activity_id = Some(activity_id);
+        }
+        let visibility_changed = self.set_right_rail_visible_flag(true);
         if !self.right_rail_docks_when_open(cx) {
             self.right_rail_overlay_open = true;
             self.preview_overlay_open = false;
         } else {
             self.right_rail_overlay_open = false;
         }
-        if visibility_changed || mode_changed {
+        if visibility_changed || (!self.new_session_open && mode_changed) {
             self.queue_ui_state();
         }
         cx.notify();
@@ -76505,14 +78024,16 @@ impl VibexWorkbench {
     fn toggle_right_rail_mode(&mut self, mode: RightRailMode, cx: &mut Context<Self>) {
         let current_mode = self.right_rail_mode;
         let panel_open = if self.last_visibility.right_rail_docked {
-            self.ui_state.workbench.right_rail_visible
+            self.right_rail_visible_flag()
         } else {
             self.right_rail_overlay_open
         };
         if panel_open
-            && !self.child_agent_panel_active
-            && !self.computer_panel_active
-            && !self.phone_panel_active
+            && (self.new_session_open
+                || (!self.child_agent_panel_active
+                    && !self.computer_panel_active
+                    && !self.phone_panel_active))
+            && self.plugin_slots.active_right_rail.is_none()
             && current_mode == mode
         {
             self.close_right_rail(cx);
@@ -76523,7 +78044,7 @@ impl VibexWorkbench {
 
     fn toggle_right_rail(&mut self, cx: &mut Context<Self>) {
         let panel_open = if self.last_visibility.right_rail_docked {
-            self.ui_state.workbench.right_rail_visible
+            self.right_rail_visible_flag()
         } else {
             self.right_rail_overlay_open
         };
@@ -76531,34 +78052,38 @@ impl VibexWorkbench {
             self.close_right_rail(cx);
             return;
         }
-        if self.child_agent_panel_active {
+        if !self.new_session_open && self.child_agent_panel_active {
             self.open_child_agent_panel(cx);
             return;
         }
-        let mode = self.right_rail_mode;
+        let mode = if self.right_rail_mode == RightRailMode::Git
+            && !self.selected_session_supports_git()
+        {
+            RightRailMode::Files
+        } else {
+            self.right_rail_mode
+        };
         self.open_right_rail_mode(mode, cx);
     }
 
     fn right_rail_panel_open(&self) -> bool {
-        if self.child_agent_panel_active
-            || self.computer_panel_active
-            || self.phone_panel_active
+        let requested_open = if self.last_visibility.right_rail_docked {
+            self.right_rail_visible_flag()
+        } else {
+            self.right_rail_overlay_open
+        };
+        if (!self.new_session_open
+            && (self.child_agent_panel_active
+                || self.computer_panel_active
+                || self.phone_panel_active))
             || self.plugin_slots.active_right_rail.is_some()
         {
-            return if self.last_visibility.right_rail_docked {
-                self.ui_state.workbench.right_rail_visible
-            } else {
-                self.right_rail_overlay_open
-            };
+            return requested_open;
         }
         if self.right_rail_mode == RightRailMode::Git && !self.selected_session_supports_git() {
             return false;
         }
-        if self.last_visibility.right_rail_docked {
-            self.ui_state.workbench.right_rail_visible
-        } else {
-            self.right_rail_overlay_open
-        }
+        requested_open
     }
 
     /// Whether the editor panel is on screen right now.
@@ -76567,15 +78092,25 @@ impl VibexWorkbench {
     /// it shows the same choice as an overlay, exactly like the right rail.
     fn preview_panel_open(&self) -> bool {
         if self.last_visibility.preview_docked {
-            self.ui_state.workbench.preview_visible
+            self.preview_visible_flag()
         } else {
             self.preview_overlay_open
         }
     }
 
-    fn selected_session_supports_git(&self) -> bool {
+    fn active_right_rail_workspace_id(&self) -> Option<vibex_core::WorkspaceId> {
+        if self.new_session_open {
+            return self
+                .new_session_target_workspace()
+                .map(|workspace| workspace.id);
+        }
         self.selected_session()
-            .and_then(|session| self.workspace_contexts.get(session.workspace_id.as_str()))
+            .map(|session| session.workspace_id.clone())
+    }
+
+    fn selected_session_supports_git(&self) -> bool {
+        self.active_right_rail_workspace_id()
+            .and_then(|workspace_id| self.workspace_contexts.get(workspace_id.as_str()))
             .is_some_and(|context| context.git_available)
     }
 
@@ -76588,21 +78123,23 @@ impl VibexWorkbench {
         if let Some(plugin_panel) = self.plugin_slots.render_right_rail_panel(cx) {
             return plugin_panel;
         }
-        if self.phone_panel_active
+        if !self.new_session_open
+            && self.phone_panel_active
             && let Some(surface) = self.phone_panel_embedded.clone()
         {
             return surface
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element();
         }
-        if self.computer_panel_active
+        if !self.new_session_open
+            && self.computer_panel_active
             && let Some(surface) = self.computer_panel_embedded.clone()
         {
             return surface
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element();
         }
-        if self.child_agent_panel_active {
+        if !self.new_session_open && self.child_agent_panel_active {
             // The rail owns its element tree: see [`ChildAgentRailView`]. It is
             // embedded here rather than built inline because everything the rail
             // mounts that animates would otherwise repaint the whole workbench.
@@ -76617,15 +78154,22 @@ impl VibexWorkbench {
         }
     }
 
-    /// The activity bar buttons in the reader's order.
-    fn right_rail_activity_order(&self) -> Vec<RightRailActivity> {
-        resolved_right_rail_activity_order(&self.ui_state.right_rail.activity_order)
+    /// The activity bar buttons (built-in + enabled right-rail plugins) in the
+    /// reader's persisted order.
+    fn right_rail_activity_order(&self) -> Vec<RightRailBarItem> {
+        let plugin_keys: Vec<crate::plugin_slots::PluginSlotKey> = self
+            .plugin_slots
+            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect();
+        resolved_right_rail_bar_order(&self.ui_state.right_rail.activity_order, &plugin_keys)
     }
 
     /// Remembers which side of a button a dragged activity would land on.
     fn track_right_rail_activity_drop(
         &mut self,
-        activity: RightRailActivity,
+        item: RightRailBarItem,
         bounds: gpui::Bounds<gpui::Pixels>,
         position: gpui::Point<gpui::Pixels>,
         cx: &mut Context<Self>,
@@ -76635,32 +78179,31 @@ impl VibexWorkbench {
         } else {
             RightRailActivityDropPosition::After
         };
-        let next = RightRailActivityDropTarget { activity, position };
+        let next = RightRailActivityDropTarget { item, position };
         if self.right_rail_activity_drop_target.as_ref() != Some(&next) {
             self.right_rail_activity_drop_target = Some(next);
             cx.notify();
         }
     }
 
-    /// Moves a dropped activity button beside the one it landed on.
+    /// Moves a dropped activity button (built-in or plugin) beside the one it
+    /// landed on.
     fn drop_right_rail_activity(
         &mut self,
-        dragged: RightRailActivity,
-        target: RightRailActivity,
+        dragged: RightRailBarItem,
+        target: RightRailBarItem,
         position: RightRailActivityDropPosition,
         cx: &mut Context<Self>,
     ) {
         self.right_rail_activity_drop_target = None;
-        let order = reordered_right_rail_activities(
-            &self.right_rail_activity_order(),
-            dragged,
-            target,
+        let current_order = self.right_rail_activity_order();
+        let next = reordered_right_rail_bar_ids(
+            &self.ui_state.right_rail.activity_order,
+            &current_order,
+            &dragged,
+            &target,
             position,
         );
-        let next = order
-            .iter()
-            .map(|activity| activity.id().to_string())
-            .collect::<Vec<_>>();
         if self.ui_state.right_rail.activity_order != next {
             self.ui_state.right_rail.activity_order = next;
             self.queue_ui_state();
@@ -76680,11 +78223,15 @@ impl VibexWorkbench {
         let pending_commit_count = self.git_pending_commit_count;
         let show_git_badge =
             self.ui_state.workbench.show_git_change_count && pending_commit_count > 0;
-        let child_agents_available = has_managed_child_agent_delegations(&self.timeline.items)
-            || !self.child_agent_tabs.is_empty();
-        let side_chat_session_id = self.selected_session_side_chat_id();
-        let computer_available = self.selected_session_has_computer();
-        let phone_available = self.selected_session_phone_device_id().is_some();
+        let child_agents_available = !self.new_session_open
+            && (has_managed_child_agent_delegations(&self.timeline.items)
+                || !self.child_agent_tabs.is_empty());
+        let side_chat_session_id = (!self.new_session_open)
+            .then(|| self.selected_session_side_chat_id())
+            .flatten();
+        let computer_available = !self.new_session_open && self.selected_session_has_computer();
+        let phone_available =
+            !self.new_session_open && self.selected_session_phone_device_id().is_some();
         let side_chat_active = preview_open
             && side_chat_session_id
                 .as_deref()
@@ -76696,73 +78243,94 @@ impl VibexWorkbench {
             .then(|| self.right_rail_activity_drop_target.clone())
             .flatten();
 
-        let mut activities = Vec::with_capacity(RightRailActivity::ALL.len());
-        for activity in self.right_rail_activity_order() {
-            let available = match activity {
-                RightRailActivity::Git => git_available,
-                RightRailActivity::ChildAgents => child_agents_available,
-                RightRailActivity::SideChat => side_chat_session_id.is_some(),
-                RightRailActivity::Computer => computer_available,
-                RightRailActivity::Phone => phone_available,
-                _ => true,
-            };
-            if !available {
-                continue;
-            }
-            let button = match activity {
-                RightRailActivity::Editor => {
-                    right_rail_activity_button("activity-preview", activity.icon())
-                        .tooltip(if preview_open {
-                            locale::text("Collapse editor", "收起编辑器", "收起編輯器")
-                        } else {
-                            locale::text("Open editor", "打开编辑器", "開啟編輯器")
-                        })
-                        .selected(preview_open)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
-                        .into_any_element()
-                }
-                RightRailActivity::Files => right_rail_activity_button(
-                    "activity-files",
-                    right_rail_mode_icon(RightRailMode::Files),
-                )
-                .tooltip(locale::text("Files", "文件", "檔案"))
-                .selected(
-                    panel_open
-                        && !self.child_agent_panel_active
-                        && !self.computer_panel_active
-                        && !self.phone_panel_active
-                        && active_mode == RightRailMode::Files,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_right_rail_mode(RightRailMode::Files, cx)
-                }))
-                .into_any_element(),
-                RightRailActivity::Git => {
-                    let git = right_rail_activity_button(
-                        "activity-git",
-                        right_rail_mode_icon(RightRailMode::Git),
-                    )
-                    .tooltip("Git")
-                    .selected(
-                        panel_open
-                            && !self.child_agent_panel_active
-                            && !self.computer_panel_active
-                            && !self.phone_panel_active
-                            && active_mode == RightRailMode::Git,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_right_rail_mode(RightRailMode::Git, cx)
-                    }));
-                    div()
-                        .relative()
-                        .child(git)
-                        .when(show_git_badge, |this| {
-                            this.child(git_activity_badge(pending_commit_count, cx))
-                        })
-                        .into_any_element()
-                }
-                RightRailActivity::ChildAgents => {
-                    right_rail_activity_button("activity-child-agents", Icon::new(IconName::Bot))
+        let plugin_entries: HashMap<
+            crate::plugin_slots::PluginSlotKey,
+            crate::plugin_slots::PluginSlotEntry,
+        > = self
+            .plugin_slots
+            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
+            .into_iter()
+            .map(|entry| (entry.key.clone(), entry))
+            .collect();
+        let ordered_items = self.right_rail_activity_order();
+        let mut activities = Vec::with_capacity(ordered_items.len());
+        for item in ordered_items {
+            let (slot_id, button, drag_plugin_icon): (
+                SharedString,
+                AnyElement,
+                Option<Arc<gpui::RenderImage>>,
+            ) = match &item {
+                RightRailBarItem::Builtin(activity) => {
+                    let activity = *activity;
+                    let available = match activity {
+                        RightRailActivity::Git => git_available,
+                        RightRailActivity::ChildAgents => child_agents_available,
+                        RightRailActivity::SideChat => side_chat_session_id.is_some(),
+                        RightRailActivity::Computer => computer_available,
+                        RightRailActivity::Phone => phone_available,
+                        _ => true,
+                    };
+                    if !available {
+                        continue;
+                    }
+                    let button = match activity {
+                        RightRailActivity::Editor => {
+                            right_rail_activity_button("activity-preview", activity.icon())
+                                .tooltip(if preview_open {
+                                    locale::text("Collapse editor", "收起编辑器", "收起編輯器")
+                                } else {
+                                    locale::text("Open editor", "打开编辑器", "開啟編輯器")
+                                })
+                                .selected(preview_open)
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx)))
+                                .into_any_element()
+                        }
+                        RightRailActivity::Files => right_rail_activity_button(
+                            "activity-files",
+                            right_rail_mode_icon(RightRailMode::Files),
+                        )
+                        .tooltip(locale::text("Files", "文件", "檔案"))
+                        .selected(
+                            panel_open
+                                && !self.child_agent_panel_active
+                                && !self.computer_panel_active
+                                && !self.phone_panel_active
+                                && self.plugin_slots.active_right_rail.is_none()
+                                && active_mode == RightRailMode::Files,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_right_rail_mode(RightRailMode::Files, cx)
+                        }))
+                        .into_any_element(),
+                        RightRailActivity::Git => {
+                            let git = right_rail_activity_button(
+                                "activity-git",
+                                right_rail_mode_icon(RightRailMode::Git),
+                            )
+                            .tooltip("Git")
+                            .selected(
+                                panel_open
+                                    && !self.child_agent_panel_active
+                                    && !self.computer_panel_active
+                                    && !self.phone_panel_active
+                                    && self.plugin_slots.active_right_rail.is_none()
+                                    && active_mode == RightRailMode::Git,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_right_rail_mode(RightRailMode::Git, cx)
+                            }));
+                            div()
+                                .relative()
+                                .child(git)
+                                .when(show_git_badge, |this| {
+                                    this.child(git_activity_badge(pending_commit_count, cx))
+                                })
+                                .into_any_element()
+                        }
+                        RightRailActivity::ChildAgents => right_rail_activity_button(
+                            "activity-child-agents",
+                            Icon::new(IconName::Bot),
+                        )
                         .tooltip(locale::text(
                             "Child Agent timelines",
                             "子 Agent 时间线",
@@ -76770,87 +78338,91 @@ impl VibexWorkbench {
                         ))
                         .selected(panel_open && self.child_agent_panel_active)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_child_agent_panel(cx)))
-                        .into_any_element()
-                }
-                RightRailActivity::SideChat => {
-                    let menu_entity = cx.weak_entity();
-                    let delete_side_chat_id = side_chat_session_id.clone();
-                    div()
-                        .id("activity-side-chat-wrap")
-                        .child(
-                            right_rail_activity_button(
-                                "activity-side-chat",
-                                RightRailActivity::SideChat.icon(),
-                            )
-                            .tooltip(if side_chat_active {
-                                locale::text("Collapse side chat", "收起侧聊", "收起側聊")
-                            } else {
-                                locale::text("Side Chat", "侧聊", "側聊")
-                            })
-                            .selected(side_chat_active)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.toggle_side_chat_for_selected(window, cx)
-                                },
-                            )),
-                        )
-                        .context_menu(move |menu, _, _| {
-                            let toggle_entity = menu_entity.clone();
-                            let delete_entity = menu_entity.clone();
-                            let delete_id = delete_side_chat_id.clone();
-                            let primary_label = if side_chat_active {
-                                locale::text("Collapse Side Chat", "收起侧聊", "收起側聊")
-                            } else {
-                                locale::text("Open Side Chat", "打开侧聊", "開啟側聊")
-                            };
-                            let mut menu = menu.min_w(px(180.0)).max_w(px(220.0)).item(
-                                PopupMenuItem::new(primary_label)
-                                    .icon(Icon::default().path("icons/vibex/message-square.svg"))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = toggle_entity.update(cx, |this, cx| {
-                                            this.toggle_side_chat_for_selected(window, cx);
-                                        });
-                                    }),
-                            );
-                            if let Some(sid) = delete_id {
-                                menu = menu.separator().item(
-                                    PopupMenuItem::new(locale::text(
-                                        "Delete Side Chat",
-                                        "删除侧聊",
-                                        "刪除側聊",
-                                    ))
-                                    .icon(Icon::default().path("icons/vibex/trash-2.svg"))
-                                    .on_click(
-                                        move |_, window, cx| {
-                                            let _ = delete_entity.update(cx, |this, cx| {
-                                                this.confirm_or_delete_side_chat(&sid, window, cx);
-                                            });
+                        .into_any_element(),
+                        RightRailActivity::SideChat => {
+                            let menu_entity = cx.weak_entity();
+                            let delete_side_chat_id = side_chat_session_id.clone();
+                            div()
+                                .id("activity-side-chat-wrap")
+                                .child(
+                                    right_rail_activity_button(
+                                        "activity-side-chat",
+                                        RightRailActivity::SideChat.icon(),
+                                    )
+                                    .tooltip(if side_chat_active {
+                                        locale::text("Collapse side chat", "收起侧聊", "收起側聊")
+                                    } else {
+                                        locale::text("Side Chat", "侧聊", "側聊")
+                                    })
+                                    .selected(side_chat_active)
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.toggle_side_chat_for_selected(window, cx)
                                         },
-                                    ),
-                                );
-                            }
-                            menu
+                                    )),
+                                )
+                                .context_menu(move |menu, _, _| {
+                                    let toggle_entity = menu_entity.clone();
+                                    let delete_entity = menu_entity.clone();
+                                    let delete_id = delete_side_chat_id.clone();
+                                    let primary_label = if side_chat_active {
+                                        locale::text("Collapse Side Chat", "收起侧聊", "收起側聊")
+                                    } else {
+                                        locale::text("Open Side Chat", "打开侧聊", "開啟側聊")
+                                    };
+                                    let mut menu = menu.min_w(px(180.0)).max_w(px(220.0)).item(
+                                        PopupMenuItem::new(primary_label)
+                                            .icon(
+                                                Icon::default()
+                                                    .path("icons/vibex/message-square.svg"),
+                                            )
+                                            .on_click(move |_, window, cx| {
+                                                let _ = toggle_entity.update(cx, |this, cx| {
+                                                    this.toggle_side_chat_for_selected(window, cx);
+                                                });
+                                            }),
+                                    );
+                                    if let Some(sid) = delete_id {
+                                        menu = menu.separator().item(
+                                            PopupMenuItem::new(locale::text(
+                                                "Delete Side Chat",
+                                                "删除侧聊",
+                                                "刪除側聊",
+                                            ))
+                                            .icon(Icon::default().path("icons/vibex/trash-2.svg"))
+                                            .on_click(move |_, window, cx| {
+                                                let _ = delete_entity.update(cx, |this, cx| {
+                                                    this.confirm_or_delete_side_chat(
+                                                        &sid, window, cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
+                                    }
+                                    menu
+                                })
+                                .into_any_element()
+                        }
+                        RightRailActivity::Computer => right_rail_activity_button(
+                            "activity-computer",
+                            RightRailActivity::Computer.icon(),
+                        )
+                        .tooltip(if panel_open && self.computer_panel_active {
+                            locale::text(
+                                "Collapse computer preview",
+                                "收起电脑控制预览",
+                                "收起電腦控制預覽",
+                            )
+                        } else {
+                            locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
                         })
-                        .into_any_element()
-                }
-                RightRailActivity::Computer => right_rail_activity_button(
-                    "activity-computer",
-                    RightRailActivity::Computer.icon(),
-                )
-                .tooltip(if panel_open && self.computer_panel_active {
-                    locale::text(
-                        "Collapse computer preview",
-                        "收起电脑控制预览",
-                        "收起電腦控制預覽",
-                    )
-                } else {
-                    locale::text("Computer preview", "电脑控制预览", "電腦控制預覽")
-                })
-                .selected(panel_open && self.computer_panel_active)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
-                .into_any_element(),
-                RightRailActivity::Phone => {
-                    right_rail_activity_button("activity-phone", RightRailActivity::Phone.icon())
+                        .selected(panel_open && self.computer_panel_active)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_computer_rail_panel(cx)))
+                        .into_any_element(),
+                        RightRailActivity::Phone => right_rail_activity_button(
+                            "activity-phone",
+                            RightRailActivity::Phone.icon(),
+                        )
                         .tooltip(if panel_open && self.phone_panel_active {
                             locale::text(
                                 "Collapse phone preview",
@@ -76862,31 +78434,71 @@ impl VibexWorkbench {
                         })
                         .selected(panel_open && self.phone_panel_active)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_phone_rail_panel(cx)))
-                        .into_any_element()
+                        .into_any_element(),
+                    };
+                    (
+                        SharedString::from(format!("right-rail-activity-slot-{}", activity.id())),
+                        button,
+                        None,
+                    )
+                }
+                RightRailBarItem::Plugin(key) => {
+                    let Some(entry) = plugin_entries.get(key) else {
+                        continue;
+                    };
+                    let selected = panel_open
+                        && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
+                    let click_key = entry.key.clone();
+                    let custom_icon = self.plugin_slots.icon_for_slot(&entry.key);
+                    let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
+                    let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
+                    let button = right_rail_plugin_activity_button(id, custom_icon.clone())
+                        .tooltip(tooltip_text)
+                        .selected(selected)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.toggle_right_rail_plugin(click_key.clone(), window, cx);
+                        }))
+                        .into_any_element();
+                    (
+                        SharedString::from(format!(
+                            "right-rail-plugin-slot-{}",
+                            entry.key.persisted_id()
+                        )),
+                        button,
+                        custom_icon,
+                    )
                 }
             };
+
             let drop_position = drop_target
                 .as_ref()
-                .filter(|target| target.activity == activity)
+                .filter(|target| target.item == item)
                 .map(|target| target.position);
+            let drag_item = item.clone();
+            let move_item = item.clone();
+            let drop_item = item;
             activities.push(
                 div()
-                    .id(format!("right-rail-activity-slot-{}", activity.id()))
+                    .id(slot_id)
                     .relative()
                     .flex_none()
                     .child(button)
-                    // Dragging a button past its neighbours reorders the bar;
-                    // the order is persisted, so it survives a restart.
-                    .on_drag(RightRailActivityDrag { activity }, |drag, _, _, cx| {
-                        cx.new(|_| drag.clone())
-                    })
+                    // Dragging any built-in or plugin button past its neighbours
+                    // reorders the bar; the order is persisted across restarts.
+                    .on_drag(
+                        RightRailActivityDrag {
+                            item: drag_item,
+                            plugin_icon: drag_plugin_icon,
+                        },
+                        |drag, _, _, cx| cx.new(|_| drag.clone()),
+                    )
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<RightRailActivityDrag>, _, cx| {
                             if !event.bounds.contains(&event.event.position) {
                                 return;
                             }
                             this.track_right_rail_activity_drop(
-                                activity,
+                                move_item.clone(),
                                 event.bounds,
                                 event.event.position,
                                 cx,
@@ -76898,50 +78510,21 @@ impl VibexWorkbench {
                             let position = this
                                 .right_rail_activity_drop_target
                                 .as_ref()
-                                .filter(|target| target.activity == activity)
+                                .filter(|target| target.item == drop_item)
                                 .map(|target| target.position)
                                 .unwrap_or(RightRailActivityDropPosition::Before);
-                            this.drop_right_rail_activity(drag.activity, activity, position, cx);
+                            this.drop_right_rail_activity(
+                                drag.item.clone(),
+                                drop_item.clone(),
+                                position,
+                                cx,
+                            );
                             cx.stop_propagation();
                         }),
                     )
                     .when_some(drop_position, |this, position| {
                         this.child(right_rail_activity_drop_line(position, cx))
                     })
-                    .into_any_element(),
-            );
-        }
-
-        for entry in self
-            .plugin_slots
-            .entries_for_slot(vibex_core::PluginSlotKind::RightRail)
-        {
-            let selected =
-                panel_open && self.plugin_slots.active_right_rail.as_ref() == Some(&entry.key);
-            let click_key = entry.key.clone();
-            let tooltip_text = format!("{} · {}", entry.view_title, entry.plugin_name);
-            let id = SharedString::from(format!("activity-{}", entry.key.persisted_id()));
-            activities.push(
-                div()
-                    .id(SharedString::from(format!(
-                        "right-rail-plugin-slot-{}",
-                        entry.key.persisted_id()
-                    )))
-                    .relative()
-                    .flex_none()
-                    .child(
-                        right_rail_activity_button(
-                            id,
-                            Icon::default().path("icons/vibex/boxes.svg"),
-                        )
-                        .tooltip(tooltip_text)
-                        .selected(selected)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.toggle_right_rail_plugin(click_key.clone(), window, cx);
-                            },
-                        )),
-                    )
                     .into_any_element(),
             );
         }
@@ -78655,31 +80238,46 @@ impl VibexWorkbench {
     }
 
     fn sync_management_pairing_context(&mut self, cx: &mut Context<Self>) {
-        let context = self
-            .selected_session()
-            .map(|session| {
-                (
-                    Some(session.workspace_root.clone()),
-                    Some(session.workspace_id.clone()),
-                    Some(session.id.as_str().to_string()),
-                    session.workspace_mode,
-                )
-            })
-            .or_else(|| {
-                let selected_workspace_id =
-                    self.ui_state.workbench.selected_workspace_id.as_deref()?;
-                self.workspaces
-                    .iter()
-                    .find(|(_, workspace)| workspace.id.as_str() == selected_workspace_id)
-                    .map(|(_, workspace)| {
-                        (
-                            Some(workspace.root_path.clone()),
-                            Some(workspace.id.clone()),
-                            None,
-                            workspace.mode,
-                        )
-                    })
-            });
+        self.sync_management_pairing_context_inner(true, cx);
+    }
+
+    fn sync_management_pairing_context_inner(
+        &mut self,
+        refresh_if_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A focal session's workspace ID belongs to the workbench's active
+        // authority; when Config Center is targeting a different instance, use
+        // that target instance's global scope instead of sending a foreign
+        // workspace ID across authorities.
+        let context = if self.management_matches_active_authority() {
+            self.selected_session()
+                .map(|session| {
+                    (
+                        Some(session.workspace_root.clone()),
+                        Some(session.workspace_id.clone()),
+                        Some(session.id.as_str().to_string()),
+                        session.workspace_mode,
+                    )
+                })
+                .or_else(|| {
+                    let selected_workspace_id =
+                        self.ui_state.workbench.selected_workspace_id.as_deref()?;
+                    self.workspaces
+                        .iter()
+                        .find(|(_, workspace)| workspace.id.as_str() == selected_workspace_id)
+                        .map(|(_, workspace)| {
+                            (
+                                Some(workspace.root_path.clone()),
+                                Some(workspace.id.clone()),
+                                None,
+                                workspace.mode,
+                            )
+                        })
+                })
+        } else {
+            None
+        };
         let (workspace, workspace_id, session_id, workspace_mode) =
             context.unwrap_or((None, None, None, WorkspaceMode::CurrentCheckout));
         let mode = match workspace_mode {
@@ -78687,7 +80285,17 @@ impl VibexWorkbench {
             WorkspaceMode::VibexWorktree => "vibex_worktree",
         };
         self.management_view.update(cx, |management, cx| {
-            management.set_pairing_context(workspace, workspace_id, session_id, mode, cx)
+            if refresh_if_changed {
+                management.set_pairing_context(workspace, workspace_id, session_id, mode, cx);
+            } else {
+                management.set_pairing_context_without_refresh(
+                    workspace,
+                    workspace_id,
+                    session_id,
+                    mode,
+                    cx,
+                );
+            }
         });
     }
 
@@ -79066,7 +80674,11 @@ impl VibexWorkbench {
         if text.trim().is_empty() {
             return;
         }
-        let Some(composer_input) = self.composer_input.clone() else {
+        let Some(composer_input) = (if self.new_session_open {
+            Some(self.new_session_input.clone())
+        } else {
+            self.composer_input.clone()
+        }) else {
             return;
         };
         composer_input.update(cx, |input, cx| {
@@ -79105,7 +80717,8 @@ impl VibexWorkbench {
         if prompt.trim().is_empty() {
             return;
         }
-        let has_active_chat_session = self.view_session_id.is_some()
+        let has_active_chat_session = !self.new_session_open
+            && self.view_session_id.is_some()
             && !self.composer_terminal_mode
             && !self
                 .selected_session()
@@ -79658,6 +81271,36 @@ impl VibexWorkbench {
         self.ui_state.terminal_preferences.shell = (!shell.is_empty()).then_some(shell);
         self.queue_ui_state();
         cx.notify();
+    }
+
+    fn try_open_web_link_in_embedded_browser(
+        &mut self,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.ui_state.browser.link_open_mode.uses_embedded_browser() {
+            return false;
+        }
+        let opened = self.code_workbench.update(cx, |workbench, cx| {
+            workbench.open_web_link(url.to_string(), window, cx)
+        });
+        if opened {
+            self.reveal_code_preview(cx);
+        }
+        opened
+    }
+
+    fn set_browser_link_open_mode(
+        &mut self,
+        link_open_mode: BrowserLinkOpenMode,
+        cx: &mut Context<Self>,
+    ) {
+        let next = BrowserUiState {
+            link_open_mode,
+            ..self.ui_state.browser.clone()
+        };
+        self.apply_browser_preferences(next, cx);
     }
 
     fn set_browser_start_page(&mut self, start_page: BrowserStartPage, cx: &mut Context<Self>) {
@@ -80745,9 +82388,13 @@ impl VibexWorkbench {
     pub(crate) fn sync_workbench_window_backdrop_from_handle(&self, cx: &mut Context<Self>) {
         if let Some(window_handle) = self.window_handle {
             let wb = cx.weak_entity();
-            let _ = window_handle.update(cx, |_, window, cx| {
-                let _ = wb.update(cx, |this, cx| {
-                    this.sync_workbench_window_backdrop(window, cx);
+            // Deferred so the active `VibexWorkbench` lease (and any enclosing
+            // window update) is released before re-entering the window.
+            cx.defer(move |cx| {
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = wb.read_with(cx, |this, cx| {
+                        this.sync_workbench_window_backdrop(window, cx);
+                    });
                 });
             });
         }
@@ -81250,6 +82897,7 @@ impl VibexWorkbench {
         }
         self.settings_open = false;
         self.settings_snapshot = None;
+        self.plugin_slots.active_settings_page = None;
         self.settings_view.update(cx, |settings, _cx| {
             // Freeze NSH snapshot pushes while the dialog's exit animation
             // finishes so clearing undo/notes never flashes the fading surface.
@@ -81320,6 +82968,7 @@ impl VibexWorkbench {
                 settings_focus_handle.focus(window, cx);
             }
             let on_close = workbench.clone();
+            let workbench_for_content = workbench.clone();
             let is_dark = cx.theme().is_dark();
             let popover_foreground = theme::semantic_color("popover-foreground", is_dark);
             let settings_for_content = settings.clone();
@@ -81353,7 +83002,31 @@ impl VibexWorkbench {
                         this.finish_settings_close(cx);
                     });
                 })
-                .content(move |content, _, _| content.min_h_0().child(settings_for_content.clone()))
+                .content(move |content, _, cx| {
+                    let plugin_page = workbench_for_content.upgrade().and_then(|wb| {
+                        wb.read(cx)
+                            .plugin_slots
+                            .render_settings_plugin_page(workbench_for_content.clone(), cx)
+                    });
+                    if let Some(page) = plugin_page {
+                        return content.min_h_0().child(page);
+                    }
+                    let plugin_bar = workbench_for_content.upgrade().and_then(|wb| {
+                        wb.read(cx)
+                            .plugin_slots
+                            .render_settings_plugin_pages_bar(workbench_for_content.clone(), cx)
+                    });
+                    if let Some(bar) = plugin_bar {
+                        content.min_h_0().child(
+                            v_flex()
+                                .size_full()
+                                .child(div().flex_1().min_h_0().child(settings_for_content.clone()))
+                                .child(bar),
+                        )
+                    } else {
+                        content.min_h_0().child(settings_for_content.clone())
+                    }
+                })
         });
         cx.notify();
     }
@@ -88480,9 +90153,18 @@ impl VibexWorkbench {
         let had_view = self.borrow_session_view_unweighed(&pane_session_id);
         if !had_view && self.timeline.session_id.as_ref() != Some(&pane_session_id) {
             // The view exists but its timeline was never loaded. Ask for it and
-            // show the loading surface until it lands.
-            self.timeline.session_id = Some(pane_session_id.clone());
+            // show the loading surface until it lands. Queue the fetch before
+            // stamping `timeline.session_id` so `load_session_group_view` does
+            // not treat the placeholder view as already loaded.
             self.agent_loading = true;
+            self.ensure_session_group_view_loaded(&pane_session_id, cx);
+            self.timeline.session_id = Some(pane_session_id.clone());
+        } else if self.agent_loading
+            && self.timeline_load_updates.upgrade().is_none()
+            && !self
+                .session_group_view_loads
+                .contains(pane_session_id.as_str())
+        {
             self.ensure_session_group_view_loaded(&pane_session_id, cx);
         }
         if self.timeline.session_id.is_none() {
@@ -88666,13 +90348,17 @@ impl VibexWorkbench {
         }
         let loaded = match self.view_session_id.as_ref() {
             Some(borrowed) if borrowed == session_id => {
-                self.timeline.session_id.is_some() && !self.timeline.needs_authoritative_refetch
+                self.timeline.session_id.is_some()
+                    && !self.agent_loading
+                    && !self.timeline.needs_authoritative_refetch
             }
             _ => self
                 .session_views
                 .get(session_id.as_str())
                 .is_some_and(|view| {
-                    view.timeline.session_id.is_some() && !view.timeline.needs_authoritative_refetch
+                    view.timeline.session_id.is_some()
+                        && !view.agent_loading
+                        && !view.timeline.needs_authoritative_refetch
                 }),
         };
         if loaded && !force {
@@ -88686,13 +90372,29 @@ impl VibexWorkbench {
         self.session_group_view_errors.remove(session_id.as_str());
         let loading_id = session_id.clone();
         let authority = self.ui_state.sidebar.active_authority().to_string();
+        let clipboard_bucket = self.clipboard_attachment_bucket();
         let runner = gpui_tokio::Tokio::spawn(cx, {
             let backend = backend.clone();
             let session_id = session_id.clone();
             async move {
-                fetch_authoritative_timeline_via_backend(backend, session_id.clone())
+                let mut items =
+                    fetch_authoritative_timeline_via_backend(backend, session_id.clone()).await?;
+                if let Some(bucket) = clipboard_bucket
+                    && timeline_items_have_data_image_attachment(&items)
+                {
+                    items = tokio::task::spawn_blocking(move || {
+                        materialize_timeline_items_images(&mut items, Some(&bucket));
+                        items
+                    })
                     .await
-                    .map(|items| (session_id, items))
+                    .map_err(|error| {
+                        vibex_core::VibexError::storage(
+                            "timeline_image_materialize_failed",
+                            error.to_string(),
+                        )
+                    })?;
+                }
+                Ok::<_, vibex_core::VibexError>((session_id, items))
             }
         });
         cx.spawn(
@@ -96996,6 +98698,7 @@ impl VibexWorkbench {
     fn render_new_session_panel(
         &mut self,
         strings: &'static Strings,
+        column_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -97037,12 +98740,10 @@ impl VibexWorkbench {
             .iter()
             .any(|id| agent_choices.iter().any(|agent| agent.id.as_str() == id));
         let is_dark = cx.theme().is_dark();
-        // The new-session home always draws the full selector set: it is the
-        // page a session is created on, so its width is the window's, not a
-        // pane's.
-        let compact_runtime_controls = composer_runtime_controls_are_compact(
-            self.last_visibility.layout.viewport_width as f32,
-        );
+        // Size the selector row against the remaining workbench column width so
+        // opening the right rail or editor panel beside the New Session home
+        // switches to compact controls instead of crowding the composer.
+        let compact_runtime_controls = composer_runtime_controls_are_compact(column_width);
         let chart_3 = theme::semantic_color("chart-3", is_dark);
         let chart_4 = theme::semantic_color("chart-4", is_dark);
         let reasoning_efforts = projection
@@ -104370,7 +106071,6 @@ impl VibexWorkbench {
             let conclusion_row = timeline_turn_conclusion_row(turn);
             if !has_ui_surface_rows {
                 if process_reveal > 0.0 && has_collapsible_process_rows {
-                    let fold_bar = self.render_turn_file_edits_fold_bar(turn, cx);
                     let rows = self.render_timeline_process_rows(turn, turn_index, window, cx);
                     response = response.child(timeline_disclosure_body(
                         format!("process-body:{}", turn.id),
@@ -104380,7 +106080,6 @@ impl VibexWorkbench {
                             .min_w_0()
                             .flex_none()
                             .gap_2()
-                            .when_some(fold_bar, |this, bar| this.child(bar))
                             .children(rows)
                             .into_any_element(),
                     ));
@@ -104407,9 +106106,6 @@ impl VibexWorkbench {
                     ));
                 }
             } else {
-                let mut fold_bar = (process_reveal > 0.0 && has_collapsible_process_rows)
-                    .then(|| self.render_turn_file_edits_fold_bar(turn, cx))
-                    .flatten();
                 let units = if process_reveal > 0.0 && has_collapsible_process_rows {
                     self.timeline_process_units(turn)
                 } else {
@@ -104438,7 +106134,6 @@ impl VibexWorkbench {
                                             .min_w_0()
                                             .flex_none()
                                             .gap_2()
-                                            .when_some(fold_bar.take(), |this, bar| this.child(bar))
                                             .children(rows)
                                             .into_any_element(),
                                     ));
@@ -106400,12 +108095,6 @@ impl VibexWorkbench {
             }
             TimelineRowKind::FileOperation
                 if !self.rendering_child_agent_timeline()
-                    && self.timeline_file_operation_row_is_folded(turn, row) =>
-            {
-                self.render_folded_file_operation_entry(row, None, turn_live, window, cx)
-            }
-            TimelineRowKind::FileOperation
-                if !self.rendering_child_agent_timeline()
                     && self.ui_state.session.enhanced_file_operation_display =>
             {
                 self.render_file_operation_card(row, turn_live, window, cx)
@@ -106448,7 +108137,9 @@ impl VibexWorkbench {
         let element = if self.rendering_child_agent_timeline()
             || matches!(
                 row.kind,
-                TimelineRowKind::UserMessage | TimelineRowKind::AgentMessage
+                TimelineRowKind::UserMessage
+                    | TimelineRowKind::AgentMessage
+                    | TimelineRowKind::UiSurface
             ) {
             element
         } else {
@@ -107366,6 +109057,9 @@ impl VibexWorkbench {
             ActivityCopyMode::Primary => match payload.as_ref() {
                 Some(TimelinePayload::Command(command)) => command.command.clone(),
                 Some(TimelinePayload::FileOperation(operation)) => operation.path.clone(),
+                Some(TimelinePayload::UiSurface(surface)) => {
+                    ui_surface_card::ui_surface_copy_markdown(surface)
+                }
                 _ => row.body.clone(),
             },
             ActivityCopyMode::Path => match payload.as_ref() {
@@ -107519,10 +109213,13 @@ impl VibexWorkbench {
         );
 
         if let Some(url) = single_external_url(&selection.text) {
+            let open_entity = entity.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text("Open Link", "打开链接", "開啟連結")).on_click(
-                    move |_, _, cx| {
-                        cx.open_url(&url);
+                    move |_, window, cx| {
+                        let _ = open_entity.update(cx, |this, cx| {
+                            this.open_web_link(&url, window, cx);
+                        });
                     },
                 ),
             );
@@ -107551,7 +109248,18 @@ impl VibexWorkbench {
         }
 
         let has_body = !context.row.body.trim().is_empty();
-        let has_attachments = !context.attachments.is_empty();
+        let has_attachments = context.has_attachments;
+        let menu_locator = UserMessageRowAttachmentLocator {
+            row_id: context.row.id.clone(),
+            item_ids: context.row.item_ids.clone(),
+            first_sequence: context.first_sequence,
+            last_sequence: context.last_sequence,
+            session_id: context.session_id.clone(),
+            child_session: context
+                .child_session
+                .as_deref()
+                .and_then(|id| VibexSessionId::parse(id).ok()),
+        };
         let timestamp = context.timestamp;
         let locale = self.resolved_locale();
         let mut header = locale::text("You", "你", "你").to_string();
@@ -107571,13 +109279,22 @@ impl VibexWorkbench {
             .separator();
 
         if has_body || has_attachments {
+            let copy_entity = entity.clone();
             let copy_body = context.row.body.clone();
-            let copy_attachments = context.attachments.clone();
+            let copy_locator = menu_locator.clone();
             let copy_mentions = context.mentions.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text("Copy", "复制", "複製"))
                     .icon(IconName::Copy)
                     .on_click(move |_, _, cx| {
+                        let copy_attachments = copy_entity
+                            .upgrade()
+                            .map(|entity| {
+                                entity
+                                    .read(cx)
+                                    .resolve_user_message_attachments_for_locator(&copy_locator)
+                            })
+                            .unwrap_or_default();
                         let copy_item = user_message_clipboard_item_with_mentions(
                             &copy_body,
                             &copy_attachments,
@@ -107672,7 +109389,7 @@ impl VibexWorkbench {
             let edit_user_sequence = context.first_sequence;
             let edit_end_sequence = context.authoritative_end_sequence;
             let edit_body = context.row.body.clone();
-            let edit_attachments = context.attachments.clone();
+            let edit_locator = menu_locator;
             let edit_mentions = context.mentions.clone();
             menu = menu.item(
                 PopupMenuItem::new(locale::text(
@@ -107689,9 +109406,11 @@ impl VibexWorkbench {
                     let row_id = edit_row_id.clone();
                     let turn_id = edit_turn_id.clone();
                     let body = edit_body.clone();
-                    let attachments = edit_attachments.to_vec();
+                    let locator = edit_locator.clone();
                     let mentions = edit_mentions.clone();
                     let _ = edit_entity.update(cx, |this, cx| {
+                        let attachments =
+                            this.resolve_user_message_attachments_for_locator(&locator);
                         this.begin_inline_user_message_edit(
                             turn_id,
                             row_id,
@@ -109987,11 +111706,6 @@ impl VibexWorkbench {
             }
             let process_expanded = timeline_turn_process_expanded(turn, explicit_process_expansion);
             if process_expanded {
-                if !self.rendering_child_agent_timeline()
-                    && turn_file_operation_row_count(turn) > TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
-                {
-                    height += 38.0;
-                }
                 height += self.estimated_timeline_process_rows_height(turn);
             }
             for ui_row in turn
@@ -110171,13 +111885,13 @@ impl VibexWorkbench {
             .into_any_element()
     }
 
-    fn resolve_user_message_row_metadata(
-        &self,
+    fn resolve_user_message_row_metadata<'a>(
+        &'a self,
         row: &TimelineRow,
     ) -> (
-        Vec<MessageAttachment>,
+        &'a [MessageAttachment],
         UserMessageDelivery,
-        Vec<VibexUseMention>,
+        &'a [VibexUseMention],
         Option<vibex_core::MessageProvenance>,
     ) {
         let (attachments, delivery, mentions, provenance) = if self.rendering_child_agent_timeline()
@@ -110185,43 +111899,52 @@ impl VibexWorkbench {
             self.timeline_row_latest_item(row)
                 .and_then(|item| match &item.payload {
                     vibex_core::TimelinePayload::UserMessage(message) => Some((
-                        message.attachments.clone(),
+                        message.attachments.as_slice(),
                         message.delivery,
-                        message.mentions.clone(),
+                        message.mentions.as_slice(),
                         Some(message.provenance.clone()),
                     )),
                     _ => None,
                 })
-                .unwrap_or_default()
+                .unwrap_or((&[][..], UserMessageDelivery::default(), &[][..], None))
         } else {
             self.sync_timeline_item_index();
-            let timeline_item_index = self.timeline_item_index.borrow();
-            row.item_ids
-                .iter()
-                .filter_map(|item_id| timeline_item_index.positions.get(item_id).copied())
-                .filter_map(|position| self.timeline.items.get(position))
-                .find_map(|item| match &item.payload {
+            let position = {
+                let timeline_item_index = self.timeline_item_index.borrow();
+                row.item_ids
+                    .iter()
+                    .filter_map(|item_id| timeline_item_index.positions.get(item_id).copied())
+                    .find(|&position| {
+                        matches!(
+                            self.timeline.items.get(position).map(|item| &item.payload),
+                            Some(vibex_core::TimelinePayload::UserMessage(_))
+                        )
+                    })
+            };
+            position
+                .and_then(|position| self.timeline.items.get(position))
+                .and_then(|item| match &item.payload {
                     vibex_core::TimelinePayload::UserMessage(message) => Some((
-                        message.attachments.clone(),
+                        message.attachments.as_slice(),
                         message.delivery,
-                        message.mentions.clone(),
+                        message.mentions.as_slice(),
                         Some(message.provenance.clone()),
                     )),
                     _ => None,
                 })
-                .unwrap_or_default()
+                .unwrap_or((&[][..], UserMessageDelivery::default(), &[][..], None))
         };
         let optimistic = self.optimistic_user_message_for_row(row);
         let attachments = if attachments.is_empty() {
             optimistic
-                .map(|message| message.attachments.clone())
+                .map(|message| message.attachments.as_slice())
                 .unwrap_or(attachments)
         } else {
             attachments
         };
         let mentions = if mentions.is_empty() {
             optimistic
-                .map(|message| message.mentions.clone())
+                .map(|message| message.mentions.as_slice())
                 .unwrap_or(mentions)
         } else {
             mentions
@@ -110242,13 +111965,22 @@ impl VibexWorkbench {
         if self.rendering_child_agent_timeline() {
             return self.render_child_agent_user_message_row(row, cx);
         }
-        let (attachments, delivery, mentions, provenance) =
-            self.resolve_user_message_row_metadata(row);
-        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
+        let (has_attachments, delivery, mentions, provenance) = {
+            let (attachments, delivery, mentions, provenance) =
+                self.resolve_user_message_row_metadata(row);
+            (
+                !attachments.is_empty(),
+                delivery,
+                mentions.to_vec(),
+                provenance,
+            )
+        };
+        let row_locator = self.user_message_row_attachment_locator(row);
         let copy_text = row.body.clone();
-        let copy_attachments = attachments.clone();
+        let copy_entity = cx.weak_entity();
+        let copy_locator = row_locator.clone();
         let copy_mentions = mentions.clone();
-        let edit_attachments = attachments.clone();
+        let edit_locator = row_locator.clone();
         let timestamp = self.timeline_row_timestamp(row);
         let locale = self.resolved_locale();
         let editing = self
@@ -110273,10 +112005,10 @@ impl VibexWorkbench {
         } else {
             self.user_message_body_max_width()
         };
-        let attachment_strip = if editing {
+        let attachment_strip = if editing || !has_attachments {
             None
         } else {
-            self.render_user_message_attachment_strip(&row.id, &row.body, &attachments, cx)
+            self.render_user_message_attachment_strip(row, &row.body, cx)
         };
         // The Agent sets a reaction explicitly through vibex_react. It is read
         // from the hidden notice the tool wrote, so it appears only when the
@@ -110289,9 +112021,8 @@ impl VibexWorkbench {
             self.render_inline_user_message_editor(&row.id, cx)
         } else {
             let body_el = self.render_user_message_inline_content(
-                &row.id,
+                row,
                 visible_body,
-                &attachments,
                 &mentions,
                 search_highlight,
                 body_max_width,
@@ -110372,7 +112103,7 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            attachments: edit_attachments.clone(),
+            has_attachments,
             mentions: mentions.clone(),
             timestamp,
             foldable: folded.is_some(),
@@ -110429,7 +112160,16 @@ impl VibexWorkbench {
                                 .on_click(move |_, _, cx| {
                                     let copy_item = user_message_clipboard_item_with_mentions(
                                         &copy_text,
-                                        &copy_attachments,
+                                        &copy_entity
+                                            .upgrade()
+                                            .map(|entity| {
+                                                entity
+                                                    .read(cx)
+                                                    .resolve_user_message_attachments_for_locator(
+                                                        &copy_locator,
+                                                    )
+                                            })
+                                            .unwrap_or_default(),
                                         &copy_mentions,
                                     );
                                     cx.write_to_clipboard(copy_item);
@@ -110461,6 +112201,10 @@ impl VibexWorkbench {
                                             else {
                                                 return;
                                             };
+                                            let edit_attachments = this
+                                                .resolve_user_message_attachments_for_locator(
+                                                    &edit_locator,
+                                                );
                                             this.begin_inline_user_message_edit(
                                                 edit_turn_id.clone(),
                                                 edit_row_id.clone(),
@@ -110468,7 +112212,7 @@ impl VibexWorkbench {
                                                 edit_user_sequence,
                                                 source_end_sequence,
                                                 edit_text.clone(),
-                                                edit_attachments.to_vec(),
+                                                edit_attachments,
                                                 mentions.clone(),
                                                 window,
                                                 cx,
@@ -110513,8 +112257,11 @@ impl VibexWorkbench {
         row: &TimelineRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (attachments, _, mentions, provenance) = self.resolve_user_message_row_metadata(row);
-        let attachments: Arc<[MessageAttachment]> = Arc::from(attachments);
+        let (has_attachments, mentions, provenance) = {
+            let (attachments, _, mentions, provenance) =
+                self.resolve_user_message_row_metadata(row);
+            (!attachments.is_empty(), mentions.to_vec(), provenance)
+        };
         let timestamp = self.timeline_row_timestamp(row);
         let search_highlight = self.session_search_highlight_for_rows(std::slice::from_ref(row));
         let search_highlight_active = search_highlight.is_some();
@@ -110524,12 +112271,14 @@ impl VibexWorkbench {
             Some(folded) if !expanded => folded.preview.to_string(),
             _ => row.body.clone(),
         };
-        let attachment_strip =
-            self.render_user_message_attachment_strip(&row.id, &row.body, &attachments, cx);
+        let attachment_strip = if has_attachments {
+            self.render_user_message_attachment_strip(row, &row.body, cx)
+        } else {
+            None
+        };
         let body_el = self.render_user_message_inline_content(
-            &row.id,
+            row,
             visible_body,
-            &attachments,
             &mentions,
             search_highlight,
             None,
@@ -110574,7 +112323,7 @@ impl VibexWorkbench {
                 .child_agent_render_session
                 .as_ref()
                 .map(|session_id| session_id.as_str().to_string()),
-            attachments,
+            has_attachments,
             mentions,
             timestamp,
             foldable: folded.is_some(),
@@ -110643,63 +112392,149 @@ impl VibexWorkbench {
     /// drawn as a control that does nothing.
     fn render_user_message_attachment_strip(
         &mut self,
-        row_id: &str,
+        row: &TimelineRow,
         text: &str,
-        attachments: &[MessageAttachment],
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        if attachments.is_empty() {
-            return None;
+        enum StripEntry {
+            UiQuote {
+                index: usize,
+                quote: vibex_core::UiSurfaceQuoteReference,
+                action: UserMessageAttachmentAction,
+            },
+            Image {
+                index: usize,
+                attachment_index: usize,
+                label: SharedString,
+                action: UserMessageAttachmentAction,
+                thumbnail_key: user_message_thumbnails::UserMessageThumbnailKey,
+            },
+            File {
+                index: usize,
+                label: SharedString,
+                type_label: SharedString,
+                action: UserMessageAttachmentAction,
+            },
         }
+
         let workspace_root = self
             .view_session()
             .map(|session| session.workspace_root.clone());
         let locale = self.resolved_locale();
+        let locator = self.user_message_row_attachment_locator(row);
+        let entries = {
+            let (attachments, _, _, _) = self.resolve_user_message_row_metadata(row);
+            if attachments.is_empty() {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(attachments.len());
+            for (index, (attachment_index, attachment)) in
+                user_message_attachments_in_display_order(text, attachments)
+                    .into_iter()
+                    .enumerate()
+            {
+                let Some(action) = user_message_attachment_action_at(
+                    attachment,
+                    Some(attachment_index),
+                    workspace_root.as_deref(),
+                ) else {
+                    continue;
+                };
+                if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(attachment) {
+                    entries.push(StripEntry::UiQuote {
+                        index,
+                        quote,
+                        action,
+                    });
+                } else if message_attachment_is_image(attachment) {
+                    let Some(thumbnail_key) = user_message_attachment_thumbnail_key(attachment)
+                    else {
+                        continue;
+                    };
+                    entries.push(StripEntry::Image {
+                        index,
+                        attachment_index,
+                        label: SharedString::from(attachment.display_label().to_string()),
+                        action,
+                        thumbnail_key,
+                    });
+                } else {
+                    entries.push(StripEntry::File {
+                        index,
+                        label: SharedString::from(attachment.display_label().to_string()),
+                        type_label: user_message_attachment_type_label(attachment, locale),
+                        action,
+                    });
+                }
+            }
+            entries
+        };
+        if entries.is_empty() {
+            return None;
+        }
         let entity = cx.weak_entity();
         let mut image_tiles = Vec::new();
         let mut file_cards = Vec::new();
-        for (index, attachment) in user_message_attachments_in_display_order(text, attachments)
-            .into_iter()
-            .enumerate()
-        {
-            let Some(action) =
-                user_message_attachment_action(&attachment, workspace_root.as_deref())
-            else {
-                continue;
-            };
-            if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(&attachment) {
-                file_cards.push(render_user_message_ui_quote_card(
-                    row_id,
+        for entry in entries {
+            match entry {
+                StripEntry::UiQuote {
                     index,
-                    &quote,
+                    quote,
                     action,
-                    entity.clone(),
-                    locale,
-                    cx,
-                ));
-            } else if message_attachment_is_image(&attachment) {
-                let Some(source) = self.user_message_attachment_thumbnail(&attachment) else {
-                    continue;
-                };
-                image_tiles.push(render_user_message_image_tile(
-                    row_id,
+                } => {
+                    file_cards.push(render_user_message_ui_quote_card(
+                        &row.id,
+                        index,
+                        &quote,
+                        action,
+                        entity.clone(),
+                        locale,
+                        cx,
+                    ));
+                }
+                StripEntry::Image {
                     index,
-                    &attachment,
-                    source,
+                    attachment_index,
+                    label,
                     action,
-                    entity.clone(),
-                    cx,
-                ));
-            } else {
-                file_cards.push(render_user_message_file_card(
-                    row_id,
+                    thumbnail_key,
+                } => {
+                    let Some(source) = self.user_message_attachment_thumbnail_for_row(
+                        row,
+                        attachment_index,
+                        thumbnail_key,
+                        cx,
+                    ) else {
+                        continue;
+                    };
+                    image_tiles.push(render_user_message_image_tile(
+                        &row.id,
+                        index,
+                        label,
+                        source,
+                        action,
+                        locator.clone(),
+                        entity.clone(),
+                        cx,
+                    ));
+                }
+                StripEntry::File {
                     index,
-                    &attachment,
+                    label,
+                    type_label,
                     action,
-                    entity.clone(),
-                    locale,
-                    cx,
-                ));
+                } => {
+                    file_cards.push(render_user_message_file_card(
+                        &row.id,
+                        index,
+                        label,
+                        type_label,
+                        action,
+                        entity.clone(),
+                        locale,
+                        cx,
+                    ));
+                }
             }
         }
         if image_tiles.is_empty() && file_cards.is_empty() {
@@ -110737,36 +112572,225 @@ impl VibexWorkbench {
         )
     }
 
-    /// Resolve one message picture to something `img()` can paint.
+    /// Resolve one message picture to a compact off-UI-thread thumbnail.
     ///
-    /// Local files go straight to the asset system; inline `data:` bytes are
-    /// decoded once and remembered for the frame budget. `None` means there is
-    /// no thumbnail to draw, so the strip leaves that attachment to its inline
-    /// label instead of showing a hole.
+    /// Both materialized local files and fallback inline `data:` URIs decode
+    /// and downscale off the UI thread into bounded BGRA `RenderImage`s cached
+    /// in an LRU map rather than passing 4K sources into GPUI's unbounded
+    /// `loading_assets` table. `None` means the source is unreadable or failed
+    /// to decode, so the strip leaves that attachment to its inline label.
+    #[cfg(test)]
     fn user_message_attachment_thumbnail(
         &mut self,
         attachment: &MessageAttachment,
+        cx: &mut Context<Self>,
     ) -> Option<UserMessageThumbnailSource> {
         let uri = attachment.uri.as_deref()?.trim();
-        if let Some(path) = attachment_local_path(uri) {
-            return Some(UserMessageThumbnailSource::Path(PathBuf::from(path)));
-        }
-        if !vibex_core::is_data_image_uri(uri) {
+        let key = if let Some(path) = attachment_local_path(uri) {
+            user_message_thumbnails::UserMessageThumbnailKey::Path(PathBuf::from(path))
+        } else if vibex_core::is_data_image_uri(uri) {
+            user_message_thumbnails::UserMessageThumbnailKey::DataUri(user_message_data_uri_key(
+                uri,
+            ))
+        } else {
             return None;
+        };
+        if let Some(state) = self.active_thumbnail_cache_mut().get_and_touch(&key) {
+            return match state {
+                user_message_thumbnails::UserMessageThumbnailState::Ready(image) => {
+                    Some(UserMessageThumbnailSource::Ready(image))
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Loading => {
+                    Some(UserMessageThumbnailSource::Loading)
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Failed => None,
+            };
         }
-        let key = user_message_data_uri_key(uri);
-        if let Some(cached) = self.user_message_thumbnail_cache.get(&key) {
-            return cached.clone().map(UserMessageThumbnailSource::Decoded);
+        let input = match &key {
+            user_message_thumbnails::UserMessageThumbnailKey::Path(path) => {
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::Path(path.clone())
+            }
+            user_message_thumbnails::UserMessageThumbnailKey::DataUri(_) => {
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::DataUri(uri.to_string())
+            }
+        };
+        self.enqueue_user_message_thumbnail_decode(key, input, cx);
+        Some(UserMessageThumbnailSource::Loading)
+    }
+
+    fn user_message_attachment_thumbnail_for_row(
+        &mut self,
+        row: &TimelineRow,
+        attachment_index: usize,
+        key: user_message_thumbnails::UserMessageThumbnailKey,
+        cx: &mut Context<Self>,
+    ) -> Option<UserMessageThumbnailSource> {
+        if let Some(state) = self.active_thumbnail_cache_mut().get_and_touch(&key) {
+            return match state {
+                user_message_thumbnails::UserMessageThumbnailState::Ready(image) => {
+                    Some(UserMessageThumbnailSource::Ready(image))
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Loading => {
+                    Some(UserMessageThumbnailSource::Loading)
+                }
+                user_message_thumbnails::UserMessageThumbnailState::Failed => None,
+            };
         }
-        let decoded = data_url_image(uri);
-        if self.user_message_thumbnail_cache.len() >= USER_MESSAGE_THUMBNAIL_CACHE_LIMIT
-            && let Some(oldest) = self.user_message_thumbnail_cache.keys().next().copied()
-        {
-            self.user_message_thumbnail_cache.remove(&oldest);
+        let input = match &key {
+            user_message_thumbnails::UserMessageThumbnailKey::Path(path) => {
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::Path(path.clone())
+            }
+            user_message_thumbnails::UserMessageThumbnailKey::DataUri(_) => {
+                let (attachments, _, _, _) = self.resolve_user_message_row_metadata(row);
+                let uri = attachments
+                    .get(attachment_index)
+                    .and_then(|attachment| attachment.uri.as_deref())?
+                    .trim()
+                    .to_string();
+                user_message_thumbnails::UserMessageThumbnailDecodeInput::DataUri(uri)
+            }
+        };
+        self.enqueue_user_message_thumbnail_decode(key, input, cx);
+        Some(UserMessageThumbnailSource::Loading)
+    }
+
+    fn active_thumbnail_cache_target(&self) -> UserMessageThumbnailCacheTarget {
+        if self.rendering_child_agent_timeline() {
+            UserMessageThumbnailCacheTarget::ChildAgent
+        } else {
+            UserMessageThumbnailCacheTarget::Session(
+                self.timeline
+                    .session_id
+                    .clone()
+                    .or_else(|| self.view_session_id.clone()),
+            )
         }
-        self.user_message_thumbnail_cache
-            .insert(key, decoded.clone());
-        decoded.map(UserMessageThumbnailSource::Decoded)
+    }
+
+    fn active_thumbnail_cache_mut(
+        &mut self,
+    ) -> &mut user_message_thumbnails::UserMessageThumbnailCache {
+        if self.rendering_child_agent_timeline() {
+            &mut self.child_agent_thumbnail_cache
+        } else {
+            &mut self.view.user_message_thumbnail_cache
+        }
+    }
+
+    fn thumbnail_cache_for_target_mut(
+        &mut self,
+        target: &UserMessageThumbnailCacheTarget,
+    ) -> Option<&mut user_message_thumbnails::UserMessageThumbnailCache> {
+        match target {
+            UserMessageThumbnailCacheTarget::ChildAgent => {
+                Some(&mut self.child_agent_thumbnail_cache)
+            }
+            UserMessageThumbnailCacheTarget::Session(session_id) => match session_id.as_ref() {
+                Some(session_id)
+                    if self.timeline.session_id.as_ref() == Some(session_id)
+                        || self.view_session_id.as_ref() == Some(session_id) =>
+                {
+                    Some(&mut self.view.user_message_thumbnail_cache)
+                }
+                Some(session_id) => self
+                    .session_views
+                    .get_mut(session_id.as_str())
+                    .map(|view| &mut view.user_message_thumbnail_cache),
+                None => Some(&mut self.view.user_message_thumbnail_cache),
+            },
+        }
+    }
+
+    fn enqueue_user_message_thumbnail_decode(
+        &mut self,
+        key: user_message_thumbnails::UserMessageThumbnailKey,
+        input: user_message_thumbnails::UserMessageThumbnailDecodeInput,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.active_thumbnail_cache_target();
+        let (admitted, retired) = self
+            .active_thumbnail_cache_mut()
+            .enqueue_or_start(key, input);
+        self.retire_render_images_with_cx(retired, cx);
+        if let Some(request) = admitted {
+            self.spawn_user_message_thumbnail_decode(target, request, cx);
+        }
+    }
+
+    fn spawn_user_message_thumbnail_decode(
+        &mut self,
+        target: UserMessageThumbnailCacheTarget,
+        request: user_message_thumbnails::QueuedThumbnailDecode,
+        cx: &mut Context<Self>,
+    ) {
+        let key = request.key.clone();
+        let generation = request.generation;
+        let input = request.input;
+        let decode_task = cx
+            .background_executor()
+            .spawn(async move { user_message_thumbnails::decode_user_message_thumbnail(&input) });
+        let finish_target = target.clone();
+        let finish_key = key.clone();
+        let task = cx.spawn(
+            async move |entity: WeakEntity<Self>, cx: &mut gpui::AsyncApp| {
+                let decoded = decode_task.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.finish_user_message_thumbnail_decode(
+                        finish_target,
+                        finish_key,
+                        generation,
+                        decoded,
+                        cx,
+                    );
+                });
+            },
+        );
+        if let Some(cache) = self.thumbnail_cache_for_target_mut(&target) {
+            cache.attach_task(key, task);
+        }
+    }
+
+    fn finish_user_message_thumbnail_decode(
+        &mut self,
+        target: UserMessageThumbnailCacheTarget,
+        key: user_message_thumbnails::UserMessageThumbnailKey,
+        generation: u64,
+        decoded: Option<Arc<RenderImage>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cache) = self.thumbnail_cache_for_target_mut(&target) else {
+            if let Some(image) = decoded {
+                self.preview_texture_graveyard.push(image);
+            }
+            return;
+        };
+        let (changed, next, retired) = cache.complete(&key, generation, decoded);
+        self.retire_render_images_with_cx(retired, cx);
+        if let Some(next_request) = next {
+            self.spawn_user_message_thumbnail_decode(target.clone(), next_request, cx);
+        }
+        if !changed {
+            return;
+        }
+        match target {
+            UserMessageThumbnailCacheTarget::ChildAgent => {
+                if let Some(rail) = self.child_agent_rail_view.as_ref() {
+                    rail.update(cx, |_, cx| cx.notify());
+                } else {
+                    cx.notify();
+                }
+            }
+            UserMessageThumbnailCacheTarget::Session(Some(session_id)) => {
+                if let Some(surface) = self.timeline_surface_views.get(session_id.as_str()) {
+                    surface.update(cx, |_, cx| cx.notify());
+                } else {
+                    self.notify_timeline_surface_views_only(cx);
+                }
+            }
+            UserMessageThumbnailCacheTarget::Session(None) => {
+                self.notify_timeline_surface_views_only(cx);
+            }
+        }
     }
 
     /// The definite width this view's user message bodies may wrap at.
@@ -111780,15 +113804,7 @@ impl VibexWorkbench {
                     .map(|(index, row)| {
                         #[cfg(test)]
                         self.timeline_group_rows_built.push(index);
-                        self.render_group_body_row(
-                            turn,
-                            row,
-                            index,
-                            rows.len(),
-                            turn_live,
-                            window,
-                            cx,
-                        )
+                        self.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
                     })
                     .collect::<Vec<_>>();
                 v_flex()
@@ -111822,10 +113838,8 @@ impl VibexWorkbench {
     }
 
     /// One row of an expanded process group's body, as both bodies paint it.
-    #[allow(clippy::too_many_arguments)]
     fn render_group_body_row(
         &mut self,
-        turn: &TimelineConversationTurn,
         row: &TimelineRow,
         index: usize,
         row_count: usize,
@@ -111835,10 +113849,6 @@ impl VibexWorkbench {
     ) -> AnyElement {
         let continues = Some(index + 1 < row_count);
         if row.kind == TimelineRowKind::FileOperation
-            && self.timeline_file_operation_row_is_folded(turn, row)
-        {
-            self.render_folded_file_operation_entry(row, continues, turn_live, window, cx)
-        } else if row.kind == TimelineRowKind::FileOperation
             && self.ui_state.session.enhanced_file_operation_display
         {
             self.render_file_operation_entry(row, continues, turn_live, window, cx)
@@ -111889,15 +113899,7 @@ impl VibexWorkbench {
                         };
                         #[cfg(test)]
                         this.timeline_group_rows_built.push(index);
-                        this.render_group_body_row(
-                            &turn,
-                            row,
-                            index,
-                            rows.len(),
-                            turn_live,
-                            window,
-                            cx,
-                        )
+                        this.render_group_body_row(row, index, rows.len(), turn_live, window, cx)
                     })
                 })
                 .unwrap_or_else(|_| Empty.into_any_element())
@@ -112986,216 +114988,6 @@ impl VibexWorkbench {
                 cx,
             )
         }
-    }
-
-    fn timeline_file_operation_row_is_folded(
-        &self,
-        turn: &TimelineConversationTurn,
-        row: &TimelineRow,
-    ) -> bool {
-        if row.kind != TimelineRowKind::FileOperation
-            || self.rendering_child_agent_timeline()
-            || row.pending_permission
-            || row.streaming
-        {
-            return false;
-        }
-        if self
-            .timeline_command_expansion
-            .get(&timeline_turn_file_edits_fold_key(&turn.id))
-            .copied()
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        if self
-            .timeline_command_expansion
-            .get(&row.id)
-            .copied()
-            .unwrap_or(false)
-        {
-            return false;
-        }
-        if self
-            .session_search_highlight_for_rows(std::slice::from_ref(row))
-            .is_some()
-        {
-            return false;
-        }
-        let mut trailing_file_ops = 0usize;
-        for candidate in turn.process_rows.iter().rev() {
-            if candidate.kind != TimelineRowKind::FileOperation {
-                continue;
-            }
-            if candidate.id == row.id {
-                return trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT;
-            }
-            trailing_file_ops += 1;
-            if trailing_file_ops >= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT
-                && candidate.first_sequence > row.first_sequence
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn render_turn_file_edits_fold_bar(
-        &self,
-        turn: &TimelineConversationTurn,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if self.rendering_child_agent_timeline() {
-            return None;
-        }
-        let total_file_ops = turn_file_operation_row_count(turn);
-        if total_file_ops <= TIMELINE_TURN_INLINE_FILE_EDITS_LIMIT {
-            return None;
-        }
-        let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
-        let unfolded = self
-            .timeline_command_expansion
-            .get(&fold_key)
-            .copied()
-            .unwrap_or(false);
-        let folded_count = if unfolded {
-            0
-        } else {
-            turn.process_rows
-                .iter()
-                .filter(|row| self.timeline_file_operation_row_is_folded(turn, row))
-                .count()
-        };
-        if !unfolded && folded_count == 0 {
-            return None;
-        }
-        let summary_text = if unfolded {
-            locale::text_filled(
-                "Showing all {total} file diff cards in this turn",
-                "已展开本轮全部 {total} 张文件对比卡片",
-                "已展開本輪全部 {total} 張檔案對比卡片",
-                &[("total", total_file_ops.to_string())],
-            )
-        } else {
-            locale::text_filled(
-                "{folded} earlier file diffs folded ({total} file edits in this turn)",
-                "已折叠前 {folded} 处文件对比（本轮共 {total} 处文件修改）",
-                "已摺疊前 {folded} 處檔案對比（本輪共 {total} 處檔案修改）",
-                &[
-                    ("folded", folded_count.to_string()),
-                    ("total", total_file_ops.to_string()),
-                ],
-            )
-        };
-        let button_label = if unfolded {
-            locale::text("Fold earlier diffs", "折叠早期对比", "摺疊早期對比")
-        } else {
-            locale::text(
-                "Show all diff cards",
-                "展开全部对比卡片",
-                "展開全部對比卡片",
-            )
-        };
-        let turn_id = turn.id.clone();
-        Some(
-            h_flex()
-                .id(SharedString::from(format!(
-                    "turn-file-edits-fold-bar:{}",
-                    turn.id
-                )))
-                .debug_selector({
-                    let selector = format!("turn-file-edits-fold-bar:{}", turn.id);
-                    move || selector.clone()
-                })
-                .w_full()
-                .min_w_0()
-                .h(px(30.0))
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_2p5()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(cx.theme().border.opacity(0.65))
-                .bg(cx.theme().muted.opacity(0.38))
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .items_center()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(
-                            Icon::default()
-                                .path("icons/vibex/file-text.svg")
-                                .size(px(13.0))
-                                .flex_none()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(div().min_w_0().truncate().child(summary_text)),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "toggle-turn-file-edits:{}",
-                        turn.id
-                    )))
-                    .xsmall()
-                    .ghost()
-                    .label(button_label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_timeline_disclosure(fold_key.clone(), Some(&turn_id), !unfolded);
-                        cx.notify();
-                    })),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_folded_file_operation_entry(
-        &mut self,
-        row: &TimelineRow,
-        continues: Option<bool>,
-        turn_live: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if self.timeline_disclosure_progress(&row.id, false, window, cx) > 0.0
-            || self.timeline_phone_frame(row).is_some()
-        {
-            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
-        }
-        let activity = self.activity_projection_cached(row);
-        if self.timeline_viewed_image_path(row, &activity).is_some() {
-            return self.render_file_operation_entry(row, continues, turn_live, window, cx);
-        }
-        let toggle_id = row.id.clone();
-        let turn_id = row.turn_id.clone();
-        let header = timeline_activity::header(
-            format!("file-card-header:{}", row.id),
-            &activity,
-            timeline_activity::is_running(row, turn_live),
-            Some((false, 0.0)),
-            None,
-            None,
-            self.live_label_frame_gate.animating(),
-            cx,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_timeline_disclosure(toggle_id.clone(), turn_id.as_deref(), true);
-            cx.notify();
-        }))
-        .into_any_element();
-        timeline_activity::row(
-            &row.id,
-            activity.icon(),
-            activity.is_failed(),
-            continues,
-            header,
-            None,
-            cx,
-        )
     }
 
     /// Applies one goal-control action to the selected session's live Agent.
@@ -115141,15 +116933,14 @@ impl VibexWorkbench {
     #[allow(clippy::too_many_arguments)]
     fn render_user_message_inline_content(
         &mut self,
-        message_id: &str,
+        row: &TimelineRow,
         text: String,
-        attachments: &[MessageAttachment],
         mentions: &[VibexUseMention],
         search_highlight: Option<SessionSearchHighlight>,
         body_max_width: Option<f32>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = format!("user-message-text:{message_id}");
+        let id = format!("user-message-text:{}", row.id);
         let known = self.known_inline_entities();
         let has_inline_tokens = !mentions.is_empty()
             || !vibex_ui::inline_token::scan_inline_tokens(
@@ -115159,27 +116950,38 @@ impl VibexWorkbench {
                 vibex_ui::inline_token::InlineScanOptions::USER_MESSAGE,
             )
             .is_empty();
-        if attachments.is_empty() && !has_inline_tokens {
+        let (has_attachments, inline_doc) = {
+            let (attachments, _, _, _) = self.resolve_user_message_row_metadata(row);
+            if attachments.is_empty() && !has_inline_tokens {
+                (false, None)
+            } else {
+                let workspace_root = self
+                    .view_session()
+                    .map(|session| session.workspace_root.as_str());
+                (
+                    !attachments.is_empty(),
+                    Some(user_message_inline_document_with_mentions(
+                        &text,
+                        attachments,
+                        mentions,
+                        &known,
+                        self.resolved_locale(),
+                        workspace_root,
+                    )),
+                )
+            }
+        };
+        let Some((source, attachment_actions, attachment_kinds)) = inline_doc else {
+            let _ = has_attachments;
             return self.render_user_message_text(id, text, search_highlight, body_max_width, cx);
-        }
-
-        let workspace_root = self
-            .view_session()
-            .map(|session| session.workspace_root.as_str());
-        let (source, attachment_actions, attachment_kinds) =
-            user_message_inline_document_with_mentions(
-                &text,
-                attachments,
-                mentions,
-                &known,
-                self.resolved_locale(),
-                workspace_root,
-            );
+        };
+        let row_locator = self.user_message_row_attachment_locator(row);
         let source: Arc<str> = Arc::from(source);
         let state = self.markdown_text_state(&id, &source, search_highlight.as_ref(), false, cx);
         let view = cx.entity().downgrade();
         let attachment_view = view.clone();
         let plugin_actions = attachment_actions.clone();
+        let plugin_locator = row_locator.clone();
         let on_attachment_activate: inline_tokens::InlineAttachmentActivate =
             Arc::new(move |key, window, cx| {
                 let Some(action) = plugin_actions.get(&key).cloned() else {
@@ -115187,7 +116989,12 @@ impl VibexWorkbench {
                 };
                 let _ = attachment_view.update(cx, |this, cx| match action {
                     UserMessageAttachmentAction::PreviewImage(attachment) => {
-                        this.open_message_attachment_preview(attachment, window, cx)
+                        if let Some(attachment) = this.resolve_user_message_image_preview_target(
+                            Some(&plugin_locator),
+                            attachment,
+                        ) {
+                            this.open_message_attachment_preview(attachment, window, cx)
+                        }
                     }
                     UserMessageAttachmentAction::OpenFile(path) => {
                         this.open_code_file(path, window, cx)
@@ -115213,7 +117020,14 @@ impl VibexWorkbench {
                 if let Some(action) = attachment_actions.get(url.as_ref()).cloned() {
                     let _ = link_view.update(cx, |this, cx| match action {
                         UserMessageAttachmentAction::PreviewImage(attachment) => {
-                            this.open_message_attachment_preview(attachment, window, cx)
+                            if let Some(attachment) = this
+                                .resolve_user_message_image_preview_target(
+                                    Some(&row_locator),
+                                    attachment,
+                                )
+                            {
+                                this.open_message_attachment_preview(attachment, window, cx)
+                            }
                         }
                         UserMessageAttachmentAction::OpenFile(path) => {
                             this.open_code_file(path, window, cx)
@@ -117021,6 +118835,10 @@ impl VibexWorkbench {
                     .text_color(caption_ink)
                     .child(name),
             );
+        }
+        let plugin_status_widgets = self.plugin_slots.render_status_bar_plugin_widgets(cx);
+        if !plugin_status_widgets.is_empty() {
+            leading = leading.children(plugin_status_widgets);
         }
         let mut trailing = h_flex()
             .flex_none()
@@ -119253,6 +121071,7 @@ impl VibexWorkbench {
                 updated_at_ms: surface_session.updated_at_ms,
                 closed_at_ms: None,
             };
+            let workbench = cx.entity().downgrade();
             let surface = cx.new(|cx| {
                 TerminalSurface::from_session_shared_session_with_transport(
                     transport,
@@ -119261,6 +121080,13 @@ impl VibexWorkbench {
                     window,
                     cx,
                 )
+                .with_open_url_handler(move |url, window, cx| {
+                    workbench
+                        .update(cx, |this, cx| {
+                            this.try_open_web_link_in_embedded_browser(url, window, cx)
+                        })
+                        .unwrap_or(false)
+                })
             });
             entry.insert(surface);
         }
@@ -120623,6 +122449,9 @@ impl VibexWorkbench {
             user_row.last_sequence.hash(&mut hasher);
             user_row.body.len().hash(&mut hasher);
             user_row.failed.hash(&mut hasher);
+            self.user_message_thumbnail_cache
+                .revision()
+                .hash(&mut hasher);
             self.timeline_body_reveal
                 .get(&user_row.id)
                 .copied()
@@ -121789,6 +123618,26 @@ impl VibexWorkbench {
                     entries: actions,
                 });
             }
+
+            let needle = query.trim().to_ascii_lowercase();
+            let plugin_commands: Vec<CommandPaletteEntry> = self
+                .plugin_slots
+                .all_enabled_commands()
+                .into_iter()
+                .filter(|cmd| {
+                    needle.is_empty()
+                        || cmd.title.to_ascii_lowercase().contains(&needle)
+                        || cmd.plugin_name.to_ascii_lowercase().contains(&needle)
+                        || cmd.command_id.to_ascii_lowercase().contains(&needle)
+                })
+                .map(CommandPaletteEntry::PluginCommand)
+                .collect();
+            if !plugin_commands.is_empty() {
+                sections.push(CommandPaletteSection {
+                    heading: locale::text("Plugins", "插件命令", "外掛命令").into(),
+                    entries: plugin_commands,
+                });
+            }
         }
 
         sections
@@ -121859,7 +123708,9 @@ impl VibexWorkbench {
                     Some(CommandPaletteEntry::Session(_)) => GlobalSearchScope::Sessions,
                     Some(CommandPaletteEntry::Agent(_)) => GlobalSearchScope::Agents,
                     Some(CommandPaletteEntry::Setting(_)) => GlobalSearchScope::Settings,
-                    Some(CommandPaletteEntry::Action(..)) | None => GlobalSearchScope::Actions,
+                    Some(CommandPaletteEntry::Action(..))
+                    | Some(CommandPaletteEntry::PluginCommand(..))
+                    | None => GlobalSearchScope::Actions,
                 };
                 let entries = section
                     .entries
@@ -121935,10 +123786,28 @@ impl VibexWorkbench {
                                 action_id: action.to_string(),
                                 label: command_palette_action_label(action, strings).to_string(),
                                 icon_kind: command_palette_action_icon_kind(action).to_string(),
+                                icon_data_uri: None,
                                 shortcut,
                                 enabled,
                             }
                         }
+                        CommandPaletteEntry::PluginCommand(cmd) => GlobalSearchEntry::Action {
+                            section_index,
+                            row_index,
+                            action_id: format!(
+                                "plugin:{}:{}",
+                                cmd.plugin_id.as_str(),
+                                cmd.command_id
+                            ),
+                            label: format!("{} · {}", cmd.plugin_name, cmd.title),
+                            icon_kind: "puzzle".to_string(),
+                            icon_data_uri: self
+                                .plugin_slots
+                                .icon_data_uri_for_plugin(&cmd.plugin_id)
+                                .map(str::to_owned),
+                            shortcut: cmd.shortcut,
+                            enabled: true,
+                        },
                     })
                     .collect();
 
@@ -122552,18 +124421,15 @@ impl VibexWorkbench {
         let placement = preview_panel_placement(
             self.preview_window.is_some(),
             agent_open,
-            new_session_open,
             visibility.preview_docked,
-            self.ui_state.workbench.preview_visible,
+            self.preview_visible_flag(),
             self.preview_overlay_open,
             self.preview_fullscreen_active,
         );
         let preview_fullscreen = placement.fullscreen;
         let preview_docked = placement.docked;
-        let right_rail_docked = visibility.right_rail_docked
-            && self.right_rail_panel_open()
-            && agent_open
-            && !new_session_open;
+        let right_rail_docked =
+            visibility.right_rail_docked && self.right_rail_panel_open() && agent_open;
         let sidebar_width = self.sidebar_panel_width(visibility);
         let preview_width = self.preview_panel_width(visibility);
         let right_rail_width = self.right_rail_panel_width(visibility);
@@ -122575,7 +124441,7 @@ impl VibexWorkbench {
             sidebar_docked.then_some(sidebar_width),
             preview_docked.then_some(preview_width),
             right_rail_docked.then_some(right_rail_content_width),
-            agent_open && !new_session_open,
+            agent_open,
         );
         let group_width_rem = column_width / f32::from(window.rem_size()).max(1.0);
         if (self.session_group_available_width_rem - group_width_rem).abs() > 0.05
@@ -122800,8 +124666,6 @@ impl VibexWorkbench {
                         .into_any_element()
                 })
                 .into_any_element()
-        } else if new_session_open {
-            self.render_new_session_panel(strings, window, cx)
         } else if preview_fullscreen && !preview_docked {
             // A shell that docks no panels has no slot to widen — the compact
             // sheet draws its panel over the column — so the column hosts the
@@ -122823,10 +124687,16 @@ impl VibexWorkbench {
                 ))
                 .into_any_element()
         } else if page_in_panel_slot && preview_travelling {
-            swept_page = Some(self.render_column_page(cx));
+            if new_session_open {
+                swept_page = Some(self.render_new_session_panel(strings, column_width, window, cx));
+            } else {
+                swept_page = Some(self.render_column_page(cx));
+            }
             empty_center_content()
         } else if page_in_panel_slot {
             empty_center_content()
+        } else if new_session_open {
+            self.render_new_session_panel(strings, column_width, window, cx)
         } else {
             self.render_column_page(cx)
         };
@@ -122909,10 +124779,8 @@ impl VibexWorkbench {
         } else {
             Self::render_docked_side_panel("preview", preview_animation, preview_panel)
         });
-        let floating_right_rail_open = agent_open
-            && !new_session_open
-            && !visibility.right_rail_docked
-            && self.right_rail_panel_open();
+        let floating_right_rail_open =
+            agent_open && !visibility.right_rail_docked && self.right_rail_panel_open();
         let right_rail_animation = self.update_docked_panel_animation(
             "right-rail",
             right_rail_docked,
@@ -122922,6 +124790,9 @@ impl VibexWorkbench {
             window,
             cx,
         );
+        if !right_rail_animation.render_child && !floating_right_rail_open {
+            self.plugin_slots.finish_right_rail_close(cx);
+        }
         let right_rail_panel = (right_rail_animation.render_child && !floating_right_rail_open)
             .then(|| {
                 let resize_handle = self.render_right_panel_resize_handle(
@@ -122963,7 +124834,6 @@ impl VibexWorkbench {
             right_rail_panel,
         ));
         if agent_open
-            && !new_session_open
             && let Some(plugin_wb_pane) = self.plugin_slots.render_workbench_plugin_pane(cx)
         {
             shell = shell.child(
@@ -122980,7 +124850,7 @@ impl VibexWorkbench {
                     )),
             );
         }
-        if agent_open && !new_session_open {
+        if agent_open {
             shell = shell.child(self.render_right_rail_activity_bar(cx));
         }
         let floating_right_rail = floating_right_rail_open.then(|| {
@@ -123093,13 +124963,12 @@ struct PreviewPanelPlacement {
 fn preview_panel_placement(
     detached: bool,
     agent_open: bool,
-    new_session_open: bool,
     preview_docked: bool,
     preview_visible: bool,
     overlay_open: bool,
     fullscreen_active: bool,
 ) -> PreviewPanelPlacement {
-    if detached || !agent_open || new_session_open {
+    if detached || !agent_open {
         return PreviewPanelPlacement::default();
     }
     let fullscreen = fullscreen_active;
@@ -127732,8 +129601,8 @@ fn sidebar_unselected_session_foreground(foreground: Hsla, is_dark: bool) -> Hsl
     foreground.opacity(if is_dark { 0.72 } else { 0.88 })
 }
 
-fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
-    if theme::sidebar_frosted_glass_enabled() {
+fn sidebar_selected_session_background_for(accent: Hsla, is_dark: bool, frosted: bool) -> Hsla {
+    if frosted {
         return theme::sidebar_frosted_selection_surface(is_dark, false);
     }
     if is_dark {
@@ -127743,8 +129612,12 @@ fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
     }
 }
 
-fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
-    if theme::sidebar_frosted_glass_enabled() {
+fn sidebar_selected_session_background(accent: Hsla, is_dark: bool) -> Hsla {
+    sidebar_selected_session_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
+}
+
+fn sidebar_move_selected_background_for(accent: Hsla, is_dark: bool, frosted: bool) -> Hsla {
+    if frosted {
         return theme::sidebar_frosted_selection_surface(is_dark, true);
     }
     if is_dark {
@@ -127752,6 +129625,10 @@ fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
     } else {
         accent.darken(0.12)
     }
+}
+
+fn sidebar_move_selected_background(accent: Hsla, is_dark: bool) -> Hsla {
+    sidebar_move_selected_background_for(accent, is_dark, theme::sidebar_frosted_glass_enabled())
 }
 
 fn sidebar_workspace_focus_border(accent: Hsla, is_dark: bool) -> Hsla {
@@ -129093,13 +130970,12 @@ fn utf16_offset_to_byte_index(text: &str, offset: usize) -> usize {
     text.len()
 }
 
-fn user_message_inline_segments(
-    text: &str,
-    attachments: &[MessageAttachment],
-) -> Vec<UserMessageInlineSegment> {
+fn user_message_inline_segment_refs<'t, 'a>(
+    text: &'t str,
+    attachments: &'a [MessageAttachment],
+) -> Vec<UserMessageInlineSegmentRef<'t, 'a>> {
     let mut positioned = attachments
         .iter()
-        .cloned()
         .enumerate()
         .filter_map(|(index, attachment)| {
             attachment
@@ -129108,21 +130984,21 @@ fn user_message_inline_segments(
         })
         .collect::<Vec<_>>();
     positioned.sort_by_key(|(offset, index, _)| (*offset, *index));
-    let positioned_indexes = positioned
-        .iter()
-        .map(|(_, index, _)| *index)
-        .collect::<BTreeSet<_>>();
-    let mut segments = Vec::new();
+    let mut positioned_flags = vec![false; attachments.len()];
+    for (_, index, _) in &positioned {
+        positioned_flags[*index] = true;
+    }
+    let mut segments = Vec::with_capacity(attachments.len() * 2 + 1);
     let mut cursor = 0;
 
-    for (offset, _, attachment) in positioned {
+    for (offset, index, attachment) in positioned {
         let attachment_byte = utf16_offset_to_byte_index(text, offset).max(cursor);
         if attachment_byte > cursor {
-            segments.push(UserMessageInlineSegment::Text(
-                text[cursor..attachment_byte].to_string(),
+            segments.push(UserMessageInlineSegmentRef::Text(
+                &text[cursor..attachment_byte],
             ));
         }
-        segments.push(UserMessageInlineSegment::Attachment(attachment));
+        segments.push(UserMessageInlineSegmentRef::Attachment { index, attachment });
         cursor = attachment_byte;
         if text[cursor..].starts_with(' ') {
             cursor += 1;
@@ -129130,21 +131006,56 @@ fn user_message_inline_segments(
     }
 
     if cursor < text.len() {
-        segments.push(UserMessageInlineSegment::Text(text[cursor..].to_string()));
+        segments.push(UserMessageInlineSegmentRef::Text(&text[cursor..]));
     }
-    for (index, attachment) in attachments.iter().cloned().enumerate() {
-        if !positioned_indexes.contains(&index) {
-            segments.push(UserMessageInlineSegment::Attachment(attachment));
+    for (index, attachment) in attachments.iter().enumerate() {
+        if !positioned_flags[index] {
+            segments.push(UserMessageInlineSegmentRef::Attachment { index, attachment });
         }
     }
     if segments.is_empty() {
-        segments.push(UserMessageInlineSegment::Text(String::new()));
+        segments.push(UserMessageInlineSegmentRef::Text(""));
     }
     segments
 }
 
+fn user_message_inline_segments(
+    text: &str,
+    attachments: &[MessageAttachment],
+) -> Vec<UserMessageInlineSegment> {
+    user_message_inline_segment_refs(text, attachments)
+        .into_iter()
+        .map(|segment| match segment {
+            UserMessageInlineSegmentRef::Text(value) => {
+                UserMessageInlineSegment::Text(value.to_string())
+            }
+            UserMessageInlineSegmentRef::Attachment { attachment, .. } => {
+                UserMessageInlineSegment::Attachment(attachment.clone())
+            }
+        })
+        .collect()
+}
+
 fn message_attachment_is_image(attachment: &MessageAttachment) -> bool {
-    composer_attachment_from_message(attachment, String::new()).is_image()
+    if attachment.mime_type.as_deref().is_some_and(|mime| {
+        mime.trim()
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"image/"))
+    }) {
+        return true;
+    }
+    let Some(uri) = attachment.uri.as_deref() else {
+        return false;
+    };
+    if vibex_core::is_data_image_uri(uri) {
+        return true;
+    }
+    if vibex_core::is_data_uri(uri) {
+        return false;
+    }
+    attachment_local_path(uri)
+        .is_some_and(|path| attachment_preview_image_format(Path::new(&path), None).is_some())
 }
 
 fn user_message_clipboard_plain_text(text: &str, attachments: &[MessageAttachment]) -> String {
@@ -129433,15 +131344,21 @@ fn timeline_item_has_data_image_attachment(item: &vibex_core::TimelineItem) -> b
     })
 }
 
-/// Materializes inline `data:image/...;base64,...` attachments on a hydrated
-/// remote `UserMessage` item into the content-addressed `clipboard-attachments`
+/// Whether any timeline item in `items` is a `UserMessage` carrying at least
+/// one inline `data:image/...` attachment URI.
+fn timeline_items_have_data_image_attachment(items: &[vibex_core::TimelineItem]) -> bool {
+    items.iter().any(timeline_item_has_data_image_attachment)
+}
+
+/// Materializes inline `data:image/...;base64,...` attachments on a
+/// `UserMessage` item into the content-addressed `clipboard-attachments`
 /// directory and rewrites their URIs to local `file://` URLs.
 ///
 /// Running this off the UI thread keeps multi-megabyte base64 strings out of
-/// resident timeline state and lets GPUI decode thumbnails asynchronously from
-/// disk just like local attachments. When no cache directory is available (or
-/// decoding/writing fails), the original `data:` URI is left intact.
-fn materialize_remote_timeline_item_images(
+/// resident timeline state so local, remote, older, group, and live loads all
+/// share one content-addressed disk cache. When no cache directory is available
+/// (or decoding/writing fails), the original `data:` URI is left intact.
+fn materialize_timeline_item_images(
     item: &mut vibex_core::TimelineItem,
     clipboard_bucket: Option<&Path>,
 ) {
@@ -129466,6 +131383,32 @@ fn materialize_remote_timeline_item_images(
             attachment.uri = Some(file_uri);
         }
     }
+}
+
+/// Materializes inline `data:image/...` attachments across a batch of timeline
+/// items off the UI thread.
+fn materialize_timeline_items_images(
+    items: &mut [vibex_core::TimelineItem],
+    clipboard_bucket: Option<&Path>,
+) {
+    let Some(bucket) = clipboard_bucket else {
+        return;
+    };
+    for item in items {
+        if timeline_item_has_data_image_attachment(item) {
+            materialize_timeline_item_images(item, Some(bucket));
+        }
+    }
+}
+
+/// Materializes inline `data:image/...;base64,...` attachments on a hydrated
+/// remote `UserMessage` item into the content-addressed `clipboard-attachments`
+/// directory and rewrites their URIs to local `file://` URLs.
+fn materialize_remote_timeline_item_images(
+    item: &mut vibex_core::TimelineItem,
+    clipboard_bucket: Option<&Path>,
+) {
+    materialize_timeline_item_images(item, clipboard_bucket);
 }
 
 /// Write picture bytes into the clipboard attachment bucket and answer the
@@ -136309,6 +138252,17 @@ impl FoundationSettings {
             .unwrap_or(false)
     }
 
+    fn set_browser_link_open_mode(
+        &mut self,
+        link_open_mode: BrowserLinkOpenMode,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = self.workbench.update(cx, |this, cx| {
+            this.set_browser_link_open_mode(link_open_mode, cx)
+        });
+        cx.notify();
+    }
+
     fn set_browser_start_page(&mut self, start_page: BrowserStartPage, cx: &mut Context<Self>) {
         let _ = self
             .workbench
@@ -139254,8 +141208,8 @@ impl FoundationSettings {
 
         let active_light_def = theme::active_theme(GpuiThemeMode::Light);
         let active_dark_def = theme::active_theme(GpuiThemeMode::Dark);
-        let active_light_swatch = swatch_for_definition(active_light_def);
-        let active_dark_swatch = swatch_for_definition(active_dark_def);
+        let active_light_swatch = swatch_for_definition(&active_light_def);
+        let active_dark_swatch = swatch_for_definition(&active_dark_def);
 
         let local_clients_busy = self.local_clients_task.is_some();
         let local_clients = match &self.local_clients_status {
@@ -140318,6 +142272,9 @@ impl FoundationSettings {
             }
 
             // Browser
+            SettingsCommand::SetBrowserLinkOpenMode(mode) => {
+                self.set_browser_link_open_mode(mode, cx);
+            }
             SettingsCommand::SetBrowserStartPage(page) => {
                 self.set_browser_start_page(page, cx);
             }
@@ -141374,6 +143331,9 @@ impl Render for VibexWorkbench {
             &self.browser_texture_orphans,
             window,
         );
+        // Drain retired thumbnail and preview textures on every frame, even
+        // when an opaque cover hides `render_attachment_image_preview`.
+        self.release_preview_textures(window);
         self.present_persistence_note(window, cx);
         self.present_settings_operation_notice(window, cx);
         self.present_archive_undo_notice(window, cx);
@@ -141383,6 +143343,7 @@ impl Render for VibexWorkbench {
         self.present_agent_failure_hints(window, cx);
         self.present_runtime_mode_notices(window, cx);
         self.present_new_session_error(window, cx);
+        self.sync_plugin_shared_runtime_state(cx);
         if self.initial_new_session_setup_pending {
             self.initial_new_session_setup_pending = false;
             let workbench = cx.weak_entity();
@@ -141472,6 +143433,7 @@ impl Render for VibexWorkbench {
                         && this.selected_session_id.is_none()
                         && !this.bot_shell.bot_mode
                     {
+                        this.reset_new_session_right_panels(cx);
                         this.open_new_session(None, window, cx);
                     }
                 });
@@ -141509,11 +143471,12 @@ impl Render for VibexWorkbench {
         );
         let auto_collapse = self.workbench_auto_collapse(visibility, cx);
         visibility.sidebar_docked &= !auto_collapse.sidebar;
-        let right_rail_suppressed =
-            self.ui_state.workbench.active_tab != "agent" || self.new_session_open;
+        let agent_open = !(self.ui_state.bot_sidebar.enabled && self.bot_shell.bot_mode)
+            && self.ui_state.workbench.active_tab == "agent";
+        let right_rail_suppressed = !agent_open;
         self.right_rail_overlay_open = resolved_right_rail_overlay_open(
             visibility.right_rail_docked,
-            self.ui_state.workbench.right_rail_visible,
+            self.right_rail_visible_flag(),
             right_rail_suppressed,
             self.preview_overlay_open,
         );
@@ -141526,16 +143489,19 @@ impl Render for VibexWorkbench {
             self.close_sidebar_hover_preview();
         }
         self.last_visibility = visibility;
-        let preview_visible = self.ui_state.workbench.active_tab == "agent"
-            && !self.new_session_open
+        let preview_visible = agent_open
             && (self.preview_fullscreen_active
-                || (visibility.preview_docked && self.ui_state.workbench.preview_visible)
+                || (visibility.preview_docked && self.preview_visible_flag())
                 || (!visibility.preview_docked && self.preview_overlay_open));
         self.set_code_preview_visible(preview_visible, cx);
         let right_rail_visible = !right_rail_suppressed && self.right_rail_panel_open();
         self.set_code_workspace_surface_visibility(
             right_rail_visible && self.right_rail_mode == RightRailMode::Files,
             right_rail_visible && self.right_rail_mode == RightRailMode::Git,
+            cx,
+        );
+        self.set_code_side_chat_supported(
+            !self.new_session_open && self.selected_session_id.is_some(),
             cx,
         );
         self.sync_composer_terminal_surface_activity(cx);
@@ -144077,17 +146043,45 @@ fn pinned_certificate_fingerprint(encoded: &str) -> Option<String> {
 /// message attachment carries. `None` for anything that is not a base64 image
 /// in a format GPUI can draw.
 fn decode_data_image(data: &str) -> Option<(gpui::ImageFormat, Vec<u8>)> {
-    let data_start = data.find("data:image/")?;
-    let data = &data[data_start..];
+    // 32 MiB binary ceiling matches `persist_clipboard_image`; base64 expands
+    // by 4/3, plus optional whitespace/header bytes.
+    const MAX_ENCODED_DATA_IMAGE_BYTES: usize = 45 * 1024 * 1024;
+    const PREFIX: &[u8] = b"data:image/";
+
+    let trimmed = data.trim();
+    let data = if vibex_core::is_data_image_uri(trimmed) {
+        trimmed
+    } else {
+        let data_start = data
+            .as_bytes()
+            .windows(PREFIX.len())
+            .position(|window| window.eq_ignore_ascii_case(PREFIX))?;
+        &data[data_start..]
+    };
     let (header, encoded) = data.split_once(',')?;
-    let (mime, encoding) = header.split_once(';')?;
-    let mime = mime.strip_prefix("data:")?;
-    if encoding != "base64" {
+    let mut header_parts = header.split(';');
+    let mime = header_parts
+        .next()?
+        .trim()
+        .get(5..)?
+        .trim()
+        .to_ascii_lowercase();
+    if !header_parts.any(|part| part.trim().eq_ignore_ascii_case("base64")) {
         return None;
     }
-    let format = gpui::ImageFormat::from_mime_type(mime)?;
-    let encoded = encoded.split(['"', '\'', '>']).next().unwrap_or_default();
+    let format = gpui::ImageFormat::from_mime_type(&mime)?;
+    let encoded = encoded
+        .split(['"', '\'', '>'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if encoded.is_empty() || encoded.len() > MAX_ENCODED_DATA_IMAGE_BYTES {
+        return None;
+    }
     let bytes = BASE64_STANDARD.decode(encoded).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
     Some((format, bytes))
 }
 
@@ -144366,10 +146360,10 @@ fn user_message_inline_document_with_mentions(
     let mut attachment_actions = BTreeMap::new();
     let mut attachment_kinds = BTreeMap::new();
 
-    let segments = user_message_inline_segments(text, attachments);
+    let segments = user_message_inline_segment_refs(text, attachments);
     for (segment_index, segment) in segments.iter().enumerate() {
         match segment {
-            UserMessageInlineSegment::Text(value) => {
+            UserMessageInlineSegmentRef::Text(value) => {
                 if value.is_empty() {
                     continue;
                 }
@@ -144378,7 +146372,10 @@ fn user_message_inline_document_with_mentions(
                 );
                 source.push_str(&rendered);
             }
-            UserMessageInlineSegment::Attachment(attachment) => {
+            UserMessageInlineSegmentRef::Attachment {
+                index: attachment_index,
+                attachment,
+            } => {
                 let parsed_ui_quote = vibex_core::parse_ui_surface_quote_attachment(attachment);
                 if parsed_ui_quote.is_some() && !text.trim().is_empty() {
                     continue;
@@ -144409,7 +146406,11 @@ fn user_message_inline_document_with_mentions(
                 if label.is_empty() {
                     continue;
                 }
-                if let Some(action) = user_message_attachment_action(attachment, workspace_root) {
+                if let Some(action) = user_message_attachment_action_at(
+                    attachment,
+                    Some(*attachment_index),
+                    workspace_root,
+                ) {
                     let key = format!("vibex-attachment:{segment_index}");
                     attachment_actions.insert(key.clone(), action);
                     attachment_kinds.insert(key.clone(), kind);
@@ -144419,11 +146420,19 @@ fn user_message_inline_document_with_mentions(
                     source.push_str(&key);
                     source.push(')');
                 } else {
+                    // Never copy a multi-megabyte inline `data:` URI into a
+                    // Markdown link target when no action can resolve it.
+                    let target = attachment
+                        .uri
+                        .as_deref()
+                        .filter(|uri| !vibex_core::is_data_uri(uri))
+                        .unwrap_or_default()
+                        .to_string();
                     let token = vibex_ui::inline_token::InlineToken {
                         kind,
                         label: label.clone(),
                         raw: label.clone(),
-                        target: attachment.uri.clone().unwrap_or_default(),
+                        target,
                         agent_identity: None,
                     };
                     let url = vibex_ui::inline_token::encode_inline_token_url(&token);
@@ -144437,11 +146446,11 @@ fn user_message_inline_document_with_mentions(
                     segments
                         .get(segment_index + 1)
                         .is_some_and(|segment| match segment {
-                            UserMessageInlineSegment::Text(value) => value
+                            UserMessageInlineSegmentRef::Text(value) => value
                                 .chars()
                                 .next()
                                 .is_some_and(|character| !character.is_whitespace()),
-                            UserMessageInlineSegment::Attachment(_) => true,
+                            UserMessageInlineSegmentRef::Attachment { .. } => true,
                         });
                 if next_starts_with_text {
                     source.push(' ');
@@ -144457,13 +146466,37 @@ fn user_message_inline_document_with_mentions(
     )
 }
 
-/// Where a message's picture can be read for its thumbnail.
+#[derive(Clone, PartialEq, Eq)]
+enum UserMessageThumbnailCacheTarget {
+    Session(Option<VibexSessionId>),
+    ChildAgent,
+}
+
+/// Compact off-UI-thread thumbnail state for one 64x64 user message tile.
 enum UserMessageThumbnailSource {
-    /// A file the client can read directly; GPUI loads and caches it.
-    Path(PathBuf),
-    /// A `data:` URI decoded in this process, kept in the view's bounded
-    /// thumbnail memo so a redraw does not base64-decode the payload again.
-    Decoded(Arc<gpui::Image>),
+    /// Compact BGRA `RenderImage` ready to paint directly without touching
+    /// GPUI's unbounded `loading_assets` cache.
+    Ready(Arc<RenderImage>),
+    /// Background decode/downscale is currently in flight; draw a static
+    /// placeholder square until completion notifies the timeline surface once.
+    Loading,
+}
+
+fn user_message_attachment_thumbnail_key(
+    attachment: &MessageAttachment,
+) -> Option<user_message_thumbnails::UserMessageThumbnailKey> {
+    let uri = attachment.uri.as_deref()?.trim();
+    if let Some(path) = attachment_local_path(uri) {
+        return Some(user_message_thumbnails::UserMessageThumbnailKey::Path(
+            PathBuf::from(path),
+        ));
+    }
+    if vibex_core::is_data_image_uri(uri) {
+        return Some(user_message_thumbnails::UserMessageThumbnailKey::DataUri(
+            user_message_data_uri_key(uri),
+        ));
+    }
+    None
 }
 
 /// What activating one of a message's attachments does.
@@ -144471,8 +146504,17 @@ enum UserMessageThumbnailSource {
 /// The strip above the bubble and the inline label in its text resolve through
 /// this one function, so a picture and its thumbnail cannot open different
 /// things.
+#[cfg(test)]
 fn user_message_attachment_action(
     attachment: &MessageAttachment,
+    workspace_root: Option<&str>,
+) -> Option<UserMessageAttachmentAction> {
+    user_message_attachment_action_at(attachment, None, workspace_root)
+}
+
+fn user_message_attachment_action_at(
+    attachment: &MessageAttachment,
+    attachment_index: Option<usize>,
     workspace_root: Option<&str>,
 ) -> Option<UserMessageAttachmentAction> {
     if let Some(quote) = vibex_core::parse_ui_surface_quote_attachment(attachment) {
@@ -144480,23 +146522,21 @@ fn user_message_attachment_action(
             quote.surface_id.to_string(),
         ));
     }
-    let composer_attachment = composer_attachment_from_message(attachment, String::new());
-    if composer_attachment.is_image() {
-        // The message's attachment itself travels with the action: a picture
-        // written by another client is a `data:` URL with no path to resolve
-        // yet, and the preview writes it down when the reader asks for it.
-        return Some(UserMessageAttachmentAction::PreviewImage(
-            attachment.clone(),
-        ));
+    if message_attachment_is_image(attachment) {
+        let target = match attachment_index {
+            Some(index) => UserMessageImagePreviewTarget::AttachmentIndex(index),
+            None => UserMessageImagePreviewTarget::Owned(attachment.clone()),
+        };
+        return Some(UserMessageAttachmentAction::PreviewImage(target));
     }
-    let path = composer_attachment.path.as_deref()?;
+    let path = attachment.uri.as_deref().and_then(attachment_local_path)?;
     // A file under the session's workspace travels as a workspace-relative
     // path, which is what the code preview's tab identity expects. A file the
     // reader attached from elsewhere (a packaged plugin beside the project, a
     // download, a sibling checkout) must still get a card: the preview accepts
     // absolute external paths unchanged, so falling back to one keeps the card
     // and its click promise instead of silently dropping the attachment.
-    let destination = agent_file_operation_preview_path(path, workspace_root).or_else(|| {
+    let destination = agent_file_operation_preview_path(&path, workspace_root).or_else(|| {
         let path = path.trim();
         (Path::new(path).is_absolute() || path.starts_with('/') || is_windows_drive_path(path))
             .then(|| path.to_string())
@@ -144504,20 +146544,23 @@ fn user_message_attachment_action(
     Some(UserMessageAttachmentAction::OpenFile(destination))
 }
 
-/// The attachments a message carries, in the order its body mentions them.
+/// The attachments a message carries, in the order its body mentions them,
+/// paired with their original index in `attachments` and without cloning.
 ///
 /// A message with text around its pictures is read in that order; attachments
 /// the sending client wrote without an inline offset follow it, exactly as
 /// [`user_message_inline_document`] lays them out.
-fn user_message_attachments_in_display_order(
+fn user_message_attachments_in_display_order<'a>(
     text: &str,
-    attachments: &[MessageAttachment],
-) -> Vec<MessageAttachment> {
-    user_message_inline_segments(text, attachments)
+    attachments: &'a [MessageAttachment],
+) -> Vec<(usize, &'a MessageAttachment)> {
+    user_message_inline_segment_refs(text, attachments)
         .into_iter()
         .filter_map(|segment| match segment {
-            UserMessageInlineSegment::Attachment(attachment) => Some(attachment),
-            UserMessageInlineSegment::Text(_) => None,
+            UserMessageInlineSegmentRef::Attachment { index, attachment } => {
+                Some((index, attachment))
+            }
+            UserMessageInlineSegmentRef::Text(_) => None,
         })
         .collect()
 }
@@ -144597,25 +146640,42 @@ fn user_message_attachment_rows(count: usize, item_width: f32, column_width: f32
 /// whole control here, so it is a `Button` whose child is the image; focus,
 /// Enter/Space, hover, the tooltip and the accessible name all come from the
 /// component.
+#[allow(clippy::too_many_arguments)]
 fn render_user_message_image_tile(
     row_id: &str,
     index: usize,
-    attachment: &MessageAttachment,
+    label: SharedString,
     source: UserMessageThumbnailSource,
     action: UserMessageAttachmentAction,
+    locator: UserMessageRowAttachmentLocator,
     entity: WeakEntity<VibexWorkbench>,
     cx: &App,
 ) -> Button {
-    let label: SharedString = attachment.display_label().to_string().into();
     let action_label: SharedString = format!(
         "{}: {label}",
         locale::text("Preview image", "预览图片", "預覽圖片")
     )
     .into();
     let fallback_color = cx.theme().muted_foreground;
-    let image = match source {
-        UserMessageThumbnailSource::Path(path) => img(path),
-        UserMessageThumbnailSource::Decoded(image) => img(image),
+    let content = match source {
+        UserMessageThumbnailSource::Ready(image) => img(image)
+            .size_full()
+            .rounded(cx.theme().radius)
+            .object_fit(ObjectFit::Cover)
+            .into_any_element(),
+        UserMessageThumbnailSource::Loading => div()
+            .size_full()
+            .rounded(cx.theme().radius)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                Icon::default()
+                    .path("icons/vibex/image.svg")
+                    .size(px(18.0))
+                    .text_color(fallback_color),
+            )
+            .into_any_element(),
     };
     Button::new(SharedString::from(format!(
         "user-message-attachment:{row_id}:{index}"
@@ -144631,29 +146691,12 @@ fn render_user_message_image_tile(
     .accessibility_label(action_label)
     .on_click(move |_, window, cx| {
         let action = action.clone();
+        let locator = locator.clone();
         let _ = entity.update(cx, |this, cx| {
-            this.open_user_message_attachment(action, window, cx);
+            this.open_user_message_attachment_for_row(Some(&locator), action, window, cx);
         });
     })
-    .child(
-        image
-            .size_full()
-            .rounded(cx.theme().radius)
-            .object_fit(ObjectFit::Cover)
-            .with_fallback(move || {
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::File)
-                            .size(px(20.0))
-                            .text_color(fallback_color),
-                    )
-                    .into_any_element()
-            }),
-    )
+    .child(content)
 }
 
 /// One file in the strip under a user message's pictures.
@@ -144662,17 +146705,17 @@ fn render_user_message_image_tile(
 /// actions slot. The visible `Open` button in that slot is the keyboard path;
 /// the card's own click layer is the pointer shortcut, so an accessible user
 /// never depends on the part that cannot take focus.
+#[allow(clippy::too_many_arguments)]
 fn render_user_message_file_card(
     row_id: &str,
     index: usize,
-    attachment: &MessageAttachment,
+    label: SharedString,
+    type_label: SharedString,
     action: UserMessageAttachmentAction,
     entity: WeakEntity<VibexWorkbench>,
     locale: locale::ResolvedLocale,
     cx: &App,
 ) -> Attachment {
-    let label: SharedString = attachment.display_label().to_string().into();
-    let type_label = user_message_attachment_type_label(attachment, locale);
     let open_label: SharedString = locale::text_for(locale, "Open", "打开", "開啟").into();
     let action_label: SharedString = format!(
         "{}: {label}",
@@ -152461,7 +154504,7 @@ mod tests {
             .map(|(renderer, _)| renderer)
             .expect("right rail activity renderer should remain inspectable");
 
-        assert!(renderer.contains("on_drag(RightRailActivityDrag { activity }"));
+        assert!(renderer.contains("RightRailActivityDrag {"));
         assert!(renderer.contains("DragMoveEvent<RightRailActivityDrag>"));
         assert!(renderer.contains("on_drop("));
         assert!(renderer.contains("right_rail_activity_drop_line(position, cx)"));
@@ -152474,6 +154517,60 @@ mod tests {
             .expect("the drop handler should remain inspectable");
         assert!(drop.contains("self.ui_state.right_rail.activity_order = next"));
         assert!(drop.contains("self.queue_ui_state()"));
+    }
+
+    #[test]
+    fn the_activity_order_interleaves_and_reorders_plugins_with_builtins() {
+        let todo = crate::plugin_slots::PluginSlotKey::new(
+            vibex_core::PluginId::parse("vibex-ai.todo").unwrap(),
+            "todo-panel",
+        );
+        let focus = crate::plugin_slots::PluginSlotKey::new(
+            vibex_core::PluginId::parse("vibex-ai.focus-pomodoro").unwrap(),
+            "focus-studio",
+        );
+        let notion = crate::plugin_slots::PluginSlotKey::new(
+            vibex_core::PluginId::parse("vibex-ai.notion-connector").unwrap(),
+            "notion-explorer",
+        );
+
+        let initial = resolved_right_rail_bar_order(&[], &[todo.clone(), focus.clone()]);
+        assert_eq!(
+            initial.last(),
+            Some(&RightRailBarItem::Plugin(focus.clone()))
+        );
+
+        // Dragging a plugin before Files places it between Editor and Files.
+        let moved_ids = reordered_right_rail_bar_ids(
+            &[],
+            &initial,
+            &RightRailBarItem::Plugin(focus.clone()),
+            &RightRailBarItem::Builtin(RightRailActivity::Files),
+            RightRailActivityDropPosition::Before,
+        );
+        let resolved = resolved_right_rail_bar_order(&moved_ids, &[todo.clone(), focus.clone()]);
+        assert_eq!(
+            &resolved[..3],
+            &[
+                RightRailBarItem::Builtin(RightRailActivity::Editor),
+                RightRailBarItem::Plugin(focus.clone()),
+                RightRailBarItem::Builtin(RightRailActivity::Files),
+            ]
+        );
+
+        // Switching to a remote authority that only has Notion preserves the
+        // saved local `plugin:*` positions when reordering Notion.
+        let remote_initial = resolved_right_rail_bar_order(&moved_ids, &[notion.clone()]);
+        let after_remote_drag = reordered_right_rail_bar_ids(
+            &moved_ids,
+            &remote_initial,
+            &RightRailBarItem::Plugin(notion.clone()),
+            &RightRailBarItem::Builtin(RightRailActivity::Editor),
+            RightRailActivityDropPosition::Before,
+        );
+        assert!(after_remote_drag.contains(&focus.persisted_id()));
+        assert!(after_remote_drag.contains(&todo.persisted_id()));
+        assert_eq!(after_remote_drag[0], notion.persisted_id());
     }
 
     /// Closing the editor panel collapses it, and the rail's logo button
@@ -153338,14 +155435,26 @@ mod tests {
     #[test]
     fn modifier_selected_sidebar_rows_use_stronger_contrast_than_active_rows() {
         let light_accent = theme::semantic_color("sidebar-accent", false);
-        let light_active = sidebar_selected_session_background(light_accent, false);
-        let light_move = sidebar_move_selected_background(light_accent, false);
+        let dark_accent = theme::semantic_color("sidebar-accent", true);
+
+        // Standard (non-frosted) sidebar increases contrast by shifting lightness.
+        let light_active = sidebar_selected_session_background_for(light_accent, false, false);
+        let light_move = sidebar_move_selected_background_for(light_accent, false, false);
         assert!(light_move.l < light_active.l);
 
-        let dark_accent = theme::semantic_color("sidebar-accent", true);
-        let dark_active = sidebar_selected_session_background(dark_accent, true);
-        let dark_move = sidebar_move_selected_background(dark_accent, true);
+        let dark_active = sidebar_selected_session_background_for(dark_accent, true, false);
+        let dark_move = sidebar_move_selected_background_for(dark_accent, true, false);
         assert!(dark_move.l > dark_active.l);
+
+        // Frosted-glass sidebar increases contrast by raising foreground wash alpha.
+        let light_frosted_active =
+            sidebar_selected_session_background_for(light_accent, false, true);
+        let light_frosted_move = sidebar_move_selected_background_for(light_accent, false, true);
+        assert!(light_frosted_move.a > light_frosted_active.a);
+
+        let dark_frosted_active = sidebar_selected_session_background_for(dark_accent, true, true);
+        let dark_frosted_move = sidebar_move_selected_background_for(dark_accent, true, true);
+        assert!(dark_frosted_move.a > dark_frosted_active.a);
     }
 
     #[test]
@@ -156024,7 +158133,7 @@ mod tests {
             "the docked rail must survive preview full screen"
         );
         assert!(
-            shell.contains("if agent_open && !new_session_open {\n            shell = shell.child(self.render_right_rail_activity_bar(cx));"),
+            shell.contains("if agent_open {\n            shell = shell.child(self.render_right_rail_activity_bar(cx));"),
             "the activity bar must survive preview full screen"
         );
 
@@ -156262,7 +158371,7 @@ mod tests {
 
     #[test]
     fn detached_preview_panel_is_drawn_by_its_window_only() {
-        let placement = preview_panel_placement(true, true, false, true, true, true, true);
+        let placement = preview_panel_placement(true, true, true, true, true, true);
 
         assert_eq!(placement, PreviewPanelPlacement::default());
         assert!(!placement.docked && !placement.overlay && !placement.fullscreen);
@@ -156271,7 +158380,7 @@ mod tests {
     #[test]
     fn inline_preview_panel_keeps_its_docked_overlay_and_fullscreen_modes() {
         assert_eq!(
-            preview_panel_placement(false, true, false, true, true, false, false),
+            preview_panel_placement(false, true, true, true, false, false),
             PreviewPanelPlacement {
                 docked: true,
                 overlay: false,
@@ -156279,7 +158388,7 @@ mod tests {
             }
         );
         assert_eq!(
-            preview_panel_placement(false, true, false, false, true, true, false),
+            preview_panel_placement(false, true, false, true, true, false),
             PreviewPanelPlacement {
                 docked: false,
                 overlay: true,
@@ -156289,7 +158398,7 @@ mod tests {
         // Full screen keeps the docked slot as the panel's host, so the panel
         // never changes hands mid-sweep.
         assert_eq!(
-            preview_panel_placement(false, true, false, true, true, false, true),
+            preview_panel_placement(false, true, true, true, false, true),
             PreviewPanelPlacement {
                 docked: true,
                 overlay: false,
@@ -156299,26 +158408,233 @@ mod tests {
         // A compact shell draws no docked slot, so its full screen panel is
         // hosted by the column instead.
         assert_eq!(
-            preview_panel_placement(false, true, false, false, true, true, true),
+            preview_panel_placement(false, true, false, true, true, true),
             PreviewPanelPlacement {
                 docked: false,
                 overlay: false,
                 fullscreen: true,
             }
         );
-        // A panel that is not open, another workbench tab, and the new-session
-        // panel all keep the workbench column clear.
+        // A panel that is not open or another workbench tab keeps the
+        // workbench column clear.
         assert_eq!(
-            preview_panel_placement(false, true, false, true, false, false, false),
+            preview_panel_placement(false, true, true, false, false, false),
             PreviewPanelPlacement::default()
         );
         assert_eq!(
-            preview_panel_placement(false, false, false, true, true, true, true),
+            preview_panel_placement(false, false, true, true, true, true),
             PreviewPanelPlacement::default()
         );
-        assert_eq!(
-            preview_panel_placement(false, true, true, true, true, true, true),
-            PreviewPanelPlacement::default()
+    }
+
+    #[gpui::test]
+    fn new_session_home_starts_with_activity_bar_only_and_expands_on_demand(
+        cx: &mut TestAppContext,
+    ) {
+        struct NewSessionRightRailProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for NewSessionRightRailProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.workbench.clone()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let window = cx.open_window(gpui::size(px(1_440.0), px(900.0)), |window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            ui_state.workbench.right_rail_visible = true;
+            ui_state.workbench.preview_visible = true;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            NewSessionRightRailProbe { workbench }
+        });
+        cx.run_until_parked();
+        let probe = window.root(cx).expect("probe root");
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+
+        let git_project_id = ProjectId::parse("project_git_home").unwrap();
+        let git_workspace_id = WorkspaceId::parse("workspace_git_home").unwrap();
+        let plain_project_id = ProjectId::parse("project_plain_home").unwrap();
+        let plain_workspace_id = WorkspaceId::parse("workspace_plain_home").unwrap();
+
+        let _ = window.update(cx, |_, window, cx| {
+            workbench.update(cx, |this, cx| {
+                this.runtime_status = RuntimeStatus::Ready;
+                this.startup_loading = false;
+                this.onboarding.open = false;
+                this.last_visibility = WorkbenchVisibility::resolve(1_440, 900);
+                this.workspaces = vec![
+                    (
+                        ProjectRecord {
+                            id: git_project_id.clone(),
+                            name: "git-repo".to_string(),
+                            root_path: "/workspace/git-repo".to_string(),
+                            created_at_ms: 1,
+                            updated_at_ms: 1,
+                        },
+                        WorkspaceRecord {
+                            id: git_workspace_id.clone(),
+                            project_id: git_project_id.clone(),
+                            root_path: "/workspace/git-repo".to_string(),
+                            mode: WorkspaceMode::CurrentCheckout,
+                            created_at_ms: 1,
+                            updated_at_ms: 1,
+                        },
+                    ),
+                    (
+                        ProjectRecord {
+                            id: plain_project_id.clone(),
+                            name: "plain-dir".to_string(),
+                            root_path: "/workspace/plain-dir".to_string(),
+                            created_at_ms: 2,
+                            updated_at_ms: 2,
+                        },
+                        WorkspaceRecord {
+                            id: plain_workspace_id.clone(),
+                            project_id: plain_project_id.clone(),
+                            root_path: "/workspace/plain-dir".to_string(),
+                            mode: WorkspaceMode::CurrentCheckout,
+                            created_at_ms: 2,
+                            updated_at_ms: 2,
+                        },
+                    ),
+                ];
+                this.workspace_contexts.insert(
+                    git_workspace_id.as_str().to_string(),
+                    WorkspaceContextProjection {
+                        project_id: git_project_id.clone(),
+                        project_name: "git-repo".to_string(),
+                        workspace_id: git_workspace_id.clone(),
+                        workspace_mode: WorkspaceMode::CurrentCheckout,
+                        workspace_root: "/workspace/git-repo".to_string(),
+                        branch: Some("main".to_string()),
+                        managed_worktree_id: None,
+                        git_available: true,
+                        git_dirty: false,
+                        worktree_lifecycle_state: None,
+                    },
+                );
+                this.workspace_contexts.insert(
+                    plain_workspace_id.as_str().to_string(),
+                    WorkspaceContextProjection {
+                        project_id: plain_project_id.clone(),
+                        project_name: "plain-dir".to_string(),
+                        workspace_id: plain_workspace_id.clone(),
+                        workspace_mode: WorkspaceMode::CurrentCheckout,
+                        workspace_root: "/workspace/plain-dir".to_string(),
+                        branch: None,
+                        managed_worktree_id: None,
+                        git_available: false,
+                        git_dirty: false,
+                        worktree_lifecycle_state: None,
+                    },
+                );
+
+                // Entering New Session home collapses both right panels by
+                // default so only the slim activity bar shows, while keeping
+                // the persisted session visibility untouched.
+                this.ui_state.workbench.right_rail_visible = true;
+                this.ui_state.workbench.preview_visible = true;
+                this.open_new_session(
+                    Some(NewSessionOpenTarget::Project(git_project_id.clone())),
+                    window,
+                    cx,
+                );
+                assert!(this.new_session_open);
+                assert!(!this.right_rail_panel_open());
+                assert!(!this.preview_panel_open());
+                assert!(!this.code_side_chat_supported);
+                assert!(this.ui_state.workbench.right_rail_visible);
+                assert!(this.ui_state.workbench.preview_visible);
+                assert!(this.selected_session_supports_git());
+                // Even with no selected session yet, creating a preview
+                // terminal resolves the New Session home's selected workspace.
+                assert!(this.selected_session_id.is_none());
+                assert_eq!(
+                    this.preview_terminal_target(),
+                    Some((
+                        git_workspace_id.clone(),
+                        "/workspace/git-repo".to_string(),
+                        WorkspaceMode::CurrentCheckout,
+                        git_project_id.clone(),
+                    ))
+                );
+
+                // Pressing ToggleRightRail expands and collapses the rail on
+                // New Session home without clobbering persisted layout flags.
+                this.toggle_right_rail(cx);
+                assert!(this.right_rail_panel_open());
+                assert!(this.new_session_right_rail_open);
+                this.toggle_right_rail(cx);
+                assert!(!this.right_rail_panel_open());
+                assert!(this.ui_state.workbench.right_rail_visible);
+
+                // Opening Git then switching to a non-Git project falls back
+                // to Files; switching to Temporary Session clears the target.
+                this.open_right_rail_mode(RightRailMode::Git, cx);
+                assert!(this.right_rail_panel_open());
+                assert_eq!(this.right_rail_mode, RightRailMode::Git);
+                this.select_new_session_target(
+                    NewSessionOpenTarget::Project(plain_project_id.clone()),
+                    window,
+                    cx,
+                );
+                assert!(!this.selected_session_supports_git());
+                assert_eq!(this.right_rail_mode, RightRailMode::Files);
+                assert!(this.right_rail_panel_open());
+                assert_eq!(
+                    this.preview_terminal_target(),
+                    Some((
+                        plain_workspace_id.clone(),
+                        "/workspace/plain-dir".to_string(),
+                        WorkspaceMode::CurrentCheckout,
+                        plain_project_id.clone(),
+                    ))
+                );
+
+                // Opening and closing preview on New Session home stays
+                // ephemeral and does not mutate persisted `preview_visible`.
+                this.reveal_code_preview(cx);
+                assert!(this.preview_panel_open());
+                assert!(this.new_session_preview_open);
+                this.collapse_code_preview(cx);
+                assert!(!this.preview_panel_open());
+                assert!(this.ui_state.workbench.preview_visible);
+
+                this.choose_temporary_new_session(window, cx);
+                assert!(this.new_session_target_workspace().is_none());
+                assert!(this.preview_terminal_target().is_none());
+                assert!(!this.selected_session_supports_git());
+            });
+        });
+    }
+
+    #[test]
+    fn new_session_home_keeps_right_rail_without_session_only_activities() {
+        let source = include_str!("app.rs");
+        let activity_bar = source
+            .split_once("    fn render_right_rail_activity_bar(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn open_management("))
+            .map(|(body, _)| body)
+            .expect("right rail activity renderer should remain inspectable");
+        assert!(activity_bar.contains("let child_agents_available = !self.new_session_open"));
+        assert!(activity_bar.contains("let side_chat_session_id = (!self.new_session_open)"));
+        assert!(activity_bar.contains("let computer_available = !self.new_session_open"));
+        assert!(activity_bar.contains(
+            "!self.new_session_open && self.selected_session_phone_device_id().is_some()"
+        ));
+
+        let new_session_panel = source
+            .split_once("    fn render_new_session_panel(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn show_turn_preview_rail("))
+            .map(|(body, _)| body)
+            .expect("new session panel renderer should remain inspectable");
+        assert!(
+            new_session_panel.contains("composer_runtime_controls_are_compact(column_width)"),
+            "new session controls should adapt to the remaining column width when right panels expand"
         );
     }
 
@@ -162900,6 +165216,72 @@ mod tests {
     }
 
     #[test]
+    fn auto_continue_failure_state_backs_off_and_circuit_breaks_identical_and_terminal_errors() {
+        let mut transient = AutoContinueFailureState::default();
+        assert_eq!(
+            transient.next_countdown_seconds(),
+            AUTO_CONTINUE_COUNTDOWN_SECONDS
+        );
+        assert!(!transient.circuit_broken);
+
+        transient.record_failure(Some("acp_rpc_error"));
+        assert!(!transient.circuit_broken);
+        assert_eq!(transient.next_countdown_seconds(), 15);
+
+        transient.record_failure(Some("acp_rpc_error"));
+        assert!(!transient.circuit_broken);
+        assert_eq!(transient.next_countdown_seconds(), 45);
+
+        transient.record_failure(Some("acp_rpc_error"));
+        assert!(
+            transient.circuit_broken,
+            "three identical failures must trip the auto-continue circuit breaker"
+        );
+
+        // Alternating different recoverable errors must also back off and cap.
+        let mut alternating = AutoContinueFailureState::default();
+        for index in 0..(AUTO_CONTINUE_MAX_TOTAL_CONSECUTIVE_FAILURES - 1) {
+            let code = if index % 2 == 0 { "error_a" } else { "error_b" };
+            alternating.record_failure(Some(code));
+            assert!(!alternating.circuit_broken);
+        }
+        alternating.record_failure(Some("error_b"));
+        assert!(alternating.circuit_broken);
+
+        // A turn-fence mismatch must stop immediately without waiting for retries.
+        let mut terminal = AutoContinueFailureState::default();
+        terminal.record_failure(Some("turn_execution_identity_mismatch"));
+        assert!(terminal.circuit_broken);
+    }
+
+    #[test]
+    fn auto_continue_sync_and_countdown_honor_terminal_error_and_circuit_breaker() {
+        let source = include_str!("app.rs");
+        let sync = source
+            .split_once("    fn sync_auto_continue_for_session(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn start_auto_continue_countdown("))
+            .map(|(body, _)| body)
+            .expect("auto-continue sync should remain inspectable");
+        assert!(sync.contains("blocked_by_terminal_error"));
+        assert!(sync.contains("circuit_broken"));
+
+        let start = source
+            .split_once("    fn start_auto_continue_countdown(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn tick_auto_continue_countdown("))
+            .map(|(body, _)| body)
+            .expect("auto-continue countdown start should remain inspectable");
+        assert!(start.contains("next_countdown_seconds"));
+
+        let tick = source
+            .split_once("    fn tick_auto_continue_countdown(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn pause_next_auto_continue("))
+            .map(|(body, _)| body)
+            .expect("auto-continue countdown tick should remain inspectable");
+        assert!(tick.contains("blocked_by_terminal_error"));
+        assert!(tick.contains("circuit_broken"));
+    }
+
+    #[test]
     fn auto_continue_restore_keeps_only_enabled_session_overrides() {
         let mut state = SessionUiState::default();
         state
@@ -165236,7 +167618,7 @@ mod tests {
         assert!(!composer.contains("open-session-usage"));
         assert!(composer.contains(".when(!composer_is_slim, |this| {"));
         assert!(composer.contains(".pb_1()"));
-        assert!(composer.contains(".when(composer_extension_visible, |this|"));
+        assert!(composer.contains("else if composer_extension_visible {"));
         assert!(composer.contains("px(-2.0)"));
         assert!(composer.contains(".blur_radius(px(6.0))"));
         assert!(composer.contains(".px(px(COMPOSER_QUEUE_HORIZONTAL_INSET))"));
@@ -172872,8 +175254,11 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("pub fn render_computer_page("))
             .map(|(body, _)| body)
             .expect("the NSH browser settings page should remain inspectable");
+        assert!(page.contains("BrowserLinkOpenMode::EmbeddedBrowser"));
+        assert!(page.contains("BrowserLinkOpenMode::SystemDefault"));
         assert!(page.contains("BrowserStartPage::Custom"));
         assert!(page.contains("BrowserSearchEngine::Custom"));
+        assert!(page.contains("SettingsCommand::SetBrowserLinkOpenMode("));
         assert!(page.contains("SettingsCommand::SetBrowserStartPage("));
         assert!(page.contains("SettingsCommand::SetBrowserSearchEngine("));
         assert!(
@@ -172888,6 +175273,7 @@ mod tests {
             .and_then(|(_, tail)| tail.split_once("\nimpl Render for FoundationSettings"))
             .map(|(body, _)| body)
             .expect("the NSH command handler should remain inspectable");
+        assert!(handler.contains("self.set_browser_link_open_mode("));
         assert!(handler.contains("self.set_browser_start_page("));
         assert!(handler.contains("self.set_browser_search_engine("));
         assert!(handler.contains("self.set_browser_start_page_url("));
@@ -172897,9 +175283,18 @@ mod tests {
             settings_section_for_query("搜索引擎"),
             Some(SettingsSection::Browser)
         );
+        assert_eq!(
+            settings_section_for_query("网页链接"),
+            Some(SettingsSection::Browser)
+        );
         let english = locale::strings(locale::ResolvedLocale::En);
         assert!(
             settings_search_candidates_for_query("start page", english)
+                .iter()
+                .any(|candidate| candidate.section == SettingsSection::Browser)
+        );
+        assert!(
+            settings_search_candidates_for_query("default app", english)
                 .iter()
                 .any(|candidate| candidate.section == SettingsSection::Browser)
         );
@@ -174059,10 +176454,11 @@ mod tests {
     fn connections_page_only_reads_authored_semantic_roles() {
         let settings_host = include_str!("settings_nsh_host.rs");
         let nsh_host = include_str!("nsh_host.rs");
-        let authored: BTreeSet<&str> = vibex_ui::default_theme(GpuiThemeMode::Dark)
+        let default_dark = vibex_ui::default_theme(GpuiThemeMode::Dark);
+        let authored: BTreeSet<&str> = default_dark
             .tokens
             .iter()
-            .map(|token| token.name)
+            .map(|token| token.name.as_ref())
             .collect();
         let mut checked = 0;
         for (source_name, source) in [("settings_nsh_host", settings_host), ("nsh_host", nsh_host)]
@@ -175823,6 +178219,52 @@ mod tests {
             });
             assert_eq!(active, section, "the section still has to become active");
         }
+    }
+
+    /// Synchronizing the OS window backdrop from a background/runtime event
+    /// must not re-enter `VibexWorkbench` while it is already leased.
+    ///
+    /// Plugin governance patrol, `PluginsChanged::CatalogChanged`, and local
+    /// plugin theme hot-reload all call
+    /// `sync_workbench_window_backdrop_from_handle` inside an active
+    /// `VibexWorkbench` update. Synchronously opening the window handle and
+    /// updating the workbench there double-leases `VibexWorkbench` and panics
+    /// with "cannot update `vibex_desktop::app::VibexWorkbench` while it is
+    /// already being updated". Deferring the window sync lets the outer lease
+    /// return first.
+    #[gpui::test]
+    fn sync_workbench_window_backdrop_from_handle_does_not_reenter_workbench(
+        cx: &mut TestAppContext,
+    ) {
+        struct LeasedWorkbenchProbe {
+            workbench: Entity<VibexWorkbench>,
+        }
+
+        impl Render for LeasedWorkbenchProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let workbench = cx.new(|cx| {
+                let mut ui_state = DesktopUiStateV1::default();
+                ui_state.appearance.locale = LocaleMode::En;
+                VibexWorkbench::with_initial_state(None, ui_state, None, window, cx)
+            });
+            LeasedWorkbenchProbe { workbench }
+        });
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+
+        assert!(
+            workbench.read_with(cx, |wb, _| wb.window_handle.is_some()),
+            "workbench must hold its window handle so backdrop sync exercises it"
+        );
+        workbench.update(cx, |workbench, cx| {
+            workbench.sync_workbench_window_backdrop_from_handle(cx);
+        });
+        cx.run_until_parked();
     }
 
     /// A provisioning event that opens the progress dialog must not re-lease
@@ -179063,7 +181505,7 @@ Intro paragraph.
         // chrome metrics. A collapsed rail is the one state that needs one, and
         // it takes the page the rest of the strip paints rather than a surface
         // of its own choosing.
-        assert!(sidebar.contains(".when(!sidebar_inline_open, |this| this.bg("));
+        assert!(sidebar.contains(".when(!sidebar_inline_open, |this| {"));
         assert!(sidebar.contains(".bg(cx.theme().background)"));
         assert!(!sidebar.contains(".border_r_1()"));
         assert!(sidebar.contains(".px(px(TITLE_BAR_CLUSTER_PAD))"));
@@ -181793,6 +184235,501 @@ Intro paragraph.
     }
 
     #[test]
+    fn local_timeline_load_and_live_paths_materialize_inline_data_images_off_ui_thread() {
+        let home = tempfile::tempdir().expect("temp home");
+        let bucket = home.path().join("clipboard-attachments");
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 2, image::Rgb([10, 20, 30])))
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        // Verify case-insensitive DATA:Image/JPEG;BASE64,... handling too.
+        let data_uri = format!(
+            "  DATA:Image/JPEG;BASE64,{} ",
+            BASE64_STANDARD.encode(&jpeg_bytes)
+        );
+        let make_item = || vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 100,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "local photo".into(),
+                attachments: vec![MessageAttachment {
+                    label: "photo.jpg".into(),
+                    mime_type: Some("image/jpeg".into()),
+                    uri: Some(data_uri.clone()),
+                    inline_text_offset: Some(0),
+                }],
+                ..Default::default()
+            }),
+        };
+
+        let mut fallback_items = vec![make_item()];
+        materialize_timeline_items_images(&mut fallback_items, None);
+        assert!(timeline_items_have_data_image_attachment(&fallback_items));
+
+        let mut materialized_items = vec![make_item()];
+        materialize_timeline_items_images(&mut materialized_items, Some(&bucket));
+        assert!(!timeline_items_have_data_image_attachment(
+            &materialized_items
+        ));
+        let vibex_core::TimelinePayload::UserMessage(msg) = &materialized_items[0].payload else {
+            panic!("expected UserMessage");
+        };
+        let uri = msg.attachments[0].uri.as_deref().expect("rewritten uri");
+        assert!(uri.starts_with("file://"));
+        let local = attachment_local_path(uri).expect("local path");
+        assert_eq!(std::fs::read(&local).expect("cached bytes"), jpeg_bytes);
+
+        // Verify all local, remote, older-page, group, child, and live paths
+        // wire clipboard-attachment materialization off the UI thread.
+        let source = include_str!("app.rs");
+        for (name, opener, closer, needle) in [
+            (
+                "local timeline load",
+                "    fn load_agent_session_timeline(",
+                "\n    /// What the rail and a delegation preview read",
+                "prepare_with_older_in(",
+            ),
+            (
+                "remote timeline load",
+                "    fn load_agent_session_timeline_remote(",
+                "\n    /// `window` says how the read may answer",
+                "prepare_with_older_in(",
+            ),
+            (
+                "older timeline load",
+                "    fn load_older_agent_timeline(",
+                "\n    /// Merges an older page into the borrowed view.",
+                "materialize_timeline_items_images(",
+            ),
+            (
+                "group timeline load",
+                "    fn load_session_group_view(",
+                "\n    /// Releases the views of sessions that just left a group.",
+                "materialize_timeline_items_images(",
+            ),
+            (
+                "child agent timeline load",
+                "    fn ensure_child_agent_timeline(",
+                "\n    fn apply_child_agent_timeline_events(",
+                "materialize_timeline_items_images(",
+            ),
+            (
+                "local event stream",
+                "    fn attach_event_stream(",
+                "\n    fn toggle_runtime_manager(",
+                "materialize_timeline_item_images(",
+            ),
+            (
+                "poll fallback",
+                "    fn start_agent_poll(",
+                "\n    fn apply_live_timeline_batch(",
+                "materialize_timeline_items_images(",
+            ),
+        ] {
+            let body = source
+                .split_once(opener)
+                .and_then(|(_, tail)| tail.split_once(closer))
+                .map(|(body, _)| body)
+                .unwrap_or_else(|| panic!("{name} should remain inspectable"));
+            assert!(
+                body.contains(needle),
+                "{name} must materialize inline data:image attachments off the UI thread ({needle})"
+            );
+        }
+    }
+
+    #[test]
+    fn render_user_message_row_avoids_per_frame_attachment_cloning_and_sync_decode() {
+        let large_data_uri = format!("data:image/jpeg;base64,{}", "A".repeat(256 * 1024));
+        let large_blob_uri = format!(
+            "data:application/octet-stream;base64,{}",
+            "B".repeat(64 * 1024)
+        );
+        let attachments = vec![
+            MessageAttachment {
+                label: "shot.jpg".into(),
+                mime_type: Some("image/jpeg".into()),
+                uri: Some(large_data_uri),
+                inline_text_offset: Some(0),
+            },
+            MessageAttachment {
+                label: "blob.bin".into(),
+                mime_type: Some("application/octet-stream".into()),
+                uri: Some(large_blob_uri),
+                inline_text_offset: None,
+            },
+        ];
+
+        // Display-order ordering returns borrowed references and original slot indexes.
+        let ordered = user_message_attachments_in_display_order("check this", &attachments);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].0, 0);
+        assert!(std::ptr::eq(ordered[0].1, &attachments[0]));
+        assert_eq!(ordered[1].0, 1);
+        assert!(std::ptr::eq(ordered[1].1, &attachments[1]));
+
+        // Inline document actions store lightweight AttachmentIndex(0) instead of cloning
+        // the large data URI, and unresolvable data: blobs never copy base64 into Markdown.
+        let (doc, actions, _) = user_message_inline_document_with_mentions(
+            "check this",
+            &attachments,
+            &[],
+            &[],
+            locale::ResolvedLocale::En,
+            Some("/work/vibex"),
+        );
+        assert_eq!(
+            actions.get("vibex-attachment:0"),
+            Some(&UserMessageAttachmentAction::PreviewImage(
+                UserMessageImagePreviewTarget::AttachmentIndex(0),
+            ))
+        );
+        assert!(
+            doc.len() < 1024,
+            "inline user message markdown must not embed raw data: payloads (got {} bytes)",
+            doc.len()
+        );
+
+        let source = include_str!("app.rs");
+        let resolve = source
+            .split_once("    fn resolve_user_message_row_metadata<'a>(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn render_user_message_row("))
+            .map(|(body, _)| body)
+            .expect("resolve_user_message_row_metadata should remain inspectable");
+        assert!(resolve.contains("&'a [MessageAttachment]"));
+        assert!(!resolve.contains("message.attachments.clone()"));
+
+        let menu_ctx = source
+            .split_once("struct UserMessageMenuContext {")
+            .and_then(|(_, tail)| tail.split_once("\nstruct AgentMessageMenuContext {"))
+            .map(|(body, _)| body)
+            .expect("UserMessageMenuContext should remain inspectable");
+        assert!(!menu_ctx.contains("MessageAttachment"));
+
+        let thumbnail = source
+            .split_once("    fn user_message_attachment_thumbnail(")
+            .and_then(|(_, tail)| tail.split_once("\n    fn user_message_body_max_width("))
+            .map(|(body, _)| body)
+            .expect("user_message_attachment_thumbnail should remain inspectable");
+        assert!(
+            !thumbnail.contains("data_url_image("),
+            "thumbnail path must not synchronously decode data URIs on the UI thread"
+        );
+    }
+
+    #[gpui::test]
+    fn user_message_4k_jpeg_thumbnails_downscale_off_thread_keep_full_res_preview_and_release_on_session_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct ThumbnailRenderProbe {
+            workbench: Entity<VibexWorkbench>,
+            row: Option<TimelineRow>,
+        }
+
+        impl Render for ThumbnailRenderProbe {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let row = self.row.clone();
+                self.workbench.update(cx, |this, cx| {
+                    this.release_preview_textures(window);
+                    if let Some(row) = row.as_ref() {
+                        this.render_user_message_row(
+                            row,
+                            Some("turn-1"),
+                            UserMessageTurnState {
+                                latest: true,
+                                complete: true,
+                            },
+                            window,
+                            cx,
+                        )
+                    } else {
+                        div().into_any_element()
+                    }
+                })
+            }
+        }
+
+        cx.update(gpui_component::init);
+        cx.update(gpui_tokio::init);
+        let home = tempfile::tempdir().expect("temp home");
+        let jpeg_path = home.path().join("4k-photo.jpg");
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            3840,
+            2160,
+            image::Rgb([210, 60, 30]),
+        ))
+        .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+        .expect("encode 4k jpeg");
+        std::fs::write(&jpeg_path, &jpeg_bytes).expect("write 4k jpeg");
+
+        let mut png_2k_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2048,
+            1024,
+            image::Rgba([30, 120, 220, 255]),
+        ))
+        .write_to(&mut Cursor::new(&mut png_2k_bytes), image::ImageFormat::Png)
+        .expect("encode 2k png");
+        let inline_data_uri = format!(
+            "data:image/png;base64,{}",
+            BASE64_STANDARD.encode(&png_2k_bytes)
+        );
+
+        let session_a = VibexSessionId::parse("session_img_heavy").unwrap();
+        let session_b = VibexSessionId::parse("session_regular").unwrap();
+        let item_id = vibex_core::TimelineItemId::new();
+        let file_uri = url::Url::from_file_path(&jpeg_path)
+            .expect("file url")
+            .to_string();
+        let item = vibex_core::TimelineItem {
+            id: item_id.clone(),
+            session_id: session_a.clone(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(UserMessagePayload {
+                text: "inspect both images".into(),
+                attachments: vec![
+                    MessageAttachment {
+                        label: "4k-photo.jpg".into(),
+                        mime_type: Some("image/jpeg".into()),
+                        uri: Some(file_uri),
+                        inline_text_offset: Some(0),
+                    },
+                    MessageAttachment {
+                        label: "2k-inline.png".into(),
+                        mime_type: Some("image/png".into()),
+                        uri: Some(inline_data_uri),
+                        inline_text_offset: None,
+                    },
+                ],
+                ..Default::default()
+            }),
+        };
+        let (probe, cx) = cx.add_window_view(|window, cx| {
+            let mut ui_state = DesktopUiStateV1::default();
+            ui_state.appearance.locale = LocaleMode::En;
+            let workbench =
+                cx.new(|cx| VibexWorkbench::with_initial_state(None, ui_state, None, window, cx));
+            cx.observe(&workbench, |_, _, cx| cx.notify()).detach();
+            ThumbnailRenderProbe {
+                workbench,
+                row: None,
+            }
+        });
+        let workbench = probe.read_with(cx, |probe, _| probe.workbench.clone());
+
+        // Drain the deferred startup hook from `with_initial_state` and cancel
+        // its background runtime boot so it does not wipe our synthetic session.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let row = workbench.update(cx, |this, _| {
+            this.boot_task = None;
+            this.config = Some(vibex_desktop_runtime::DesktopRuntimeConfig::isolated_test(
+                home.path(),
+            ));
+            this.selected_session_id = Some(session_a.clone());
+            this.view_session_id = Some(session_a.clone());
+            this.timeline
+                .replace_authoritative(session_a.clone(), vec![item]);
+            this.conversation_turns_cached()[0]
+                .user_row
+                .clone()
+                .expect("projected user row")
+        });
+        probe.update(cx, |probe, cx| {
+            probe.row = Some(row.clone());
+            cx.notify();
+        });
+
+        // Frame 1: triggers off-UI-thread thumbnail decode without entering GPUI's
+        // unbounded `loading_assets` cache.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let file_resource = gpui::ImageSource::Resource(gpui::Resource::Path(Arc::<Path>::from(
+            jpeg_path.clone().into_boxed_path(),
+        )));
+        cx.update(|_, cx| {
+            assert!(
+                !file_resource.is_asset_cached(cx),
+                "64x64 thumbnails must not decode full 4K files through GPUI loading_assets"
+            );
+        });
+
+        // Finish off-UI-thread decodes and paint the compact thumbnails.
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        let (jpeg_thumb_weak, png_thumb_weak, jpeg_thumb_id, rev_after_ready) =
+            workbench.update(cx, |this, cx| {
+                let (attachments, _, _, _) = this.resolve_user_message_row_metadata(&row);
+                let att0 = attachments[0].clone();
+                let att1 = attachments[1].clone();
+                let Some(UserMessageThumbnailSource::Ready(jpeg_thumb)) =
+                    this.user_message_attachment_thumbnail(&att0, cx)
+                else {
+                    panic!("4K JPEG thumbnail should be Ready after background decode");
+                };
+                let Some(UserMessageThumbnailSource::Ready(png_thumb)) =
+                    this.user_message_attachment_thumbnail(&att1, cx)
+                else {
+                    panic!("2K inline PNG thumbnail should be Ready after background decode");
+                };
+                assert_eq!(jpeg_thumb.size(0).width.0, 256);
+                assert_eq!(jpeg_thumb.size(0).height.0, 144);
+                assert_eq!(png_thumb.size(0).width.0, 256);
+                assert_eq!(png_thumb.size(0).height.0, 128);
+                assert!(
+                    !file_resource.is_asset_cached(cx),
+                    "4K file must still stay out of GPUI loading_assets when only thumbnails paint"
+                );
+                (
+                    Arc::downgrade(&jpeg_thumb),
+                    Arc::downgrade(&png_thumb),
+                    jpeg_thumb.id,
+                    this.view.user_message_thumbnail_cache.revision(),
+                )
+            });
+
+        // Verify the compact thumbnail texture is uploaded in the window's atlas,
+        // and re-rendering the row does not churn thumbnail cache revision.
+        cx.update(|window, cx| {
+            assert!(window.has_image_frame_atlas_entry(jpeg_thumb_id, 0));
+            window.draw(cx).clear(cx);
+        });
+        workbench.read_with(cx, |this, _| {
+            assert_eq!(
+                this.view.user_message_thumbnail_cache.revision(),
+                rev_after_ready,
+                "steady-state re-renders must hit thumbnail cache without invalidation churn"
+            );
+        });
+
+        // Clicking the thumbnail still opens the full-resolution 3840x2160 preview,
+        // and closing it removes the full-res asset from GPUI's cache.
+        workbench.update_in(cx, |this, window, cx| {
+            let locator = this.user_message_row_attachment_locator(&row);
+            this.open_user_message_attachment_for_row(
+                Some(&locator),
+                UserMessageAttachmentAction::PreviewImage(
+                    UserMessageImagePreviewTarget::AttachmentIndex(0),
+                ),
+                window,
+                cx,
+            );
+            let preview = this
+                .attachment_image_preview
+                .as_ref()
+                .expect("clicking thumbnail must open full-res preview");
+            assert_eq!(preview.intrinsic_size, Some((3840, 2160)));
+            assert_eq!(preview.image_source.as_ref(), jpeg_path.as_path());
+            this.close_attachment_preview(cx);
+            assert!(this.attachment_image_preview.is_none());
+            assert!(!file_resource.is_asset_cached(cx));
+        });
+
+        // Switching away from the image-heavy session to a regular session releases
+        // Session A's cached thumbnails and drops their GPU sprite-atlas tiles.
+        workbench.update(cx, |this, cx| {
+            this.selected_session_id = Some(session_b.clone());
+            let _ = this.borrow_session_view(&session_b);
+            this.release_inactive_session_view_image_resources(cx);
+            let parked_a = this
+                .session_views
+                .get(session_a.as_str())
+                .expect("session A parked");
+            assert!(parked_a.user_message_thumbnail_cache.is_empty());
+            assert!(parked_a.timeline_turn_views.is_empty());
+            cx.notify();
+        });
+        probe.update(cx, |probe, cx| {
+            probe.row = None;
+            cx.notify();
+        });
+
+        // Draw one clean frame for Session B so GPUI's `finish_frame` evicts
+        // the inactive sprite-atlas tiles dropped by `cx.drop_image`.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(
+                !window.has_image_frame_atlas_entry(jpeg_thumb_id, 0),
+                "GPU atlas tile must be released after switching away from image-heavy session"
+            );
+        });
+        workbench.read_with(cx, |this, _| {
+            assert!(this.preview_texture_graveyard.is_empty());
+        });
+        assert_eq!(
+            jpeg_thumb_weak.strong_count(),
+            0,
+            "retired JPEG thumbnail RenderImage must be deallocated"
+        );
+        assert_eq!(
+            png_thumb_weak.strong_count(),
+            0,
+            "retired PNG thumbnail RenderImage must be deallocated"
+        );
+
+        // LRU eviction in the active session also retires evicted RenderImages to the graveyard
+        // and drops them on the next frame.
+        let first_weak = workbench.update(cx, |this, _| {
+            let mut first_weak = None;
+            for idx in 0..=USER_MESSAGE_THUMBNAIL_CACHE_LIMIT {
+                let image = Arc::new(RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(16, 16),
+                )]));
+                if idx == 0 {
+                    first_weak = Some(Arc::downgrade(&image));
+                }
+                let retired = this
+                    .view
+                    .user_message_thumbnail_cache
+                    .insert_ready_for_test(
+                        user_message_thumbnails::UserMessageThumbnailKey::DataUri(idx as u64 + 100),
+                        image,
+                    );
+                this.retire_render_images(retired);
+            }
+            assert_eq!(this.preview_texture_graveyard.len(), 1);
+            let first_weak = first_weak.expect("first weak");
+            assert_eq!(first_weak.strong_count(), 1);
+            first_weak
+        });
+        probe.update(cx, |_, cx| cx.notify());
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        workbench.read_with(cx, |this, _| {
+            assert!(this.preview_texture_graveyard.is_empty());
+        });
+        assert_eq!(
+            first_weak.strong_count(),
+            0,
+            "LRU-evicted thumbnail RenderImage must be deallocated after draw"
+        );
+    }
+
+    #[test]
     fn timeline_body_height_estimate_expands_for_long_markdown() {
         assert_eq!(estimated_wrapped_lines("", 72), 1);
         assert_eq!(estimated_wrapped_lines("short", 72), 1);
@@ -184244,7 +187181,7 @@ Intro paragraph.
     }
 
     #[gpui::test]
-    fn multi_file_edit_turn_folds_earlier_diff_cards_and_updates_turn_signatures(
+    fn multi_file_edit_turn_windows_tall_diff_cards_and_updates_turn_signatures_on_row_toggle(
         cx: &mut TestAppContext,
     ) {
         cx.update(gpui_component::init);
@@ -184260,7 +187197,6 @@ Intro paragraph.
             })
             .collect::<Vec<_>>();
         let (_items, turn) = completed_turn_with_file_operations(operations);
-        assert_eq!(turn_file_operation_row_count(&turn), 10);
 
         let (workbench, cx) = cx.add_window_view(|window, cx| {
             VibexWorkbench::with_initial_state(None, DesktopUiStateV1::default(), None, window, cx)
@@ -184274,24 +187210,16 @@ Intro paragraph.
         assert_eq!(file_rows.len(), 10);
 
         workbench.update(cx, |this, _| {
-            for row in &file_rows[..4] {
+            for row in &file_rows {
                 assert!(
-                    this.timeline_file_operation_row_is_folded(&turn, row),
-                    "earlier file edit {} should fold by default",
-                    row.id
-                );
-            }
-            for row in &file_rows[4..] {
-                assert!(
-                    !this.timeline_file_operation_row_is_folded(&turn, row),
-                    "latest 6 file edits ({}) should stay active",
+                    !this.timeline_group_row_expanded(row),
+                    "file edit {} should start collapsed as a single-line activity row",
                     row.id
                 );
             }
 
-            let shape_folded = this.timeline_turn_shape_key(&turn, Some(true));
-            let layout_folded = this.timeline_turn_layout_signature(&turn, Some(true));
-            let estimate_folded = this.timeline_turn_estimate_signature(&turn, Some(true));
+            let layout_collapsed = this.timeline_turn_layout_signature(&turn, Some(true));
+            let estimate_collapsed = this.timeline_turn_estimate_signature(&turn, Some(true));
             let height_exceeds_small_budget = {
                 let units = [
                     TimelineProcessUnit {
@@ -184318,27 +187246,16 @@ Intro paragraph.
                 "2 tall expanded diff cards (>720px) must activate TimelineProcessRun windowing"
             );
 
-            // Expanding a single folded row promotes only that row.
+            // Expanding an individual file diff row invalidates the turn layout and height signatures.
             this.set_timeline_disclosure(file_rows[0].id.clone(), Some(&turn.id), true);
-            assert!(!this.timeline_file_operation_row_is_folded(&turn, &file_rows[0]));
-            assert!(this.timeline_file_operation_row_is_folded(&turn, &file_rows[1]));
-
-            // Unfolding at the turn level unfolds all rows and invalidates turn signatures.
-            let fold_key = timeline_turn_file_edits_fold_key(&turn.id);
-            this.set_timeline_disclosure(fold_key, Some(&turn.id), true);
-            for row in &file_rows {
-                assert!(!this.timeline_file_operation_row_is_folded(&turn, row));
-            }
+            assert!(this.timeline_group_row_expanded(&file_rows[0]));
+            assert!(!this.timeline_group_row_expanded(&file_rows[1]));
             assert_ne!(
-                shape_folded,
-                this.timeline_turn_shape_key(&turn, Some(true))
-            );
-            assert_ne!(
-                layout_folded,
+                layout_collapsed,
                 this.timeline_turn_layout_signature(&turn, Some(true))
             );
             assert_ne!(
-                estimate_folded,
+                estimate_collapsed,
                 this.timeline_turn_estimate_signature(&turn, Some(true))
             );
         });
@@ -189469,7 +192386,7 @@ mod route_picker_tests {
             &parked_summary
         ));
 
-        workbench.update(cx, |this, _cx| {
+        let hydrated_attachment = workbench.update(cx, |this, cx| {
             this.selected_session_id = Some(active_session.clone());
             this.view_session_id = Some(active_session.clone());
             this.timeline.session_id = Some(active_session.clone());
@@ -189509,10 +192426,10 @@ mod route_picker_tests {
             );
             assert!(
                 matches!(
-                    this.user_message_attachment_thumbnail(&hydrated_attachment),
-                    Some(UserMessageThumbnailSource::Decoded(_))
+                    this.user_message_attachment_thumbnail(&hydrated_attachment, cx),
+                    Some(UserMessageThumbnailSource::Loading)
                 ),
-                "hydrated remote image must decode into a thumbnail"
+                "hydrated remote image must schedule off-UI-thread thumbnail decode"
             );
 
             // Parked group-pane view also receives hydrated detail while active_session stays selected.
@@ -189540,6 +192457,17 @@ mod route_picker_tests {
                     .is_some_and(|uri| uri.starts_with("data:image/png;base64,"))
             );
             assert_eq!(this.view_session_id.as_ref(), Some(&active_session));
+            hydrated_attachment
+        });
+        cx.run_until_parked();
+        workbench.update(cx, |this, cx| {
+            assert!(
+                matches!(
+                    this.user_message_attachment_thumbnail(&hydrated_attachment, cx),
+                    Some(UserMessageThumbnailSource::Ready(_))
+                ),
+                "hydrated remote image thumbnail must finish decoding off the UI thread"
+            );
         });
     }
 

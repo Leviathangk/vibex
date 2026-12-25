@@ -202,6 +202,10 @@ function validatePackaging() {
     "the PATH helper edits HKCU, so the NSIS installer must stay currentUser"
   );
   assert(
+    windowsConfig.includes('compression = "lzma"'),
+    "the Windows NSIS installer must use lzma compression"
+  );
+  assert(
     source("scripts/build-channel.mjs").includes('"vibex-installer-env"'),
     "the channel build does not build the Windows PATH helper"
   );
@@ -303,6 +307,7 @@ function validatePackaging() {
   for (const required of [
     "gcc-aarch64-linux-gnu",
     "g++-aarch64-linux-gnu",
+    "/usr/aarch64-linux-gnu/bin/ld.lld",
     "libwebkit2gtk-4.1-dev:arm64",
     "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
   ]) {
@@ -748,15 +753,25 @@ function validatePackaging() {
     "macOS release packaging must sign the app bundle before the dmg is assembled"
   );
   assert(
+    desktopReleaseScript.includes("compressMacosDmg(dmg)"),
+    "macOS release packaging must repack the dmg with ULMO (LZMA) compression"
+  );
+  assert(
     desktopReleaseScript.includes("verifyMacosDmg(dmg,"),
     "macOS release packaging must verify the app signature inside the dmg"
+  );
+  assert(
+    desktopReleaseScript.indexOf("compressMacosDmg(dmg)") <
+      desktopReleaseScript.indexOf("verifyMacosDmg(dmg,"),
+    "macOS release packaging must verify the signature after ULMO dmg repacking"
   );
   const macosSigningScript = source("scripts/sign-macos-app.mjs");
   for (const required of [
     '"--sign", "-"',
     '"--strict"',
     "Info\\.plist entries=",
-    "Sealed Resources version="
+    "Sealed Resources version=",
+    '"-format", "ULMO"'
   ]) {
     assert(
       macosSigningScript.includes(required),
@@ -775,6 +790,10 @@ function validatePackaging() {
   assert(
     existsSync(path("scripts/build-rpm.mjs")),
     "the Linux rpm builder is missing"
+  );
+  assert(
+    source("scripts/build-rpm.mjs").includes('"_binary_payload w9.xzdio"'),
+    "the Linux rpm builder must xz-compress its binary payload"
   );
   assert(
     desktopReleaseScript.includes("const ARCHITECTURES = new Set([\"x86_64\", \"aarch64\"])"),
@@ -819,6 +838,17 @@ function validatePackaging() {
     buildChannelScript.includes('"--target", target'),
     "channel build script must forward --target to cargo build"
   );
+  for (const required of [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "-fuse-ld=lld",
+    "-Wl,--icf=all"
+  ]) {
+    assert(
+      buildChannelScript.includes(required),
+      `channel build script is missing Linux lld/ICF wiring ${required}`
+    );
+  }
 }
 
 function validateUiStateSafety() {

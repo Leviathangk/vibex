@@ -53,6 +53,35 @@ pub const PLUGIN_MAX_RELEASE_NOTES_CHARS: usize = 4_000;
 pub const PLUGIN_MAX_AGENT_TOOL_NAME_CHARS: usize = 64;
 pub const PLUGIN_THEME_MAX_DECORATIONS: usize = 8;
 pub const PLUGIN_THEME_MAX_SVG_BYTES: usize = 256 * 1024;
+/// Current `nsh` JS runtime version embedded in Vibex Desktop.
+pub const CURRENT_NSH_RUNTIME_VERSION: &str = "0.11.0";
+
+/// Returns `true` when a plugin's optional `nshRuntimeVersion` declaration is
+/// compatible with `current_nsh_version`.
+///
+/// For `0.y.z` runtimes, the minor series (`y`) must match exactly and the
+/// required patch must not exceed the host's patch (`0.11.x` only accepts
+/// `0.11.<=x`), preventing silent breakage across `0.11 -> 0.12` upgrades.
+/// For `>= 1.0.0`, the major version must match and `required <= current`.
+pub fn is_nsh_runtime_version_compatible(
+    required: Option<&str>,
+    current_nsh_version: &str,
+) -> bool {
+    let Some(raw) = required.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Ok(req) = Version::parse(raw) else {
+        return false;
+    };
+    let Ok(cur) = Version::parse(current_nsh_version.trim()) else {
+        return true;
+    };
+    if cur.major == 0 {
+        req.major == 0 && req.minor == cur.minor && req.patch <= cur.patch
+    } else {
+        req.major == cur.major && req <= cur
+    }
+}
 
 /// Whitelisted desktop UI icon slots that theme plugins may override with
 /// static, sanitized SVG icons.
@@ -591,6 +620,7 @@ pub struct PluginMenuContribution {
 #[serde(rename_all = "camelCase")]
 pub struct PluginMcpServerContribution {
     pub id: String,
+    #[serde(default)]
     pub display_name: String,
     pub transport: String,
     #[serde(default)]
@@ -599,8 +629,79 @@ pub struct PluginMcpServerContribution {
     pub args: Vec<String>,
     #[serde(default)]
     pub url: Option<String>,
+    /// Optional environment variable templates for stdio MCP servers. Supports
+    /// `${secret:<settingKey>}`, `${setting:<settingKey>}`, and
+    /// `${oauth:access_token}` placeholders resolved exclusively on the host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Optional HTTP header templates for HTTP/SSE MCP servers. Supports
+    /// `${secret:<settingKey>}`, `${setting:<settingKey>}`, and
+    /// `${oauth:access_token}` placeholders resolved exclusively on the host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub expose_to_agents_by_default: bool,
+}
+
+/// Declarative OAuth 2.0 / PKCE authorization metadata for connector plugins.
+///
+/// Tokens are exchanged and stored strictly inside the host Keychain and are
+/// never returned in plaintext to the plugin QuickJS sandbox; plugins consume
+/// them through `${oauth:access_token}` in host-proxied `vibex.http.request`
+/// headers or contributed MCP servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOAuthContribution {
+    pub provider_name: String,
+    pub authorize_url: String,
+    pub token_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_setting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret_setting: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub pkce: bool,
+    /// Client authentication style when exchanging at `tokenUrl`: `"body"`
+    /// (default, OAuth 2.0 form parameters) or `"basic"` (HTTP Basic Auth,
+    /// required by providers such as Notion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_auth_method: Option<String>,
+    /// Extra query parameters appended to `authorizeUrl` (e.g. `owner=user`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_authorize_params: BTreeMap<String, String>,
+}
+
+/// Non-secret OAuth connection summary exposed to Config Center and
+/// `vibex.auth.status` (never contains plaintext access or refresh tokens).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginOAuthStatus {
+    pub connected: bool,
+    pub provider_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// One declarative hook rule loaded from a plugin's `contributes.hooks` JSON
+/// descriptor (`hooks/*.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHookRule {
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toast_message: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -639,6 +740,8 @@ pub struct PluginContributes {
     pub hooks: Vec<String>,
     #[serde(default)]
     pub agent_tools: Vec<PluginAgentToolContribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<PluginOAuthContribution>,
     #[serde(default)]
     pub settings_schema: Option<Value>,
 }
@@ -777,6 +880,29 @@ impl PluginCapabilities {
     }
 }
 
+/// A declared screenshot asset inside a plugin package (`vibex-plugin.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginScreenshot {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caption_locales: BTreeMap<String, String>,
+}
+
+/// A resolved screenshot URL (local `file://` for installed plugins or public
+/// `https://` for marketplace listings) rendered in the plugin detail gallery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginResolvedScreenshot {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caption_locales: BTreeMap<String, String>,
+}
+
 /// Canonical `vibex-plugin.json` manifest.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -785,6 +911,8 @@ pub struct PluginManifest {
     pub id: PluginId,
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub name_locales: BTreeMap<String, String>,
     pub version: String,
     pub min_vibex_version: String,
     #[serde(default)]
@@ -794,6 +922,10 @@ pub struct PluginManifest {
     pub description: String,
     #[serde(default)]
     pub description_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readme_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PluginScreenshot>,
     #[serde(default)]
     pub category: PluginCategory,
     #[serde(default)]
@@ -948,6 +1080,36 @@ impl PluginManifest {
                 format!("icon path `{icon}` must be a safe relative package path"),
             ));
         }
+        for (tag, rel_readme) in &self.readme_locales {
+            if !is_safe_plugin_relative_path(rel_readme) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_readme_path_invalid",
+                    Some("readmeLocales"),
+                    format!(
+                        "localized README path `{rel_readme}` for `{tag}` must be a safe relative package path"
+                    ),
+                ));
+            }
+        }
+        if self.screenshots.len() > 8 {
+            findings.push(PluginCheckFinding::error(
+                "plugin_manifest_screenshots_limit",
+                Some("screenshots"),
+                "at most 8 preview screenshots may be declared",
+            ));
+        }
+        for shot in &self.screenshots {
+            if !is_safe_plugin_relative_path(&shot.path) {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_screenshot_path_invalid",
+                    Some("screenshots"),
+                    format!(
+                        "screenshot path `{}` must be a safe relative package path",
+                        shot.path
+                    ),
+                ));
+            }
+        }
         if let Some(homepage) = &self.homepage
             && !is_valid_plugin_public_https_url(homepage)
         {
@@ -1043,6 +1205,82 @@ impl PluginManifest {
                         ),
                     ));
                 }
+            }
+            for (k, v) in server.env.iter().chain(server.headers.iter()) {
+                if k.trim().is_empty()
+                    || k.chars().any(char::is_control)
+                    || v.chars().any(char::is_control)
+                {
+                    findings.push(PluginCheckFinding::error(
+                        "plugin_manifest_mcp_header_invalid",
+                        Some("contributes.mcpServers"),
+                        format!(
+                            "MCP server `{}` contains an empty or control-character env/header entry",
+                            server.id
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut declared_commands = BTreeSet::new();
+        for cmd in &self.contributes.commands {
+            if cmd.id.trim().is_empty() || cmd.title.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_command_invalid",
+                    Some("contributes.commands"),
+                    "contributed command must declare non-empty id and title",
+                ));
+            } else {
+                declared_commands.insert(cmd.id.trim().to_owned());
+            }
+        }
+        for menu in &self.contributes.menus {
+            if menu.location.trim().is_empty() || menu.command.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_menu_invalid",
+                    Some("contributes.menus"),
+                    "contributed menu item must declare non-empty location and command",
+                ));
+            } else if !declared_commands.is_empty()
+                && !declared_commands.contains(menu.command.trim())
+            {
+                findings.push(PluginCheckFinding::warning(
+                    "plugin_manifest_menu_command_unknown",
+                    Some("contributes.menus"),
+                    format!(
+                        "menu entry references undeclared command `{}`",
+                        menu.command
+                    ),
+                ));
+            }
+        }
+        if let Some(oauth) = &self.contributes.oauth {
+            if oauth.provider_name.trim().is_empty() {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_oauth_invalid",
+                    Some("contributes.oauth"),
+                    "contributes.oauth.providerName must be non-empty",
+                ));
+            }
+            if !is_valid_plugin_public_https_url(&oauth.authorize_url)
+                || !is_valid_plugin_public_https_url(&oauth.token_url)
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_url_rejected",
+                    Some("contributes.oauth"),
+                    "contributes.oauth authorizeUrl and tokenUrl must be public https:// URLs",
+                ));
+            }
+            if let Some(method) = oauth.token_auth_method.as_deref()
+                && !matches!(method.trim(), "body" | "basic")
+            {
+                findings.push(PluginCheckFinding::error(
+                    "plugin_manifest_oauth_invalid",
+                    Some("contributes.oauth"),
+                    format!(
+                        "unsupported contributes.oauth.tokenAuthMethod `{method}` (expected `body` or `basic`)"
+                    ),
+                ));
             }
         }
         for tool in &self.contributes.agent_tools {
@@ -1365,6 +1603,12 @@ pub struct PluginDetailResponse {
     pub advisories: Vec<PluginAdvisory>,
     #[serde(default)]
     pub readme_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readme_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PluginResolvedScreenshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_status: Option<PluginOAuthStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1424,12 +1668,148 @@ pub struct PluginBatchResult {
     pub failed: BTreeMap<String, String>,
 }
 
+/// Compact preview color swatch (`#RRGGBB` hex colors) extracted from a theme
+/// plugin's declared palette JSON for dark and light modes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginThemeSwatch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dark: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light: Vec<String>,
+}
+
+impl PluginThemeSwatch {
+    pub fn is_empty(&self) -> bool {
+        self.dark.is_empty() && self.light.is_empty()
+    }
+}
+
+fn parse_swatch_hex_rgb(raw: &str) -> Option<(u8, u8, u8, String)> {
+    let trimmed = raw.trim();
+    // Skip alpha-slash notations like `#f3e5c3 / 14%` used for translucent borders.
+    if trimmed.contains('/') {
+        return None;
+    }
+    let hex = trimmed.strip_prefix('#')?;
+    let (r, g, b) = match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            (r, g, b)
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            (r, g, b)
+        }
+        _ => return None,
+    };
+    Some((r, g, b, format!("#{r:02x}{g:02x}{b:02x}")))
+}
+
+fn swatch_color_distance_sq(a: (u8, u8, u8), b: (u8, u8, u8)) -> i32 {
+    let dr = i32::from(a.0) - i32::from(b.0);
+    let dg = i32::from(a.1) - i32::from(b.1);
+    let db = i32::from(a.2) - i32::from(b.2);
+    dr * dr + dg * dg + db * db
+}
+
+fn extract_variant_swatch(semantic: &serde_json::Map<String, Value>) -> Vec<String> {
+    let mut picked_rgb: Vec<(u8, u8, u8)> = Vec::with_capacity(5);
+    let mut picked_hex: Vec<String> = Vec::with_capacity(5);
+
+    let mut push_first = |keys: &[&str], min_dist_sq: i32| {
+        for key in keys {
+            let Some(val) = semantic.get(*key).and_then(Value::as_str) else {
+                continue;
+            };
+            let Some((r, g, b, hex)) = parse_swatch_hex_rgb(val) else {
+                continue;
+            };
+            if picked_rgb
+                .iter()
+                .all(|prev| swatch_color_distance_sq(*prev, (r, g, b)) >= min_dist_sq)
+            {
+                picked_rgb.push((r, g, b));
+                picked_hex.push(hex);
+                return;
+            }
+        }
+    };
+
+    // 1. Canvas background, 2. Elevated surface, 3. Primary brand accent
+    push_first(&["background", "sidebar"], 0);
+    push_first(&["secondary", "card", "sidebar", "muted", "accent"], 64);
+    push_first(&["primary", "sidebar-primary"], 64);
+
+    // 4-5. Up to two perceptually distinct supporting accents (charts / ring / warning)
+    for key in ["chart-1", "chart-2", "chart-3", "ring", "warning", "accent"] {
+        if picked_hex.len() >= 5 {
+            break;
+        }
+        let Some(val) = semantic.get(key).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some((r, g, b, hex)) = parse_swatch_hex_rgb(val) else {
+            continue;
+        };
+        if picked_rgb
+            .iter()
+            .all(|prev| swatch_color_distance_sq(*prev, (r, g, b)) >= 2500)
+        {
+            picked_rgb.push((r, g, b));
+            picked_hex.push(hex);
+        }
+    }
+
+    picked_hex
+}
+
+/// Extracts compact dark/light preview swatches from a `vibex-theme-file.v1`
+/// JSON document (`themes[].mode` + `themes[].semanticColors`).
+pub fn extract_plugin_theme_swatch(theme_json: &Value) -> Option<PluginThemeSwatch> {
+    let themes = theme_json.get("themes")?.as_array()?;
+    let mut swatch = PluginThemeSwatch::default();
+    for entry in themes {
+        let Some(semantic) = entry.get("semanticColors").and_then(Value::as_object) else {
+            continue;
+        };
+        let mode = entry
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let colors = extract_variant_swatch(semantic);
+        if colors.len() < 2 {
+            continue;
+        }
+        if mode == "light" {
+            if swatch.light.is_empty() {
+                swatch.light = colors;
+            }
+        } else if swatch.dark.is_empty() {
+            swatch.dark = colors;
+        }
+    }
+    if swatch.is_empty() {
+        None
+    } else {
+        Some(swatch)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketEntry {
     pub plugin_id: PluginId,
     pub slug: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub name_locales: BTreeMap<String, String>,
     pub publisher: String,
     pub trust_tier: PluginTrustTier,
     pub category: PluginCategory,
@@ -1450,6 +1830,8 @@ pub struct PluginMarketEntry {
     pub has_native_ui: bool,
     pub has_themes: bool,
     pub has_mcp_servers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_swatch: Option<PluginThemeSwatch>,
     pub updated_at_ms: i64,
 }
 
@@ -1458,6 +1840,8 @@ pub struct PluginMarketEntry {
 pub struct PluginMarketVersionInfo {
     pub version: String,
     pub min_vibex_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nsh_runtime_version: Option<String>,
     pub download_url: String,
     pub sha256: String,
     pub size_bytes: u64,
@@ -1472,6 +1856,8 @@ pub struct PluginMarketVersionInfo {
 #[serde(rename_all = "camelCase")]
 pub struct PluginMarketDetailRequest {
     pub plugin_id: PluginId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_locale: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1483,6 +1869,20 @@ pub struct PluginMarketDetail {
     pub advisories: Vec<PluginAdvisory>,
     #[serde(default)]
     pub readme_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub readme_locales: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub screenshots: Vec<PluginResolvedScreenshot>,
+}
+
+/// Authoritative sort order for marketplace catalog discovery results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginMarketSortOrder {
+    #[default]
+    Popular,
+    RecentlyUpdated,
+    Newest,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1494,14 +1894,26 @@ pub struct PluginMarketSearchRequest {
     pub category: Option<PluginCategory>,
     #[serde(default)]
     pub trust_tier: Option<PluginTrustTier>,
+    /// Optional multi-tier trust filter (e.g. `[Official, Verified]`).
+    /// When non-empty, entries match if their `trust_tier` is in `trust_tiers`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_tiers: Vec<PluginTrustTier>,
     #[serde(default)]
     pub publisher: Option<String>,
+    /// Server-side sort order applied across all matching entries before
+    /// pagination slicing.
+    #[serde(default)]
+    pub sort: PluginMarketSortOrder,
     #[serde(default)]
     pub limit: usize,
     #[serde(default)]
     pub offset: usize,
     #[serde(default)]
     pub cursor: Option<String>,
+    /// When true, bypasses the in-memory marketplace catalog cache and forces
+    /// a fresh signed catalog fetch from configured endpoints.
+    #[serde(default)]
+    pub force_refresh: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1901,8 +2313,6 @@ impl RemotePluginAction {
                 | Self::GetMarketDetail { .. }
                 | Self::GetMarketIcon { .. }
                 | Self::InspectInstall { .. }
-                | Self::CheckUpdates
-                | Self::CheckLocal { .. }
                 | Self::PreviewTheme { .. }
                 | Self::GetPublisherAccount
                 | Self::ListMyPublished
@@ -1913,6 +2323,22 @@ impl RemotePluginAction {
     pub const fn is_mutation(&self) -> bool {
         !self.is_read_only()
     }
+}
+
+/// Wire-safe invalidation payload broadcast on the `provider` domain channel
+/// (and emitted on `DesktopEvent`) whenever authoritative plugin state changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemotePluginChangedEvent {
+    /// Installed catalog, lifecycle state, permissions, advisories, or active
+    /// version changed; shells should re-sync plugin slots and management state.
+    CatalogChanged,
+    /// Settings or keychain secret values changed for `plugin_id`; live mounted
+    /// views should receive a `settings.changed` host event.
+    SettingsChanged {
+        #[serde(rename = "pluginId")]
+        plugin_id: PluginId,
+    },
 }
 
 /// Authenticated Remote v2 plugin RPC payload.
@@ -1934,6 +2360,7 @@ mod tests {
             id: PluginId::parse("acme.api-workbench").unwrap(),
             slug: "api-workbench".to_owned(),
             name: "API Workbench".to_owned(),
+            name_locales: BTreeMap::new(),
             version: "1.0.0".to_owned(),
             min_vibex_version: "0.2.0".to_owned(),
             nsh_runtime_version: Some("0.11.0".to_owned()),
@@ -1941,6 +2368,8 @@ mod tests {
             license: "MIT".to_owned(),
             description: "Native HTTP and GraphQL inspector".to_owned(),
             description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
             category: PluginCategory::NativeUi,
             tags: vec!["http".to_owned()],
             icon: Some("assets/icon.svg".to_owned()),
@@ -2043,5 +2472,109 @@ mod tests {
         assert!(delta.has_escalated_permissions);
         assert_eq!(delta.added_permissions, vec!["workspace.write"]);
         assert_eq!(delta.added_agent_tools, vec!["run_request"]);
+    }
+
+    #[test]
+    fn remote_plugin_action_classifies_check_local_and_check_updates_as_mutations() {
+        assert!(RemotePluginAction::ListInstalled.is_read_only());
+        assert!(!RemotePluginAction::ListInstalled.is_mutation());
+        assert!(
+            RemotePluginAction::FetchUiBundle {
+                request: PluginUiBundleRequest {
+                    plugin_id: PluginId::parse("acme.demo").unwrap(),
+                    version: "1.0.0".to_owned(),
+                    entry: "ui/bundle.js".to_owned(),
+                },
+            }
+            .is_read_only()
+        );
+
+        // `CheckLocal` probes host filesystem paths and `CheckUpdates` writes
+        // advisories and quarantines plugins; neither is read-only.
+        let check_local = RemotePluginAction::CheckLocal {
+            request: PluginLocalCheckRequest {
+                directory: "/tmp/example".to_owned(),
+            },
+        };
+        assert!(!check_local.is_read_only());
+        assert!(check_local.is_mutation());
+        assert!(!RemotePluginAction::CheckUpdates.is_read_only());
+        assert!(RemotePluginAction::CheckUpdates.is_mutation());
+        assert!(
+            RemotePluginAction::AttachLocal {
+                request: PluginLocalAttachRequest {
+                    directory: "/tmp/example".to_owned(),
+                    created_by_session_id: None,
+                    approved_permissions: Vec::new(),
+                },
+                idempotency_key: None,
+            }
+            .is_mutation()
+        );
+    }
+
+    #[test]
+    fn remote_plugin_changed_event_json_roundtrips() {
+        let catalog = RemotePluginChangedEvent::CatalogChanged;
+        let val = serde_json::to_value(&catalog).expect("serialize catalog");
+        assert_eq!(val["kind"], "catalog_changed");
+        assert_eq!(
+            serde_json::from_value::<RemotePluginChangedEvent>(val).unwrap(),
+            catalog
+        );
+
+        let settings = RemotePluginChangedEvent::SettingsChanged {
+            plugin_id: PluginId::parse("acme.demo").unwrap(),
+        };
+        let val = serde_json::to_value(&settings).expect("serialize settings");
+        assert_eq!(val["kind"], "settings_changed");
+        assert_eq!(val["pluginId"], "acme.demo");
+        assert_eq!(
+            serde_json::from_value::<RemotePluginChangedEvent>(val).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn extract_plugin_theme_swatch_picks_distinct_dark_and_light_colors() {
+        let doc = serde_json::json!({
+            "schemaVersion": "vibex-theme-file.v1",
+            "themes": [
+                {
+                    "id": "aurora-dark",
+                    "mode": "dark",
+                    "semanticColors": {
+                        "background": "#070c14",
+                        "secondary": "#162438",
+                        "primary": "#2dd4bf",
+                        "chart-1": "#2dd4bf",
+                        "chart-2": "#38bdf8",
+                        "chart-3": "#a78bfa",
+                        "border": "#a0d4ff / 12%"
+                    }
+                },
+                {
+                    "id": "aurora-light",
+                    "mode": "light",
+                    "semanticColors": {
+                        "background": "#f5f9fc",
+                        "secondary": "#e4f0f7",
+                        "primary": "#0d9488",
+                        "chart-1": "#0d9488",
+                        "chart-2": "#0284c7",
+                        "chart-3": "#7c3aed"
+                    }
+                }
+            ]
+        });
+        let swatch = extract_plugin_theme_swatch(&doc).expect("swatch should extract");
+        assert_eq!(
+            swatch.dark,
+            vec!["#070c14", "#162438", "#2dd4bf", "#38bdf8", "#a78bfa"]
+        );
+        assert_eq!(
+            swatch.light,
+            vec!["#f5f9fc", "#e4f0f7", "#0d9488", "#0284c7", "#7c3aed"]
+        );
     }
 }

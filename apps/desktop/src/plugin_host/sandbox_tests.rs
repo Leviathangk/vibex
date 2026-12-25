@@ -60,6 +60,7 @@ fn sample_manifest(capabilities: PluginCapabilities) -> PluginManifest {
         id: PluginId::parse("acme.sandbox-test").expect("valid id"),
         slug: "sandbox-test".to_owned(),
         name: "Sandbox Test".to_owned(),
+        name_locales: BTreeMap::new(),
         version: "1.0.0".to_owned(),
         min_vibex_version: "0.2.0".to_owned(),
         nsh_runtime_version: Some("0.11.0".to_owned()),
@@ -67,6 +68,8 @@ fn sample_manifest(capabilities: PluginCapabilities) -> PluginManifest {
         license: "MIT".to_owned(),
         description: "Sandbox test plugin".to_owned(),
         description_locales: BTreeMap::new(),
+        readme_locales: BTreeMap::new(),
+        screenshots: Vec::new(),
         category: PluginCategory::NativeUi,
         tags: vec![],
         icon: None,
@@ -564,4 +567,51 @@ fn custom_editor_glob_matching_prioritizes_default_over_option() {
             .matching_custom_editors_for_path("src/main.rs")
             .is_empty()
     );
+}
+
+#[test]
+fn slot_manager_effective_grants_fail_closed_when_grants_unloaded() {
+    use vibex_core::{
+        InstalledPlugin, PluginAutoUpdatePolicy, PluginLifecycleState, PluginTrustTier,
+    };
+
+    let (slots, _ui_rx, _watch_rx) = crate::plugin_slots::PluginSlotManager::new(None);
+    let manifest = sample_manifest(PluginCapabilities {
+        workspace: vec!["read".to_owned(), "write".to_owned()],
+        git: vec!["read".to_owned(), "write".to_owned()],
+        storage: true,
+        ..Default::default()
+    });
+    let installed = InstalledPlugin {
+        plugin_id: manifest.id.clone(),
+        slug: manifest.slug.clone(),
+        display_name: manifest.name.clone(),
+        source_kind: PluginSourceKind::Marketplace,
+        trust_tier: PluginTrustTier::Community,
+        category: PluginCategory::NativeUi,
+        lifecycle_state: PluginLifecycleState::Enabled,
+        installed_version: manifest.version.clone(),
+        pinned_version: None,
+        auto_update_policy: PluginAutoUpdatePolicy::Default,
+        expose_tools_to_agents: false,
+        idle_keep_forever: false,
+        source_uri: None,
+        created_by_session_id: None,
+        active_content_sha256: "0".repeat(64),
+        manifest,
+        last_used_at_ms: None,
+        last_error_code: None,
+        last_error_message: None,
+        installed_at_ms: 0,
+        updated_at_ms: 0,
+    };
+
+    let grants = slots.effective_grants_for(&installed);
+    assert!(
+        grants.granted_keys.is_empty(),
+        "unloaded grants map must fail closed with zero granted capabilities"
+    );
+    assert!(!grants.has_rpc("vibex.workspace.writeFile"));
+    assert!(!grants.has_rpc("vibex.git.commit"));
+    assert!(!grants.has_rpc("vibex.storage.kv.set"));
 }

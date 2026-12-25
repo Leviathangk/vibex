@@ -4576,8 +4576,7 @@ fn parse_cursor_store(database: &Path) -> Result<(Value, CursorExtract), String>
             }
             9 => {
                 if let Some(uri) = value.string().filter(|value| !value.trim().is_empty()) {
-                    extract.workspace =
-                        Some(uri.strip_prefix("file://").unwrap_or(uri).to_string());
+                    extract.workspace = Some(vibex_core::decode_file_uri_or_str(uri));
                 }
             }
             14 => {
@@ -6658,8 +6657,10 @@ fn parse_goose_sqlite_timeline(
     for row in rows.flatten() {
         let (role, raw_content, raw_ts) = row;
         let timestamp = sqlite_timestamp_value(raw_ts);
-        let value = serde_json::from_str::<Value>(&raw_content)
-            .unwrap_or_else(|_| Value::String(raw_content));
+        let value = match serde_json::from_str::<Value>(&raw_content) {
+            Ok(value) => value,
+            Err(_) => Value::String(raw_content),
+        };
         append_goose_content_entries(&role, &value, timestamp, &mut timeline);
     }
     require_timeline(timeline)

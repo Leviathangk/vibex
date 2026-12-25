@@ -716,8 +716,10 @@ pub struct SessionHost {
     pub on_close_folder: Action,
     pub on_create_folder: Action,
     pub on_rename_folder: FolderNameAction,
+    pub on_archive_folder: Rc<dyn Fn(&str)>,
     pub on_delete_folder: Rc<dyn Fn(&str)>,
     pub on_rename_group: FolderNameAction,
+    pub on_archive_group: Rc<dyn Fn(&str)>,
     pub on_delete_group: Rc<dyn Fn(&str)>,
     pub on_set_group_members: CreateGroupAction,
     pub on_set_group_pinned: SessionToggle,
@@ -1266,6 +1268,7 @@ impl BotSessionHost {
             on_open_needs_you: noop.clone(),
             chat: crate::screens::bot_chat::BotChatBannerHost {
                 banner: signal(None),
+                turn_activity: signal(None),
                 busy: signal(false),
                 topics_error: signal(None),
                 render_avatar: None,
@@ -1428,6 +1431,7 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         rename: signal(false),
         reschedule: signal(None),
         bot_topics: signal(None),
+        bot_turn_activity_open: signal(false),
         bot_topic_rename: signal(None),
         bot_topic_rename_draft: signal(String::new()),
         bot_room_rename: signal(None),
@@ -1499,6 +1503,10 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
         if overlays.bot_topic_rename.with_untracked(Option::is_some) {
             overlays.bot_topic_rename.set(None);
             dismiss_keyboard();
+            return true;
+        }
+        if overlays.bot_turn_activity_open.get_untracked() {
+            overlays.bot_turn_activity_open.set(false);
             return true;
         }
         if overlays.bot_topics.with_untracked(Option::is_some) {
@@ -1794,6 +1802,11 @@ fn surfaces(host: SessionHost) -> impl IntoElement {
                 Rc::new(|| {}),
             )
         })
+        .child(crate::screens::bot_chat::bot_turn_activity_sheet(
+            overlays.bot_turn_activity_open,
+            host.bot.chat.banner,
+            host.bot.chat.turn_activity,
+        ))
         .child(rename_bot_topic_sheet(&host, overlays))
         .child(rename_bot_room_sheet(&host, overlays))
         .child(create_bot_group_sheet(&host, overlays))
@@ -2133,6 +2146,7 @@ fn shell(
                         active,
                         bot_empty_hero,
                         transcript_bounds,
+                        overlays.bot_turn_activity_open,
                     )
                 }
             },
@@ -4888,26 +4902,26 @@ fn inline_token_activator(
                     && !target.starts_with("http://")
                     && !target.starts_with("https://")
                 {
-                    let path = target.strip_prefix("file://").unwrap_or(target);
-                    on_open_files();
-                    on_open_file(path, None);
-                    tab.set(WorkbenchTab::Files);
-                    pager.open(ShellPage::Workbench);
+                    let path = vibex_ui::decode_file_uri_or_str(target);
+                    if !path.is_empty() {
+                        on_open_files();
+                        on_open_file(&path, None);
+                        tab.set(WorkbenchTab::Files);
+                        pager.open(ShellPage::Workbench);
+                    }
                 }
             }
             InlineTokenKind::File => {
                 if bot_banner.with_untracked(Option::is_some) {
                     return;
                 }
-                let path = token
-                    .target
-                    .trim()
-                    .strip_prefix("file://")
-                    .or_else(|| token.target.trim().strip_prefix("vibex://file/"))
-                    .unwrap_or(token.target.trim());
+                let trimmed = token.target.trim();
+                let path = vibex_ui::local_path_string_from_file_uri(trimmed)
+                    .or_else(|| trimmed.strip_prefix("vibex://file/").map(str::to_string))
+                    .unwrap_or_else(|| trimmed.to_string());
                 if !path.is_empty() {
                     on_open_files();
-                    on_open_file(path, None);
+                    on_open_file(&path, None);
                     tab.set(WorkbenchTab::Files);
                     pager.open(ShellPage::Workbench);
                 }
@@ -11333,6 +11347,8 @@ struct Overlays {
     reschedule: Signal<Option<(String, u64)>>,
     /// Bot whose direct-topics switcher/management sheet is open.
     bot_topics: Signal<Option<String>>,
+    /// Whether the current-turn activity detail sheet for the active Bot is open.
+    bot_turn_activity_open: Signal<bool>,
     /// Bot direct topic `(bot_id, session_id)` currently being renamed.
     bot_topic_rename: Signal<Option<(String, String)>>,
     /// Draft title for the Bot direct-topic rename sheet.
@@ -11744,13 +11760,20 @@ fn folder_menu(
     on_new_session: Rc<dyn Fn(&SidebarRowView)>,
 ) -> Menu {
     let id = row.id.clone();
-    let days = host.sidebar_sections.with_untracked(|sections| {
+    let section = host.sidebar_sections.with_untracked(|sections| {
         sections
             .iter()
             .find(|section| section.kind == SidebarSectionKind::Folder && section.id == id)
-            .and_then(|section| section.auto_archive_after_days)
+            .cloned()
     });
-    let menu = Menu::at(anchor)
+    let days = section
+        .as_ref()
+        .and_then(|section| section.auto_archive_after_days);
+    let has_project_scope = section
+        .as_ref()
+        .is_some_and(|section| section.project_id.is_some())
+        || row.project_id.is_some();
+    let mut menu = Menu::at(anchor)
         .entry(MenuEntry::new(
             icon!("message-square"),
             new_chat_in_folder_label(&row.title),
@@ -11781,7 +11804,7 @@ fn folder_menu(
             },
         ))
         .entry(MenuEntry::new(
-            icon!("package"),
+            icon!("clock"),
             format!(
                 "{} · {}",
                 copy::text("Scheduled archive", "定时归档", "定時封存"),
@@ -11792,6 +11815,15 @@ fn folder_menu(
                 move || sheets.archive.set(Some(id.clone()))
             },
         ));
+    if has_project_scope {
+        let archive = host.on_archive_folder.clone();
+        let archive_id = id.clone();
+        menu = menu.entry(MenuEntry::new(
+            icon!("package"),
+            copy::text("Archive folder", "归档文件夹", "封存資料夾"),
+            move || archive(&archive_id),
+        ));
+    }
     menu.entry(
         MenuEntry::new(
             icon!("trash-2"),
@@ -11902,6 +11934,19 @@ fn group_menu(
                     sheets.members_selected.set(members.clone());
                     sheets.members.set(Some(id.clone()));
                 }
+            },
+        ))
+        .entry(MenuEntry::new(
+            icon!("package"),
+            copy::text(
+                "Archive group and its sessions",
+                "归档会话组及其会话",
+                "封存會話組及其會話",
+            ),
+            {
+                let archive = host.on_archive_group.clone();
+                let archive_id = id.clone();
+                move || archive(&archive_id)
             },
         ))
         .entry(

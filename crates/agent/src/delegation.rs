@@ -22,8 +22,13 @@ use vibex_core::{
 use crate::manager::{AgentDelegationToolConfig, AgentManager};
 
 mod framing;
+pub mod git_credential;
 mod stdio;
 
+pub use git_credential::{
+    GIT_CREDENTIAL_ACTIVATION_ENV, GIT_CREDENTIAL_AUTHORITY_ENV, GIT_CREDENTIAL_ENDPOINT_ENV,
+    GIT_CREDENTIAL_SESSION_ENV, GIT_CREDENTIAL_TOKEN_ENV, run_forge_git_credential_helper,
+};
 pub use stdio::run_delegation_mcp_stdio;
 
 use framing::{encode_json, read_bounded_line, write_frame};
@@ -549,21 +554,51 @@ async fn handle_broker_request(
             )?;
             Ok((value, None))
         }
+        "forge_git_credential" => {
+            let git_host = params
+                .get("host")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    VibexError::validation(
+                        "forge_git_credential_host_missing",
+                        "git credential host is required",
+                    )
+                })?
+                .to_string();
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let value = host
+                .resolve_git_credential(actor.clone(), git_host, path)
+                .await?;
+            Ok((value, None))
+        }
         method => {
-            let tool = VibexUseTool::parse(method).ok_or_else(|| {
-                VibexError::validation(
-                    "agent_delegation_method_not_found",
-                    "delegation method was not found",
-                )
-            })?;
             if !params.is_object() {
                 return Err(VibexError::validation(
                     "agent_delegation_params_invalid",
                     "tool arguments must be an object",
                 ));
             }
-            let value = host.call(actor.clone(), tool, params).await?;
-            Ok((value, Some(tool)))
+            if let Some(tool) = VibexUseTool::parse(method) {
+                let value = host.call(actor.clone(), tool, params).await?;
+                return Ok((value, Some(tool)));
+            }
+            if let Some(value) = host
+                .call_dynamic_tool(actor.clone(), method, params)
+                .await?
+            {
+                return Ok((value, None));
+            }
+            Err(VibexError::validation(
+                "agent_delegation_method_not_found",
+                "delegation method was not found",
+            ))
         }
     }
 }
@@ -586,6 +621,7 @@ fn is_antigravity_always_load_tool(name: &str) -> bool {
 /// is offered. An unavailable host never creates a policy bypass.
 fn list_tools(host: &dyn VibexUseToolHost, actor: &VibexUseActor) -> Value {
     let definitions = host.tool_definitions(actor);
+    let dynamic_definitions = host.dynamic_tool_definitions(actor);
     let legacy = delegation_tool_definitions();
     let mut tools = Vec::new();
     for (definition, canonical_name) in legacy.as_array().into_iter().flatten().zip([
@@ -612,6 +648,13 @@ fn list_tools(host: &dyn VibexUseToolHost, actor: &VibexUseActor) -> Value {
             );
         }
         entry
+    }));
+    tools.extend(dynamic_definitions.into_iter().map(|definition| {
+        json!({
+            "name": definition.name,
+            "description": definition.description,
+            "inputSchema": definition.input_schema,
+        })
     }));
     json!({ "tools": tools })
 }

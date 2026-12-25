@@ -292,14 +292,8 @@ fn remote_inline_image_path_and_mime(
     {
         return None;
     }
-    let path = if let Ok(url) = url::Url::parse(uri)
-        && url.scheme() == "file"
-    {
-        url.to_file_path()
-            .ok()
-            .or_else(|| uri.strip_prefix("file://").map(std::path::PathBuf::from))?
-    } else if let Some(stripped) = uri.strip_prefix("file://") {
-        std::path::PathBuf::from(stripped)
+    let path = if let Some(decoded) = vibex_core::local_path_from_file_uri(uri) {
+        decoded
     } else if std::path::Path::new(uri).is_absolute() {
         std::path::PathBuf::from(uri)
     } else {
@@ -1330,6 +1324,12 @@ fn map_remote_event(event: RemoteInboundEvent) -> BackendEvent {
                 serde_json::from_value::<vibex_core::AgentQuotaLimitNotice>(payload.clone())
         {
             return BackendEvent::AgentQuotaLimitNotice(notice);
+        }
+        if channel == "provider"
+            && let Ok(plugin_event) =
+                serde_json::from_value::<vibex_core::RemotePluginChangedEvent>(payload.clone())
+        {
+            return BackendEvent::PluginsChanged(plugin_event);
         }
     }
     if let Some(projection) = projection_for_domain(channel) {
@@ -11603,6 +11603,33 @@ impl vibex_backend::ForgeBackend for WebRemoteBackend {
         self.forge_rpc(vibex_core::RemoteForgeAction::DraftChangeRequestDescription { input })
     }
 
+    fn list_github_app_profiles(
+        &self,
+    ) -> BackendFuture<'_, Vec<vibex_core::ForgeGitHubAppProfile>> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::ListGitHubAppProfiles)
+    }
+
+    fn save_github_app_profile(
+        &self,
+        input: vibex_core::SaveForgeGitHubAppProfileInput,
+    ) -> BackendFuture<'_, vibex_core::SaveForgeGitHubAppProfileOutcome> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::SaveGitHubAppProfile { input })
+    }
+
+    fn delete_github_app_profile(&self, profile_id: String) -> BackendFuture<'_, bool> {
+        self.forge_rpc(vibex_core::RemoteForgeAction::DeleteGitHubAppProfile { profile_id })
+    }
+
+    fn resolve_github_app_installation(
+        &self,
+        profile_id: String,
+        repo: vibex_core::ForgeRepoRef,
+    ) -> BackendFuture<'_, vibex_core::ResolveGitHubAppInstallationOutcome> {
+        self.forge_rpc(
+            vibex_core::RemoteForgeAction::ResolveGitHubAppInstallation { profile_id, repo },
+        )
+    }
+
     fn list_steward_workflows(
         &self,
         repo_key: Option<String>,
@@ -12270,6 +12297,59 @@ mod tests {
         });
 
         assert_eq!(mapped, BackendEvent::Notification(notification));
+    }
+
+    #[test]
+    fn provider_channel_maps_plugin_changed_payload_and_preserves_plain_invalidation() {
+        let catalog = vibex_core::RemotePluginChangedEvent::CatalogChanged;
+        let mapped_catalog = map_remote_event(RemoteInboundEvent {
+            event: RemoteEventV2 {
+                event_id: EventId::new(),
+                channel: "provider".to_string(),
+                generation: 1,
+                sequence: 1,
+                correlation_id: None,
+                payload: Some(serde_json::to_value(&catalog).unwrap()),
+                emitted_at_ms: unix_timestamp_ms(),
+            },
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(mapped_catalog, BackendEvent::PluginsChanged(catalog));
+
+        let settings = vibex_core::RemotePluginChangedEvent::SettingsChanged {
+            plugin_id: vibex_core::PluginId::parse("acme.panel").unwrap(),
+        };
+        let mapped_settings = map_remote_event(RemoteInboundEvent {
+            event: RemoteEventV2 {
+                event_id: EventId::new(),
+                channel: "provider".to_string(),
+                generation: 1,
+                sequence: 2,
+                correlation_id: None,
+                payload: Some(serde_json::to_value(&settings).unwrap()),
+                emitted_at_ms: unix_timestamp_ms(),
+            },
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(mapped_settings, BackendEvent::PluginsChanged(settings));
+
+        // Payload-less provider invalidation still routes to Management projection.
+        let mapped_plain = map_remote_event(RemoteInboundEvent {
+            event: RemoteEventV2 {
+                event_id: EventId::new(),
+                channel: "provider".to_string(),
+                generation: 1,
+                sequence: 3,
+                correlation_id: None,
+                payload: None,
+                emitted_at_ms: unix_timestamp_ms(),
+            },
+            decision: SyncDecision::Apply,
+        });
+        assert_eq!(
+            mapped_plain,
+            BackendEvent::ProjectionInvalidated(vibex_backend::BackendProjection::Management)
+        );
     }
 
     /// The desktop's Relay writer collapses a backlog of live timeline events

@@ -1355,6 +1355,12 @@ impl AgentManager {
             && let Some(tool) = self.delegation_tool.get()
         {
             let activation_revision = self.vibex_use_activation_revision();
+            let session_token = crate::delegation::session_activation_capability_token(
+                &tool.capability_token,
+                session_id,
+                &tool.authority,
+                activation_revision,
+            );
             resources.mcp_servers.push(ProviderRuntimeMcpServer {
                 id: AGENT_DELEGATION_MCP_SERVER_ID.to_string(),
                 display_name: "Agent delegation".to_string(),
@@ -1368,12 +1374,7 @@ impl AgentManager {
                     ),
                     (
                         "VIBEX_AGENT_DELEGATION_TOKEN".to_string(),
-                        crate::delegation::session_activation_capability_token(
-                            &tool.capability_token,
-                            session_id,
-                            &tool.authority,
-                            activation_revision,
-                        ),
+                        session_token.clone(),
                     ),
                     (
                         "VIBEX_AGENT_DELEGATION_PARENT_SESSION".to_string(),
@@ -1391,6 +1392,35 @@ impl AgentManager {
                 url: None,
                 headers: Vec::new(),
             });
+            // Inject ephemeral Git author/committer + credential-helper config
+            // when this session belongs to a Bot / Bot-delegated Worker on a
+            // repository whose Repo Steward uses a GitHub App identity.
+            if let Some(host) = self.vibex_use_host() {
+                let git_env = host.session_git_identity_env(session_id, Some(&tool.command));
+                if !git_env.is_empty() {
+                    resources.env.extend(git_env);
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_ENDPOINT_ENV.to_string(),
+                        tool.broker_endpoint.clone(),
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_TOKEN_ENV.to_string(),
+                        session_token,
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_SESSION_ENV.to_string(),
+                        session_id.as_str().to_string(),
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_AUTHORITY_ENV.to_string(),
+                        tool.authority.clone(),
+                    ));
+                    resources.env.push((
+                        crate::delegation::GIT_CREDENTIAL_ACTIVATION_ENV.to_string(),
+                        activation_revision.to_string(),
+                    ));
+                }
+            }
         }
         if provider_kind == ProviderKind::Acp
             && enabled_tools.contains(&vibex_core::AgentBuiltinTool::Browser)
@@ -2146,6 +2176,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             title_lock,
+            None,
         )
         .await
     }
@@ -2170,6 +2201,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2191,6 +2223,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2209,6 +2242,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2234,6 +2268,7 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Owned,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2254,6 +2289,31 @@ impl AgentManager {
             SessionForkOrigin::default(),
             SessionCreationAnnouncement::Owned,
             InitialTitleLock::Unlocked,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`Self::create_owned_session_with_id_unlocked_title`], and writes
+    /// `bot_link` in the same SQLite transaction as the `agent_sessions` row so
+    /// hidden `standby_topic` sessions are never observable as unlinked roots
+    /// during deferred runtime initialization.
+    pub async fn create_owned_session_with_id_unlocked_title_and_bot_link(
+        &self,
+        request: CreateAgentSessionRequest,
+        session_id: VibexSessionId,
+        bot_link: vibex_core::BotSessionLink,
+    ) -> VibexResult<AgentSession> {
+        self.create_session_with_timeline_and_materialization(
+            request,
+            Vec::new(),
+            |_| {},
+            InitialRuntimeMaterialization::Deferred,
+            Some(session_id),
+            SessionForkOrigin::default(),
+            SessionCreationAnnouncement::Owned,
+            InitialTitleLock::Unlocked,
+            Some(bot_link),
         )
         .await
     }
@@ -2277,6 +2337,7 @@ impl AgentManager {
             fork,
             SessionCreationAnnouncement::Committed,
             InitialTitleLock::LockIfProvided,
+            None,
         )
         .await
     }
@@ -2292,6 +2353,7 @@ impl AgentManager {
         fork: SessionForkOrigin,
         announcement: SessionCreationAnnouncement,
         title_lock: InitialTitleLock,
+        initial_bot_link: Option<vibex_core::BotSessionLink>,
     ) -> VibexResult<AgentSession>
     where
         F: FnOnce(AgentSession) + Send,
@@ -2448,9 +2510,18 @@ impl AgentManager {
                 ));
             }
         }
-        let copied_items = TimelineRepository::insert_session_and_append_many(
+        if let Some(link) = initial_bot_link.as_ref()
+            && link.session_id != session.id
+        {
+            return Err(VibexError::validation(
+                "bot_session_link_session_mismatch",
+                "initial bot session link does not match created session id",
+            ));
+        }
+        let copied_items = TimelineRepository::insert_session_with_bot_link_and_append_many(
             &mut conn,
             &session,
+            initial_bot_link.as_ref(),
             &initial_timeline,
         )?;
         if let Some(parent_session_id) = side_chat_parent_session_id.as_ref() {
@@ -8530,7 +8601,7 @@ impl AgentManager {
             TimelinePayload::Error(TimelineErrorPayload {
                 code: err.code.clone(),
                 message: provider_error_timeline_message(err),
-                recoverable: true,
+                recoverable: provider_error_is_recoverable(err),
             }),
             err.correlation_id.as_ref(),
             None,
@@ -9605,6 +9676,51 @@ fn describe_runtime_route(route: &vibex_core::AgentRuntimeRouteKey) -> String {
     )
 }
 
+fn provider_error_is_recoverable(err: &VibexError) -> bool {
+    !vibex_core::is_auto_continue_terminal_error_code(&err.code)
+}
+
+fn safe_fence_mismatch_diagnostic_summary(err: &VibexError) -> Option<String> {
+    if !matches!(
+        err.code.as_str(),
+        "turn_execution_identity_mismatch" | "message_submission_runtime_binding_mismatch"
+    ) {
+        return None;
+    }
+    let lookup = |key: &str| {
+        err.diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.key == key)
+            .map(|diagnostic| diagnostic.value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    // Only project product-level and boolean state diagnostics into the
+    // timeline. Internal binding ids, generation numbers, native session ids,
+    // and credentials must never enter public timeline rows.
+    let mut fields: Vec<String> = Vec::new();
+    for (key, label) in [
+        ("mismatchClauses", "clauses"),
+        ("attachmentState", "attachmentState"),
+        ("bindingState", "bindingState"),
+        ("sourceAvailable", "sourceAvailable"),
+        ("selectionMatches", "selectionMatches"),
+        ("converged", "converged"),
+        ("appliedGenerationMatches", "appliedGenerationMatches"),
+        ("requiredModel", "requiredModel"),
+        ("fencedModel", "fencedModel"),
+        ("effectiveModel", "effectiveModel"),
+        ("requiredMode", "requiredMode"),
+        ("effectiveMode", "effectiveMode"),
+        ("requiredReasoningEffort", "requiredReasoningEffort"),
+        ("effectiveReasoningEffort", "effectiveReasoningEffort"),
+    ] {
+        if let Some(value) = lookup(key) {
+            fields.push(format!("{label}={value}"));
+        }
+    }
+    (!fields.is_empty()).then(|| format!("diagnostics: {}", fields.join(", ")))
+}
+
 /// The timeline body for a provider failure: the runtime's own sentence, then
 /// the Agent's explanation of it.
 ///
@@ -9615,7 +9731,7 @@ fn describe_runtime_route(route: &vibex_core::AgentRuntimeRouteKey) -> String {
 /// relayed failure reads as "ACP agent returned a JSON-RPC error" and nothing
 /// else, which is the one thing that never identifies the fault.
 fn provider_error_timeline_message(err: &VibexError) -> String {
-    let mut details: Vec<&str> = Vec::new();
+    let mut details: Vec<String> = Vec::new();
     for key in ["rpcMessage", "stderrSummary"] {
         let Some(detail) = err
             .diagnostics
@@ -9628,10 +9744,16 @@ fn provider_error_timeline_message(err: &VibexError) -> String {
         };
         // Some codes already carry the relayed text in their sentence; a
         // second copy would only make the row longer.
-        if err.message.contains(detail) || details.contains(&detail) {
+        if err.message.contains(detail) || details.iter().any(|existing| existing == detail) {
             continue;
         }
-        details.push(detail);
+        details.push(detail.to_string());
+    }
+    if let Some(summary) = safe_fence_mismatch_diagnostic_summary(err)
+        && !err.message.contains(&summary)
+        && !details.iter().any(|existing| existing == &summary)
+    {
+        details.push(summary);
     }
     if details.is_empty() {
         return err.message.clone();
@@ -11061,6 +11183,51 @@ mod tests {
             super::provider_error_timeline_message(&bare),
             "Agent authentication is required"
         );
+    }
+
+    #[test]
+    fn fence_mismatch_error_is_non_recoverable_and_persists_redacted_diagnostics() {
+        let fence_error = vibex_core::VibexError::conflict(
+            "turn_execution_identity_mismatch",
+            "ACP current attachment does not match the turn execution fence",
+        )
+        .with_diagnostic("mismatchClauses", "selection_mismatch,config_not_converged")
+        .with_diagnostic("fencedBinding", "binding_secret_123")
+        .with_diagnostic("attachmentBinding", "binding_secret_456")
+        .with_diagnostic("fencedGeneration", "52")
+        .with_diagnostic("attachmentGeneration", "51")
+        .with_diagnostic("appliedGeneration", "51")
+        .with_diagnostic("attachmentState", "Committed")
+        .with_diagnostic("sourceAvailable", "true")
+        .with_diagnostic("selectionMatches", "false")
+        .with_diagnostic("converged", "false")
+        .with_diagnostic("appliedGenerationMatches", "false")
+        .with_diagnostic("requiredModel", "remote-magpie/auto/deepseek-v4.1-flash")
+        .with_diagnostic("effectiveModel", "remote-magpie/auto/deepseek-v4.1-flash")
+        .with_diagnostic("requiredMode", "vibex-auto")
+        .with_diagnostic("effectiveMode", "<none>");
+
+        assert!(!super::provider_error_is_recoverable(&fence_error));
+        assert!(super::provider_error_is_recoverable(
+            &vibex_core::VibexError::provider("acp_rpc_error", "temporary network failure")
+        ));
+
+        let rendered = super::provider_error_timeline_message(&fence_error);
+        assert!(rendered.starts_with(
+            "ACP current attachment does not match the turn execution fence\n\ndiagnostics: "
+        ));
+        assert!(rendered.contains("clauses=selection_mismatch,config_not_converged"));
+        assert!(rendered.contains("converged=false"));
+        assert!(rendered.contains("requiredMode=vibex-auto"));
+        assert!(rendered.contains("effectiveMode=<none>"));
+        // Public timeline messages must never expose internal binding ids or
+        // raw activation generation numbers.
+        assert!(!rendered.contains("binding_secret_123"));
+        assert!(!rendered.contains("binding_secret_456"));
+        assert!(!rendered.contains("fencedBinding"));
+        assert!(!rendered.contains("attachmentBinding"));
+        assert!(!rendered.contains("fencedGeneration"));
+        assert!(!rendered.contains("attachmentGeneration"));
     }
 
     /// Attribution names a route model the way the Provider names it.
@@ -17278,6 +17445,25 @@ mod tests {
         })
         .unwrap();
         wait_for_session_state(&manager, &session.id, AgentSessionState::Idle).await;
+        // `SessionEventPump::end_turn` transitions the database state to `Idle`
+        // before publishing the settled session snapshot, compacting streamed
+        // segments, and emitting the completion notification. Wait for the
+        // notification first so all three post-transition side effects have
+        // completed before asserting on the broadcast channels and timeline.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match notifications.recv().await {
+                    Ok(notification) if notification.session_id == session.id => break,
+                    Ok(_) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        panic!("notification channel closed before the settled turn notified");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the settled turn notifies like a prompt turn");
 
         let published = std::iter::from_fn(|| session_updates.try_recv().ok())
             .filter(|update| update.id == session.id)
@@ -17293,11 +17479,6 @@ mod tests {
             live_kinds.contains(&vibex_core::TimelineItemKind::AgentMessageDelta)
                 && live_kinds.contains(&vibex_core::TimelineItemKind::ToolCall),
             "clients see the turn stream live: {live_kinds:?}"
-        );
-        assert!(
-            std::iter::from_fn(|| notifications.try_recv().ok())
-                .any(|notification| notification.session_id == session.id),
-            "the settled turn notifies like a prompt turn"
         );
 
         let conn = manager.open_migrated().unwrap();

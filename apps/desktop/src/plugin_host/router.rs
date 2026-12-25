@@ -7,9 +7,11 @@
 //! engine thread: they dispatch onto the provided Tokio runtime handle and
 //! resolve/reject [`nsh_engine::HostCall`] asynchronously.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -23,7 +25,10 @@ use vibex_core::{
     HelperTarget, PluginDetailRequest, PluginId, PluginManifest, PluginSlotKind, WorkspaceId,
 };
 
+use super::agent_tools::PendingAgentToolCalls;
 use super::diagnostics::{PluginDiagnosticLevel, PluginDiagnosticsRegistry};
+use super::http_proxy::execute_plugin_http_request;
+use super::oauth::run_plugin_oauth_connect;
 use super::sandbox::{
     ALL_VIBEX_HOST_METHODS, EffectivePluginGrants, PLUGIN_WORKSPACE_FILE_MAX_BYTES,
     inspect_plugin_outbound_url, resolve_confined_workspace_path,
@@ -32,6 +37,8 @@ use super::sandbox::{
 const MAX_KV_KEYS_PER_PLUGIN: usize = 500;
 const MAX_KV_BYTES_PER_PLUGIN: usize = 1024 * 1024;
 const THEME_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(500);
+const AGENT_SEND_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const AGENT_SEND_MAX_CHARS: usize = 8_000;
 
 /// Active desktop workspace metadata projected into plugin RPCs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +151,147 @@ pub enum PluginUiHostAction {
         ascii_host: String,
         request: OpenUrlRequest,
     },
+    AgentSendMessage {
+        plugin_id: PluginId,
+        plugin_name: String,
+        text: String,
+        session_id: Option<String>,
+    },
+    AgentPostCard {
+        plugin_id: PluginId,
+        plugin_name: String,
+        title: String,
+        markdown: String,
+        tone: String,
+    },
+    SubscribeTimeline {
+        plugin_id: PluginId,
+        view_id: String,
+        subscribe: bool,
+    },
+    RegisterCommand {
+        plugin_id: PluginId,
+        command_id: String,
+        title: String,
+    },
+    /// Triggers declarative `contributes.hooks` rules on the main window
+    /// (allowing hooks to fire cleanly without double-borrowing `VibexWorkbench`).
+    TriggerHook {
+        event_name: String,
+        payload: Value,
+    },
+}
+
+static KV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn canonicalize_kv_home_dir(home_dir: Option<&Path>) -> Option<PathBuf> {
+    home_dir.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+}
+
+fn unique_kv_temp_path(path: &Path) -> PathBuf {
+    let seq = KV_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("plugin-kv.json");
+    path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn persist_kv_atomic(path: &Path, serialized: &[u8]) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err("plugin KV storage path has no parent directory".to_owned());
+    };
+    fs::create_dir_all(parent).map_err(|err| format!("failed to create plugin KV dir: {err}"))?;
+    let temp_path = unique_kv_temp_path(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> std::io::Result<()> {
+        {
+            let mut file = options.open(&temp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(serialized)?;
+            file.sync_all()?;
+        }
+        fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("failed to persist plugin KV store: {err}"));
+    }
+    Ok(())
+}
+
+/// Shared registry ensuring all mounted plugin views and headless agent tool
+/// workers for the same `(home_dir, plugin_id)` share one authoritative
+/// [`Arc<PluginKvStore>`] instead of disconnected copies.
+#[derive(Clone, Default)]
+pub struct PluginKvStoreRegistry {
+    stores: Arc<Mutex<HashMap<(Option<PathBuf>, PluginId), Arc<PluginKvStore>>>>,
+}
+
+impl PluginKvStoreRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the shared [`Arc<PluginKvStore>`] for `(home_dir, plugin_id)`,
+    /// opening and caching it on first access.
+    pub fn get_or_open(&self, home_dir: Option<&Path>, plugin_id: &PluginId) -> Arc<PluginKvStore> {
+        let key = (canonicalize_kv_home_dir(home_dir), plugin_id.clone());
+        let mut guard = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        let store = Arc::new(PluginKvStore::open(home_dir, plugin_id));
+        guard.insert(key, Arc::clone(&store));
+        store
+    }
+
+    /// Evicts the cached store for a specific `(home_dir, plugin_id)` entry.
+    pub fn evict(&self, home_dir: Option<&Path>, plugin_id: &PluginId) {
+        let key = (canonicalize_kv_home_dir(home_dir), plugin_id.clone());
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    /// Evicts all cached stores for `plugin_id` (e.g. on disable or uninstall).
+    pub fn evict_plugin(&self, plugin_id: &PluginId) {
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, pid), _| pid != plugin_id);
+    }
+
+    /// Retains only cached stores whose `plugin_id` satisfies `predicate`.
+    pub fn retain_plugins<F>(&self, mut predicate: F)
+    where
+        F: FnMut(&PluginId) -> bool,
+    {
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, pid), _| predicate(pid));
+    }
+
+    /// Clears all cached stores (e.g. when switching runtime authorities).
+    pub fn clear(&self) {
+        self.stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
 }
 
 /// Namespaced, bounded JSON KV storage strictly isolated per `plugin_id`.
@@ -153,7 +301,7 @@ pub struct PluginKvStore {
 }
 
 impl PluginKvStore {
-    pub fn open(home_dir: Option<&std::path::Path>, plugin_id: &PluginId) -> Self {
+    pub fn open(home_dir: Option<&Path>, plugin_id: &PluginId) -> Self {
         let storage_path = home_dir.map(|dir| {
             dir.join("plugins")
                 .join("kv")
@@ -202,12 +350,7 @@ impl PluginKvStore {
             ));
         }
         if let Some(path) = &self.storage_path {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|err| format!("failed to create plugin KV dir: {err}"))?;
-            }
-            fs::write(path, &serialized)
-                .map_err(|err| format!("failed to persist plugin KV store: {err}"))?;
+            persist_kv_atomic(path, &serialized)?;
         }
         *guard = candidate;
         Ok(())
@@ -215,14 +358,18 @@ impl PluginKvStore {
 
     pub fn delete(&self, key: &str) -> Result<bool, String> {
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let removed = guard.remove(key).is_some();
-        if removed
-            && let Some(path) = &self.storage_path
-            && let Ok(serialized) = serde_json::to_vec(&*guard)
-        {
-            let _ = fs::write(path, serialized);
+        if !guard.contains_key(key) {
+            return Ok(false);
         }
-        Ok(removed)
+        let mut candidate = guard.clone();
+        candidate.remove(key);
+        if let Some(path) = &self.storage_path {
+            let serialized = serde_json::to_vec(&candidate)
+                .map_err(|err| format!("failed to serialize KV store: {err}"))?;
+            persist_kv_atomic(path, &serialized)?;
+        }
+        *guard = candidate;
+        Ok(true)
     }
 
     pub fn list_keys(&self, prefix: Option<&str>) -> Vec<String> {
@@ -249,7 +396,10 @@ pub struct PluginHostContext {
     pub kv_store: Arc<PluginKvStore>,
     pub diagnostics: PluginDiagnosticsRegistry,
     pub ui_tx: Option<UnboundedSender<PluginUiHostAction>>,
+    pub home_dir: Option<PathBuf>,
+    pub pending_tool_calls: Option<Arc<PendingAgentToolCalls>>,
     theme_last_preview: Mutex<Option<Instant>>,
+    agent_last_send: Mutex<Option<Instant>>,
 }
 
 impl PluginHostContext {
@@ -281,7 +431,10 @@ impl PluginHostContext {
             kv_store,
             diagnostics,
             ui_tx,
+            home_dir: None,
+            pending_tool_calls: None,
             theme_last_preview: Mutex::new(None),
+            agent_last_send: Mutex::new(None),
         }
     }
 
@@ -302,6 +455,24 @@ impl PluginHostContext {
         {
             return Err(
                 "permission/plugin_theme_rate_limited: theme preview is capped at 2 updates/sec"
+                    .to_owned(),
+            );
+        }
+        *guard = Some(now);
+        Ok(())
+    }
+
+    fn check_agent_send_rate_limit(&self) -> Result<(), String> {
+        let mut guard = self
+            .agent_last_send
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some(prev) = *guard
+            && now.duration_since(prev) < AGENT_SEND_MIN_INTERVAL
+        {
+            return Err(
+                "permission/plugin_agent_rate_limited: agent session writes are capped at 1/sec"
                     .to_owned(),
             );
         }
@@ -439,6 +610,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .get("path")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
+            if let Some(rel) = requested_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !vibex_core::is_safe_plugin_relative_path(rel)
+            {
+                call.reject("permission/plugin_capability_denied: unsafe workspace relative path");
+                return;
+            }
             let ws_override = parse_workspace_id(call.data());
             let active_ws = active_workspace_snapshot(ctx);
             if let (Some(backend), Some(handle)) = (&ctx.backend, &ctx.tokio_handle) {
@@ -511,41 +691,46 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 call.reject("validation/missing_path: `path` string is required");
                 return;
             };
+            let ws_override = parse_workspace_id(call.data());
             let active_ws = active_workspace_snapshot(ctx);
-            if let Some(ws) = &active_ws {
-                // Always verify path confinement locally when root is known.
-                match resolve_confined_workspace_path(&ws.root_path, &rel_path) {
-                    Ok(confined) => {
-                        if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
-                            match read_confined_utf8(&confined) {
-                                Ok(content) => {
-                                    call.resolve(json!({ "path": rel_path, "content": content }))
-                                }
-                                Err(msg) => call.reject(msg),
+            let targets_active = ws_override.is_none()
+                || active_ws
+                    .as_ref()
+                    .is_some_and(|ws| ws_override.as_ref() == Some(&ws.workspace_id));
+            let is_local_authority = ctx.home_dir.is_some() || ctx.backend.is_none();
+            match validate_workspace_relative_path(
+                is_local_authority,
+                targets_active,
+                active_ws.as_ref(),
+                &rel_path,
+            ) {
+                Ok(Some(confined)) => {
+                    if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
+                        match read_confined_utf8(&confined) {
+                            Ok(content) => {
+                                call.resolve(json!({ "path": rel_path, "content": content }))
                             }
-                            return;
+                            Err(msg) => call.reject(msg),
                         }
-                    }
-                    Err(err) => {
-                        ctx.diagnostics.record(
-                            &ctx.plugin_id,
-                            PluginDiagnosticLevel::RpcDenied,
-                            "workspace.readFile",
-                            &err.code,
-                            &err.message,
-                        );
-                        call.reject(format!("{}: {}", err.code, err.message));
                         return;
                     }
                 }
-            } else if !vibex_core::is_safe_plugin_relative_path(&rel_path) {
-                call.reject("permission/plugin_capability_denied: unsafe workspace relative path");
-                return;
+                Ok(None) => {}
+                Err((code, message)) => {
+                    ctx.diagnostics.record(
+                        &ctx.plugin_id,
+                        PluginDiagnosticLevel::RpcDenied,
+                        "workspace.readFile",
+                        &code,
+                        &message,
+                    );
+                    call.reject(format!("{code}: {message}"));
+                    return;
+                }
             }
 
-            let ws_id =
-                parse_workspace_id(call.data()).or_else(|| active_ws.map(|w| w.workspace_id));
-            let Some(workspace_id) = ws_id else {
+            let Some(workspace_id) = ws_override.or_else(|| active_ws.map(|w| w.workspace_id))
+            else {
                 call.reject("validation/workspace_missing: no active workspace");
                 return;
             };
@@ -587,44 +772,50 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 ));
                 return;
             }
+            let ws_override = parse_workspace_id(call.data());
             let active_ws = active_workspace_snapshot(ctx);
-            if let Some(ws) = &active_ws {
-                match resolve_confined_workspace_path(&ws.root_path, &rel_path) {
-                    Ok(confined) => {
-                        if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
-                            if let Some(parent) = confined.parent()
-                                && let Err(err) = fs::create_dir_all(parent)
-                            {
-                                call.reject(format!("storage/write_failed: {err}"));
-                                return;
-                            }
-                            match fs::write(&confined, content.as_bytes()) {
-                                Ok(()) => call.resolve(json!({ "ok": true, "path": rel_path })),
-                                Err(err) => call.reject(format!("storage/write_failed: {err}")),
-                            }
+            let targets_active = ws_override.is_none()
+                || active_ws
+                    .as_ref()
+                    .is_some_and(|ws| ws_override.as_ref() == Some(&ws.workspace_id));
+            let is_local_authority = ctx.home_dir.is_some() || ctx.backend.is_none();
+            match validate_workspace_relative_path(
+                is_local_authority,
+                targets_active,
+                active_ws.as_ref(),
+                &rel_path,
+            ) {
+                Ok(Some(confined)) => {
+                    if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
+                        if let Some(parent) = confined.parent()
+                            && let Err(err) = fs::create_dir_all(parent)
+                        {
+                            call.reject(format!("storage/write_failed: {err}"));
                             return;
                         }
-                    }
-                    Err(err) => {
-                        ctx.diagnostics.record(
-                            &ctx.plugin_id,
-                            PluginDiagnosticLevel::RpcDenied,
-                            "workspace.writeFile",
-                            &err.code,
-                            &err.message,
-                        );
-                        call.reject(format!("{}: {}", err.code, err.message));
+                        match fs::write(&confined, content.as_bytes()) {
+                            Ok(()) => call.resolve(json!({ "ok": true, "path": rel_path })),
+                            Err(err) => call.reject(format!("storage/write_failed: {err}")),
+                        }
                         return;
                     }
                 }
-            } else if !vibex_core::is_safe_plugin_relative_path(&rel_path) {
-                call.reject("permission/plugin_capability_denied: unsafe workspace relative path");
-                return;
+                Ok(None) => {}
+                Err((code, message)) => {
+                    ctx.diagnostics.record(
+                        &ctx.plugin_id,
+                        PluginDiagnosticLevel::RpcDenied,
+                        "workspace.writeFile",
+                        &code,
+                        &message,
+                    );
+                    call.reject(format!("{code}: {message}"));
+                    return;
+                }
             }
 
-            let ws_id =
-                parse_workspace_id(call.data()).or_else(|| active_ws.map(|w| w.workspace_id));
-            let Some(workspace_id) = ws_id else {
+            let Some(workspace_id) = ws_override.or_else(|| active_ws.map(|w| w.workspace_id))
+            else {
                 call.reject("validation/workspace_missing: no active workspace");
                 return;
             };
@@ -666,9 +857,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .and_then(Value::as_u64)
                 .map(|v| v as u32);
             let active_ws = active_workspace_snapshot(ctx);
+            let is_local_authority = ctx.home_dir.is_some() || ctx.backend.is_none();
             if let Some(ws) = &active_ws {
-                if let Err(err) = resolve_confined_workspace_path(&ws.root_path, &rel_path) {
-                    call.reject(format!("{}: {}", err.code, err.message));
+                if let Err((code, message)) =
+                    validate_workspace_relative_path(is_local_authority, true, Some(ws), &rel_path)
+                {
+                    call.reject(format!("{code}: {message}"));
                     return;
                 }
                 ctx.emit_ui_action(PluginUiHostAction::OpenFileAt {
@@ -932,6 +1126,123 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 serde_json::to_value(res).map_err(|e| e.to_string())
             });
         }
+        "vibex.agent.sendMessage" | "vibex.bot.sendMessage" => {
+            if let Err(err) = ctx.check_agent_send_rate_limit() {
+                call.reject(err);
+                return;
+            }
+            let Some(text) = call
+                .data()
+                .get("text")
+                .or_else(|| call.data().get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(AGENT_SEND_MAX_CHARS).collect::<String>())
+            else {
+                call.reject("validation/missing_text: non-empty `text` string is required");
+                return;
+            };
+            let session_id = call
+                .data()
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            ctx.emit_ui_action(PluginUiHostAction::AgentSendMessage {
+                plugin_id: ctx.plugin_id.clone(),
+                plugin_name: ctx.manifest.name.clone(),
+                text,
+                session_id,
+            });
+            call.resolve(json!({ "ok": true }));
+        }
+        "vibex.agent.postCard" | "vibex.bot.postCard" => {
+            if let Err(err) = ctx.check_agent_send_rate_limit() {
+                call.reject(err);
+                return;
+            }
+            let title = call
+                .data()
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or(&ctx.manifest.name)
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let Some(markdown) = call
+                .data()
+                .get("markdown")
+                .or_else(|| call.data().get("body"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(AGENT_SEND_MAX_CHARS).collect::<String>())
+            else {
+                call.reject("validation/missing_markdown: non-empty `markdown` string is required");
+                return;
+            };
+            let tone = call
+                .data()
+                .get("tone")
+                .and_then(Value::as_str)
+                .unwrap_or("info")
+                .to_owned();
+            ctx.emit_ui_action(PluginUiHostAction::AgentPostCard {
+                plugin_id: ctx.plugin_id.clone(),
+                plugin_name: ctx.manifest.name.clone(),
+                title,
+                markdown,
+                tone,
+            });
+            call.resolve(json!({ "ok": true }));
+        }
+        "vibex.agent.subscribeTimeline" | "vibex.bot.subscribeTimeline" => {
+            let subscribe = call
+                .data()
+                .get("subscribe")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            ctx.emit_ui_action(PluginUiHostAction::SubscribeTimeline {
+                plugin_id: ctx.plugin_id.clone(),
+                view_id: ctx.view_id.clone(),
+                subscribe,
+            });
+            call.resolve(json!({ "subscribed": subscribe }));
+        }
+        "vibex.agent.tools.respond" => {
+            let Some(call_id) = call
+                .data()
+                .get("callId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                call.reject("validation/missing_call_id: `callId` string is required");
+                return;
+            };
+            let ok = call
+                .data()
+                .get("ok")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let outcome = if ok {
+                Ok(call.data().get("result").cloned().unwrap_or(Value::Null))
+            } else {
+                Err(call
+                    .data()
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("plugin agent tool returned an error")
+                    .to_owned())
+            };
+            let matched = ctx
+                .pending_tool_calls
+                .as_ref()
+                .is_some_and(|pending| pending.resolve(call_id, outcome));
+            call.resolve(json!({ "matched": matched }));
+        }
 
         // -------------------------------------------------------------------
         // vibex.ui.*
@@ -1064,6 +1375,38 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 title,
                 width,
                 height,
+            });
+            call.resolve(json!({ "ok": true }));
+        }
+        "vibex.ui.registerCommand" => {
+            let Some(command_id) = call
+                .data()
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .map(str::to_owned)
+            else {
+                call.reject("validation/missing_command_id: non-empty `id` string is required");
+                return;
+            };
+            let Some(title) = call
+                .data()
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(80).collect::<String>())
+            else {
+                call.reject(
+                    "validation/missing_command_title: non-empty `title` string is required",
+                );
+                return;
+            };
+            ctx.emit_ui_action(PluginUiHostAction::RegisterCommand {
+                plugin_id: ctx.plugin_id.clone(),
+                command_id,
+                title,
             });
             call.resolve(json!({ "ok": true }));
         }
@@ -1205,6 +1548,51 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         }
 
         // -------------------------------------------------------------------
+        // vibex.app.* (host locale & plugin's own non-secret settings)
+        // -------------------------------------------------------------------
+        "vibex.app.locale" => {
+            let nsh_locale = crate::nsh_host::current_nsh_locale();
+            call.resolve(json!({
+                "locale": nsh_locale.shared().tag(),
+                "bcp47": nsh_locale.bcp47(),
+            }));
+        }
+        "vibex.app.settings" => {
+            let mut merged = Map::new();
+            if let Some(props) = ctx
+                .manifest
+                .contributes
+                .settings_schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+            {
+                for (key, prop) in props {
+                    let is_secret = prop.get("format").and_then(Value::as_str) == Some("secret");
+                    if !is_secret && let Some(default_val) = prop.get("default") {
+                        merged.insert(key.clone(), default_val.clone());
+                    }
+                }
+            }
+            if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
+                call.resolve(json!({ "values": merged }));
+                return;
+            }
+            let plugin_id = ctx.plugin_id.clone();
+            spawn_backend_rpc(ctx, call, move |backend| async move {
+                let detail = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest { plugin_id })
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                for entry in detail.settings {
+                    merged.insert(entry.setting_key, entry.value);
+                }
+                Ok(json!({ "values": merged }))
+            });
+        }
+
+        // -------------------------------------------------------------------
         // vibex.mcp.* (strictly scoped to plugin's own declared servers)
         // -------------------------------------------------------------------
         "vibex.mcp.status" => {
@@ -1239,6 +1627,102 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 })
                 .collect();
             call.resolve(json!({ "tools": tools }));
+        }
+
+        // -------------------------------------------------------------------
+        // vibex.http.request (host-signed, secret-injected HTTP proxy)
+        // -------------------------------------------------------------------
+        "vibex.http.request" => {
+            let Some(handle) = ctx.tokio_handle.clone() else {
+                call.reject("capability/runtime_unavailable: async runtime handle is unavailable");
+                return;
+            };
+            let home_dir = ctx.home_dir.clone();
+            let plugin_id = ctx.plugin_id.clone();
+            let grants = ctx.grants.clone();
+            let oauth = ctx.manifest.contributes.oauth.clone();
+            let params = call.data().clone();
+            handle.spawn(async move {
+                match execute_plugin_http_request(
+                    home_dir.as_deref(),
+                    &plugin_id,
+                    &grants,
+                    oauth.as_ref(),
+                    &params,
+                )
+                .await
+                {
+                    Ok(value) => call.resolve(value),
+                    Err(err) => call.reject(err),
+                }
+            });
+        }
+
+        // -------------------------------------------------------------------
+        // vibex.auth.* (plugin-level OAuth 2.0 / PKCE hosted exclusively in Rust)
+        // -------------------------------------------------------------------
+        "vibex.auth.status" => {
+            let Some(home) = ctx.home_dir.as_deref() else {
+                call.resolve(json!({
+                    "connected": false,
+                    "providerName": ctx
+                        .manifest
+                        .contributes
+                        .oauth
+                        .as_ref()
+                        .map(|o| o.provider_name.as_str())
+                        .unwrap_or(&ctx.manifest.name),
+                    "accountLabel": Value::Null,
+                    "expiresAtMs": Value::Null,
+                    "scopes": [],
+                }));
+                return;
+            };
+            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+            match svc.plugin_oauth_status(&ctx.plugin_id) {
+                Ok(status) => match serde_json::to_value(status) {
+                    Ok(val) => call.resolve(val),
+                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                },
+                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+            }
+        }
+        "vibex.auth.connect" => {
+            let Some(oauth) = ctx.manifest.contributes.oauth.clone() else {
+                call.reject(
+                    "validation/oauth_not_declared: plugin does not declare `contributes.oauth`",
+                );
+                return;
+            };
+            let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone())
+            else {
+                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
+                return;
+            };
+            let plugin_id = ctx.plugin_id.clone();
+            handle.spawn(async move {
+                match run_plugin_oauth_connect(&home, &plugin_id, &oauth).await {
+                    Ok(status) => match serde_json::to_value(status) {
+                        Ok(val) => call.resolve(val),
+                        Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                    },
+                    Err(err) => call.reject(err),
+                }
+            });
+        }
+        "vibex.auth.disconnect" => {
+            let Some(home) = ctx.home_dir.as_deref() else {
+                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
+                return;
+            };
+            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+            match svc.clear_plugin_oauth_tokens(&ctx.plugin_id) {
+                Ok(status) => match serde_json::to_value(status) {
+                    Ok(val) => call.resolve(val),
+                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                },
+                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+            }
         }
         _ => {
             call.reject(format!(
@@ -1284,6 +1768,29 @@ fn parse_workspace_id(data: &Value) -> Option<WorkspaceId> {
         .and_then(|s| WorkspaceId::parse(s).ok())
 }
 
+fn validate_workspace_relative_path(
+    is_local_authority: bool,
+    targets_active: bool,
+    active_ws: Option<&PluginWorkspaceSnapshot>,
+    rel_path: &str,
+) -> Result<Option<PathBuf>, (String, String)> {
+    if is_local_authority
+        && targets_active
+        && let Some(ws) = active_ws
+    {
+        resolve_confined_workspace_path(&ws.root_path, rel_path)
+            .map(Some)
+            .map_err(|err| (err.code, err.message))
+    } else if vibex_core::is_safe_plugin_relative_path(rel_path) {
+        Ok(None)
+    } else {
+        Err((
+            "permission/plugin_capability_denied".to_owned(),
+            "unsafe workspace relative path".to_owned(),
+        ))
+    }
+}
+
 fn read_confined_utf8(path: &std::path::Path) -> Result<String, String> {
     let meta = fs::metadata(path).map_err(|err| format!("storage/read_failed: {err}"))?;
     if !meta.is_file() {
@@ -1297,4 +1804,181 @@ fn read_confined_utf8(path: &std::path::Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|err| format!("storage/read_failed: {err}"))?;
     String::from_utf8(bytes)
         .map_err(|err| format!("validation/not_utf8: file is not valid UTF-8: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_authority_workspace_paths_skip_local_canonicalize_while_rejecting_traversal() {
+        let remote_ws = PluginWorkspaceSnapshot {
+            workspace_id: WorkspaceId::new(),
+            project_name: "remote-linux-repo".to_owned(),
+            root_path: PathBuf::from("/nonexistent-remote-host-only/repo"),
+        };
+
+        // Remote authority accepts safe relative paths without touching client disk.
+        let ok = validate_workspace_relative_path(false, true, Some(&remote_ws), "src/main.rs");
+        assert_eq!(ok, Ok(None));
+
+        // Remote authority still rejects path traversal and absolute paths.
+        assert!(
+            validate_workspace_relative_path(false, true, Some(&remote_ws), "../etc/passwd")
+                .is_err()
+        );
+        assert!(
+            validate_workspace_relative_path(false, true, Some(&remote_ws), "/etc/passwd").is_err()
+        );
+
+        // Local authority still runs local disk canonicalize and fails if root is absent.
+        assert!(
+            validate_workspace_relative_path(true, true, Some(&remote_ws), "src/main.rs").is_err()
+        );
+    }
+
+    #[test]
+    fn shared_kv_registry_eliminates_split_brain_across_concurrent_handles() {
+        let home_a = tempfile::tempdir().expect("kv home a");
+        let home_b = tempfile::tempdir().expect("kv home b");
+        let plugin_a = PluginId::parse("acme.shared-kv").expect("valid id");
+        let plugin_b = PluginId::parse("acme.other-kv").expect("valid id");
+
+        let registry = PluginKvStoreRegistry::new();
+        let view_handle = registry.get_or_open(Some(home_a.path()), &plugin_a);
+        // Non-canonical spelling of the same home_dir must return the exact same Arc.
+        let tool_handle = registry.get_or_open(Some(&home_a.path().join(".")), &plugin_a);
+        assert!(
+            Arc::ptr_eq(&view_handle, &tool_handle),
+            "mounted views and headless tools for the same (home_dir, plugin_id) must share one Arc<PluginKvStore>"
+        );
+
+        let other_plugin_handle = registry.get_or_open(Some(home_a.path()), &plugin_b);
+        let other_home_handle = registry.get_or_open(Some(home_b.path()), &plugin_a);
+        assert!(!Arc::ptr_eq(&view_handle, &other_plugin_handle));
+        assert!(!Arc::ptr_eq(&view_handle, &other_home_handle));
+
+        // Concurrent interleaved writes across the two handles must never clobber each other.
+        let h1 = Arc::clone(&view_handle);
+        let h2 = Arc::clone(&tool_handle);
+        let t1 = std::thread::spawn(move || {
+            for idx in 0..25 {
+                h1.set(format!("view:{idx}"), json!(idx))
+                    .expect("view handle set");
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for idx in 0..25 {
+                h2.set(format!("tool:{idx}"), json!(idx * 10))
+                    .expect("tool handle set");
+            }
+        });
+        t1.join().expect("view thread");
+        t2.join().expect("tool thread");
+
+        for idx in 0..25 {
+            assert_eq!(tool_handle.get(&format!("view:{idx}")), Some(json!(idx)));
+            assert_eq!(
+                view_handle.get(&format!("tool:{idx}")),
+                Some(json!(idx * 10))
+            );
+        }
+
+        // Delete on one handle is immediately observed on the other and persisted.
+        assert_eq!(view_handle.delete("tool:0"), Ok(true));
+        assert_eq!(tool_handle.get("tool:0"), None);
+
+        // Fresh reload from disk observes all 49 remaining entries without loss.
+        let reloaded = PluginKvStore::open(Some(home_a.path()), &plugin_a);
+        assert_eq!(reloaded.list_keys(None).len(), 49);
+        assert_eq!(reloaded.get("view:24"), Some(json!(24)));
+        assert_eq!(reloaded.get("tool:24"), Some(json!(240)));
+        assert_eq!(reloaded.get("tool:0"), None);
+
+        // Eviction drops cached Arc while preserving on-disk state for future opens.
+        registry.evict_plugin(&plugin_a);
+        let reopened = registry.get_or_open(Some(home_a.path()), &plugin_a);
+        assert!(!Arc::ptr_eq(&view_handle, &reopened));
+        assert_eq!(reopened.get("view:24"), Some(json!(24)));
+
+        registry.clear();
+        let after_clear = registry.get_or_open(Some(home_a.path()), &plugin_a);
+        assert!(!Arc::ptr_eq(&reopened, &after_clear));
+    }
+
+    #[test]
+    fn kv_store_persists_atomically_with_private_mode_and_propagates_errors() {
+        let home = tempfile::tempdir().expect("kv atomic home");
+        let plugin_id = PluginId::parse("acme.atomic-kv").expect("valid id");
+        let kv_dir = home.path().join("plugins").join("kv");
+        let target_path = kv_dir.join(format!("{}.json", plugin_id.as_str()));
+
+        let store = PluginKvStore::open(Some(home.path()), &plugin_id);
+        store
+            .set("alpha".to_owned(), json!({"nested": [1, 2, 3]}))
+            .expect("atomic set");
+        store
+            .set("beta".to_owned(), json!("second"))
+            .expect("atomic overwrite");
+        assert_eq!(store.delete("beta"), Ok(true));
+        assert_eq!(store.delete("nonexistent"), Ok(false));
+
+        // Target file is valid JSON and no sibling temp files remain.
+        let dir_entries: Vec<String> = fs::read_dir(&kv_dir)
+            .expect("read kv dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_entries, vec![format!("{}.json", plugin_id.as_str())]);
+
+        let disk_json: BTreeMap<String, Value> =
+            serde_json::from_str(&fs::read_to_string(&target_path).expect("read kv file"))
+                .expect("valid json on disk");
+        assert_eq!(disk_json.len(), 1);
+        assert_eq!(disk_json.get("alpha"), Some(&json!({"nested": [1, 2, 3]})));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target_path)
+                .expect("kv metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "KV store file must have 0o600 permissions");
+        }
+
+        // Replace target file with a non-empty directory so atomic rename fails,
+        // verifying both set() and delete() propagate errors, keep in-memory state
+        // transactionally consistent, and clean up sibling temp files.
+        fs::remove_file(&target_path).expect("remove kv file");
+        fs::create_dir_all(&target_path).expect("create blocking dir");
+        fs::write(target_path.join("blocker"), b"busy").expect("populate blocking dir");
+
+        assert!(
+            store.delete("alpha").is_err(),
+            "delete must propagate persistence failure instead of swallowing it"
+        );
+        assert_eq!(
+            store.get("alpha"),
+            Some(json!({"nested": [1, 2, 3]})),
+            "failed delete must not desync in-memory state from disk"
+        );
+        assert!(
+            store.set("gamma".to_owned(), json!(true)).is_err(),
+            "set must propagate persistence failure"
+        );
+        assert_eq!(store.get("gamma"), None);
+
+        let remaining_entries: Vec<String> = fs::read_dir(&kv_dir)
+            .expect("read kv dir after failed writes")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining_entries,
+            vec![format!("{}.json", plugin_id.as_str())],
+            "failed atomic writes must not leave orphan temp files behind"
+        );
+    }
 }

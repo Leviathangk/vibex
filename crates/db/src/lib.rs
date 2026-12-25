@@ -122,7 +122,7 @@ pub use runtime::{
     SwitchOperationRecord,
 };
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 112;
+pub const CURRENT_SCHEMA_VERSION: i64 = 113;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy)]
@@ -3373,6 +3373,12 @@ impl SessionRepository {
                     AND archived_at_ms IS NOT NULL
                     AND NOT EXISTS (
                         SELECT 1
+                        FROM bot_sessions bs
+                        WHERE bs.session_id = agent_sessions.session_id
+                          AND bs.kind = 'standby_topic'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
                         FROM session_ownership_edges
                         WHERE session_ownership_edges.child_session_id = agent_sessions.session_id
                     )
@@ -3411,6 +3417,12 @@ impl SessionRepository {
                     FROM agent_sessions
                     WHERE deleted_at_ms IS NULL
                         AND archived_at_ms IS NOT NULL
+                        AND NOT EXISTS (
+                            SELECT 1
+                            FROM bot_sessions bs
+                            WHERE bs.session_id = agent_sessions.session_id
+                              AND bs.kind = 'standby_topic'
+                        )
                         AND NOT EXISTS (
                             SELECT 1
                             FROM session_ownership_edges
@@ -9430,11 +9442,28 @@ impl TimelineRepository {
         session: &AgentSession,
         items: &[TimelineAppend],
     ) -> VibexResult<Vec<TimelineItem>> {
+        Self::insert_session_with_bot_link_and_append_many(conn, session, None, items)
+    }
+
+    /// Atomically inserts `session`, an optional `bot_sessions` link (for
+    /// example a hidden `BotSessionKind::StandbyTopic` row that must never be
+    /// observable as an unlinked root session), and initial timeline items in
+    /// one SQLite transaction.
+    pub fn insert_session_with_bot_link_and_append_many(
+        conn: &mut Connection,
+        session: &AgentSession,
+        bot_link: Option<&vibex_core::BotSessionLink>,
+        items: &[TimelineAppend],
+    ) -> VibexResult<Vec<TimelineItem>> {
         let tx = conn.transaction().map_err(storage_err(
             "session_transaction_failed",
             "failed to start session transaction",
         ))?;
         SessionRepository::insert(&tx, session)?;
+        if let Some(link) = bot_link {
+            debug_assert_eq!(link.session_id, session.id);
+            BotSessionRepository::link(&tx, link)?;
+        }
 
         let mut appended = Vec::with_capacity(items.len());
         for item in items {
@@ -13862,6 +13891,7 @@ pub fn apply_migrations(conn: &mut Connection) -> VibexResult<Vec<String>> {
     timeline_detail::apply_timeline_item_details(conn, &mut applied)?;
     apply_bot_peer_link_collaboration(conn, &mut applied)?;
     plugin::apply_plugin_system(conn, &mut applied)?;
+    apply_forge_github_app_identity(conn, &mut applied)?;
     Ok(applied)
 }
 
@@ -21504,6 +21534,9 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
+                "113:forge_github_app_identity",
             ]
         );
         let agent_models: (Option<String>, Option<String>) = conn
@@ -21698,6 +21731,9 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
+                "113:forge_github_app_identity",
             ]
         );
         let activation_completed_at_ms: Option<i64> = conn
@@ -21877,6 +21913,9 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
+                "113:forge_github_app_identity",
             ]
         );
         let stored: (String, Option<String>, Option<i64>) = conn
@@ -22090,6 +22129,9 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
+                "113:forge_github_app_identity",
             ]
         );
         assert_eq!(
@@ -23631,6 +23673,9 @@ mod tests {
                 "108:unlock_bot_direct_topic_placeholder_titles",
                 "109:timeline_provider_correlation_index",
                 "110:timeline_item_details",
+                "111:bot_peer_link_collaboration",
+                "112_plugin_system_foundation",
+                "113:forge_github_app_identity",
             ]
         );
         let managed = ManagedWorktreeRepository::get_by_id(&conn, &worktree_id)

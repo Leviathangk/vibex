@@ -10,10 +10,10 @@
 //!   mounted views pause behind `PendingApproval` until the user explicitly
 //!   approves the delta.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::UnboundedSender;
@@ -150,20 +150,37 @@ pub fn evaluate_local_plugin_change(
 }
 
 /// Manages `notify` recursive watches for attached local development plugins.
+///
+/// The OS filesystem watcher and background debounce thread are started lazily
+/// on the first [`Self::watch_plugin`] call so windows and deterministic GPUI
+/// tests without attached local dev plugins spawn no background OS thread.
 pub struct PluginDevWatcher {
     state: Arc<Mutex<HashMap<String, WatchedPluginEntry>>>,
     watcher: Option<RecommendedWatcher>,
-    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    /// Kept on the owning thread so `close_channel` fires synchronously on the
+    /// owner's thread after the worker thread exits and drops its clone.
+    event_tx: UnboundedSender<PluginDevWatchEvent>,
 }
 
 impl PluginDevWatcher {
     pub fn start(event_tx: UnboundedSender<PluginDevWatchEvent>) -> Self {
-        let state: Arc<Mutex<HashMap<String, WatchedPluginEntry>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Self {
+            state: Arc::new(Mutex::new(HashMap::new())),
+            watcher: None,
+            stop: Arc::new((Mutex::new(false), Condvar::new())),
+            worker: None,
+            event_tx,
+        }
+    }
 
-        let notify_state = state.clone();
-        let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+    fn ensure_started(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let notify_state = self.state.clone();
+        self.watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             let Ok(event) = res else {
                 return;
             };
@@ -180,14 +197,30 @@ impl PluginDevWatcher {
         })
         .ok();
 
-        // Background debounce worker checks dirty plugins every 100ms.
-        let poll_state = state.clone();
-        let poll_stop = stop_flag.clone();
-        let _ = std::thread::Builder::new()
+        // Background debounce worker checks dirty plugins every 100ms until
+        // signaled to stop via `self.stop`.
+        let poll_state = self.state.clone();
+        let poll_stop = self.stop.clone();
+        let worker_tx = self.event_tx.clone();
+        self.worker = std::thread::Builder::new()
             .name("vibex-plugin-dev-watch".to_owned())
             .spawn(move || {
-                while !poll_stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(100));
+                let (lock, cvar) = &*poll_stop;
+                loop {
+                    let stopped = {
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            true
+                        } else {
+                            let (guard, _) = cvar
+                                .wait_timeout(guard, Duration::from_millis(100))
+                                .unwrap_or_else(|e| e.into_inner());
+                            *guard
+                        }
+                    };
+                    if stopped {
+                        return;
+                    }
                     let due: Vec<(String, WatchedPluginEntry)> = {
                         let mut guard = poll_state.lock().unwrap_or_else(|e| e.into_inner());
                         let now = Instant::now();
@@ -220,19 +253,14 @@ impl PluginDevWatcher {
                                     entry.last_theme_digest = next_theme_digest;
                                 }
                             }
-                            if event_tx.unbounded_send(ev).is_err() {
+                            if worker_tx.unbounded_send(ev).is_err() {
                                 return;
                             }
                         }
                     }
                 }
-            });
-
-        Self {
-            state,
-            watcher,
-            stop_flag,
-        }
+            })
+            .ok();
     }
 
     pub fn watch_plugin(
@@ -245,15 +273,31 @@ impl PluginDevWatcher {
             return;
         }
         let key = plugin_id.as_str().to_owned();
+        let existing_dir = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&key) {
+                if existing.directory == directory
+                    && existing.approved_manifest == approved_manifest
+                {
+                    return;
+                }
+                Some(existing.directory.clone())
+            } else {
+                None
+            }
+        };
+        self.ensure_started();
         let (last_digest, last_theme_digest) =
             compute_directory_digests(&directory, &approved_manifest);
-        let already_same_dir = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .get(&key)
-                .is_some_and(|existing| existing.directory == directory)
-        };
-        if !already_same_dir && let Some(watcher) = &mut self.watcher {
+        if let Some(prev_dir) = existing_dir.as_ref()
+            && prev_dir != &directory
+            && let Some(watcher) = &mut self.watcher
+        {
+            let _ = watcher.unwatch(prev_dir);
+        }
+        if existing_dir.as_ref() != Some(&directory)
+            && let Some(watcher) = &mut self.watcher
+        {
             let _ = watcher.watch(&directory, RecursiveMode::Recursive);
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,6 +312,28 @@ impl PluginDevWatcher {
                 pending_since: None,
             },
         );
+    }
+
+    /// Unwatches any previously tracked plugin IDs that are no longer in
+    /// `active_ids` (e.g. uninstalled or disabled local dev plugins).
+    pub fn retain_plugins(&mut self, active_ids: &HashSet<&str>) {
+        let removed_dirs: Vec<PathBuf> = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let stale_keys: Vec<String> = guard
+                .keys()
+                .filter(|k| !active_ids.contains(k.as_str()))
+                .cloned()
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| guard.remove(&k).map(|e| e.directory))
+                .collect()
+        };
+        if let Some(watcher) = &mut self.watcher {
+            for dir in removed_dirs {
+                let _ = watcher.unwatch(&dir);
+            }
+        }
     }
 
     pub fn unwatch_plugin(&mut self, plugin_id: &PluginId) {
@@ -293,8 +359,20 @@ impl PluginDevWatcher {
 
 impl Drop for PluginDevWatcher {
     fn drop(&mut self) {
-        self.stop_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (lock, cvar) = &*self.stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+        }
+        cvar.notify_all();
+        // Drop the OS watcher first so no further notify callbacks fire.
+        self.watcher.take();
+        // Join the worker before `self.event_tx` drops so the worker's sender
+        // clone drops while `self.event_tx` still holds the channel open; the
+        // final `close_channel` then runs deterministically on the owner thread.
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -375,4 +453,86 @@ fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
         let _ = write!(&mut out, "{b:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dev_watcher_starts_lazily_and_closes_channel_on_owner_thread() {
+        let (tx, mut rx) = futures_channel::mpsc::unbounded();
+        let watcher = PluginDevWatcher::start(tx);
+        assert!(
+            watcher.worker.is_none(),
+            "idle watcher must not spawn an OS thread before watch_plugin is called"
+        );
+        assert!(watcher.watcher.is_none());
+        drop(watcher);
+        // Channel must already be closed synchronously on the owner thread.
+        assert!(matches!(
+            rx.try_recv(),
+            Err(futures_channel::mpsc::TryRecvError::Closed)
+        ));
+    }
+
+    #[test]
+    fn dev_watcher_retains_active_plugins_and_preserves_pending_debounce_on_resync() {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = tempfile::Builder::new()
+            .prefix("vibex-watch-test-")
+            .tempdir_in(base)
+            .expect("tempdir");
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "schemaVersion": "vibex-plugin.v1",
+            "id": "acme.watch-demo",
+            "slug": "watch-demo",
+            "name": "Watch Demo",
+            "version": "1.0.0",
+            "minVibexVersion": "0.2.0",
+            "publisher": "acme",
+            "license": "MIT",
+            "description": "demo",
+            "category": "native_ui",
+            "contributes": {},
+            "capabilities": { "storage": true }
+        }))
+        .expect("manifest");
+        let pid = manifest.id.clone();
+
+        let (tx, _rx) = futures_channel::mpsc::unbounded();
+        let mut watcher = PluginDevWatcher::start(tx);
+        watcher.watch_plugin(pid.clone(), dir.path().to_path_buf(), manifest.clone());
+        assert!(watcher.state.lock().unwrap().contains_key(pid.as_str()));
+
+        // Simulate an in-flight debounce timer and re-sync identical plugin state;
+        // watch_plugin must short-circuit without wiping pending_since.
+        let marked = Instant::now();
+        watcher
+            .state
+            .lock()
+            .unwrap()
+            .get_mut(pid.as_str())
+            .unwrap()
+            .pending_since = Some(marked);
+        watcher.watch_plugin(pid.clone(), dir.path().to_path_buf(), manifest);
+        assert_eq!(
+            watcher
+                .state
+                .lock()
+                .unwrap()
+                .get(pid.as_str())
+                .unwrap()
+                .pending_since,
+            Some(marked)
+        );
+
+        // Removing the plugin from the active set unwatches & prunes it cleanly.
+        let empty = HashSet::new();
+        watcher.retain_plugins(&empty);
+        assert!(!watcher.state.lock().unwrap().contains_key(pid.as_str()));
+    }
 }

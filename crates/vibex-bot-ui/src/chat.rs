@@ -20,17 +20,18 @@ use vibex_core::{
     BotExpressionState, BotId, BotInboxMarkState, BotItemId, BotItemStatus, BotLiveCoPilotMode,
     BotLiveSummary, BotManagedSessionState, BotNeedsYouEntry, BotOfferCard, BotRoomMessage,
     BotRoomRecord, BotRoomReplyMode, BotRoomSenderKind, BotSoulDriftResolution, BotStatusSnapshot,
-    BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, CommandStatus,
-    ElicitationRequest, ElicitationResolution, FileOperationKind, MessageAttachment,
-    PlanStepPayload, PlanStepStatus, ProjectId, QualifiedBotRef, SessionRuntimeSelectionStatus,
-    TimelineItem, TimelinePayload, ToolCallStatus, UiSurfaceId, UserMessagePayload,
-    VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, bot_live_codes, is_bot_quiet_reply,
-    is_hidden_system_user_message, is_potential_bot_quiet_prefix, parse_live_summary_notice,
-    split_bot_message_bubbles, split_bot_message_bubbles_streaming, unix_timestamp_ms,
+    BotTimelineEventKind, BotTimelineEventPayload, BotWorkerSummary, ElicitationRequest,
+    ElicitationResolution, MessageAttachment, PlanStepPayload, PlanStepStatus, ProjectId,
+    QualifiedBotRef, SessionRuntimeSelectionStatus, TimelineItem, TimelinePayload, UiSurfaceId,
+    UserMessagePayload, VIBEX_USE_REACTION_CORRELATION_PREFIX, VibexSessionId, bot_live_codes,
+    is_bot_quiet_reply, is_hidden_system_user_message, is_potential_bot_quiet_prefix,
+    parse_live_summary_notice, split_bot_message_bubbles, split_bot_message_bubbles_streaming,
+    unix_timestamp_ms,
 };
 
 use vibex_ui::{
     agent::ElicitationFormDraft,
+    bot::{BotToolActivityState, TurnToolActivitySummary, collect_bot_turn_tool_activities},
     bot_avatar::{AvatarMood, AvatarMotionState, GazeTarget},
     inline_token::KnownInlineEntity,
     ui_surface::{ResolvedUiSurface, UiSurfaceFormState, resolve_session_ui_surfaces},
@@ -39,10 +40,9 @@ use vibex_ui::{
 use crate::{
     avatar::{
         AvatarLiveClock, GroupTroupeBehavior, GroupTroupeMember, bot_avatar_circle,
-        bot_avatar_live_passive, bot_avatar_live_passive_motion,
-        bot_avatar_live_passive_reactive_behavior, bot_avatar_live_passive_reactive_motion,
-        bot_avatar_live_passive_togglable, bot_group_avatar,
-        bot_group_troupe_live_passive_reactive, resolve_room_sender_avatar,
+        bot_avatar_live_passive, bot_avatar_live_passive_reactive_behavior,
+        bot_avatar_live_passive_reactive_motion, bot_avatar_live_passive_togglable,
+        bot_group_avatar, bot_group_troupe_live_passive_reactive, resolve_room_sender_avatar,
         resolve_room_troupe_members_and_states,
     },
     bridge::{
@@ -66,10 +66,7 @@ use crate::{
         format_time_hm, gradient_button, home_session_display_label, icon_btn,
         is_default_bot_home_title, pill_button,
     },
-    forms::{
-        humanize_permission_card, humanize_tool_activity, render_bot_elicitation_card,
-        render_bot_ui_surface_card,
-    },
+    forms::{humanize_permission_card, render_bot_elicitation_card, render_bot_ui_surface_card},
     icons,
     inline_token::{
         BotTokenVisual, build_referenced_inline_context, extract_room_user_message_attachments,
@@ -1653,394 +1650,15 @@ fn collect_direct_chat_entries_with_state(
     (entries, has_active_streaming)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BotToolActivityState {
-    Running,
-    Completed,
-    Failed,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct BotToolActivityRow {
-    key: String,
-    label: String,
-    detail: Option<String>,
-    state: BotToolActivityState,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct TurnToolActivitySummary {
-    turn_key: i64,
-    items: Vec<BotToolActivityRow>,
-    running_count: usize,
-    failed_count: usize,
-}
-
-impl TurnToolActivitySummary {
-    fn headline(&self, is_working: bool, locale: BotSpaceLocale) -> String {
-        if let Some(active) = self
-            .items
-            .iter()
-            .rev()
-            .find(|row| row.state == BotToolActivityState::Running)
-        {
-            if self.running_count > 1 {
-                return format!("{} (+{})", active.label, self.running_count - 1);
-            }
-            return active.label.clone();
-        }
-        if is_working {
-            return locale
-                .tr(
-                    "Thinking through your request…",
-                    "正在思考并梳理回复…",
-                    "正在思考並梳理回覆…",
-                )
-                .to_string();
-        }
-        if self.items.len() == 1 {
-            return self.items[0].label.clone();
-        }
-        if !self.items.is_empty() {
-            return locale.tr_fmt(
-                "Completed {n} steps",
-                "本轮已完成 {n} 项操作",
-                "本輪已完成 {n} 項操作",
-                &[("n", self.items.len().to_string())],
-            );
-        }
-        String::new()
-    }
-}
-
-fn clean_activity_detail(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('{')
-        || trimmed.starts_with('[')
-        || trimmed.starts_with("Agent-delegation_")
-        || trimmed.starts_with("Embedded-browser_")
-        || trimmed.starts_with("Phone-virtual-screen_")
-    {
-        return None;
-    }
-    let single_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    if single_line.is_empty() {
-        return None;
-    }
-    let mut out = String::new();
-    let mut chars = single_line.chars();
-    for _ in 0..64 {
-        if let Some(ch) = chars.next() {
-            out.push(ch);
-        } else {
-            return Some(out);
-        }
-    }
-    if chars.next().is_some() {
-        out.push('…');
-    }
-    Some(out)
-}
-
-fn tool_status_to_activity_state(status: ToolCallStatus) -> BotToolActivityState {
-    match status {
-        ToolCallStatus::Started | ToolCallStatus::Progress => BotToolActivityState::Running,
-        ToolCallStatus::Completed => BotToolActivityState::Completed,
-        ToolCallStatus::Failed => BotToolActivityState::Failed,
-    }
-}
-
 /// Collects humanized tool/worker activity for the current open turn so the
-/// Bot chat can display a compact mini-Bot status pill above the composer
-/// instead of flooding the message stream with raw tool-call cards.
+/// Bot chat can display the latest activity directly in the top Bot name
+/// capsule with full details revealed on hover.
 fn collect_turn_tool_activities(
     timeline: &[TimelineItem],
     active_workers: &[BotWorkerSummary],
     locale: BotSpaceLocale,
 ) -> TurnToolActivitySummary {
-    let turn_start = timeline
-        .iter()
-        .rposition(|item| matches!(item.payload, TimelinePayload::UserMessage(_)))
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
-    let turn_key = turn_start
-        .checked_sub(1)
-        .and_then(|idx| timeline.get(idx))
-        .map(|item| item.sequence)
-        .unwrap_or(0);
-
-    let mut items: Vec<BotToolActivityRow> = Vec::new();
-    let mut index_by_key: HashMap<String, usize> = HashMap::new();
-
-    let upsert = |items: &mut Vec<BotToolActivityRow>,
-                  index_by_key: &mut HashMap<String, usize>,
-                  row: BotToolActivityRow| {
-        if let Some(&pos) = index_by_key.get(&row.key) {
-            items[pos] = row;
-        } else {
-            let pos = items.len();
-            index_by_key.insert(row.key.clone(), pos);
-            items.push(row);
-        }
-    };
-
-    for item in &timeline[turn_start..] {
-        match &item.payload {
-            TimelinePayload::ToolCall(tc) => {
-                let state = tool_status_to_activity_state(tc.status);
-                let Some(label) = humanize_tool_activity(
-                    &tc.tool_name,
-                    &tc.summary,
-                    state == BotToolActivityState::Running,
-                    locale,
-                ) else {
-                    continue;
-                };
-                let key = if tc.tool_call_id.trim().is_empty() {
-                    format!("tool-seq:{}", item.sequence)
-                } else {
-                    format!("tool:{}", tc.tool_call_id)
-                };
-                let detail = clean_activity_detail(&tc.summary)
-                    .or_else(|| tc.input_summary.as_deref().and_then(clean_activity_detail))
-                    .filter(|d| !d.eq_ignore_ascii_case(tc.tool_name.trim()) && d != &label);
-                upsert(
-                    &mut items,
-                    &mut index_by_key,
-                    BotToolActivityRow {
-                        key,
-                        label,
-                        detail,
-                        state,
-                    },
-                );
-            }
-            TimelinePayload::Command(cmd) => {
-                let state = match cmd.status {
-                    CommandStatus::Started => BotToolActivityState::Running,
-                    CommandStatus::Completed => BotToolActivityState::Completed,
-                    CommandStatus::Failed => BotToolActivityState::Failed,
-                };
-                let label = match state {
-                    BotToolActivityState::Running => locale
-                        .tr(
-                            "Running a command…",
-                            "正在执行终端命令…",
-                            "正在執行終端命令…",
-                        )
-                        .to_string(),
-                    BotToolActivityState::Completed => locale
-                        .tr("Ran a command", "已执行终端命令", "已執行終端命令")
-                        .to_string(),
-                    BotToolActivityState::Failed => locale
-                        .tr(
-                            "Command ran into an issue",
-                            "终端命令执行失败",
-                            "終端命令執行失敗",
-                        )
-                        .to_string(),
-                };
-                let key = item
-                    .provider_correlation_id
-                    .as_deref()
-                    .map(|c| format!("cmd-corr:{c}"))
-                    .unwrap_or_else(|| format!("cmd:{}", cmd.command.trim()));
-                upsert(
-                    &mut items,
-                    &mut index_by_key,
-                    BotToolActivityRow {
-                        key,
-                        label,
-                        detail: clean_activity_detail(&cmd.command),
-                        state,
-                    },
-                );
-            }
-            TimelinePayload::FileOperation(op) => {
-                let label = match op.operation {
-                    FileOperationKind::Read => locale.tr("Read a file", "已查阅文件", "已查閱檔案"),
-                    FileOperationKind::Write => {
-                        locale.tr("Wrote a file", "已写入文件", "已寫入檔案")
-                    }
-                    FileOperationKind::Edit => {
-                        locale.tr("Updated a file", "已修改文件", "已修改檔案")
-                    }
-                    FileOperationKind::Delete => {
-                        locale.tr("Removed a file", "已删除文件", "已刪除檔案")
-                    }
-                    FileOperationKind::Move => {
-                        locale.tr("Moved a file", "已移动文件", "已移動檔案")
-                    }
-                }
-                .to_string();
-                let basename = std::path::Path::new(op.path.trim())
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(str::to_string)
-                    .or_else(|| clean_activity_detail(&op.path));
-                let key = format!("file:{:?}:{}", op.operation, op.path.trim());
-                upsert(
-                    &mut items,
-                    &mut index_by_key,
-                    BotToolActivityRow {
-                        key,
-                        label,
-                        detail: basename,
-                        state: BotToolActivityState::Completed,
-                    },
-                );
-            }
-            TimelinePayload::WebSearch(ws) => {
-                let state = tool_status_to_activity_state(ws.status);
-                let label = match state {
-                    BotToolActivityState::Running => locale
-                        .tr(
-                            "Searching the web…",
-                            "正在检索网页信息…",
-                            "正在檢索網頁資訊…",
-                        )
-                        .to_string(),
-                    BotToolActivityState::Completed => locale
-                        .tr("Searched the web", "已检索网页信息", "已檢索網頁資訊")
-                        .to_string(),
-                    BotToolActivityState::Failed => locale
-                        .tr("Web search failed", "网页检索失败", "網頁檢索失敗")
-                        .to_string(),
-                };
-                upsert(
-                    &mut items,
-                    &mut index_by_key,
-                    BotToolActivityRow {
-                        key: format!("search:{}", ws.query.trim()),
-                        label,
-                        detail: clean_activity_detail(&ws.query),
-                        state,
-                    },
-                );
-            }
-            TimelinePayload::ImageGeneration(img) => {
-                let state = tool_status_to_activity_state(img.status);
-                let label = match state {
-                    BotToolActivityState::Running => locale
-                        .tr(
-                            "Generating an image…",
-                            "正在生成图片素材…",
-                            "正在生成圖片素材…",
-                        )
-                        .to_string(),
-                    BotToolActivityState::Completed => locale
-                        .tr("Generated an image", "已生成图片素材", "已生成圖片素材")
-                        .to_string(),
-                    BotToolActivityState::Failed => locale
-                        .tr("Image generation failed", "图片生成失败", "圖片生成失敗")
-                        .to_string(),
-                };
-                upsert(
-                    &mut items,
-                    &mut index_by_key,
-                    BotToolActivityRow {
-                        key: format!("image:{}", item.id.as_str()),
-                        label,
-                        detail: clean_activity_detail(&img.summary),
-                        state,
-                    },
-                );
-            }
-            TimelinePayload::Collaboration(collab) => {
-                let state = tool_status_to_activity_state(collab.status);
-                let label = match state {
-                    BotToolActivityState::Running => locale
-                        .tr(
-                            "Coordinating with a background Agent…",
-                            "正在与协作 Agent 联动…",
-                            "正在與協作 Agent 聯動…",
-                        )
-                        .to_string(),
-                    BotToolActivityState::Completed => locale
-                        .tr(
-                            "Coordinated with a background Agent",
-                            "已与协作 Agent 完成联动",
-                            "已與協作 Agent 完成聯動",
-                        )
-                        .to_string(),
-                    BotToolActivityState::Failed => locale
-                        .tr(
-                            "Agent coordination ran into an issue",
-                            "协作 Agent 处理遇到问题",
-                            "協作 Agent 處理遇到問題",
-                        )
-                        .to_string(),
-                };
-                let key = collab
-                    .delegation_id
-                    .as_ref()
-                    .map(|id| format!("collab:{}", id.as_str()))
-                    .unwrap_or_else(|| format!("collab-seq:{}", item.sequence));
-                upsert(
-                    &mut items,
-                    &mut index_by_key,
-                    BotToolActivityRow {
-                        key,
-                        label,
-                        detail: collab
-                            .agent_label
-                            .as_deref()
-                            .and_then(clean_activity_detail)
-                            .or_else(|| clean_activity_detail(&collab.summary)),
-                        state,
-                    },
-                );
-            }
-            _ => {}
-        }
-    }
-
-    for worker in active_workers {
-        let title = worker.title.trim();
-        let label = if title.is_empty() {
-            locale
-                .tr(
-                    "Background Agent is working…",
-                    "后台工程 Agent 正在执行任务…",
-                    "後台工程 Agent 正在執行任務…",
-                )
-                .to_string()
-        } else {
-            locale.tr_fmt(
-                "Background Agent: {title}",
-                "后台 Agent 处理中：{title}",
-                "後台 Agent 處理中：{title}",
-                &[("title", title.to_string())],
-            )
-        };
-        upsert(
-            &mut items,
-            &mut index_by_key,
-            BotToolActivityRow {
-                key: format!("worker:{}", worker.delegation_id.as_str()),
-                label,
-                detail: clean_activity_detail(&worker.status),
-                state: BotToolActivityState::Running,
-            },
-        );
-    }
-
-    let running_count = items
-        .iter()
-        .filter(|r| r.state == BotToolActivityState::Running)
-        .count();
-    let failed_count = items
-        .iter()
-        .filter(|r| r.state == BotToolActivityState::Failed)
-        .count();
-
-    TurnToolActivitySummary {
-        turn_key,
-        items,
-        running_count,
-        failed_count,
-    }
+    collect_bot_turn_tool_activities(timeline, active_workers, locale.shared())
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2368,200 +1986,55 @@ fn render_bot_plan_dock(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_bot_tool_activity_bar(
-    bot_id: &BotId,
-    avatar: &BotAvatar,
-    expression: BotExpressionState,
+fn render_bot_capsule_activity_pill(
     activity: &TurnToolActivitySummary,
     is_working: bool,
     pal: BotPalette,
     theme: SpaceTheme,
     locale: BotSpaceLocale,
-    max_w: Length,
-    tool_drawer_open: Signal<bool>,
-    on_open_drawer: impl Fn() + 'static,
     avatar_clock: AvatarLiveClock,
+    on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let has_items = !activity.items.is_empty();
     let is_running = activity.running_count > 0 || is_working;
-    let headline = activity.headline(is_working, locale);
-    let drawer_open = has_items && tool_drawer_open.get();
+    let latest_failed = !is_running
+        && activity
+            .latest_row()
+            .is_some_and(|row| row.state == BotToolActivityState::Failed);
+    let headline = activity.latest_headline(is_working, locale.shared());
+    let count_badge = activity.count_badge_text();
 
-    let mini_motion = if is_running {
-        AvatarMotionState::Working
-    } else if activity.failed_count > 0 {
-        AvatarMotionState::Blocked
+    let leading_indicator: AnyElement = if is_running {
+        render_live_status_dot_canvas(pal.accent, true, avatar_clock).into_element()
+    } else if latest_failed {
+        svg(icons::alert_triangle())
+            .flex_shrink_0()
+            .size(px(11.0))
+            .text_color(theme.danger)
+            .into_element()
     } else {
-        AvatarMotionState::Idle
+        svg(icons::check())
+            .flex_shrink_0()
+            .size(px(10.5))
+            .text_color(theme.success)
+            .into_element()
     };
 
-    let mut wrapper = view()
-        .w_full()
-        .max_w(max_w)
-        .items_start()
-        .pointer_events(PointerEvents::None);
-
-    if drawer_open {
-        let mut list = view().w_full().p(px(10.0)).gap(px(6.0));
-        for row in &activity.items {
-            let dot = match row.state {
-                BotToolActivityState::Running => view()
-                    .size(px(14.0))
-                    .rounded_full()
-                    .bg(pal.soft_tint)
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(
-                        view()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(pal.accent)
-                            .animate_pulse(),
-                    )
-                    .into_element(),
-                BotToolActivityState::Completed => view()
-                    .size(px(14.0))
-                    .rounded_full()
-                    .bg(with_alpha(theme.success, 0.14))
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(svg(icons::check()).size(px(9.0)).text_color(theme.success))
-                    .into_element(),
-                BotToolActivityState::Failed => view()
-                    .size(px(14.0))
-                    .rounded_full()
-                    .bg(with_alpha(theme.danger, 0.14))
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .child(
-                        svg(icons::alert_triangle())
-                            .size(px(9.0))
-                            .text_color(theme.danger),
-                    )
-                    .into_element(),
-            };
-
-            let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.0)).child(
-                text(row.label.clone())
-                    .text_size(px(12.0))
-                    .font_weight(if row.state == BotToolActivityState::Running {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if row.state == BotToolActivityState::Failed {
-                        theme.danger
-                    } else if row.state == BotToolActivityState::Running {
-                        theme.fg
-                    } else {
-                        theme.fg_secondary
-                    })
-                    .truncate(),
-            );
-            if let Some(detail) = row.detail.as_ref() {
-                text_col = text_col.child(
-                    text(detail.clone())
-                        .text_size(px(11.0))
-                        .text_color(theme.fg_muted)
-                        .truncate(),
-                );
-            }
-
-            list = list.child(
-                view()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(dot)
-                    .child(text_col),
-            );
-        }
-
-        let header_title = locale.tr("Recent activity", "本轮动态", "本輪動態");
-        wrapper = wrapper.child(
-            view()
-                .w_full()
-                .max_w(px(420.0))
-                .mb(px(6.0))
-                .rounded(px(14.0))
-                .bg(with_alpha(theme.surface_elevated, 0.98))
-                .border(px(1.0))
-                .border_color(theme.border_subtle)
-                .shadow_md()
-                .overflow_hidden()
-                .pointer_events(PointerEvents::Auto)
-                .on_press(|| {})
-                .child(
-                    view()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(6.5))
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            text(header_title)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg_muted),
-                        )
-                        .child(icon_btn(
-                            icons::x_mark(),
-                            18.0,
-                            10.0,
-                            theme.fg_muted,
-                            theme.surface_hover,
-                            None,
-                            move || tool_drawer_open.set(false),
-                        )),
-                )
-                .child(view().w_full().h(px(1.0)).bg(theme.border_subtle))
-                .child(scroll().w_full().max_h(px(168.0)).child(list)),
-        );
-    }
-
-    let pill_border = if is_running {
-        with_alpha(pal.accent, 0.36)
-    } else {
-        theme.border_subtle
-    };
-    let pill_bg = with_alpha(theme.surface_elevated, 0.96);
-    let pill_hover = theme.surface_hover;
-
-    let avatar_el = view().flex_shrink_0().child(bot_avatar_live_passive_motion(
-        bot_id.as_str(),
-        avatar,
-        expression,
-        mini_motion,
-        AvatarMood::Neutral,
-        None,
-        22.0,
-        theme.dark,
-        false,
-        avatar_clock,
-    ));
+    let headline_max_w = if count_badge.is_some() { 204.0 } else { 232.0 };
     let headline_el = view()
         .flex_col()
         .flex_shrink(1.0)
         .min_w(px(0.0))
-        .max_w(px(320.0))
+        .max_w(px(headline_max_w))
         .overflow_hidden()
         .child(
             text(headline)
                 .min_w(px(0.0))
-                .max_w(px(320.0))
+                .max_w(px(headline_max_w))
                 .text_size(px(12.0))
-                .font_weight(if is_running {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if is_running {
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if latest_failed {
+                    theme.danger
+                } else if is_running {
                     theme.fg
                 } else {
                     theme.fg_secondary
@@ -2569,101 +2042,236 @@ fn render_bot_tool_activity_bar(
                 .truncate(),
         );
 
-    let pill: AnyElement = if has_items {
-        let count_text = if activity.running_count > 0 {
-            format!(
-                "{}/{}",
-                activity.items.len().saturating_sub(activity.running_count),
-                activity.items.len()
-            )
-        } else {
-            activity.items.len().to_string()
-        };
-        button()
-            .pointer_events(PointerEvents::Auto)
-            .on_press(move || {
-                let next = !tool_drawer_open.get_untracked();
-                if next {
-                    on_open_drawer();
-                }
-                tool_drawer_open.set(next);
-            })
-            .h(px(30.0))
-            .max_w(max_w)
-            .min_w(px(0.0))
-            .pl(px(5.0))
-            .pr(px(10.0))
-            .rounded_full()
-            .bg(pill_bg)
-            .border(px(1.0))
-            .border_color(pill_border)
-            .shadow_sm()
-            .flex_row()
-            .items_center()
-            .gap(px(7.0))
-            .cursor_pointer()
-            .transition_all()
-            .duration(130.0)
-            .ease_out()
-            .hover(move |s| s.bg(pill_hover))
-            .active(|s| s.scale(0.98))
-            .child(avatar_el)
-            .child(headline_el)
-            .child(
-                view()
-                    .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(if is_running {
-                        pal.soft_tint
-                    } else {
-                        theme.surface_subtle
-                    })
-                    .child(
-                        text(count_text)
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_running {
-                                pal.accent
-                            } else {
-                                theme.fg_muted
-                            }),
-                    ),
-            )
-            .child(
-                svg(if drawer_open {
-                    icons::chevron_down()
-                } else {
-                    icons::chevron_up()
-                })
+    let mut pill = button()
+        .on_press(on_press)
+        .h(px(26.0))
+        .max_w(px(280.0))
+        .min_w(px(0.0))
+        .px(px(11.0))
+        .rounded_full()
+        .bg(theme.surface_elevated)
+        .shadow_md()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .cursor_pointer()
+        .transition_all()
+        .duration(130.0)
+        .ease_out()
+        .active(|s| s.scale(0.97))
+        .child(leading_indicator)
+        .child(headline_el);
+
+    if let Some(count_text) = count_badge {
+        pill = pill.child(
+            view()
                 .flex_shrink_0()
-                .size(px(11.5))
-                .text_color(theme.fg_muted),
-            )
-            .into_element()
+                .px(px(5.5))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(if is_running {
+                    pal.soft_tint
+                } else {
+                    theme.surface_subtle
+                })
+                .child(
+                    text(count_text)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_running {
+                            pal.accent
+                        } else {
+                            theme.fg_muted
+                        }),
+                ),
+        );
+    }
+
+    pill.into_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bot_tool_activity_popover(
+    bot_name: &str,
+    activity: &TurnToolActivitySummary,
+    is_working: bool,
+    pal: BotPalette,
+    theme: SpaceTheme,
+    locale: BotSpaceLocale,
+    on_close: impl Fn() + 'static,
+) -> AnyElement {
+    let is_running = activity.running_count > 0 || is_working;
+    let mut list = view().w_full().p(px(10.0)).gap(px(7.0));
+    for row in activity.items.iter().rev() {
+        let dot = match row.state {
+            BotToolActivityState::Running => view()
+                .size(px(14.0))
+                .rounded_full()
+                .bg(pal.soft_tint)
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    view()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(pal.accent)
+                        .animate_pulse(),
+                )
+                .into_element(),
+            BotToolActivityState::Completed => view()
+                .size(px(14.0))
+                .rounded_full()
+                .bg(with_alpha(theme.success, 0.14))
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(svg(icons::check()).size(px(9.0)).text_color(theme.success))
+                .into_element(),
+            BotToolActivityState::Failed => view()
+                .size(px(14.0))
+                .rounded_full()
+                .bg(with_alpha(theme.danger, 0.14))
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    svg(icons::alert_triangle())
+                        .size(px(9.0))
+                        .text_color(theme.danger),
+                )
+                .into_element(),
+        };
+
+        let mut text_col = view().flex_1().min_w(px(0.0)).gap(px(1.5)).child(
+            text(row.label.clone())
+                .text_size(px(12.0))
+                .font_weight(if row.state == BotToolActivityState::Running {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if row.state == BotToolActivityState::Failed {
+                    theme.danger
+                } else if row.state == BotToolActivityState::Running {
+                    theme.fg
+                } else {
+                    theme.fg_secondary
+                })
+                .truncate(),
+        );
+        if let Some(detail) = row.detail.as_ref() {
+            text_col = text_col.child(
+                text(detail.clone())
+                    .text_size(px(11.0))
+                    .text_color(theme.fg_muted)
+                    .truncate(),
+            );
+        }
+
+        list = list.child(
+            view()
+                .w_full()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(dot)
+                .child(text_col),
+        );
+    }
+
+    let header_title = locale.tr("Recent activity", "本轮动态", "本輪動態");
+    let count_label = if activity.running_count > 0 {
+        format!(
+            "{}/{}",
+            activity.items.len().saturating_sub(activity.running_count),
+            activity.items.len()
+        )
     } else {
-        view()
-            .pointer_events(PointerEvents::None)
-            .h(px(30.0))
-            .max_w(max_w)
-            .min_w(px(0.0))
-            .pl(px(5.0))
-            .pr(px(11.0))
-            .rounded_full()
-            .bg(pill_bg)
-            .border(px(1.0))
-            .border_color(pill_border)
-            .shadow_sm()
-            .flex_row()
-            .items_center()
-            .gap(px(7.0))
-            .child(avatar_el)
-            .child(headline_el)
-            .into_element()
+        activity.items.len().to_string()
     };
 
-    wrapper.child(pill).into_element()
+    let mut header_left = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            text(header_title)
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg),
+        )
+        .child(
+            view()
+                .flex_shrink_0()
+                .px(px(5.5))
+                .py(px(1.0))
+                .rounded_full()
+                .bg(if is_running {
+                    pal.soft_tint
+                } else {
+                    theme.surface_subtle
+                })
+                .child(
+                    text(count_label)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_running {
+                            pal.accent
+                        } else {
+                            theme.fg_muted
+                        }),
+                ),
+        );
+    if !bot_name.trim().is_empty() {
+        header_left = header_left.child(
+            text(format!("· {}", bot_name.trim()))
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted)
+                .truncate(),
+        );
+    }
+
+    view()
+        .w_full()
+        .max_w(px(380.0))
+        .rounded(px(14.0))
+        .bg(with_alpha(theme.surface_elevated, 0.98))
+        .border(px(1.0))
+        .border_color(theme.border_subtle)
+        .shadow_lg()
+        .overflow_hidden()
+        .on_press(|| {})
+        .child(
+            view()
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(header_left)
+                .child(icon_btn(
+                    icons::x_mark(),
+                    18.0,
+                    10.0,
+                    theme.fg_muted,
+                    theme.surface_hover,
+                    None,
+                    on_close,
+                )),
+        )
+        .child(view().w_full().h(px(1.0)).bg(theme.border_subtle))
+        .child(scroll().w_full().max_h(px(220.0)).child(list))
+        .into_element()
 }
 
 fn latest_direct_user_message_ts_ms(timeline: &[TimelineItem]) -> i64 {
@@ -3955,14 +3563,22 @@ struct DirectOffersMemo {
 }
 
 /// Constant bottom padding reserved on the direct conversation stream so the
-/// floating bottom-left activity pill never occludes the final bubble and
-/// toggling pill visibility never alters scroll content height or invalidates
-/// the stream memo.
-const DIRECT_STREAM_BOTTOM_PADDING_PX: f32 = 48.0;
-const ACTIVITY_PILL_COMPOSER_GAP_PX: f32 = 2.0;
+/// final bubble has comfortable breathing room above the composer without
+/// shifting scroll content height.
+const DIRECT_STREAM_BOTTOM_PADDING_PX: f32 = 18.0;
+/// Vertical anchor (`top`) directly below the top floating Bot capsule
+/// (`8px top + 68px avatar - 7px overlap + 26px capsule = 95px`) for the
+/// hover/click activity detail popover.
+const CAPSULE_ACTIVITY_POPOVER_TOP_PX: f32 = 95.0;
+/// Grace period (ms) before closing the top-capsule activity hover popover
+/// when the pointer travels between the capsule and the detail card.
+const CAPSULE_ACTIVITY_HOVER_LEAVE_GRACE_MS: u64 = 160;
+/// Delay (ms) after the Bot finishes replying with no ongoing tool calls,
+/// background workers, or pending approvals before the top capsule restores to
+/// displaying the Bot's name.
+const CAPSULE_ACTIVITY_SETTLE_RESTORE_MS: u64 = 4_000;
 /// Inset below `composer`'s top edge (`composer` has `pt(6.0)`) so the sticky
-/// Needs-You tray sits `4.0px` above the composer card, matching the `4.0px`
-/// gap between the tray and the activity pill above it.
+/// Needs-You tray sits `4.0px` above the composer card.
 const NEEDS_YOU_TRAY_COMPOSER_INSET_PX: f32 = 2.0;
 
 #[derive(Clone, PartialEq)]
@@ -5135,12 +4751,11 @@ fn direct_composer_top_memo(
 
 #[derive(Clone, PartialEq)]
 struct DirectActivityPillMemo {
-    bot_id: BotId,
-    avatar: BotAvatar,
-    expression: BotExpressionState,
+    bot_name: String,
+    tile_color: BotAvatarColor,
     activity: TurnToolActivitySummary,
     is_working_indicator: bool,
-    content_max_w: Length,
+    is_turn_active: bool,
     locale: BotSpaceLocale,
     theme: SpaceTheme,
 }
@@ -5179,13 +4794,13 @@ fn direct_activity_pill_memo(
         return None;
     }
 
+    let is_turn_active = is_working || activity.running_count > 0 || has_pending_approval;
     Some(DirectActivityPillMemo {
-        bot_id: status.bot.id.clone(),
-        avatar: status.bot.avatar.clone(),
-        expression: status.expression,
+        bot_name: status.bot.name.clone(),
+        tile_color: status.bot.avatar.tile_color,
         activity,
         is_working_indicator: is_working && !has_active_streaming,
-        content_max_w: content_max_w_length(&snap.appearance),
+        is_turn_active,
         locale,
         theme,
     })
@@ -7289,6 +6904,12 @@ pub fn render_direct_chat_stage(
     let elicitation_errors = signal(HashMap::<String, String>::new());
     let ui_surface_forms = signal(HashMap::<String, UiSurfaceFormState>::new());
     let tool_drawer_open = signal(false);
+    let activity_hover_open = signal(false);
+    let capsule_pill_hovered = signal(false);
+    let activity_popover_hovered = signal(false);
+    let activity_hover_leave_seq = signal(0u64);
+    let activity_restored_to_name = signal(false);
+    let activity_settle_seq = signal(0u64);
     let last_user_send_ms = signal(0i64);
     let plan_collapsed_override = signal(Option::<(String, bool)>::None);
     let live_summary_collapsed = signal(HashSet::<String>::new());
@@ -7377,6 +6998,9 @@ pub fn render_direct_chat_stage(
                 last_user_send_ms.set(0);
                 renaming_topic.set(false);
                 tool_drawer_open.set(false);
+                activity_hover_open.set(false);
+                activity_restored_to_name.set(false);
+                activity_settle_seq.set(activity_settle_seq.get_untracked().wrapping_add(1));
                 auto_scroll.scroll_to_end_immediate();
             }
         });
@@ -7998,6 +7622,134 @@ pub fn render_direct_chat_stage(
     let capsule_unmounted_memo =
         computed(move || is_initial_empty_memo.get() || live_detached_here_memo.get());
 
+    // Fine-grained memo driving the top Bot name capsule's live turn activity
+    // text (showing ONLY the latest single activity when present, and restoring
+    // the Bot name otherwise) plus the centered hover/click detail popover.
+    let direct_activity_pill_memo_sig = {
+        let bot_id = bot_id.clone();
+        computed(move || {
+            let theme = theme_memo.get();
+            snapshot.with(|snap| direct_activity_pill_memo(snap, &bot_id, theme))
+        })
+    };
+    {
+        let last_turn_key = stored(Option::<i64>::None);
+        effect(move || {
+            let (next_key, has_items) = direct_activity_pill_memo_sig.with(|m| {
+                (
+                    m.as_ref().map(|pill| pill.activity.turn_key),
+                    m.as_ref()
+                        .is_some_and(|pill| !pill.activity.items.is_empty()),
+                )
+            });
+            let changed = last_turn_key.with(|slot| {
+                if *slot != next_key {
+                    *slot = next_key;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed || !has_items {
+                if tool_drawer_open.get_untracked() {
+                    tool_drawer_open.set(false);
+                }
+                if activity_hover_open.get_untracked() {
+                    activity_hover_open.set(false);
+                }
+            }
+        });
+    }
+    effect(move || {
+        if inspector_open.get() || capsule_unmounted_memo.get() {
+            if tool_drawer_open.get_untracked() {
+                tool_drawer_open.set(false);
+            }
+            if activity_hover_open.get_untracked() {
+                activity_hover_open.set(false);
+            }
+            capsule_pill_hovered.set(false);
+            activity_popover_hovered.set(false);
+        }
+    });
+    // Auto-restore the top capsule back to the Bot name a few seconds after
+    // the Bot finishes replying with no ongoing tool calls, background workers,
+    // or pending approvals. While the user is hovering or inspecting the detail
+    // popover, defer restoration until interaction ends.
+    {
+        let last_settled_sig =
+            stored(Option::<(i64, usize, Option<(String, BotToolActivityState)>)>::None);
+        effect(move || {
+            let state = direct_activity_pill_memo_sig.with(|m| {
+                m.as_ref().map(|pill| {
+                    let latest = pill
+                        .activity
+                        .latest_row()
+                        .map(|row| (row.label.clone(), row.state));
+                    (
+                        pill.activity.turn_key,
+                        pill.activity.items.len(),
+                        latest,
+                        pill.is_turn_active,
+                    )
+                })
+            });
+            let inspecting = capsule_pill_hovered.get()
+                || activity_popover_hovered.get()
+                || tool_drawer_open.get();
+
+            let seq = activity_settle_seq.get_untracked().wrapping_add(1);
+            activity_settle_seq.set(seq);
+
+            let Some((turn_key, items_len, latest, is_turn_active)) = state else {
+                last_settled_sig.with(|slot| *slot = None);
+                if activity_restored_to_name.get_untracked() {
+                    activity_restored_to_name.set(false);
+                }
+                return;
+            };
+
+            if is_turn_active {
+                last_settled_sig.with(|slot| *slot = None);
+                if activity_restored_to_name.get_untracked() {
+                    activity_restored_to_name.set(false);
+                }
+                return;
+            }
+
+            let sig = (turn_key, items_len, latest);
+            let sig_changed = last_settled_sig.with(|slot| {
+                if slot.as_ref() != Some(&sig) {
+                    *slot = Some(sig);
+                    true
+                } else {
+                    false
+                }
+            });
+            if sig_changed && activity_restored_to_name.get_untracked() {
+                activity_restored_to_name.set(false);
+            }
+            if activity_restored_to_name.get_untracked() || inspecting {
+                return;
+            }
+
+            set_timeout(
+                Duration::from_millis(CAPSULE_ACTIVITY_SETTLE_RESTORE_MS),
+                move || {
+                    if activity_settle_seq.get_untracked() == seq
+                        && !capsule_pill_hovered.get_untracked()
+                        && !activity_popover_hovered.get_untracked()
+                        && !tool_drawer_open.get_untracked()
+                        && direct_activity_pill_memo_sig
+                            .with_untracked(|m| m.as_ref().is_some_and(|p| !p.is_turn_active))
+                    {
+                        activity_restored_to_name.set(true);
+                    }
+                },
+            );
+        });
+    }
+
     let floating_capsule = view()
         .absolute()
         .top(px(8.0))
@@ -8043,80 +7795,196 @@ pub fn render_direct_chat_stage(
             let Some(id) = capsule_identity_memo.get() else {
                 return view().into_element();
             };
-            button()
-                .on_press(move || {
-                    if !inspector_open.get()
-                        && !is_initial_empty_memo.get()
-                        && !live_detached_here_memo.get()
-                    {
-                        avatar_clock.trigger_happy();
-                        inspector_open.set(true);
-                    }
-                })
-                .pointer_events(move || {
-                    if inspector_open.get()
-                        || is_initial_empty_memo.get()
-                        || live_detached_here_memo.get()
-                    {
-                        PointerEvents::None
-                    } else {
-                        PointerEvents::Auto
-                    }
-                })
+            let bot_name_for_idle = id.name.clone();
+            let surface_elevated = id.surface_elevated;
+            let fg_color = id.fg;
+
+            view()
                 .flex_col()
                 .items_center()
-                .cursor_pointer()
-                .transition_all()
-                .duration(150.0)
-                .ease_out()
-                .hover(|s| s.scale(1.035))
-                .active(|s| s.scale(0.96))
-                .child(bot_avatar_live_passive_reactive_behavior(
-                    id.bot_id.as_str(),
-                    &id.avatar,
-                    move || capsule_behavior_memo.get(),
-                    68.0,
-                    id.dark,
-                    false,
-                    avatar_clock,
-                ))
+                .pointer_events(PointerEvents::None)
                 .child(
+                    button()
+                        .on_press(move || {
+                            if !inspector_open.get()
+                                && !is_initial_empty_memo.get()
+                                && !live_detached_here_memo.get()
+                            {
+                                tool_drawer_open.set(false);
+                                activity_hover_open.set(false);
+                                avatar_clock.trigger_happy();
+                                inspector_open.set(true);
+                            }
+                        })
+                        .pointer_events(move || {
+                            if inspector_open.get()
+                                || is_initial_empty_memo.get()
+                                || live_detached_here_memo.get()
+                            {
+                                PointerEvents::None
+                            } else {
+                                PointerEvents::Auto
+                            }
+                        })
+                        .cursor_pointer()
+                        .transition_all()
+                        .duration(150.0)
+                        .ease_out()
+                        .hover(|s| s.scale(1.035))
+                        .active(|s| s.scale(0.96))
+                        .child(bot_avatar_live_passive_reactive_behavior(
+                            id.bot_id.as_str(),
+                            &id.avatar,
+                            move || capsule_behavior_memo.get(),
+                            68.0,
+                            id.dark,
+                            false,
+                            avatar_clock,
+                        )),
+                )
+                .child(
+                    // Persistent hover host around the name/activity capsule so live
+                    // turn-activity updates never drop pointer-enter/leave tracking.
                     view()
                         .mt(px(-7.0))
                         .z_index(1)
-                        .h(px(26.0))
-                        .max_w(px(240.0))
-                        .px(px(13.0))
-                        .rounded_full()
-                        .bg(with_alpha(id.surface_elevated, 0.96))
-                        .shadow_md()
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(
-                            text(id.name)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(id.fg)
-                                .truncate(),
-                        )
-                        .child(dynamic(move || {
-                            let Some(st) = capsule_status_memo.get() else {
-                                return view().into_element();
-                            };
-                            if st.is_busy || st.has_active_workers {
-                                render_live_status_dot_canvas(st.accent, st.is_busy, avatar_clock)
-                                    .into_element()
-                            } else if st.has_soul_drift {
-                                view()
-                                    .size(px(5.5))
-                                    .rounded_full()
-                                    .bg(st.warning)
-                                    .into_element()
+                        .pointer_events(move || {
+                            if inspector_open.get()
+                                || is_initial_empty_memo.get()
+                                || live_detached_here_memo.get()
+                            {
+                                PointerEvents::None
                             } else {
-                                view().into_element()
+                                PointerEvents::Auto
                             }
+                        })
+                        .on_mouse_enter(move |_ev: &MouseEvent| {
+                            capsule_pill_hovered.set(true);
+                            let seq = activity_hover_leave_seq.get_untracked().wrapping_add(1);
+                            activity_hover_leave_seq.set(seq);
+                            let has_items = direct_activity_pill_memo_sig.with_untracked(|m| {
+                                m.as_ref().is_some_and(|p| !p.activity.items.is_empty())
+                            });
+                            if has_items
+                                && !inspector_open.get_untracked()
+                                && !is_initial_empty_memo.get_untracked()
+                                && !live_detached_here_memo.get_untracked()
+                                && !runtime_menu_open.get_untracked()
+                                && !quick_menu_open.get_untracked()
+                            {
+                                activity_hover_open.set(true);
+                            }
+                        })
+                        .on_mouse_leave(move |_ev: &MouseEvent| {
+                            capsule_pill_hovered.set(false);
+                            let seq = activity_hover_leave_seq.get_untracked().wrapping_add(1);
+                            activity_hover_leave_seq.set(seq);
+                            set_timeout(
+                                Duration::from_millis(CAPSULE_ACTIVITY_HOVER_LEAVE_GRACE_MS),
+                                move || {
+                                    if activity_hover_leave_seq.get_untracked() == seq
+                                        && !capsule_pill_hovered.get_untracked()
+                                        && !activity_popover_hovered.get_untracked()
+                                    {
+                                        activity_hover_open.set(false);
+                                    }
+                                },
+                            );
+                        })
+                        .child(dynamic(move || {
+                            if !activity_restored_to_name.get()
+                                && let Some(memo) = direct_activity_pill_memo_sig.get()
+                            {
+                                let has_items = !memo.activity.items.is_empty();
+                                let pal = bot_palette(memo.tile_color, memo.theme.dark);
+                                return render_bot_capsule_activity_pill(
+                                    &memo.activity,
+                                    memo.is_working_indicator,
+                                    pal,
+                                    memo.theme,
+                                    memo.locale,
+                                    avatar_clock,
+                                    move || {
+                                        if has_items {
+                                            if tool_drawer_open.get_untracked() {
+                                                tool_drawer_open.set(false);
+                                                activity_hover_open.set(false);
+                                            } else {
+                                                runtime_menu_open.set(false);
+                                                quick_menu_open.set(false);
+                                                let draft = composer_text.get_untracked();
+                                                if detect_composer_popover(&draft).is_some() {
+                                                    popover_dismissed_text.set(Some(draft));
+                                                }
+                                                tool_drawer_open.set(true);
+                                            }
+                                        } else if !inspector_open.get_untracked()
+                                            && !is_initial_empty_memo.get_untracked()
+                                            && !live_detached_here_memo.get_untracked()
+                                        {
+                                            avatar_clock.trigger_happy();
+                                            inspector_open.set(true);
+                                        }
+                                    },
+                                );
+                            }
+
+                            button()
+                                .on_press(move || {
+                                    if !inspector_open.get()
+                                        && !is_initial_empty_memo.get()
+                                        && !live_detached_here_memo.get()
+                                    {
+                                        tool_drawer_open.set(false);
+                                        activity_hover_open.set(false);
+                                        avatar_clock.trigger_happy();
+                                        inspector_open.set(true);
+                                    }
+                                })
+                                .h(px(26.0))
+                                .max_w(px(240.0))
+                                .px(px(13.0))
+                                .rounded_full()
+                                .bg(surface_elevated)
+                                .shadow_md()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .transition_all()
+                                .duration(130.0)
+                                .ease_out()
+                                .active(|s| s.scale(0.97))
+                                .child(
+                                    text(bot_name_for_idle.clone())
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(fg_color)
+                                        .truncate(),
+                                )
+                                .child(dynamic(move || {
+                                    let Some(st) = capsule_status_memo.get() else {
+                                        return view().into_element();
+                                    };
+                                    if st.is_busy || st.has_active_workers {
+                                        render_live_status_dot_canvas(
+                                            st.accent,
+                                            st.is_busy,
+                                            avatar_clock,
+                                        )
+                                        .into_element()
+                                    } else if st.has_soul_drift {
+                                        view()
+                                            .size(px(5.5))
+                                            .rounded_full()
+                                            .bg(st.warning)
+                                            .into_element()
+                                    } else {
+                                        view().into_element()
+                                    }
+                                }))
+                                .into_element()
                         })),
                 )
                 .into_element()
@@ -10764,8 +10632,13 @@ pub fn render_direct_chat_stage(
                         }
 
                         // Primary reply actions (left) + honest lifecycle controls (right).
-                        let mut primary_group =
-                            view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                        let mut primary_group = view()
+                            .max_w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0));
                         let quote_title = entry.title.clone();
                         let quote_excerpt = make_quote_excerpt(&entry.detail);
                         let quote_bot_id = memo.bot_id.clone();
@@ -11363,6 +11236,7 @@ pub fn render_direct_chat_stage(
                         } else if !entry.options.is_empty()
                             && let Some(ref iid) = item_id
                         {
+                            primary_group = primary_group.w_full();
                             for (opt_idx, opt) in entry.options.iter().take(4).enumerate() {
                                 let b_opt = bridge.clone();
                                 let bid_opt = memo.bot_id.clone();
@@ -11441,8 +11315,13 @@ pub fn render_direct_chat_stage(
                             ));
                         }
 
-                        let mut secondary_group =
-                            view().flex_row().flex_wrap().items_center().gap(px(5.0));
+                        let mut secondary_group = view()
+                            .max_w_full()
+                            .min_w(px(0.0))
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(5.0));
                         if let Some(pr_url) =
                             validated_needs_you_pr_url(entry.linked_pr_url.as_deref())
                         {
@@ -11550,6 +11429,7 @@ pub fn render_direct_chat_stage(
                         item_box = item_box.child(
                             view()
                                 .w_full()
+                                .min_w(px(0.0))
                                 .pt(px(2.0))
                                 .flex_row()
                                 .flex_wrap()
@@ -12541,52 +12421,30 @@ pub fn render_direct_chat_stage(
             has_items.then_some(mode)
         })
     };
-    // Close the floating activity drawer whenever a composer overlay
-    // (runtime picker, quick-action menu, or `@`/`/` popover) opens so it
-    // never lingers underneath `composer_overlay`.
+    // Close the top-capsule activity detail popover whenever a composer overlay
+    // (runtime picker, quick-action menu, or `@`/`/` popover) opens so surfaces
+    // stay mutually exclusive.
     effect(move || {
         let rt_open = runtime_menu_open.get();
         let quick_open = quick_menu_open.get();
         let popover_open = active_popover_memo.with(|p| p.is_some());
-        if (rt_open || quick_open || popover_open) && tool_drawer_open.get_untracked() {
-            tool_drawer_open.set(false);
+        if rt_open || quick_open || popover_open {
+            if tool_drawer_open.get_untracked() {
+                tool_drawer_open.set(false);
+            }
+            if activity_hover_open.get_untracked() {
+                activity_hover_open.set(false);
+            }
         }
     });
 
-    // Independent fine-grained memo slot + non-squeezing floating overlay for the
-    // bottom-left mini-Bot activity pill and expandable drawer. Anchored directly
-    // above the measured composer bounds so toggling visibility or expanding the
-    // drawer never shrinks the `scroll()` viewport or pushes chat messages upward.
-    let direct_activity_pill_memo_sig = {
-        let bot_id = bot_id.clone();
-        computed(move || {
-            let theme = theme_memo.get();
-            snapshot.with(|snap| direct_activity_pill_memo(snap, &bot_id, theme))
-        })
-    };
-    {
-        let last_turn_key = stored(Option::<i64>::None);
-        effect(move || {
-            let next_key = direct_activity_pill_memo_sig
-                .with(|m| m.as_ref().map(|pill| pill.activity.turn_key));
-            let changed = last_turn_key.with(|slot| {
-                if *slot != next_key {
-                    *slot = next_key;
-                    true
-                } else {
-                    false
-                }
-            });
-            if changed && tool_drawer_open.get_untracked() {
-                tool_drawer_open.set(false);
-            }
-        });
-    }
-    // Register Escape dismissal for the activity drawer ONLY when no higher-priority
-    // modal menu, composer popover, or inline edit owns Escape.
+    // Register Escape dismissal for the activity detail popover ONLY when no
+    // higher-priority modal menu, composer popover, or inline edit owns Escape.
     let activity_drawer_escape_binding = when(
         move || {
-            tool_drawer_open.get()
+            (tool_drawer_open.get() || activity_hover_open.get())
+                && !inspector_open.get()
+                && !capsule_unmounted_memo.get()
                 && !runtime_menu_open.get()
                 && !quick_menu_open.get()
                 && active_popover_memo.with(|p| p.is_none())
@@ -12611,49 +12469,78 @@ pub fn render_direct_chat_stage(
                         && !renaming_topic.get_untracked()
                     {
                         tool_drawer_open.set(false);
+                        activity_hover_open.set(false);
                     }
                 },
             );
             view()
         },
     );
-    let activity_pill_overlay = view()
+    // Centered hover/pinned detail popover anchored directly below the top
+    // Bot name capsule so inspecting turn steps never shrinks `scroll()`.
+    let activity_popover_overlay = view()
         .absolute()
+        .top(px(CAPSULE_ACTIVITY_POPOVER_TOP_PX))
         .left(px(0.0))
         .right(px(0.0))
-        .bottom(move || {
-            px(composer_height.get() + needs_you_tray_height.get() + ACTIVITY_PILL_COMPOSER_GAP_PX)
-        })
-        .z_index(8)
-        .px(px(24.0))
+        .z_index(11)
+        .px(px(16.0))
         .items_center()
         .pointer_events(PointerEvents::None)
         .child(activity_drawer_escape_binding)
         .child(dynamic(move || {
+            if inspector_open.get()
+                || capsule_unmounted_memo.get()
+                || !(tool_drawer_open.get() || activity_hover_open.get())
+            {
+                return view().into_element();
+            }
             let Some(memo) = direct_activity_pill_memo_sig.get() else {
                 return view().into_element();
             };
-            let pal = bot_palette(memo.avatar.tile_color, memo.theme.dark);
-            render_bot_tool_activity_bar(
-                &memo.bot_id,
-                &memo.avatar,
-                memo.expression,
-                &memo.activity,
-                memo.is_working_indicator,
-                pal,
-                memo.theme,
-                memo.locale,
-                memo.content_max_w,
-                tool_drawer_open,
-                move || {
-                    runtime_menu_open.set(false);
-                    quick_menu_open.set(false);
-                    if active_popover_memo.get_untracked().is_some() {
-                        popover_dismissed_text.set(Some(composer_text.get_untracked()));
-                    }
-                },
-                avatar_clock,
-            )
+            if memo.activity.items.is_empty() {
+                return view().into_element();
+            }
+            let pal = bot_palette(memo.tile_color, memo.theme.dark);
+            view()
+                .w_full()
+                .max_w(px(380.0))
+                .pt(px(6.0))
+                .pointer_events(PointerEvents::Auto)
+                .on_mouse_enter(move |_ev: &MouseEvent| {
+                    activity_popover_hovered.set(true);
+                    let seq = activity_hover_leave_seq.get_untracked().wrapping_add(1);
+                    activity_hover_leave_seq.set(seq);
+                })
+                .on_mouse_leave(move |_ev: &MouseEvent| {
+                    activity_popover_hovered.set(false);
+                    let seq = activity_hover_leave_seq.get_untracked().wrapping_add(1);
+                    activity_hover_leave_seq.set(seq);
+                    set_timeout(
+                        Duration::from_millis(CAPSULE_ACTIVITY_HOVER_LEAVE_GRACE_MS),
+                        move || {
+                            if activity_hover_leave_seq.get_untracked() == seq
+                                && !capsule_pill_hovered.get_untracked()
+                                && !activity_popover_hovered.get_untracked()
+                            {
+                                activity_hover_open.set(false);
+                            }
+                        },
+                    );
+                })
+                .child(render_bot_tool_activity_popover(
+                    &memo.bot_name,
+                    &memo.activity,
+                    memo.is_working_indicator,
+                    pal,
+                    memo.theme,
+                    memo.locale,
+                    move || {
+                        tool_drawer_open.set(false);
+                        activity_hover_open.set(false);
+                    },
+                ))
+                .into_element()
         }));
     let is_slim_memo = computed(move || {
         let has_quote = reply_quote.with(|q| q.is_some());
@@ -12879,6 +12766,7 @@ pub fn render_direct_chat_stage(
                 if next {
                     quick_menu_open.set(false);
                     tool_drawer_open.set(false);
+                    activity_hover_open.set(false);
                 }
                 runtime_menu_open.set(next);
             })
@@ -13059,6 +12947,7 @@ pub fn render_direct_chat_stage(
                     if next {
                         runtime_menu_open.set(false);
                         tool_drawer_open.set(false);
+                        activity_hover_open.set(false);
                     }
                     quick_menu_open.set(next);
                 },
@@ -13463,6 +13352,7 @@ pub fn render_direct_chat_stage(
                                 if next {
                                     runtime_menu_open.set(false);
                                     tool_drawer_open.set(false);
+                                    activity_hover_open.set(false);
                                 }
                                 quick_menu_open.set(next);
                             },
@@ -13815,12 +13705,14 @@ pub fn render_direct_chat_stage(
                                             expanded_needs_you_more.set(None);
                                             return;
                                         }
-                                        if tool_drawer_open.get_untracked()
+                                        if (tool_drawer_open.get_untracked()
+                                            || activity_hover_open.get_untracked())
                                             && !history_menu_open.get_untracked()
                                             && bubble_context_menu.with_untracked(|m| m.is_none())
                                             && !renaming_topic.get_untracked()
                                         {
                                             tool_drawer_open.set(false);
+                                            activity_hover_open.set(false);
                                             return;
                                         }
                                         if composer_text.with_untracked(|t| t.is_empty())
@@ -14461,7 +14353,6 @@ pub fn render_direct_chat_stage(
                     }
 
                     if let Some(mode) = active_popover_memo.get() {
-                        let sel_idx = popover_selected_idx.get();
                         match mode {
                             ComposerPopoverMode::Mention {
                                 trigger_start,
@@ -14469,14 +14360,13 @@ pub fn render_direct_chat_stage(
                             } => {
                                 let cands = filter_mention_candidates(&snap, None, &query);
                                 if !cands.is_empty() {
-                                    let clamped = sel_idx.min(cands.len().saturating_sub(1));
                                     return view()
                                         .w_full()
                                         .pointer_events(PointerEvents::Auto)
                                         .items_center()
                                         .child(render_mention_popover_card(
                                             &cands,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
@@ -14502,7 +14392,6 @@ pub fn render_direct_chat_stage(
                                     true, bot.paused, slash_busy, &query, locale,
                                 );
                                 if !items.is_empty() {
-                                    let clamped = sel_idx.min(items.len().saturating_sub(1));
                                     let exec_fn = exec_slash.clone();
                                     return view()
                                         .w_full()
@@ -14510,7 +14399,7 @@ pub fn render_direct_chat_stage(
                                         .items_center()
                                         .child(render_slash_popover_card(
                                             &items,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
@@ -14674,7 +14563,7 @@ pub fn render_direct_chat_stage(
         .child(composer)
         .child(predicted_tab_binding)
         .child(direct_needs_you_tray_overlay)
-        .child(activity_pill_overlay)
+        .child(activity_popover_overlay)
         .child(composer_overlay)
         .child(runtime_menu_overlay)
         .child(history_popover_overlay)
@@ -16515,7 +16404,6 @@ pub fn render_room_chat_stage(
                         let theme = SpaceTheme::from_snapshot(&snap);
                         let locale = snap.locale;
                         let content_max_w = content_max_w_length(&snap.appearance);
-                        let sel_idx = popover_selected_idx.get();
                         match mode {
                             ComposerPopoverMode::Mention {
                                 trigger_start,
@@ -16528,14 +16416,13 @@ pub fn render_room_chat_stage(
                                     .map(|r| r.member_bot_ids.as_slice());
                                 let cands = filter_mention_candidates(&snap, members, &query);
                                 if !cands.is_empty() {
-                                    let clamped = sel_idx.min(cands.len().saturating_sub(1));
                                     return view()
                                         .w_full()
                                         .pointer_events(PointerEvents::Auto)
                                         .items_center()
                                         .child(render_mention_popover_card(
                                             &cands,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
@@ -16559,7 +16446,6 @@ pub fn render_room_chat_stage(
                                 let items =
                                     filter_slash_commands(false, false, generating, &query, locale);
                                 if !items.is_empty() {
-                                    let clamped = sel_idx.min(items.len().saturating_sub(1));
                                     let stop_cb = stop_click.clone();
                                     return view()
                                         .w_full()
@@ -16567,7 +16453,7 @@ pub fn render_room_chat_stage(
                                         .items_center()
                                         .child(render_slash_popover_card(
                                             &items,
-                                            clamped,
+                                            popover_selected_idx,
                                             content_max_w,
                                             locale,
                                             theme,
@@ -23321,7 +23207,7 @@ mod tests {
         assert_eq!(summary.items[1].state, super::BotToolActivityState::Running);
         assert!(
             summary
-                .headline(true, crate::bridge::BotSpaceLocale::ZhCn)
+                .latest_headline(true, crate::bridge::BotSpaceLocale::ZhCn.shared())
                 .contains("PR 巡检任务")
         );
     }
@@ -26432,12 +26318,20 @@ mod tests {
             }
 
             fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
-                let mut cur = self.text_node(needle)?;
-                for _ in 0..32 {
-                    if self.pressable.contains(&cur) {
-                        return Some(cur);
+                for (&id, txt) in &self.texts {
+                    if !self.is_mounted(id) || !txt.contains(needle) {
+                        continue;
                     }
-                    cur = *self.parents.get(&cur)?;
+                    let mut cur = id;
+                    for _ in 0..32 {
+                        if self.pressable.contains(&cur) {
+                            return Some(cur);
+                        }
+                        let Some(&parent) = self.parents.get(&cur) else {
+                            break;
+                        };
+                        cur = parent;
+                    }
                 }
                 None
             }
@@ -26743,6 +26637,7 @@ mod tests {
             frame_heights: HashMap<NodeId, f32>,
             texts: HashMap<NodeId, String>,
             pressable: HashSet<NodeId>,
+            hoverable: HashSet<NodeId>,
         }
 
         impl LayoutTree {
@@ -26806,6 +26701,7 @@ mod tests {
                                 self.frame_heights.remove(&id);
                                 self.texts.remove(&id);
                                 self.pressable.remove(&id);
+                                self.hoverable.remove(&id);
                             }
                             MountItem::Frame { id, frame } => {
                                 self.frame_heights.insert(id, frame.size.height.0);
@@ -26818,6 +26714,11 @@ mod tests {
                                     self.pressable.insert(id);
                                 } else {
                                     self.pressable.remove(&id);
+                                }
+                                if events.contains(EventKind::MouseEnter) {
+                                    self.hoverable.insert(id);
+                                } else {
+                                    self.hoverable.remove(&id);
                                 }
                             }
                             _ => {}
@@ -26851,12 +26752,39 @@ mod tests {
             }
 
             fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
-                let mut cur = self.text_node(needle)?;
-                for _ in 0..32 {
-                    if self.pressable.contains(&cur) {
-                        return Some(cur);
+                for (&id, txt) in &self.texts {
+                    if !self.is_mounted(id) || !txt.contains(needle) {
+                        continue;
                     }
-                    cur = *self.parents.get(&cur)?;
+                    let mut cur = id;
+                    for _ in 0..32 {
+                        if self.pressable.contains(&cur) {
+                            return Some(cur);
+                        }
+                        let Some(&parent) = self.parents.get(&cur) else {
+                            break;
+                        };
+                        cur = parent;
+                    }
+                }
+                None
+            }
+
+            fn hoverable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
+                for (&id, txt) in &self.texts {
+                    if !self.is_mounted(id) || !txt.contains(needle) {
+                        continue;
+                    }
+                    let mut cur = id;
+                    for _ in 0..32 {
+                        if self.hoverable.contains(&cur) {
+                            return Some(cur);
+                        }
+                        let Some(&parent) = self.parents.get(&cur) else {
+                            break;
+                        };
+                        cur = parent;
+                    }
                 }
                 None
             }
@@ -26921,69 +26849,86 @@ mod tests {
             .pressable_ancestor_of_text("__clear_pill__")
             .expect("clear pill button");
 
-        // 1. Show thinking pill: main scroll viewport height must NOT shrink.
+        // 0. Baseline with no current-turn activity displays the Bot name in the top capsule.
+        assert!(
+            tree.text_node("PillBot").is_some(),
+            "top capsule should show Bot name when no turn activity is present"
+        );
+
+        // 1. Show thinking activity in top capsule: main scroll viewport height must NOT shrink.
         core.component_event(start_thinking_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
         assert!(tree.text_node("Thinking").is_some());
+        assert!(
+            tree.text_node("PillBot").is_none(),
+            "active thinking state should replace Bot name in the top capsule"
+        );
         let h_thinking = tree.frame_heights[&main_scroll];
         assert!(
             (h_thinking - baseline_scroll_h).abs() < 0.5,
-            "showing thinking pill must not shrink scroll height: baseline={baseline_scroll_h}, thinking={h_thinking}"
+            "showing thinking activity in top capsule must not shrink scroll height: baseline={baseline_scroll_h}, thinking={h_thinking}"
         );
 
-        // 2. Show tool activity pill: main scroll viewport height must NOT shrink,
+        // 2. Show tool activity in top capsule: main scroll viewport height must NOT shrink,
         //    and queue tray item stays mounted undisturbed.
         core.component_event(add_tool_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
         let pill_btn = tree
             .pressable_ancestor_of_text("Reading files…")
-            .expect("interactive activity pill button mounted");
+            .expect("interactive top capsule activity button mounted");
         let h_tool_pill = tree.frame_heights[&main_scroll];
         assert!(
             (h_tool_pill - baseline_scroll_h).abs() < 0.5,
-            "showing tool activity pill must not shrink scroll height: baseline={baseline_scroll_h}, pill={h_tool_pill}"
+            "showing tool activity in top capsule must not shrink scroll height: baseline={baseline_scroll_h}, pill={h_tool_pill}"
         );
         assert_eq!(
             tree.text_node("QUEUED_STEER_MESSAGE"),
             Some(queue_item_node)
         );
 
-        // 3. Expand activity drawer by pressing the pill: drawer opens above composer,
-        //    and main scroll viewport height MUST remain invariant.
-        core.component_event(pill_btn, EventKind::Press, &EventPayload::None);
+        // 3a. Hovering the top capsule reveals the Recent activity detail popover
+        //     without shrinking scroll viewport height.
+        let hover_host = tree
+            .hoverable_ancestor_of_text("Reading files…")
+            .expect("hoverable top capsule host mounted");
+        core.component_event(hover_host, EventKind::MouseEnter, &EventPayload::None);
         tree.pump(&mut core);
         assert!(
             tree.text_node("Recent activity").is_some(),
-            "pressing activity pill must open Recent activity drawer"
+            "hovering top activity capsule must open Recent activity detail popover"
         );
         assert!(
             tree.text_node("Reading Cargo.toml").is_some(),
-            "expanded activity drawer must show tool call detail"
+            "hovered detail popover must show tool call detail"
         );
-        let h_drawer_open = tree.frame_heights[&main_scroll];
+        let h_hover_open = tree.frame_heights[&main_scroll];
         assert!(
-            (h_drawer_open - baseline_scroll_h).abs() < 0.5,
-            "expanding activity drawer must not shrink scroll height: baseline={baseline_scroll_h}, open={h_drawer_open}"
+            (h_hover_open - baseline_scroll_h).abs() < 0.5,
+            "hovering top capsule popover must not shrink scroll height: baseline={baseline_scroll_h}, open={h_hover_open}"
         );
 
-        // 4. Collapse activity drawer by pressing the pill again: drawer closes cleanly,
-        //    and main scroll viewport height MUST remain invariant.
-        let pill_btn_after_open = tree
-            .pressable_ancestor_of_text("0/1")
-            .expect("activity pill still pressable while open");
-        core.component_event(pill_btn_after_open, EventKind::Press, &EventPayload::None);
+        // 3b. Pressing the capsule pins and then collapses the detail popover cleanly,
+        //     while scroll viewport height remains invariant.
+        core.component_event(pill_btn, EventKind::Press, &EventPayload::None);
+        tree.pump(&mut core);
+        assert!(tree.text_node("Recent activity").is_some());
+        assert!(
+            tree.is_mounted(pill_btn),
+            "top activity capsule must stay mounted while detail popover is open"
+        );
+        core.component_event(pill_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
         assert!(
             tree.text_node("Recent activity").is_none(),
-            "pressing activity pill again must collapse Recent activity drawer"
+            "pressing top activity capsule again must collapse Recent activity popover"
         );
         let h_drawer_closed = tree.frame_heights[&main_scroll];
         assert!(
             (h_drawer_closed - baseline_scroll_h).abs() < 0.5,
-            "collapsing activity drawer must not alter scroll height: baseline={baseline_scroll_h}, closed={h_drawer_closed}"
+            "collapsing activity popover must not alter scroll height: baseline={baseline_scroll_h}, closed={h_drawer_closed}"
         );
 
-        // 5. Queue tray Send now button remains fully interactive alongside the floating pill.
+        // 5. Queue tray Send now button remains fully interactive alongside the top capsule.
         let queue_row = *tree
             .parents
             .get(&queue_item_node)
@@ -27006,17 +26951,22 @@ mod tests {
         }
         assert!(
             saw_send_now,
-            "Send now queue action must continue to dispatch cleanly alongside floating activity pill"
+            "Send now queue action must continue to dispatch cleanly alongside top activity capsule"
         );
 
-        // 6. Hiding the activity pill on the next clean turn keeps scroll height invariant.
+        // 6. Clearing activity on the next clean turn restores the Bot name in the top capsule
+        //    and keeps scroll height invariant.
         core.component_event(clear_pill_btn, EventKind::Press, &EventPayload::None);
         tree.pump(&mut core);
         assert!(tree.text_node("Reading files…").is_none());
+        assert!(
+            tree.text_node("PillBot").is_some(),
+            "clearing current-turn activity must restore Bot name in top capsule"
+        );
         let h_hidden = tree.frame_heights[&main_scroll];
         assert!(
             (h_hidden - baseline_scroll_h).abs() < 0.5,
-            "hiding activity pill must not alter scroll height: baseline={baseline_scroll_h}, hidden={h_hidden}"
+            "clearing activity must not alter scroll height: baseline={baseline_scroll_h}, hidden={h_hidden}"
         );
     }
 
@@ -27346,12 +27296,20 @@ mod tests {
             }
 
             fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
-                let mut cur = self.text_node(needle)?;
-                for _ in 0..32 {
-                    if self.pressable.contains(&cur) {
-                        return Some(cur);
+                for (&id, txt) in &self.texts {
+                    if !self.is_mounted(id) || !txt.contains(needle) {
+                        continue;
                     }
-                    cur = *self.parents.get(&cur)?;
+                    let mut cur = id;
+                    for _ in 0..32 {
+                        if self.pressable.contains(&cur) {
+                            return Some(cur);
+                        }
+                        let Some(&parent) = self.parents.get(&cur) else {
+                            break;
+                        };
+                        cur = parent;
+                    }
                 }
                 None
             }
@@ -29337,12 +29295,20 @@ mod tests {
             }
 
             fn pressable_ancestor_of_text(&self, needle: &str) -> Option<NodeId> {
-                let mut cur = self.text_node(needle)?;
-                for _ in 0..32 {
-                    if self.pressable.contains(&cur) {
-                        return Some(cur);
+                for (&id, txt) in &self.texts {
+                    if !self.is_mounted(id) || !txt.contains(needle) {
+                        continue;
                     }
-                    cur = *self.parents.get(&cur)?;
+                    let mut cur = id;
+                    for _ in 0..32 {
+                        if self.pressable.contains(&cur) {
+                            return Some(cur);
+                        }
+                        let Some(&parent) = self.parents.get(&cur) else {
+                            break;
+                        };
+                        cur = parent;
+                    }
                 }
                 None
             }
@@ -29569,11 +29535,12 @@ mod tests {
             element::{IntoElement, Root, component},
             prelude::*,
         };
-        use vibex_core::{BotAvatar, BotExpressionState, BotId};
+        use vibex_core::BotAvatar;
+        use vibex_ui::bot::BotToolActivityRow;
 
         use super::{
-            BotSpaceLocale, BotToolActivityRow, BotToolActivityState, TurnToolActivitySummary,
-            render_bot_tool_activity_bar,
+            BotSpaceLocale, BotToolActivityState, TurnToolActivitySummary,
+            render_bot_capsule_activity_pill,
         };
         use crate::{
             avatar::use_avatar_clock,
@@ -29608,7 +29575,6 @@ mod tests {
 
         #[component]
         fn PillStage() -> impl IntoElement {
-            let bot_id = BotId::parse("bot_pill").unwrap();
             let avatar = BotAvatar::default();
             let theme = SpaceTheme::from_snapshot(&crate::bridge::BotSpaceSnapshot::default());
             let pal = bot_palette(avatar.tile_color, theme.dark);
@@ -29631,21 +29597,16 @@ mod tests {
                 ],
                 running_count: 1,
                 failed_count: 0,
+                latest_item_index: Some(0),
             };
-            let drawer = signal(false);
-            view().size_full().child(render_bot_tool_activity_bar(
-                &bot_id,
-                &avatar,
-                BotExpressionState::Working,
+            view().size_full().child(render_bot_capsule_activity_pill(
                 &activity,
                 true,
                 pal,
                 theme,
                 BotSpaceLocale::ZhCn,
-                px(760.0).into(),
-                drawer,
-                || {},
                 clock,
+                || {},
             ))
         }
 
@@ -29693,13 +29654,13 @@ mod tests {
         let pill_id = *parents.get(&badge_box).expect("pill button");
         let pill_frame = *frames.get(&pill_id).expect("pill frame");
         let pill_children = children.get(&pill_id).expect("pill children");
-        let chevron_id = *pill_children.last().expect("trailing chevron");
-        let chevron_frame = *frames.get(&chevron_id).expect("chevron frame");
-        let chevron_right = chevron_frame.origin.x.0 + chevron_frame.size.width.0;
-        let trailing_space = pill_frame.size.width.0 - chevron_right;
+        let trailing_id = *pill_children.last().expect("trailing badge");
+        let trailing_frame = *frames.get(&trailing_id).expect("trailing frame");
+        let trailing_right = trailing_frame.origin.x.0 + trailing_frame.size.width.0;
+        let trailing_space = pill_frame.size.width.0 - trailing_right;
         assert!(
             trailing_space <= 16.0,
-            "activity pill has phantom trailing gap ({trailing_space:.1}px): pill_w={}, chevron_right={chevron_right}",
+            "activity capsule has phantom trailing gap ({trailing_space:.1}px): pill_w={}, trailing_right={trailing_right}",
             pill_frame.size.width.0,
         );
     }
@@ -30798,6 +30759,280 @@ mod tests {
             } if *item_id == item_pr && reply_text == "Ship it"
         ));
         assert_eq!(*observed_draft.lock().unwrap(), "unsent composer draft");
+    }
+
+    #[test]
+    fn needs_you_tray_long_options_wrap_within_card_bounds() {
+        use std::cell::RefCell;
+        use std::collections::{HashMap, HashSet};
+        use std::sync::Arc;
+
+        use nsh_core::{
+            AttributedText, Core, EventKind, MountItem, NodeId, TextEngine, TextLayout,
+            element::{JsEvent, Root},
+            geometry::{Bounds, Points, Size},
+            prelude::*,
+        };
+        use vibex_core::{
+            AgentSessionSafety, BotAutonomyPreset, BotAvatar, BotAvatarColor, BotExecutionPolicy,
+            BotExpressionState, BotId, BotItemId, BotLookAroundConfig, BotMemoryConfig,
+            BotNeedsYouEntry, BotRecord, BotReplyStyle, BotStatusSnapshot, SessionToolSettings,
+            VibexSessionId, WorkspaceId,
+        };
+
+        use crate::{
+            avatar::use_avatar_clock,
+            bridge::{BotSpaceBridge, BotSpaceLocale, BotSpaceSnapshot},
+            runtime_picker::BotRuntimePickerSignals,
+            theme::SpaceTheme,
+        };
+
+        #[derive(Default)]
+        struct SimpleTextEngine;
+
+        impl TextEngine for SimpleTextEngine {
+            type Prepared = usize;
+            fn prepare(&self, text: &AttributedText) -> usize {
+                text.text.chars().count()
+            }
+            fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+                let natural_w = (chars as f32) * 10.0;
+                match max_width.map(|m| m.0) {
+                    Some(max) if max > 0.0 && natural_w > max => Size {
+                        width: Points(max),
+                        height: Points((natural_w / max).ceil().max(1.0) * 18.0),
+                    },
+                    _ => Size {
+                        width: Points(natural_w),
+                        height: Points(18.0),
+                    },
+                }
+            }
+            fn layout(&self, _: &usize, _: Size<Points>) -> TextLayout {
+                TextLayout(Arc::new(()))
+            }
+        }
+
+        let bot_id = BotId::new();
+        let sid_main = VibexSessionId::parse("session_ny_wrap_main").unwrap();
+        let item_id = BotItemId::new();
+        let opt1 = "现在清理两个 #139 临时 worktree 并完结 #2".to_string();
+        let opt2 = "我自己清理，直接把工作项 #2 标为完成".to_string();
+        let opt3 = "清理 worktree 并去 GitHub #139 留一条修复就绪说明然后关闭".to_string();
+
+        let mut snap = BotSpaceSnapshot {
+            locale: BotSpaceLocale::ZhCn,
+            ..Default::default()
+        };
+        snap.statuses.push(BotStatusSnapshot {
+            bot: BotRecord {
+                id: bot_id.clone(),
+                slug: "fang".into(),
+                name: "Fang".into(),
+                description: "Engineer".into(),
+                template_id: None,
+                avatar: BotAvatar {
+                    tile_color: BotAvatarColor::Sky,
+                    ..BotAvatar::default()
+                },
+                reply_style: BotReplyStyle::default(),
+                soul: String::new(),
+                soul_sha256: String::new(),
+                paused: false,
+                first_look_completed: true,
+                default_runtime: None,
+                autonomy_preset: BotAutonomyPreset::default(),
+                safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+                tools: SessionToolSettings::default(),
+                execution_policy: BotExecutionPolicy::default(),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                home_workspace_id: WorkspaceId::new(),
+                home_session_id: Some(sid_main.clone()),
+                accepted_offers: Vec::new(),
+                memory_config: BotMemoryConfig::default(),
+                look_around: BotLookAroundConfig::default(),
+                peer_link_preset: Default::default(),
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+                archived_at_ms: None,
+            },
+            expression: BotExpressionState::NeedsYou,
+            active_workers: Vec::new(),
+            managed_sessions: Vec::new(),
+            needs_you: vec![BotNeedsYouEntry {
+                id: format!("item:{}", item_id.as_str()),
+                bot_id: bot_id.clone(),
+                bot_name: "Fang".into(),
+                item_id: Some(item_id),
+                item_number: Some(2),
+                session_id: sid_main.clone(),
+                worker_session_id: None,
+                title: "#2 修复 Issue #139".into(),
+                detail: "确认清理两个临时 worktree 吗？".into(),
+                question_detail: None,
+                linked_pr_url: None,
+                options: vec![opt1.clone(), opt2.clone(), opt3.clone()],
+                approval_request_id: None,
+                source_instance_id: None,
+                source_instance_label: None,
+                peer_collaboration_id: None,
+                peer_action_kind: None,
+                peer_recipient_label: None,
+                peer_reply_draft: None,
+                peer_redaction_warning: None,
+                unread: false,
+                created_at_ms: 2_000,
+            }],
+            pending_waits: Vec::new(),
+            open_items: Vec::new(),
+            unread_count: 0,
+            first_look: None,
+            authority_host_label: "local".into(),
+            is_headless_server: false,
+            quota_resume_at_ms: None,
+            pending_offers: Vec::new(),
+        });
+        snap.selected_session_by_bot
+            .insert(bot_id.clone(), sid_main);
+
+        let (bridge, _rx) = BotSpaceBridge::new(snap.clone());
+        type WrapSetup = (BotId, BotSpaceSnapshot, Arc<BotSpaceBridge>);
+        thread_local! {
+            static WRAP_SETUP: RefCell<Option<WrapSetup>> = const { RefCell::new(None) };
+        }
+        WRAP_SETUP.with(|slot| *slot.borrow_mut() = Some((bot_id.clone(), snap, bridge)));
+
+        #[component]
+        fn NeedsYouWrapStage() -> impl IntoElement {
+            let (bot_id, snap, bridge) = WRAP_SETUP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("wrap setup");
+            let snapshot = signal(snap);
+            let theme_memo = computed(move || snapshot.with(SpaceTheme::from_snapshot));
+            let avatar_clock = use_avatar_clock();
+            super::render_direct_chat_stage(
+                bot_id,
+                snapshot,
+                theme_memo,
+                bridge,
+                signal(String::new()),
+                signal(None),
+                signal(None),
+                signal(false),
+                signal(false),
+                signal(false),
+                signal(false),
+                BotRuntimePickerSignals::new(),
+                signal(false),
+                signal(0usize),
+                avatar_clock,
+            )
+        }
+
+        let viewport_w = 680.0_f32;
+        let mut core = Core::new(
+            SimpleTextEngine,
+            Size {
+                width: Points(viewport_w),
+                height: Points(680.0),
+            },
+        );
+        core.mount_root(&Root::new::<NeedsYouWrapStage>(|| ()));
+
+        let mut parents: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+        let mut texts: HashMap<NodeId, String> = HashMap::new();
+        let mut pressable: HashSet<NodeId> = HashSet::new();
+        for _ in 0..6 {
+            let mut evs = Vec::new();
+            core.take_events(&mut evs);
+            for ev in evs {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = ev
+                {
+                    core.component_layout(host, id, &listener, frame);
+                }
+            }
+            let Some(batch) = core.commit() else {
+                break;
+            };
+            for item in batch.items {
+                match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::Frame { id, frame } => {
+                        frames.insert(id, frame);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        texts.insert(id, text.text.to_string());
+                    }
+                    MountItem::Events { id, events } => {
+                        if events.contains(EventKind::Press) {
+                            pressable.insert(id);
+                        } else {
+                            pressable.remove(&id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let abs_origin = |id: NodeId| -> (f32, f32) {
+            let mut x = 0.0_f32;
+            let mut y = 0.0_f32;
+            let mut cur = Some(id);
+            while let Some(nid) = cur {
+                if let Some(frame) = frames.get(&nid) {
+                    x += frame.origin.x.0;
+                    y += frame.origin.y.0;
+                }
+                cur = parents.get(&nid).copied();
+            }
+            (x, y)
+        };
+
+        let find_btn = |label: &str| -> NodeId {
+            let mut cur = texts
+                .iter()
+                .find(|(_, t)| t.as_str() == label)
+                .map(|(&id, _)| id)
+                .unwrap_or_else(|| panic!("missing option label {label:?}"));
+            for _ in 0..16 {
+                if pressable.contains(&cur) {
+                    return cur;
+                }
+                cur = *parents.get(&cur).expect("pressable ancestor");
+            }
+            panic!("button not found for {label:?}");
+        };
+
+        // The tray sits inside 24px horizontal page padding and 12px card padding.
+        let card_right_limit = viewport_w - 24.0;
+        let mut distinct_rows: Vec<f32> = Vec::new();
+        for label in [&opt1, &opt2, &opt3, &"自定义回复".to_string()] {
+            let btn = find_btn(label);
+            let frame = frames.get(&btn).expect("button frame");
+            let (abs_x, abs_y) = abs_origin(btn);
+            let abs_right = abs_x + frame.size.width.0;
+            assert!(
+                abs_right <= card_right_limit + 0.5,
+                "option pill {label:?} overflowed card bounds: right={abs_right:.1} > limit={card_right_limit:.1}"
+            );
+            if !distinct_rows.iter().any(|&y| (y - abs_y).abs() < 2.0) {
+                distinct_rows.push(abs_y);
+            }
+        }
+        assert!(
+            distinct_rows.len() >= 2,
+            "long option pills must wrap across multiple rows, got y positions: {distinct_rows:?}"
+        );
     }
 
     #[test]

@@ -351,11 +351,28 @@ impl PluginViewMount {
         let _ = self.host_channel.send(name, payload);
     }
 
+    /// Clones the underlying `HostChannel` handle so the desktop runtime's
+    /// `PluginAgentToolBridge` can route `agent.tool.invoke` calls directly to
+    /// an already-mounted view.
+    pub fn host_channel(&self) -> HostChannel {
+        self.host_channel.clone()
+    }
+
     /// Synchronizes desktop theme, scale, font, and locale changes onto the
     /// embedded `AppView`.
     pub fn sync_environment(&mut self, reduced_motion: bool, cx: &mut Context<Self>) {
         self.reduced_motion = reduced_motion;
+        let prev_locale = self.env.last_locale;
         self.env.sync(&self.nsh_view, reduced_motion, cx);
+        if self.env.last_locale != prev_locale {
+            self.push_host_event(
+                "locale.changed",
+                json!({
+                    "locale": self.env.last_locale.shared().tag(),
+                    "bcp47": self.env.last_locale.bcp47(),
+                }),
+            );
+        }
     }
 
     /// Immediately stops the plugin's QuickJS engine and releases GPU textures.
@@ -602,7 +619,7 @@ impl Drop for PluginViewMount {
 
 impl Render for PluginViewMount {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.env.sync(&self.nsh_view, self.reduced_motion, cx);
+        self.sync_environment(self.reduced_motion, cx);
         match &self.state {
             PluginViewMountState::Loading => div()
                 .size_full()

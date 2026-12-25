@@ -39,6 +39,7 @@ pub fn render_published_workbench(
     let published_list = published_resp.map(|p| p.plugins.as_slice()).unwrap_or(&[]);
     let drafts = published_resp.map(|p| p.drafts.as_slice()).unwrap_or(&[]);
 
+    let is_local = snap.plugins.is_local_authority;
     let b_pub = bridge.clone();
     let b_ai = bridge.clone();
     let trailing = view()
@@ -48,7 +49,7 @@ pub fn render_published_workbench(
         .child(secondary_btn(
             locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
             Some(icons::sparkles()),
-            false,
+            !is_local,
             true,
             28.0,
             theme,
@@ -57,7 +58,7 @@ pub fn render_published_workbench(
         .child(accent_cta_btn(
             locale.tr("Publish plugin", "发布插件", "發佈外掛"),
             Some(icons::upload()),
-            false,
+            !is_local,
             28.0,
             theme,
             move || b_pub.send(ManagementCommand::OpenPluginPublishModal { source_dir: None }),
@@ -66,6 +67,20 @@ pub fn render_published_workbench(
 
     let dock = workbench_toolbar_dock(switcher, trailing);
     let mut body = view().w_full().flex_col().gap(px(16.0)).child(dock);
+
+    if !is_local {
+        body = body.child(callout_banner(
+            icons::info(),
+            locale.tr(
+                "Connected to a remote runtime: publishing from a local directory requires a local Vibex runtime. You can still view published plugins, change visibility, unlist, or withdraw versions here.",
+                "当前连接的是远程运行时：从本地目录打包发布仅支持本地 Vibex 运行时；远程模式下仍可查看已发布列表、修改可见性、下架或撤回版本。",
+                "目前連線的是遠端執行階段：從本機資料夾打包發佈僅支援本機 Vibex 執行階段；遠端模式下仍可檢視已發佈清單、修改可見性、下架或撤回版本。",
+            ),
+            theme.info,
+            None,
+            theme,
+        ));
+    }
 
     // GitHub Publisher account card (Device Flow, zero Vibex server).
     let account_card = if let Some(acct) = account {
@@ -152,17 +167,19 @@ pub fn render_published_workbench(
                     )
                     .to_string(),
             ),
-            Some(secondary_btn(
-                locale.tr("Publish local folder", "发布本地插件目录", "發佈本機外掛資料夾"),
-                Some(icons::folder()),
-                false,
-                false,
-                30.0,
-                theme,
-                move || {
-                    b_start.send(ManagementCommand::OpenPluginPublishModal { source_dir: None })
-                },
-            )),
+            is_local.then(|| {
+                secondary_btn(
+                    locale.tr("Publish local folder", "发布本地插件目录", "發佈本機外掛資料夾"),
+                    Some(icons::folder()),
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || {
+                        b_start.send(ManagementCommand::OpenPluginPublishModal { source_dir: None })
+                    },
+                )
+            }),
             theme,
         ));
     } else if !published_list.is_empty() {
@@ -230,7 +247,7 @@ pub fn render_published_workbench(
                             .child(secondary_btn(
                                 locale.tr("Publish", "继续发布", "繼續發佈"),
                                 None,
-                                false,
+                                !is_local,
                                 false,
                                 26.0,
                                 theme,
@@ -283,6 +300,50 @@ fn render_published_row(
     let b_open = bridge;
     let repo_url = item.repository_url.clone();
 
+    let mut meta_parts = Vec::new();
+    if !item.latest_version.is_empty() {
+        meta_parts.push(format!("v{}", item.latest_version));
+    }
+    meta_parts.push(item.repository_url.clone());
+    meta_parts.push(format!("★ {}", format_compact_number(item.stars)));
+    if item.downloads > 0 {
+        meta_parts.push(format!(
+            "{} {}",
+            format_compact_number(item.downloads),
+            locale.tr("installs", "次安装", "次安裝")
+        ));
+    }
+    let meta_line = meta_parts.join(" · ");
+
+    let mut title_row = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(
+            text(item.name.clone())
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.fg)
+                .truncate(),
+        )
+        .child(status_pill(
+            i18n::plugin_visibility_label(item.visibility, locale),
+            vis_color,
+            false,
+            theme,
+        ));
+    if item.visibility == PluginVisibility::Public {
+        title_row = title_row.child(muted_pill(
+            if item.indexed {
+                locale.tr("Indexed", "已收录", "已收錄")
+            } else {
+                locale.tr("Pending index", "待收录", "待收錄")
+            },
+            false,
+            theme,
+        ));
+    }
+
     view()
         .w_full()
         .px(px(14.0))
@@ -297,35 +358,13 @@ fn render_published_row(
                 .min_w(px(0.0))
                 .flex_col()
                 .gap(px(4.0))
+                .child(title_row)
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text(item.name.clone())
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg)
-                                .truncate(),
-                        )
-                        .child(status_pill(
-                            i18n::plugin_visibility_label(item.visibility, locale),
-                            vis_color,
-                            false,
-                            theme,
-                        )),
-                )
-                .child(
-                    text(format!(
-                        "{} · ★ {}",
-                        item.repository_url,
-                        format_compact_number(item.stars)
-                    ))
-                    .text_size(px(11.5))
-                    .font_family(SharedString::from("monospace"))
-                    .text_color(theme.fg_muted)
-                    .truncate(),
+                    text(meta_line)
+                        .text_size(px(11.5))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(theme.fg_muted)
+                        .truncate(),
                 ),
         )
         .child(
@@ -375,7 +414,7 @@ pub fn render_create_with_ai_modal(
     let templates = [
         (
             PluginCreateStarterTemplate::NativeUi,
-            icons::package(),
+            icons::extension_puzzle(),
             locale.tr("Native UI Plugin", "原生界面插件", "原生介面外掛"),
             locale.tr(
                 "Sandboxed nsh(js) panel with @vibex/api HostChannel & hot reload.",
@@ -493,7 +532,7 @@ pub fn render_create_with_ai_modal(
                 .child(text_field(
                     local.create_name,
                     "My Awesome Plugin",
-                    true,
+                    false,
                     false,
                     false,
                     None,
@@ -519,7 +558,7 @@ pub fn render_create_with_ai_modal(
                         "描述这个插件帮你解决什么问题",
                         "描述這個外掛幫你解決什麼問題",
                     ),
-                    true,
+                    false,
                     false,
                     false,
                     None,
@@ -534,6 +573,12 @@ pub fn render_create_with_ai_modal(
     let b_create = bridge;
     let footer = view()
         .w_full()
+        .flex_shrink_0()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .bg(theme.footer_bg())
         .flex_row()
         .items_center()
         .justify_end()
@@ -691,6 +736,12 @@ pub fn render_device_auth_modal(
 
     let footer = view()
         .w_full()
+        .flex_shrink_0()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .bg(theme.footer_bg())
         .flex_row()
         .items_center()
         .justify_end()
@@ -832,10 +883,14 @@ pub fn render_publish_confirmation_modal(
                     theme,
                 ))
                 .child(
-                    text(format!(
-                        "{} files · {}",
-                        report.file_count,
-                        format_bytes(report.total_bytes)
+                    text(locale.tr_fmt(
+                        "{count} files · {size}",
+                        "{count} 个文件 · {size}",
+                        "{count} 個檔案 · {size}",
+                        &[
+                            ("count", report.file_count.to_string()),
+                            ("size", format_bytes(report.total_bytes)),
+                        ],
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
@@ -856,13 +911,17 @@ pub fn render_publish_confirmation_modal(
                     .text_color(theme.fg),
                 )
                 .child(
-                    text(format!(
-                        "Views: {} · Themes: {} · MCP: {} · Skills: {} · Permissions: {}",
-                        manifest.contributes.views.len(),
-                        manifest.contributes.themes.len(),
-                        manifest.contributes.mcp_servers.len(),
-                        manifest.contributes.skills.len(),
-                        perms.len()
+                    text(locale.tr_fmt(
+                        "Views: {views} · Themes: {themes} · MCP: {mcp} · Skills: {skills} · Permissions: {perms}",
+                        "视图：{views} · 主题：{themes} · MCP：{mcp} · Skills：{skills} · 权限：{perms}",
+                        "檢視：{views} · 主題：{themes} · MCP：{mcp} · Skills：{skills} · 權限：{perms}",
+                        &[
+                            ("views", manifest.contributes.views.len().to_string()),
+                            ("themes", manifest.contributes.themes.len().to_string()),
+                            ("mcp", manifest.contributes.mcp_servers.len().to_string()),
+                            ("skills", manifest.contributes.skills.len().to_string()),
+                            ("perms", perms.len().to_string()),
+                        ],
                     ))
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
@@ -953,7 +1012,7 @@ pub fn render_publish_confirmation_modal(
                     "简要说明本版本新增内容或修复项",
                     "簡要說明本版本新增內容或修復項",
                 ),
-                true,
+                false,
                 false,
                 false,
                 None,
@@ -965,11 +1024,15 @@ pub fn render_publish_confirmation_modal(
     if let Some(done) = modal.published_result.as_ref() {
         body = body.child(callout_banner(
             icons::check(),
-            format!(
-                "Published v{} · {} (SHA-256: {})",
-                done.version,
-                done.release_url,
-                &done.sha256[..done.sha256.len().min(12)]
+            locale.tr_fmt(
+                "Published v{version} · {url} (SHA-256: {sha})",
+                "已发布 v{version} · {url}（SHA-256：{sha}）",
+                "已發佈 v{version} · {url}（SHA-256：{sha}）",
+                &[
+                    ("version", done.version.clone()),
+                    ("url", done.release_url.clone()),
+                    ("sha", done.sha256[..done.sha256.len().min(12)].to_owned()),
+                ],
             ),
             theme.success,
             None,
@@ -985,18 +1048,34 @@ pub fn render_publish_confirmation_modal(
                 .tr("Upload private plugin", "上传私有插件", "上傳私有外掛")
                 .to_owned()
         } else {
-            format!("Upload private v{version_tag}")
+            locale.tr_fmt(
+                "Upload private v{version}",
+                "上传私有版 v{version}",
+                "上傳私有版 v{version}",
+                &[("version", version_tag.clone())],
+            )
         }
     } else if version_tag.is_empty() {
         locale
             .tr("Publish to GitHub", "发布到 GitHub", "發佈至 GitHub")
             .to_owned()
     } else {
-        format!("Publish v{version_tag} to GitHub")
+        locale.tr_fmt(
+            "Publish v{version} to GitHub",
+            "发布 v{version} 到 GitHub",
+            "發佈 v{version} 至 GitHub",
+            &[("version", version_tag.clone())],
+        )
     };
 
     let footer = view()
         .w_full()
+        .flex_shrink_0()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .bg(theme.footer_bg())
         .flex_row()
         .items_center()
         .justify_end()

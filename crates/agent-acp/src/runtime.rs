@@ -1473,6 +1473,110 @@ fn mcp_servers_json(mcp_servers: &[AcpMcpServerDescriptor]) -> Value {
     Value::Array(mcp_servers.iter().map(mcp_server_json).collect())
 }
 
+/// Materialize Vibex's resolved MCP servers into Jcode's private `$JCODE_HOME/mcp.json`.
+///
+/// Jcode loads MCP servers from `$JCODE_HOME/mcp.json` when its daemon starts
+/// (supporting stdio, Streamable HTTP, SSE, and `${VAR}` environment expansion),
+/// ignores `session/new.mcpServers`, and rejects non-empty `session/fork.mcpServers`.
+/// Writing only into a Vibex-projected `JCODE_HOME` keeps the user's real
+/// `~/.jcode/mcp.json` untouched, stops Jcode's one-time Codex MCP importer from
+/// running against the private directory, and keeps resolved env/header secrets
+/// out of disk files via `${VIBEX_JCODE_MCP_*}` references.
+fn materialize_jcode_private_mcp_config(
+    env_overlays: &[(String, String)],
+    mcp_servers: &[AcpMcpServerDescriptor],
+) -> VibexResult<Vec<(String, String)>> {
+    let Some(jcode_home) = env_overlays
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "JCODE_HOME")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute())
+    else {
+        return Ok(Vec::new());
+    };
+    crate::private_fs::ensure_private_runtime_directory(&jcode_home)?;
+
+    let mut seen_ids = Vec::<String>::with_capacity(mcp_servers.len());
+    let mut servers_map = serde_json::Map::new();
+    let mut extra_env = Vec::<(String, String)>::new();
+
+    for (server_idx, server) in mcp_servers.iter().enumerate() {
+        if seen_ids.contains(&server.id) {
+            continue;
+        }
+        seen_ids.push(server.id.clone());
+        let entry = match &server.transport {
+            AcpMcpTransportDescriptor::Stdio { command, args, env } => {
+                let mut env_map = serde_json::Map::new();
+                for (env_idx, (key, value)) in env.iter().enumerate() {
+                    let placeholder_key = format!("VIBEX_JCODE_MCP_{server_idx}_ENV_{env_idx}");
+                    env_map.insert(
+                        key.clone(),
+                        Value::String(format!("${{{placeholder_key}}}")),
+                    );
+                    extra_env.push((placeholder_key, value.clone()));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("command".to_string(), Value::String(command.clone()));
+                obj.insert("args".to_string(), json!(args));
+                if !env_map.is_empty() {
+                    obj.insert("env".to_string(), Value::Object(env_map));
+                }
+                Value::Object(obj)
+            }
+            AcpMcpTransportDescriptor::Http { url, headers } => {
+                let mut headers_map = serde_json::Map::new();
+                for (hdr_idx, (key, value)) in headers.iter().enumerate() {
+                    let placeholder_key = format!("VIBEX_JCODE_MCP_{server_idx}_HDR_{hdr_idx}");
+                    headers_map.insert(
+                        key.clone(),
+                        Value::String(format!("${{{placeholder_key}}}")),
+                    );
+                    extra_env.push((placeholder_key, value.clone()));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_string(), Value::String("http".to_string()));
+                obj.insert("url".to_string(), Value::String(url.clone()));
+                if !headers_map.is_empty() {
+                    obj.insert("headers".to_string(), Value::Object(headers_map));
+                }
+                Value::Object(obj)
+            }
+            AcpMcpTransportDescriptor::Sse { url, headers } => {
+                let mut headers_map = serde_json::Map::new();
+                for (hdr_idx, (key, value)) in headers.iter().enumerate() {
+                    let placeholder_key = format!("VIBEX_JCODE_MCP_{server_idx}_HDR_{hdr_idx}");
+                    headers_map.insert(
+                        key.clone(),
+                        Value::String(format!("${{{placeholder_key}}}")),
+                    );
+                    extra_env.push((placeholder_key, value.clone()));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".to_string(), Value::String("sse".to_string()));
+                obj.insert("url".to_string(), Value::String(url.clone()));
+                if !headers_map.is_empty() {
+                    obj.insert("headers".to_string(), Value::Object(headers_map));
+                }
+                Value::Object(obj)
+            }
+        };
+        servers_map.insert(server.name.clone(), entry);
+    }
+
+    let payload =
+        serde_json::to_vec_pretty(&json!({ "mcpServers": servers_map })).map_err(|error| {
+            VibexError::validation(
+                "acp_jcode_mcp_config_serialize_failed",
+                "Jcode private MCP config could not be serialized",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    crate::private_fs::write_private_runtime_file_atomic(&jcode_home.join("mcp.json"), &payload)?;
+    Ok(extra_env)
+}
+
 /// Serialize a forwarded MCP server through the pinned ACP schema.
 ///
 /// The wire shape is discriminated (`type: "http" | "sse"`, untagged for
@@ -7638,7 +7742,15 @@ impl AcpSessionAttachment {
                     .current_model_id
                     .clone()
                     .or_else(|| next.effective_model.clone());
-                next.effective_mode = state.current_mode_id.clone();
+                // Likewise, a partial option update that omits `mode` (or carries
+                // only model/thought_level options) must not clear the effective
+                // mode that the session is still running. When an update does
+                // report a mode, either `current_mode_id` or the `"mode"` arm
+                // below overwrites it and triggers agent-mode adoption if it moved.
+                next.effective_mode = state
+                    .current_mode_id
+                    .clone()
+                    .or_else(|| next.effective_mode.clone());
                 next.effective_reasoning_effort = None;
                 let mut raw_option_model = None;
                 let mut saw_reasoning_effort_option = false;
@@ -7661,6 +7773,15 @@ impl AcpSessionAttachment {
                         crate::session_config::CANONICAL_REASONING_EFFORT => {
                             saw_reasoning_effort_option = true;
                             next.effective_reasoning_effort = effective.map(|value| value.value);
+                            // Mirror initial session discovery: when the session
+                            // never asked for an explicit reasoning effort, adopt
+                            // the Agent's newly advertised default so an
+                            // unsolicited option update does not de-converge the
+                            // live attachment against a `None` preference.
+                            if next.preferred_reasoning_effort.is_none() {
+                                next.preferred_reasoning_effort =
+                                    next.effective_reasoning_effort.clone();
+                            }
                         }
                         "mode" => {
                             next.effective_mode = process.startup_mode.clone().or_else(|| {
@@ -7672,10 +7793,11 @@ impl AcpSessionAttachment {
                             });
                         }
                         _ => {
-                            next.config_values
-                                .entry(key.to_string())
-                                .or_default()
-                                .effective = effective;
+                            let entry = next.config_values.entry(key.to_string()).or_default();
+                            entry.effective = effective;
+                            if entry.preferred.is_none() {
+                                entry.preferred = entry.effective.clone();
+                            }
                         }
                     }
                 }
@@ -7687,6 +7809,20 @@ impl AcpSessionAttachment {
                         &mut next,
                         false,
                     );
+                }
+                // When no Vibex-initiated config mutation is on the wire, a
+                // full `config_option_update` that withdraws a generic option
+                // or reasoning dimension leaves nothing to replay against the
+                // Agent. Dropping those withdrawn entries keeps unrequested
+                // session defaults converged, while any explicit override in
+                // `SessionRuntimeSelection` is still enforced by
+                // `matches_effective_config`.
+                if state.config_mutations_in_flight == 0 {
+                    if !saw_reasoning_effort_option && next.effective_reasoning_effort.is_none() {
+                        next.preferred_reasoning_effort = None;
+                    }
+                    next.config_values
+                        .retain(|_, value| value.effective.is_some());
                 }
                 if process.agent_id.as_str() == ANTIGRAVITY_AGENT_ID
                     && !planner.advertises_reasoning_effort()
@@ -9675,11 +9811,14 @@ impl AcpProcess {
         if self.mcp_servers.is_empty() {
             return Vec::new();
         }
-        let delivery = agent_dialect_profile(self.agent_id.as_str()).mcp_wire_delivery;
+        let profile = agent_dialect_profile(self.agent_id.as_str());
+        let delivery = profile.mcp_wire_delivery;
+        let forwards_builtins =
+            delivery.forwards_builtin_servers() && profile.forwards_builtin_mcp_on_wire;
         if !delivery.forwards_servers() {
             self.log_context.for_operation("session/new").emit(
                 RuntimeLogLevel::Info,
-                if delivery.forwards_builtin_servers() {
+                if forwards_builtins {
                     // The native-file tier still receives the built-ins.
                     "acp_mcp_wire_forwarding_builtin_only"
                 } else {
@@ -9694,7 +9833,7 @@ impl AcpProcess {
                 }),
                 None,
             );
-            if !delivery.forwards_builtin_servers() {
+            if !forwards_builtins {
                 return Vec::new();
             }
         }
@@ -13283,11 +13422,13 @@ impl AcpRuntimeSwitchBridge {
             .attachment(&binding_id)?
         {
             let existing_state = existing.state()?;
-            let existing_config = existing.payload().runtime_config_state();
-            if matches!(
+            let mut existing_config = existing.payload().runtime_config_state();
+            let existing_process = existing.payload().process();
+            let base_matches = matches!(
                 existing_state,
                 SessionAttachmentState::Prepared | SessionAttachmentState::Committed
-            ) && binding.activation_generation == runtime_state.activation_generation
+            ) && binding.activation_generation
+                == runtime_state.activation_generation
                 && existing.fence().activation_generation
                     == u64::try_from(binding.activation_generation).map_err(|_| {
                         VibexError::validation(
@@ -13299,13 +13440,35 @@ impl AcpRuntimeSwitchBridge {
                     snapshot.status == AcpProcessStatus::Ready
                         && snapshot.process_spawn_fingerprint == binding.process_spawn_fingerprint
                 })
+                && existing_process.agent_id == selection.agent_id
+                && existing_process.auth_source == selection.auth_source
+                && self
+                    .client
+                    .auth_source_available_for_agent(&selection.agent_id, &existing_process)?
                 && binding
                     .session_runtime_config_state
                     .is_applied_to_generation(binding.activation_generation)
-                && existing_config.is_applied_to_generation(binding.activation_generation)
-                && selection.matches_effective_config(&binding.session_runtime_config_state)
-                && selection.matches_effective_config(&existing_config)
+                && selection.matches_effective_config(&binding.session_runtime_config_state);
+            let config_matches = |config: &SessionRuntimeConfigState| {
+                config.is_applied_to_generation(binding.activation_generation)
+                    && selection.matches_effective_config(config)
+                    && config.effective_model
+                        == binding.session_runtime_config_state.effective_model
+            };
+            if base_matches
+                && !config_matches(&existing_config)
+                && existing_state == SessionAttachmentState::Committed
+                && !existing.payload().active_work_snapshot().active_turn
             {
+                let operation_lock = self.client.session_operation_lock(session_id)?;
+                let _operation_guard = operation_lock.lock().await;
+                let _ = self
+                    .client
+                    .reconcile_attachment_to_preference(&existing)
+                    .await;
+                existing_config = existing.payload().runtime_config_state();
+            }
+            if base_matches && config_matches(&existing_config) {
                 let activated = self.client.activate_attachment(&existing)?;
                 self.mark_materialized_current_runtime_ready(
                     session_id,
@@ -15539,6 +15702,81 @@ impl AcpRuntimeLifecycleBackend {
             spawn_fingerprint_prefix: Some(fingerprint.chars().take(12).collect()),
         })
     }
+
+    fn current_attachment_matches_durable_fence(
+        &self,
+        conn: &vibex_db::DbConnection,
+        session_id: &VibexSessionId,
+        handle: &AcpAttachmentHandle,
+    ) -> VibexResult<bool> {
+        let state = handle.state()?;
+        if state != SessionAttachmentState::Committed {
+            return Ok(false);
+        }
+        let Some(process_snapshot) = handle.payload().lease_snapshot() else {
+            return Ok(false);
+        };
+        if process_snapshot.status != AcpProcessStatus::Ready {
+            return Ok(false);
+        }
+        // Never declare an actively running committed turn unavailable: another
+        // caller opening the session or a queued submission must not tear down
+        // the live turn. Once the turn settles, idle callers re-check the fence.
+        if handle.payload().active_work_snapshot().active_turn {
+            return Ok(true);
+        }
+        let Some(runtime_state) =
+            AgentSessionRuntimeRepository::get_runtime_state(conn, session_id)?
+        else {
+            return Ok(true);
+        };
+        if runtime_state.pending_switch_id.is_some() {
+            return Ok(true);
+        }
+        let Some(binding_id) = runtime_state.current_binding_id.as_ref() else {
+            return Ok(true);
+        };
+        if handle.binding_id() != binding_id {
+            return Ok(false);
+        }
+        let Some(binding) = RuntimeBindingRepository::get(conn, binding_id)? else {
+            return Ok(false);
+        };
+        if binding.session_id != *session_id
+            || binding.binding_state != BindingState::Current
+            || binding.activation_generation != runtime_state.activation_generation
+            || u64::try_from(binding.activation_generation).ok()
+                != Some(handle.fence().activation_generation)
+            || process_snapshot.process_spawn_fingerprint != binding.process_spawn_fingerprint
+        {
+            return Ok(false);
+        }
+        let Some(selection) = runtime_state
+            .effective_runtime_selection
+            .as_ref()
+            .or(runtime_state.desired_runtime_selection.as_ref())
+        else {
+            return Ok(false);
+        };
+        let process = handle.payload().process();
+        if process.agent_id != selection.agent_id
+            || process.auth_source != selection.auth_source
+            || !self
+                .bridge
+                .client
+                .auth_source_available_for_agent(&selection.agent_id, &process)?
+        {
+            return Ok(false);
+        }
+        let live_config = handle.payload().runtime_config_state();
+        Ok(binding
+            .session_runtime_config_state
+            .is_applied_to_generation(binding.activation_generation)
+            && live_config.is_applied_to_generation(binding.activation_generation)
+            && selection.matches_effective_config(&binding.session_runtime_config_state)
+            && selection.matches_effective_config(&live_config)
+            && live_config.effective_model == binding.session_runtime_config_state.effective_model)
+    }
 }
 
 #[async_trait]
@@ -15574,7 +15812,9 @@ impl RuntimeLifecycleBackend for AcpRuntimeLifecycleBackend {
             });
         };
         let attachment = self.attachment_snapshot(&handle)?;
-        let materialization_status = if attachment.status == RuntimeAttachmentStatus::Crashed {
+        let materialization_status = if attachment.status == RuntimeAttachmentStatus::Crashed
+            || !self.current_attachment_matches_durable_fence(&conn, session_id, &handle)?
+        {
             RuntimeMaterializationStatus::Unavailable
         } else {
             RuntimeMaterializationStatus::Available
@@ -18105,6 +18345,12 @@ impl AcpRuntimeClient {
                 native_config_fingerprint,
             );
         }
+        if let Some(runtime_env_fp) = runtime_env_fingerprint(runtime_resources) {
+            non_secret_env.insert(
+                "__vibex_runtime_env_fingerprint".to_string(),
+                runtime_env_fp,
+            );
+        }
         let ambient_bridged_cli =
             resolve_ambient_bridged_binary(agent_id, &non_secret_env, &env_unsets);
         Ok(ProcessSpawnConfigSnapshot {
@@ -18223,6 +18469,12 @@ impl AcpRuntimeClient {
         );
         if let Some(revision) = profile_process_options_revision(profile) {
             non_secret_env.insert("__vibex_opencode_process_projection".to_string(), revision);
+        }
+        if let Some(runtime_env_fp) = runtime_env_fingerprint(runtime_resources) {
+            non_secret_env.insert(
+                "__vibex_runtime_env_fingerprint".to_string(),
+                runtime_env_fp,
+            );
         }
         let mcp_servers = resolve_acp_mcp_descriptors(config, runtime_resources)?;
         let mcp_revision = (!mcp_servers.is_empty()).then(|| mcp_servers_fingerprint(&mcp_servers));
@@ -19013,6 +19265,16 @@ impl AcpRuntimeClient {
         {
             claude_session::attach_connection_environment(&mut session_request_meta, &env_overlays);
         }
+        let mcp_servers = if purpose == AcpProcessPurpose::Session {
+            resolve_acp_mcp_descriptors(config, runtime_resources)?
+        } else {
+            Vec::new()
+        };
+        if agent_id.as_str() == "jcode" && purpose == AcpProcessPurpose::Session {
+            for (key, value) in materialize_jcode_private_mcp_config(&env_overlays, &mcp_servers)? {
+                command.env(key, value);
+            }
+        }
         if purpose == AcpProcessPurpose::Probe {
             for (key, value) in PROBE_ENV {
                 command.env(key, value);
@@ -19053,11 +19315,6 @@ impl AcpRuntimeClient {
             self.terminal_host.clone()
         } else {
             self.terminal_host_for_config(config)
-        };
-        let mcp_servers = if purpose == AcpProcessPurpose::Session {
-            resolve_acp_mcp_descriptors(config, runtime_resources)?
-        } else {
-            Vec::new()
         };
 
         let provider_auth_method =
@@ -21227,10 +21484,14 @@ impl AcpRuntimeClient {
     ) -> VibexResult<()> {
         let payload = attachment.payload();
         let generation = attachment.fence().activation_generation as i64;
-        if payload
-            .runtime_config_state()
-            .is_applied_to_generation(generation)
-        {
+        let current = payload.runtime_config_state();
+        if current.is_applied_to_generation(generation) {
+            return Ok(());
+        }
+        if current.is_converged() {
+            let mut updated = current;
+            updated.mark_generation_if_converged(generation);
+            self.store_runtime_config_state(attachment, &updated, AttachmentMutationMode::Current)?;
             return Ok(());
         }
         let replay = self
@@ -21611,6 +21872,43 @@ impl AcpRuntimeClient {
         Ok(attachment)
     }
 
+    fn auth_source_available_for_agent(
+        &self,
+        agent_id: &AgentId,
+        process: &AcpProcess,
+    ) -> VibexResult<bool> {
+        match &process.auth_source {
+            RuntimeAuthSource::ProviderProfile { .. } | RuntimeAuthSource::ModelRoute { .. } => {
+                // A route is available exactly when the Profile it resolves to
+                // is: availability is a property of the launch contract, not of
+                // how the session named it.
+                match self.source_profile_id_optional_agent(Some(agent_id), &process.auth_source)? {
+                    Some(profile_id) => Ok(self
+                        .config_service
+                        .get_profile(&profile_id)?
+                        .is_some_and(|profile| {
+                            profile.kind == ProviderKind::Acp
+                                && profile.status == ProviderProfileStatus::Enabled
+                                && profile.agent_id == *agent_id
+                        })),
+                    None => Ok(false),
+                }
+            }
+            RuntimeAuthSource::AgentAccount { auth_context_id } => {
+                let conn = open_database(self.config_service.database_path())?;
+                Ok(
+                    AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?.is_some_and(
+                        |context| {
+                            context.agent_id == *agent_id
+                                && context.allows_session_launch()
+                                && context.revision == process.auth_source_revision
+                        },
+                    ),
+                )
+            }
+        }
+    }
+
     fn validate_fenced_turn_attachment(
         &self,
         attachment: &AcpAttachmentHandle,
@@ -21620,52 +21918,96 @@ impl AcpRuntimeClient {
         let payload = attachment.payload();
         let process = payload.process();
         let config = payload.runtime_config_state();
-        let source_available = match &process.auth_source {
-            RuntimeAuthSource::ProviderProfile { .. } | RuntimeAuthSource::ModelRoute { .. } => {
-                // A route is available exactly when the Profile it resolves to
-                // is: availability is a property of the launch contract, not of
-                // how the session named it.
-                match self.source_profile_id_optional_agent(
-                    Some(&required_runtime.agent_id),
-                    &process.auth_source,
-                )? {
-                    Some(profile_id) => {
-                        self.config_service
-                            .get_profile(&profile_id)?
-                            .is_some_and(|profile| {
-                                profile.kind == ProviderKind::Acp
-                                    && profile.status == ProviderProfileStatus::Enabled
-                                    && profile.agent_id == required_runtime.agent_id
-                            })
-                    }
-                    None => false,
-                }
-            }
-            RuntimeAuthSource::AgentAccount { auth_context_id } => {
-                let conn = open_database(self.config_service.database_path())?;
-                AgentAuthContextRepository::get_by_id(&conn, auth_context_id)?.is_some_and(
-                    |context| {
-                        context.agent_id == required_runtime.agent_id
-                            && context.allows_session_launch()
-                            && context.revision == process.auth_source_revision
-                    },
-                )
-            }
-        };
-        let matches = attachment.state()? == SessionAttachmentState::Committed
-            && execution_identity.binding_id == *attachment.binding_id()
-            && execution_identity.activation_generation
-                == attachment.fence().activation_generation as i64
-            && required_runtime
-                .model_id()
-                .is_none_or(|model_id| execution_identity.model_id.as_deref() == Some(model_id))
-            && execution_identity.model_id == config.effective_model
-            && process.agent_id == required_runtime.agent_id
-            && process.auth_source == required_runtime.auth_source
+        let attachment_state = attachment.state()?;
+        let source_available =
+            self.auth_source_available_for_agent(&required_runtime.agent_id, &process)?;
+        let attachment_committed = attachment_state == SessionAttachmentState::Committed;
+        let binding_matches = execution_identity.binding_id == *attachment.binding_id();
+        let generation_matches = execution_identity.activation_generation
+            == attachment.fence().activation_generation as i64;
+        let required_model_matches_fence = required_runtime
+            .model_id()
+            .is_none_or(|model_id| execution_identity.model_id.as_deref() == Some(model_id));
+        let effective_model_matches_fence = execution_identity.model_id == config.effective_model;
+        let agent_matches = process.agent_id == required_runtime.agent_id;
+        let auth_source_matches = process.auth_source == required_runtime.auth_source;
+        let selection_matches = required_runtime.matches_effective_config(&config);
+        let converged = config.is_converged();
+        let applied_generation_matches =
+            config.is_applied_to_generation(execution_identity.activation_generation);
+        let matches = attachment_committed
+            && binding_matches
+            && generation_matches
+            && required_model_matches_fence
+            && effective_model_matches_fence
+            && agent_matches
+            && auth_source_matches
             && source_available
-            && required_runtime.matches_effective_config(&config)
-            && config.is_applied_to_generation(execution_identity.activation_generation);
+            && selection_matches
+            && applied_generation_matches;
         if !matches {
+            let mut clauses = Vec::new();
+            if !attachment_committed {
+                clauses.push("attachment_not_committed");
+            }
+            if !binding_matches {
+                clauses.push("binding_mismatch");
+            }
+            if !generation_matches {
+                clauses.push("generation_mismatch");
+            }
+            if !required_model_matches_fence {
+                clauses.push("required_model_mismatch");
+            }
+            if !effective_model_matches_fence {
+                clauses.push("effective_model_mismatch");
+            }
+            if !agent_matches {
+                clauses.push("agent_mismatch");
+            }
+            if !auth_source_matches {
+                clauses.push("auth_source_mismatch");
+            }
+            if !source_available {
+                clauses.push("source_unavailable");
+            }
+            if !selection_matches {
+                clauses.push("selection_mismatch");
+            }
+            if !converged {
+                clauses.push("config_not_converged");
+            } else if !applied_generation_matches {
+                clauses.push("applied_generation_mismatch");
+            }
+            let mismatch_clauses = clauses.join(",");
+            tracing::warn!(
+                target: "vibex_agent_acp",
+                session_id = %attachment.session_id(),
+                mismatch_clauses = %mismatch_clauses,
+                fenced_binding = %execution_identity.binding_id,
+                attachment_binding = %attachment.binding_id(),
+                fenced_generation = execution_identity.activation_generation,
+                attachment_generation = attachment.fence().activation_generation,
+                fenced_model = execution_identity.model_id.as_deref().unwrap_or("<none>"),
+                effective_model = config.effective_model.as_deref().unwrap_or("<none>"),
+                required_model = required_runtime.model_id().unwrap_or("<none>"),
+                required_mode = required_runtime.mode_id.as_deref().unwrap_or("<none>"),
+                effective_mode = config.effective_mode.as_deref().unwrap_or("<none>"),
+                required_reasoning_effort = required_runtime
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
+                effective_reasoning_effort = config
+                    .effective_reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
+                attachment_state = ?attachment_state,
+                source_available,
+                selection_matches,
+                converged,
+                applied_generation = ?config.applied_activation_generation,
+                "refusing fenced ACP turn because current attachment does not match turn execution fence"
+            );
             // A fence refusal has to name the clause that failed. Every branch
             // produces the same code, so without these the reader is told only
             // that "something" did not match — which is how a reported-vs-
@@ -21674,6 +22016,7 @@ impl AcpRuntimeClient {
                 "turn_execution_identity_mismatch",
                 "ACP current attachment does not match the turn execution fence",
             );
+            error = error.with_diagnostic("mismatchClauses", mismatch_clauses);
             error = error.with_diagnostic("fencedBinding", execution_identity.binding_id.as_str());
             error = error.with_diagnostic("attachmentBinding", attachment.binding_id().as_str());
             error = error.with_diagnostic(
@@ -21696,15 +22039,36 @@ impl AcpRuntimeClient {
                 "requiredModel",
                 required_runtime.model_id().unwrap_or("<none>"),
             );
-            error = error.with_diagnostic("attachmentState", format!("{:?}", attachment.state()?));
-            error = error.with_diagnostic("sourceAvailable", source_available.to_string());
             error = error.with_diagnostic(
-                "selectionMatches",
-                required_runtime
-                    .matches_effective_config(&config)
-                    .to_string(),
+                "requiredMode",
+                required_runtime.mode_id.as_deref().unwrap_or("<none>"),
             );
-            error = error.with_diagnostic("converged", config.is_converged().to_string());
+            error = error.with_diagnostic(
+                "effectiveMode",
+                config.effective_mode.as_deref().unwrap_or("<none>"),
+            );
+            error = error.with_diagnostic(
+                "requiredReasoningEffort",
+                required_runtime
+                    .reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
+            );
+            error = error.with_diagnostic(
+                "effectiveReasoningEffort",
+                config
+                    .effective_reasoning_effort
+                    .as_deref()
+                    .unwrap_or("<none>"),
+            );
+            error = error.with_diagnostic("attachmentState", format!("{attachment_state:?}"));
+            error = error.with_diagnostic("sourceAvailable", source_available.to_string());
+            error = error.with_diagnostic("selectionMatches", selection_matches.to_string());
+            error = error.with_diagnostic("converged", converged.to_string());
+            error = error.with_diagnostic(
+                "appliedGenerationMatches",
+                applied_generation_matches.to_string(),
+            );
             error = error.with_diagnostic(
                 "appliedGeneration",
                 config
@@ -24038,6 +24402,19 @@ fn native_agent_config_env_keys(agent_id: &str) -> &'static [&'static str] {
             "DEEPSEEK_API_KEY",
             "NOUS_API_KEY",
         ],
+        "jcode" => &[
+            "JCODE_HOME",
+            "JCODE_SOCKET",
+            "JCODE_RUNTIME_DIR",
+            "JCODE_PROVIDER_PROFILE_NAME",
+            "JCODE_ANTHROPIC_API_BASE",
+            "JCODE_OPENROUTER_API_BASE",
+            "JCODE_OPENAI_COMPAT_API_BASE",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GEMINI_API_KEY",
+        ],
         "cline" => &[
             "CLINE_DIR",
             "OPENAI_API_KEY",
@@ -24307,6 +24684,10 @@ where
                 hermes_dir.join("config.yaml"),
                 hermes_dir.join("settings.json"),
             ]
+        }
+        "jcode" => {
+            let jcode_dir = env_dir("JCODE_HOME").unwrap_or_else(|| home.join(".jcode"));
+            vec![jcode_dir.join("config.toml"), jcode_dir.join("mcp.json")]
         }
         "pi" => {
             let pi_dir =
@@ -24864,6 +25245,29 @@ fn profile_process_options_revision(profile: &ProviderProfile) -> Option<String>
         hash_named_absent(&mut hasher, b"custom_user_agent");
     }
 
+    Some(format!(
+        "sha256:{}",
+        hex_digest(hasher.finalize().as_slice())
+    ))
+}
+
+fn runtime_env_fingerprint(resources: &ProviderRuntimeResources) -> Option<String> {
+    if resources.env.is_empty() {
+        return None;
+    }
+    let mut entries = resources.env.iter().collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    let mut hasher = Sha256::new();
+    hash_component(&mut hasher, b"vibex/acp/runtime-env/v1");
+    hash_named_component(
+        &mut hasher,
+        b"env_count",
+        &(entries.len() as u64).to_be_bytes(),
+    );
+    for (key, value) in entries {
+        hash_named_component(&mut hasher, b"env_key", key.as_bytes());
+        hash_named_component(&mut hasher, b"env_value", value.as_bytes());
+    }
     Some(format!(
         "sha256:{}",
         hex_digest(hasher.finalize().as_slice())
@@ -26615,9 +27019,27 @@ impl AcpClient for AcpRuntimeClient {
             let attachment = self
                 .current_attachment(&request.session_id)
                 .ok_or_else(|| {
+                    tracing::warn!(
+                        target: "vibex_agent_acp",
+                        session_id = %request.session_id,
+                        fenced_binding = %execution_identity.binding_id,
+                        fenced_generation = execution_identity.activation_generation,
+                        fenced_model = execution_identity.model_id.as_deref().unwrap_or("<none>"),
+                        "refusing fenced ACP turn because no current committed attachment exists"
+                    );
                     VibexError::conflict(
                         "turn_execution_identity_mismatch",
                         "fenced ACP turn has no current committed attachment",
+                    )
+                    .with_diagnostic("mismatchClauses", "attachment_missing")
+                    .with_diagnostic("fencedBinding", execution_identity.binding_id.as_str())
+                    .with_diagnostic(
+                        "fencedGeneration",
+                        execution_identity.activation_generation.to_string(),
+                    )
+                    .with_diagnostic(
+                        "fencedModel",
+                        execution_identity.model_id.as_deref().unwrap_or("<none>"),
                     )
                 })?;
             self.reconcile_attachment_to_preference(&attachment).await?;
@@ -26653,10 +27075,16 @@ impl AcpClient for AcpRuntimeClient {
         let attachment = self
             .current_attachment(&request.session_id)
             .ok_or_else(|| {
+                tracing::warn!(
+                    target: "vibex_agent_acp",
+                    session_id = %request.session_id,
+                    "refusing ACP turn send because attachment disappeared after prepare"
+                );
                 VibexError::conflict(
                     "turn_execution_identity_mismatch",
                     "ACP attachment changed after turn execution attribution was prepared",
                 )
+                .with_diagnostic("mismatchClauses", "attachment_missing_after_prepare")
             })?;
         let payload = attachment.payload();
         let runtime_state = payload.runtime_config_state();
@@ -26672,9 +27100,46 @@ impl AcpClient for AcpRuntimeClient {
                 != attachment.fence().activation_generation as i64
             || runtime_state.effective_model.as_deref() != execution_identity.model_id.as_deref()
         {
+            let mut clauses = Vec::new();
+            if request.binding.session_id != request.session_id {
+                clauses.push("session_mismatch");
+            }
+            if execution_identity.binding_id != *attachment.binding_id() {
+                clauses.push("binding_mismatch");
+            }
+            if execution_identity.activation_generation
+                != attachment.fence().activation_generation as i64
+            {
+                clauses.push("generation_mismatch");
+            }
+            if runtime_state.effective_model.as_deref() != execution_identity.model_id.as_deref() {
+                clauses.push("effective_model_mismatch");
+            }
+            let mismatch_clauses = clauses.join(",");
+            tracing::warn!(
+                target: "vibex_agent_acp",
+                session_id = %request.session_id,
+                mismatch_clauses = %mismatch_clauses,
+                fenced_binding = %execution_identity.binding_id,
+                attachment_binding = %attachment.binding_id(),
+                fenced_generation = execution_identity.activation_generation,
+                attachment_generation = attachment.fence().activation_generation,
+                fenced_model = execution_identity.model_id.as_deref().unwrap_or("<none>"),
+                effective_model = runtime_state.effective_model.as_deref().unwrap_or("<none>"),
+                "refusing ACP turn send because attachment changed after prepare"
+            );
             return Err(VibexError::conflict(
                 "turn_execution_identity_mismatch",
                 "ACP attachment changed after turn execution attribution was prepared",
+            )
+            .with_diagnostic("mismatchClauses", mismatch_clauses)
+            .with_diagnostic(
+                "fencedModel",
+                execution_identity.model_id.as_deref().unwrap_or("<none>"),
+            )
+            .with_diagnostic(
+                "effectiveModel",
+                runtime_state.effective_model.as_deref().unwrap_or("<none>"),
             ));
         }
         if let Some(required_runtime) = turn_execution_runtime_requirement(
@@ -35496,6 +35961,78 @@ printf '%s %s\n' "$$" "$descendant" > "$VIBEX_TEST_PID_FILE"
                 "cwd": "/tmp/vibex-workspace",
                 "mcpServers": []
             })
+        );
+    }
+
+    #[test]
+    fn materialize_jcode_private_mcp_config_uses_env_placeholders_and_isolates_private_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("jcode-private");
+        let servers = vec![
+            AcpMcpServerDescriptor {
+                id: "srv-stdio".to_string(),
+                name: "local_tools".to_string(),
+                transport: AcpMcpTransportDescriptor::Stdio {
+                    command: "/usr/bin/mcp-server".to_string(),
+                    args: vec!["--stdio".to_string()],
+                    env: vec![("API_TOKEN".to_string(), "super-secret-token".to_string())],
+                },
+            },
+            AcpMcpServerDescriptor {
+                id: "srv-http".to_string(),
+                name: "builtin_browser".to_string(),
+                transport: AcpMcpTransportDescriptor::Http {
+                    url: "http://127.0.0.1:41234/mcp".to_string(),
+                    headers: vec![(
+                        "Authorization".to_string(),
+                        "Bearer browser-secret-token".to_string(),
+                    )],
+                },
+            },
+        ];
+
+        // Without JCODE_HOME in overlays, nothing is written (protects user's real ~/.jcode).
+        let skipped = materialize_jcode_private_mcp_config(&[], &servers).unwrap();
+        assert!(skipped.is_empty());
+        assert!(!home.join("mcp.json").exists());
+
+        let env_overlays = vec![(
+            "JCODE_HOME".to_string(),
+            home.to_string_lossy().into_owned(),
+        )];
+        let injected = materialize_jcode_private_mcp_config(&env_overlays, &servers).unwrap();
+        let raw = std::fs::read_to_string(home.join("mcp.json")).unwrap();
+        assert!(!raw.contains("super-secret-token"));
+        assert!(!raw.contains("browser-secret-token"));
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["mcpServers"]["local_tools"]["command"].as_str(),
+            Some("/usr/bin/mcp-server")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["local_tools"]["env"]["API_TOKEN"].as_str(),
+            Some("${VIBEX_JCODE_MCP_0_ENV_0}")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["builtin_browser"]["type"].as_str(),
+            Some("http")
+        );
+        assert_eq!(
+            parsed["mcpServers"]["builtin_browser"]["headers"]["Authorization"].as_str(),
+            Some("${VIBEX_JCODE_MCP_1_HDR_0}")
+        );
+        assert_eq!(
+            injected,
+            vec![
+                (
+                    "VIBEX_JCODE_MCP_0_ENV_0".to_string(),
+                    "super-secret-token".to_string(),
+                ),
+                (
+                    "VIBEX_JCODE_MCP_1_HDR_0".to_string(),
+                    "Bearer browser-secret-token".to_string(),
+                ),
+            ]
         );
     }
 
@@ -45553,6 +46090,198 @@ for line in sys.stdin:
         fixture.fixture.cleanup();
     }
 
+    /// When a live attachment's runtime config diverges from the durable
+    /// binding while idle (not Crashed), `AcpRuntimeLifecycleBackend::snapshot`
+    /// must report `Unavailable` so `continue_turn`'s `materialize_turn_runtime`
+    /// detaches and rebuilds the attachment before the turn fence is captured,
+    /// instead of looping forever on `turn_execution_identity_mismatch`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lifecycle_materialization_recovers_diverged_live_attachment_for_continue_turn() {
+        use vibex_core::{ContinueAgentTurnRequest, TimelinePayload};
+
+        let Some(fixture) = runtime_switch_fixture("continue-recovers-diverged-fence").await else {
+            return;
+        };
+        let lifecycle = Arc::new(
+            RuntimeLifecycleService::new(
+                Arc::new(AcpRuntimeLifecycleBackend::new(fixture.bridge.clone())),
+                vibex_agent::RuntimeLifecycleConfig::default(),
+            )
+            .unwrap(),
+        );
+        fixture
+            .bridge
+            .install_runtime_lifecycle(&lifecycle)
+            .unwrap();
+        fixture
+            .manager
+            .install_runtime_lifecycle(&lifecycle)
+            .unwrap();
+        lifecycle
+            .install_runtime_selection_service(&fixture.runtime_selection)
+            .unwrap();
+
+        let initial_attachment = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .expect("initial ACP attachment must be current");
+        let initial_generation = initial_attachment.fence().activation_generation;
+        // Simulate an idle live attachment whose effective model diverged from
+        // the committed binding and lost its generation convergence marker
+        // while the process itself stayed alive (not Crashed).
+        {
+            let mut drifted = initial_attachment.payload().runtime_config_state();
+            drifted.effective_model = Some("drifted/model".to_string());
+            drifted.applied_activation_generation = None;
+            initial_attachment
+                .payload()
+                .set_runtime_config_state(drifted);
+        }
+        drop(initial_attachment);
+
+        let snap = lifecycle.snapshot(&fixture.session.id).unwrap();
+        assert_eq!(
+            snap.materialization_status,
+            RuntimeMaterializationStatus::Unavailable,
+            "an idle diverged live attachment must not short-circuit materialization as Available"
+        );
+
+        let mut conn = open_database(&fixture.fixture.db_path).unwrap();
+        SessionRepository::update_state(&conn, &fixture.session.id, AgentSessionState::Error)
+            .unwrap();
+        vibex_db::TimelineRepository::append(
+            &mut conn,
+            &fixture.session.id,
+            vibex_core::TimelineSource::Provider,
+            TimelinePayload::Error(vibex_core::TimelineErrorPayload {
+                code: "turn_stopped".into(),
+                message: "the previous turn stopped".into(),
+                recoverable: true,
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let prompt_count = logged_request_count(&fixture.fixture.request_log(), "session/prompt");
+        let items = fixture
+            .manager
+            .continue_turn(ContinueAgentTurnRequest {
+                session_id: fixture.session.id.clone(),
+                correlation_id: None,
+            })
+            .await
+            .expect("continue_turn should rebuild the diverged attachment and succeed");
+        assert!(!items.is_empty());
+        assert_eq!(
+            logged_request_count(&fixture.fixture.request_log(), "session/prompt"),
+            prompt_count + 1
+        );
+        assert_eq!(
+            fixture
+                .manager
+                .get_session(&fixture.session.id)
+                .await
+                .unwrap()
+                .state,
+            AgentSessionState::Idle
+        );
+        let recovered = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .expect("recovered attachment must be current");
+        assert_eq!(
+            recovered.fence().activation_generation,
+            initial_generation,
+            "a live-reconcilable config drift should recover in place without tearing down the process"
+        );
+        assert!(
+            recovered
+                .payload()
+                .runtime_config_state()
+                .is_applied_to_generation(recovered.fence().activation_generation as i64)
+        );
+
+        // Now simulate a live drift that cannot be reconciled in place:
+        // clearing a reasoning effort from `Some("high")` to `None` is rejected
+        // by `apply_runtime_config_mutation` with `acp_session_config_clear_unsupported`.
+        // Materialization must fall through to detaching and rebuilding on the
+        // next activation generation so `continue_turn` still recovers.
+        {
+            let mut irreconcilable = recovered.payload().runtime_config_state();
+            irreconcilable.preferred_reasoning_effort = None;
+            irreconcilable.effective_reasoning_effort = Some("high".to_string());
+            irreconcilable.applied_activation_generation = None;
+            recovered.payload().set_runtime_config_state(irreconcilable);
+        }
+        drop(recovered);
+
+        let snap_after_irreconcilable = lifecycle.snapshot(&fixture.session.id).unwrap();
+        assert_eq!(
+            snap_after_irreconcilable.materialization_status,
+            RuntimeMaterializationStatus::Unavailable
+        );
+
+        let mut conn = open_database(&fixture.fixture.db_path).unwrap();
+        SessionRepository::update_state(&conn, &fixture.session.id, AgentSessionState::Error)
+            .unwrap();
+        vibex_db::TimelineRepository::append(
+            &mut conn,
+            &fixture.session.id,
+            vibex_core::TimelineSource::Provider,
+            TimelinePayload::Error(vibex_core::TimelineErrorPayload {
+                code: "turn_stopped".into(),
+                message: "the previous turn stopped".into(),
+                recoverable: true,
+            }),
+            None,
+            None,
+            TimelineRedactionState::None,
+        )
+        .unwrap();
+        drop(conn);
+
+        let prompt_count_before_rebuild =
+            logged_request_count(&fixture.fixture.request_log(), "session/prompt");
+        let rebuilt_items = fixture
+            .manager
+            .continue_turn(ContinueAgentTurnRequest {
+                session_id: fixture.session.id.clone(),
+                correlation_id: None,
+            })
+            .await
+            .expect("continue_turn should detach and rebuild an irreconcilable live attachment");
+        assert!(!rebuilt_items.is_empty());
+        assert_eq!(
+            logged_request_count(&fixture.fixture.request_log(), "session/prompt"),
+            prompt_count_before_rebuild + 1
+        );
+        let rebuilt = fixture
+            .client
+            .current_attachment(&fixture.session.id)
+            .expect("rebuilt attachment must be current");
+        assert!(
+            rebuilt.fence().activation_generation > initial_generation,
+            "an irreconcilable live drift must rebuild on a new activation_generation"
+        );
+        assert!(
+            rebuilt
+                .payload()
+                .runtime_config_state()
+                .is_applied_to_generation(rebuilt.fence().activation_generation as i64)
+        );
+
+        drop(lifecycle);
+        drop(fixture.message_submission);
+        drop(fixture.runtime_selection);
+        drop(fixture.manager);
+        drop(fixture.bridge);
+        drop(fixture.client);
+        fixture.fixture.cleanup();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn durable_message_after_force_fresh_switch_prompts_only_current_target_attachment() {
         use vibex_agent::{
@@ -48386,6 +49115,113 @@ for line in sys.stdin:
         unsafe {
             std::env::remove_var(SECRET_ENV);
         }
+        fixture.cleanup();
+    }
+
+    /// A partial `config_option_update` that omits `mode` or newly advertises
+    /// unrequested `thought_level` / generic options must not wipe
+    /// `effective_mode` or leave `preferred == None` against `effective == Some`,
+    /// which previously de-converged the attachment and made every subsequent
+    /// fenced turn fail with `turn_execution_identity_mismatch`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_option_update_preserves_omitted_mode_and_adopts_unrequested_defaults() {
+        let Some(fixture) = MockAcpFixture::create("config-option-partial-convergence") else {
+            return;
+        };
+        let client = fixture.client();
+        let session_id = VibexSessionId::new();
+        let session = client
+            .create_session(AcpCreateSessionRequest {
+                session_id: session_id.clone(),
+                provider_profile_id: fixture.profile_id.clone(),
+                model: Some("mock/model-1".to_string()),
+                workspace_root: fixture.workspace.display().to_string(),
+                runtime_resources: ProviderRuntimeResources::default(),
+            })
+            .await
+            .unwrap();
+        let attachment = client.current_attachment(&session_id).unwrap();
+        let generation = attachment.fence().activation_generation as i64;
+        let payload = attachment.payload();
+        // Start from a converged state with an explicit mode, no explicit
+        // reasoning effort, and no explicit generic preference for `speed`.
+        {
+            let mut state = payload.runtime_config_state();
+            state.preferred_mode = Some("vibex-auto".to_string());
+            state.effective_mode = Some("vibex-auto".to_string());
+            state.preferred_reasoning_effort = None;
+            state.effective_reasoning_effort = None;
+            state.config_values.remove("speed");
+            state.mark_generation_if_converged(generation);
+            payload.set_runtime_config_state(state);
+        }
+
+        // Agent pushes an option update omitting `mode`, keeping the model,
+        // and newly advertising `thought_level` + a generic `speed` option.
+        payload.replace_config_options(&json!({
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "label": "Model",
+                    "type": "select",
+                    "currentValue": "mock/model-1",
+                    "options": [{ "value": "mock/model-1", "label": "Model 1" }]
+                },
+                {
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "label": "Thought level",
+                    "type": "select",
+                    "currentValue": "medium",
+                    "options": [
+                        { "value": "low", "label": "Low" },
+                        { "value": "medium", "label": "Medium" },
+                        { "value": "high", "label": "High" }
+                    ]
+                },
+                {
+                    "id": "speed",
+                    "label": "Speed",
+                    "type": "select",
+                    "currentValue": "standard",
+                    "options": [
+                        { "value": "standard", "label": "Standard" },
+                        { "value": "fast", "label": "Fast" }
+                    ]
+                }
+            ]
+        }));
+
+        let updated = payload.runtime_config_state();
+        assert_eq!(
+            updated.effective_mode.as_deref(),
+            Some("vibex-auto"),
+            "omitting mode from config_option_update must preserve effective_mode"
+        );
+        assert_eq!(
+            updated.effective_reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            updated.preferred_reasoning_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            updated
+                .config_values
+                .get("speed")
+                .and_then(|value| value.preferred.as_ref())
+                .map(|value| value.value.as_str()),
+            Some("standard")
+        );
+        assert!(
+            updated.is_applied_to_generation(generation),
+            "partial option update with unrequested defaults must keep attachment converged: {updated:#?}"
+        );
+
+        let binding = test_binding_for(&session_id, &fixture.profile_id, &session);
+        client.close_session(&binding).await.unwrap();
         fixture.cleanup();
     }
 

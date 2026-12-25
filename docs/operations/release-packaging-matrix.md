@@ -59,6 +59,9 @@ embeds the other product's assets.
 - The generated spec neutralizes rpmbuild's `brp-strip` scripts by pointing
   `__strip` and `__objcopy` at `/bin/true`. Stripping would rewrite the already
   reviewed ELF payload and cannot process the cross-built aarch64 binaries.
+- `rpmbuild` compresses the binary payload with `w9.xzdio` (xz level 9),
+  matching `scripts/compress-deb.mjs` so the published `.rpm` keeps the same
+  size reduction as the `.deb` without altering any installed bytes.
 - `rpmbuild` derives library `Requires` from the ELF `NEEDED` entries, so the
   native x86_64 and cross-built aarch64 packages carry the same SONAME-based
   dependencies; `/bin/sh` is required explicitly for the `vibex-tui` launcher.
@@ -106,6 +109,13 @@ embeds the other product's assets.
   complete is an error, never an empty value to write back.
 - The installer stays `installMode = "currentUser"` because the helper edits
   `HKCU`. A per-machine installer would need a separate implementation.
+- The NSIS configuration sets `compression = "lzma"` (`SetCompressor /SOLID
+  "lzma"`) so the Windows installer compresses large static Rust/GPUI binaries
+  and deduplicates shared runtime code across `vibex-desktop.exe` and
+  `vibex.exe`, mirroring Linux deb's xz compression. The unmodified NSIS 3.09
+  LZMA module's licensing terms (CPL-1.0 with NSIS COPYING's linking exception)
+  are tracked in `docs/licenses/desktop-policy.json`, and `pnpm check:release`
+  enforces `compression = "lzma"`.
 - `scripts/build-channel.mjs` builds the helper for Windows targets and
   `scripts/package-desktop-release.mjs` adds it to the generated Packager
   config. `pnpm check:release` rejects a template that reintroduces
@@ -113,13 +123,15 @@ embeds the other product's assets.
 
 ## Linux Binary Linking Rules
 
-- Linux x86_64 release links run through lld with `--icf=all` from
-  `scripts/build-channel.mjs`: identical code folding removes the duplicate
+- Linux `x86_64` and `aarch64` release links run through lld with `--icf=all`
+  from `scripts/build-channel.mjs`: identical code folding removes the duplicate
   monomorphised bodies, which the GNU bfd linker rustc reaches by default
   cannot do because it has no ICF implementation.
-- The flags are scoped to the `x86_64-unknown-linux-gnu` target, so macOS and
-  Windows links are unchanged, and the packaging host needs `ld.lld` (the
-  `lld` package on Debian/Ubuntu) before a release build can link.
+- The flags are scoped to `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu`, so macOS and Windows links are unchanged, and
+  the packaging host needs `ld.lld` (the `lld` package on Debian/Ubuntu, plus
+  the target-scoped `ld.lld` symlink for cross `aarch64-linux-gnu-gcc`) before
+  a release build can link.
 
 ## Headless Server Packaging Rules
 
@@ -184,9 +196,13 @@ embeds the other product's assets.
   `app,dmg`: in a dmg-only run the bundle is built after the dmg's hook, and
   ships unsigned.
 - Nested executables are signed first, under `<bundle identifier>.<file name>`,
-  then the bundle. The packager reads the signature back from the mounted dmg
-  and fails unless it verifies strictly, names the bundle identifier, binds the
-  Info.plist, and seals the resources.
+  then the bundle. After cargo-packager emits its default `UDZO` (zlib) dmg,
+  `scripts/sign-macos-app.mjs` repacks the UDIF container with `hdiutil convert
+  -format ULMO` (LZMA, macOS 10.15+) to mirror Linux xz and Windows NSIS lzma
+  compression without touching the signed bundle inside; the packager then
+  reads the signature back from the final mounted `ULMO` dmg and fails unless
+  it verifies strictly, names the bundle identifier, binds the Info.plist, and
+  seals the resources.
 - The ad-hoc signature carries no hardened runtime and no secure timestamp,
   because cargo-packager's own signing adds both and they have not run on a
   Mac. Developer ID signing and notarization stay deferred until those
