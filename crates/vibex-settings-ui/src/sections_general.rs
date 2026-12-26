@@ -8,7 +8,8 @@ use nsh_core::{element::ImageSrc, prelude::*};
 use vibex_desktop_model::{
     BACKGROUND_IMAGE_MAX_BLUR_PERCENT, BACKGROUND_IMAGE_MAX_DIM_PERCENT, BackgroundImageFit,
     CloseBehavior, EditorAutosaveMode, LocaleMode, MAX_EDITOR_AUTOSAVE_DELAY_MS, NetworkProxyMode,
-    NewSessionLocation, PreviewWindowMode, SidebarHierarchyMode, SidebarModeTabOrder,
+    NewSessionLocation, PreviewWindowMode, SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+    SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT, SidebarHierarchyMode, SidebarModeTabOrder,
     StartupDestination, ThemeMode, WorkspaceStateScope,
 };
 
@@ -409,17 +410,29 @@ pub fn render_general_page(
         };
         let b_proxy_mode = b_proxy_row.clone();
         let proxy_title = locale.tr("Network proxy", "网络代理", "網路代理");
+        let proxy_desc = match snap.remote_authority_label.as_deref() {
+            Some(host) => match locale {
+                SettingsLocale::ZhCn => {
+                    format!("远程实例“{host}”与其 Agent 出站 HTTP 请求使用的网络代理。")
+                }
+                SettingsLocale::ZhTw => {
+                    format!("遠端實例「{host}」與其 Agent 出站 HTTP 請求使用的網路代理。")
+                }
+                _ => format!(
+                    "Outbound proxy used by remote runtime \"{host}\" and its Agent HTTP traffic."
+                ),
+            },
+            None => locale
+                .tr(
+                    "Outbound proxy used by the desktop runtime and Agent HTTP traffic.",
+                    "桌面运行时与 Agent 出站 HTTP 请求使用的网络代理。",
+                    "桌面執行階段與 Agent 出站 HTTP 請求使用的網路代理。",
+                )
+                .to_string(),
+        };
         setting_row(
             proxy_title,
-            Some(
-                locale
-                    .tr(
-                        "Outbound proxy used by the desktop runtime and Agent HTTP traffic.",
-                        "桌面运行时与 Agent 出站 HTTP 请求使用的网络代理。",
-                        "桌面執行階段與 Agent 出站 HTTP 請求使用的網路代理。",
-                    )
-                    .to_string(),
-            ),
+            Some(proxy_desc),
             segmented_control(
                 vec![
                     SegmentItem::text(locale.tr("System", "系统", "系統")),
@@ -1467,6 +1480,51 @@ pub fn render_appearance_page(
         theme,
     );
 
+    let frosted_opacity = app.sidebar_frosted_glass_opacity_percent.clamp(
+        SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
+        SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+    );
+    let b_frosted_opacity = bridge.clone();
+    let frosted_opacity_title = locale.tr(
+        "Sidebar frosted glass opacity",
+        "侧栏毛玻璃不透明度",
+        "側欄毛玻璃不透明度",
+    );
+    let frosted_opacity_row = frosted.then(|| {
+        setting_row(
+            frosted_opacity_title,
+            Some(
+                locale
+                    .tr(
+                        "Adjust how strongly the sidebar tint covers the blurred desktop or wallpaper (20% – 95%).",
+                        "调节左侧栏毛玻璃底色的不透明度，数值越低越通透（20% – 95%）。",
+                        "調節左側欄毛玻璃底色的不透明度，數值越低越通透（20% – 95%）。",
+                    )
+                    .to_string(),
+            ),
+            slider_control(
+                f32::from(frosted_opacity),
+                f32::from(SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT),
+                f32::from(SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT),
+                5.0,
+                format!("{frosted_opacity}%"),
+                false,
+                theme,
+                move |v| {
+                    b_frosted_opacity.send(SettingsCommand::SetSidebarFrostedGlassOpacityPercent(
+                        v.round().clamp(
+                            f32::from(SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT),
+                            f32::from(SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT),
+                        ) as u16,
+                    ));
+                },
+            ),
+            stacked,
+            is_highlighted(signals, frosted_opacity_title),
+            theme,
+        )
+    });
+
     let reduced = app.reduced_motion;
     let b_reduced = bridge.clone();
     let reduced_title = locale.tr("Reduced motion", "减弱动态效果", "減少動態效果");
@@ -1559,18 +1617,17 @@ pub fn render_appearance_page(
         theme,
     );
 
+    let mut display_rows = vec![scale_row, frosted_row];
+    if let Some(row) = frosted_opacity_row {
+        display_rows.push(row);
+    }
+    display_rows.extend([reduced_row, arena_row, pause_row, hc_row]);
+
     let display_card = settings_card(
         Some(locale.tr("Display", "显示", "顯示")),
         None,
         None,
-        vec![
-            scale_row,
-            frosted_row,
-            reduced_row,
-            arena_row,
-            pause_row,
-            hc_row,
-        ],
+        display_rows,
         theme,
     );
 

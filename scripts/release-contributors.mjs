@@ -23,12 +23,15 @@
 // falls back to HEAD so a local draft can be composed before the tag is pushed.
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_REPOSITORY = "vibex-ai/vibex";
+const GIT_TIMEOUT_MS = 60_000;
+const GH_API_TIMEOUT_MS = 30_000;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
 const REPOSITORY_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 // GitHub logins are alphanumeric with single hyphens and no leading or trailing
@@ -53,7 +56,8 @@ function git(argumentsList) {
     cwd: ROOT,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "ignore"]
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: GIT_TIMEOUT_MS
   }).trim();
 }
 
@@ -119,7 +123,8 @@ function lookupLogin(repository, sha) {
       cwd: ROOT,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: 1024 * 1024
+      maxBuffer: 1024 * 1024,
+      timeout: GH_API_TIMEOUT_MS
     }
   ).trim();
 }
@@ -172,6 +177,46 @@ function compose(options) {
   return rows.length > 0 ? `${rows.join("\n")}\n` : "";
 }
 
+let tempFileCounter = 0;
+
+export function writeOutputAtomically(outputPath, content) {
+  mkdirSync(dirname(outputPath), { recursive: true });
+  try {
+    if (lstatSync(outputPath).isDirectory()) {
+      fail(`cannot overwrite directory at ${outputPath}`);
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+
+  let temporary = "";
+  let created = false;
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    tempFileCounter += 1;
+    const nonce = randomBytes(6).toString("hex");
+    const candidate = `${outputPath}.${process.pid}.${tempFileCounter}.${nonce}.tmp`;
+    try {
+      writeFileSync(candidate, content, { encoding: "utf8", flag: "wx" });
+      temporary = candidate;
+      created = true;
+      break;
+    } catch (error) {
+      if (error?.code === "EEXIST") continue;
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!created) {
+    fail(`failed to allocate unique temporary file for ${outputPath}`);
+  }
+  try {
+    renameSync(temporary, outputPath);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+}
+
 function main(argv) {
   const options = parseArguments(argv);
   if (options.help) {
@@ -184,8 +229,7 @@ function main(argv) {
     return;
   }
   const output = resolve(ROOT, options.output);
-  mkdirSync(dirname(output), { recursive: true });
-  writeFileSync(output, map);
+  writeOutputAtomically(output, map);
   console.log(`contributor map written to ${options.output}`);
 }
 

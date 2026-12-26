@@ -276,6 +276,8 @@ pub struct MobilePairingSnapshot {
     pub device_page: usize,
     pub device_total_pages: usize,
     pub device_summary: String,
+    pub remote_target_label: Option<String>,
+    pub active_transport_entries: Vec<MobileConnectionEntryKind>,
 }
 
 /// Commands emitted from `MobilePairingRoot` back to `RemoteAccessPairing`.
@@ -357,28 +359,31 @@ impl MobilePairingBridge {
     pub fn latest_snapshot(&self) -> MobilePairingSnapshot {
         self.latest
             .lock()
-            .expect("mobile pairing snapshot lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
     pub fn push_snapshot(&self, snapshot: MobilePairingSnapshot) {
         self.reduced_motion
             .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = snapshot.clone();
-        }
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
-        }
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
     }
 
     pub fn subscribe_snapshots(&self) -> UnboundedReceiver<MobilePairingSnapshot> {
         let (tx, rx) = mpsc::unbounded();
         let current = self.latest_snapshot();
         let _ = tx.unbounded_send(current);
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(tx);
-        }
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
@@ -395,6 +400,10 @@ impl MobilePairingBridge {
 enum PairingConfirmModal {
     None,
     DisableAll,
+    DisableMethodRisky {
+        entry: MobileConnectionEntryKind,
+        name: String,
+    },
     TailscalePort(u16),
     RenameDevice {
         device_id: String,
@@ -692,14 +701,20 @@ pub fn MobilePairingRoot() -> impl IntoElement {
             .child(header_left)
             .child(header_right);
 
-        // Optional contextual strip (narrow-mode tabs, resume pairing banner, error banner)
+        // Optional contextual strip (narrow-mode tabs, remote scope banner, resume pairing banner, error banner)
         let show_resume = has_active_pairing && snap.page != MobilePairingPage::Pairing;
+        let remote_target = snap
+            .remote_target_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let error_text = snap
             .error_message
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let has_nav_content = !wide_header || show_resume || error_text.is_some();
+        let has_nav_content =
+            !wide_header || remote_target.is_some() || show_resume || error_text.is_some();
 
         let mut nav_band =
             view()
@@ -718,6 +733,28 @@ pub fn MobilePairingRoot() -> impl IntoElement {
 
             if !wide_header {
                 nav_band = nav_band.child(make_page_tabs(true, 32.0));
+            }
+
+            if let Some(target_name) = remote_target {
+                let scope_msg = match locale {
+                    TopbarLocale::ZhCn => format!(
+                        "正在管理远程实例「{target_name}」— 此处配置作用于该远程主机，不会修改本机设置。"
+                    ),
+                    TopbarLocale::ZhTw => format!(
+                        "正在管理遠端實例「{target_name}」— 此處設定作用於該遠端主機，不會修改本機設定。"
+                    ),
+                    _ => format!(
+                        "Managing remote instance \"{target_name}\" — Changes apply to this remote host, not your local machine."
+                    ),
+                };
+                nav_band = nav_band.child(tonal_banner(
+                    icons::globe(),
+                    theme.primary,
+                    scope_msg,
+                    None,
+                    theme,
+                    None,
+                ));
             }
 
             if show_resume {
@@ -1334,6 +1371,8 @@ fn render_setup_detail_pane(
                 ));
             }
             let b_dis = bridge.clone();
+            let risky_disable = snap.active_transport_entries.contains(&kind);
+            let entry_name_for_modal = entry.name.clone();
             header_right = header_right.child(ghost_btn(
                 locale.tr("Disable", "停用", "停用"),
                 None,
@@ -1341,7 +1380,16 @@ fn render_setup_detail_pane(
                 snap.busy,
                 26.0,
                 theme,
-                move || b_dis.send(MobilePairingCommand::DisableMethod(kind)),
+                move || {
+                    if risky_disable {
+                        confirm_modal.set(PairingConfirmModal::DisableMethodRisky {
+                            entry: kind,
+                            name: entry_name_for_modal.clone(),
+                        });
+                    } else {
+                        b_dis.send(MobilePairingCommand::DisableMethod(kind));
+                    }
+                },
             ));
         }
     }
@@ -2920,8 +2968,95 @@ fn render_confirm_modal_overlay(
                         )),
                 )
         }
-        PairingConfirmModal::DisableAll => {
+        PairingConfirmModal::DisableMethodRisky { entry, name } => {
+            let entry_kind = *entry;
             let b_ok = bridge;
+            let body_msg = match locale {
+                TopbarLocale::ZhCn => format!(
+                    "你当前正通过「{name}」连接此远程实例。停用该方式后当前远程会话可能会立即断开，需通过其他已启用路径或直接在远程主机重新开启。"
+                ),
+                TopbarLocale::ZhTw => format!(
+                    "你目前正透過「{name}」連線此遠端實例。停用該方式後目前遠端工作階段可能會立即中斷，需透過其他已啟用路徑或直接在遠端主機重新開啟。"
+                ),
+                _ => format!(
+                    "You are currently connected to this remote instance via {name}. Disabling it may disconnect your active remote session until another route or the host re-enables access."
+                ),
+            };
+            tonal_card(theme)
+                .w(px(420.0))
+                .max_w(percentage(0.92))
+                .p(px(18.0))
+                .gap(px(12.0))
+                .bg(theme.surface_elevated)
+                .shadow_lg()
+                .child(
+                    text(locale.tr(
+                        "Disable active connection route?",
+                        "停用当前正在使用的连接方式？",
+                        "停用目前正在使用的連線方式？",
+                    ))
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.fg),
+                )
+                .child(
+                    text(body_msg)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_secondary),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .child(secondary_btn(
+                            locale.tr("Cancel", "取消", "取消"),
+                            None,
+                            false,
+                            false,
+                            32.0,
+                            theme,
+                            move || confirm_modal.set(PairingConfirmModal::None),
+                        ))
+                        .child(danger_btn(
+                            locale.tr("Disable route", "确认停用", "確認停用"),
+                            None,
+                            true,
+                            false,
+                            32.0,
+                            theme,
+                            move || {
+                                confirm_modal.set(PairingConfirmModal::None);
+                                b_ok.send(MobilePairingCommand::DisableMethod(entry_kind));
+                            },
+                        )),
+                )
+        }
+        PairingConfirmModal::DisableAll => {
+            let remote_target_label = bridge.latest_snapshot().remote_target_label;
+            let b_ok = bridge;
+            let body_msg = if let Some(target_name) = remote_target_label.as_deref() {
+                match locale {
+                    TopbarLocale::ZhCn => format!(
+                        "将关闭远程实例「{target_name}」的 Relay、Tailscale Serve 与直连 HTTPS。这可能会立即断开你当前的远程连接，直到在远程主机上重新启用。"
+                    ),
+                    TopbarLocale::ZhTw => format!(
+                        "將關閉遠端實例「{target_name}」的 Relay、Tailscale Serve 與直連 HTTPS。這可能會立即中斷你目前的遠端連線，直到在遠端主機上重新啟用。"
+                    ),
+                    _ => format!(
+                        "Turns off Relay, Tailscale Serve, and Direct HTTPS on \"{target_name}\". This may immediately disconnect your current remote session until re-enabled on that host."
+                    ),
+                }
+            } else {
+                locale
+                    .tr(
+                        "Turns off Relay, Tailscale Serve, and Direct HTTPS. Connected devices will disconnect until you re-enable a route.",
+                        "将关闭 Relay、Tailscale Serve 与直连 HTTPS。已连接设备将断开，直到你重新启用任一方式。",
+                        "將關閉 Relay、Tailscale Serve 與直連 HTTPS。已連線裝置將中斷，直到你重新啟用任一方式。",
+                    )
+                    .to_string()
+            };
             tonal_card(theme)
                 .w(px(400.0))
                 .max_w(percentage(0.92))
@@ -2940,13 +3075,9 @@ fn render_confirm_modal_overlay(
                     .text_color(theme.fg),
                 )
                 .child(
-                    text(locale.tr(
-                        "Turns off Relay, Tailscale Serve, and Direct HTTPS. Connected devices will disconnect until you re-enable a route.",
-                        "将关闭 Relay、Tailscale Serve 与直连 HTTPS。已连接设备将断开，直到你重新启用任一方式。",
-                        "將關閉 Relay、Tailscale Serve 與直連 HTTPS。已連線裝置將中斷，直到你重新啟用任一方式。",
-                    ))
-                    .text_size(px(12.5))
-                    .text_color(theme.fg_secondary),
+                    text(body_msg)
+                        .text_size(px(12.5))
+                        .text_color(theme.fg_secondary),
                 )
                 .child(
                     view()
@@ -3299,4 +3430,49 @@ fn modal_scrim(theme: TopbarTheme, on_dismiss: impl Fn() + 'static, card: View) 
             card.bind_motion(&card_motion)
                 .on_press(|_ev: &PressEvent| {}),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mobile_pairing_bridge_recovers_from_poisoned_mutexes() {
+        let initial = MobilePairingSnapshot {
+            revision: 1,
+            overall_status_label: "Ready".to_string(),
+            ..Default::default()
+        };
+        let (bridge, _cmd_rx) = MobilePairingBridge::new(initial.clone());
+
+        let poison_latest = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_latest.latest.lock().unwrap();
+            panic!("poison latest");
+        })
+        .join();
+        assert!(bridge.latest.lock().is_err());
+
+        let poison_subs = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_subs.subscribers.lock().unwrap();
+            panic!("poison subscribers");
+        })
+        .join();
+        assert!(bridge.subscribers.lock().is_err());
+
+        assert_eq!(bridge.latest_snapshot(), initial);
+
+        let mut rx = bridge.subscribe_snapshots();
+        assert_eq!(rx.try_recv().unwrap(), initial);
+
+        let updated = MobilePairingSnapshot {
+            revision: 2,
+            overall_status_label: "Pairing".to_string(),
+            ..Default::default()
+        };
+        bridge.push_snapshot(updated.clone());
+        assert_eq!(bridge.latest_snapshot(), updated);
+        assert_eq!(rx.try_recv().unwrap(), updated);
+    }
 }

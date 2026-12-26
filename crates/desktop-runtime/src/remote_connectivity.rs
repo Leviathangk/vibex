@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(test)]
 use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -25,9 +26,11 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, MutexGuard, RwLock};
 use tokio::time::timeout;
 use url::{Host, Url};
+#[cfg(test)]
+use vibex_core::RelayTrafficQuotaStatus;
 use vibex_core::{
     ErrorCategory, RelayErrorCode, RelayPeerId, RelayProtocolVersion, RelayRoomId,
-    RelayTrafficQuotaStatus, RemoteCancelPairingOfferRequest, RemoteCreatePairingOfferRequest,
+    RemoteCancelPairingOfferRequest, RemoteCreatePairingOfferRequest,
     RemoteCreatePairingOfferResponse, RemoteDevicePermissionLevel, RemoteLanPairingWindowSnapshot,
     RemotePairingCandidate, RemotePairingOfferSummary, RemotePairingTransport,
     RemoteProtocolVersionRange, RemoteZeroConfigLanPairingAdvertisement, RequestId, VibexError,
@@ -45,8 +48,13 @@ use crate::{
     ZeroConfigLanPairingAdvertiser,
 };
 
+pub use vibex_core::{
+    LocalClientsSnapshot, REMOTE_CONNECTIVITY_SCHEMA_VERSION, RelayPublicationFeatures,
+    RelayPublicationInfo, RemoteConnectivityMethod, RemoteConnectivitySnapshot,
+    RemoteMethodSnapshot, RemoteMethodState, RemoteRecoveryAction, RemoteRouteOwnership,
+};
+
 pub const REMOTE_ACCESS_SETTINGS_FILE: &str = "remote-access.json";
-pub const REMOTE_CONNECTIVITY_SCHEMA_VERSION: u16 = 1;
 pub const DIRECT_LOOPBACK_BIND_ADDR: &str = "127.0.0.1:1428";
 pub const DIRECT_LOOPBACK_TARGET: &str = "http://127.0.0.1:1428";
 pub const LOCAL_LAN_GATEWAY_PORT: u16 = 1429;
@@ -54,167 +62,16 @@ pub const MAX_DIRECT_CANDIDATES: usize = 8;
 pub const TAILSCALE_DEFAULT_PORT: u16 = 443;
 pub const TAILSCALE_FALLBACK_PORTS: RangeInclusive<u16> = 8443..=8450;
 const STORE_TEMP_PREFIX: &str = ".remote-access-";
+const MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES: usize = 1024 * 1024;
+const MAX_QUARANTINED_INVALID_BACKUPS: usize = 5;
+const INVALID_BACKUP_PREFIX: &str = "remote-access.invalid-";
+const INVALID_BACKUP_SUFFIX: &str = ".json";
 const MAX_PROCESS_OUTPUT_BYTES: usize = 256 * 1024;
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(10);
 const DIRECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const DIRECT_PROBE_MAX_BYTES: usize = 128 * 1024;
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCAL_CLIENT_ORIGINS: [&str; 1] = ["https://localhost"];
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteConnectivityMethod {
-    TailscaleServe,
-    Direct,
-    SelfHostedRelay,
-}
-
-impl RemoteConnectivityMethod {
-    pub const ALL: [Self; 3] = [Self::TailscaleServe, Self::Direct, Self::SelfHostedRelay];
-
-    pub const fn wire_name(self) -> &'static str {
-        match self {
-            Self::TailscaleServe => "tailscale_serve",
-            Self::Direct => "direct",
-            Self::SelfHostedRelay => "self_hosted_relay",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteMethodState {
-    #[default]
-    Disabled,
-    Checking,
-    ConfirmationNeeded,
-    Enabling,
-    Online,
-    Degraded,
-    RepairRequired,
-    Conflict,
-    Stopping,
-    Error,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteRecoveryAction {
-    #[default]
-    None,
-    Retry,
-    ConfirmPort,
-    RepairRoute,
-    Configure,
-    ManualCommand,
-    RePair,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemoteRouteOwnership {
-    #[default]
-    None,
-    DesktopCreated,
-    External,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteMethodSnapshot {
-    pub method: RemoteConnectivityMethod,
-    pub desired_enabled: bool,
-    pub state: RemoteMethodState,
-    pub origin: Option<String>,
-    pub https_port: Option<u16>,
-    pub candidate_available: bool,
-    pub last_validated_at_ms: Option<i64>,
-    pub ownership: RemoteRouteOwnership,
-    pub error_code: Option<String>,
-    pub recovery_action: RemoteRecoveryAction,
-}
-
-impl fmt::Debug for RemoteMethodSnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteMethodSnapshot")
-            .field("method", &self.method)
-            .field("desired_enabled", &self.desired_enabled)
-            .field("state", &self.state)
-            .field("origin", &self.origin)
-            .field("https_port", &self.https_port)
-            .field("candidate_available", &self.candidate_available)
-            .field("last_validated_at_ms", &self.last_validated_at_ms)
-            .field("ownership", &self.ownership)
-            .field("error_code", &self.error_code)
-            .field("recovery_action", &self.recovery_action)
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteConnectivitySnapshot {
-    pub schema_version: u16,
-    pub desired_enabled: bool,
-    pub running: bool,
-    pub generation: u64,
-    pub methods: Vec<RemoteMethodSnapshot>,
-    pub active_route: Option<RemoteConnectivityMethod>,
-    pub last_successful_pairing_entry: Option<RemoteConnectivityMethod>,
-    pub direct_route_count: usize,
-    pub relay_connected: bool,
-    pub gateway_running: bool,
-    pub gateway_bound_addr: Option<SocketAddr>,
-    /// Same-machine client access, which is independent of every remote method
-    /// above and reports separately so a settings surface can offer it without
-    /// implying the desktop is reachable from outside this machine.
-    pub local_clients: LocalClientsSnapshot,
-}
-
-/// State of the loopback listener that serves clients on this machine.
-///
-/// `enabled` is the stored intent and `listening` is what actually happened, so
-/// a port conflict reads as "requested but not listening" instead of a switch
-/// that silently does nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalClientsSnapshot {
-    pub enabled: bool,
-    pub listening: bool,
-    /// Where the local Gateway is bound. It is the loopback address when only
-    /// same-machine clients are allowed, and the wildcard address when
-    /// local-network pairing has widened it.
-    pub bound_addr: Option<SocketAddr>,
-}
-
-impl fmt::Debug for RemoteConnectivitySnapshot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RemoteConnectivitySnapshot")
-            .field("schema_version", &self.schema_version)
-            .field("desired_enabled", &self.desired_enabled)
-            .field("running", &self.running)
-            .field("generation", &self.generation)
-            .field("methods", &self.methods)
-            .field("active_route", &self.active_route)
-            .field(
-                "last_successful_pairing_entry",
-                &self.last_successful_pairing_entry,
-            )
-            .field("direct_route_count", &self.direct_route_count)
-            .field("relay_connected", &self.relay_connected)
-            .field("gateway_running", &self.gateway_running)
-            .field("gateway_bound_addr", &self.gateway_bound_addr)
-            .field("local_clients", &self.local_clients)
-            .finish()
-    }
-}
-
-impl RemoteConnectivitySnapshot {
-    pub fn method(&self, method: RemoteConnectivityMethod) -> Option<&RemoteMethodSnapshot> {
-        self.methods.iter().find(|item| item.method == method)
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -414,27 +271,103 @@ impl RemoteConnectivityStore {
     }
 
     pub fn load(&self) -> VibexResult<Option<RemoteConnectivitySettingsV1>> {
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
+        #[cfg(not(unix))]
+        {
+            let metadata = match fs::symlink_metadata(&self.path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(store_io_error(
+                        "remote_connectivity_settings_stat_failed",
+                        error,
+                    ));
+                }
+            };
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+                return Err(VibexError::storage(
+                    "remote_connectivity_settings_invalid",
+                    "remote connectivity settings must be a regular file",
+                ));
+            }
+        }
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            #[cfg(unix)]
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ELOOP | libc::EISDIR | libc::ENXIO)
+                ) =>
+            {
+                return Err(VibexError::storage(
+                    "remote_connectivity_settings_invalid",
+                    "remote connectivity settings must be a regular file",
+                ));
+            }
+            #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+            Err(error) if error.raw_os_error() == Some(libc::EMLINK) => {
+                return Err(VibexError::storage(
+                    "remote_connectivity_settings_invalid",
+                    "remote connectivity settings must be a regular file",
+                ));
+            }
             Err(error) => {
                 return Err(store_io_error(
-                    "remote_connectivity_settings_stat_failed",
+                    "remote_connectivity_settings_read_failed",
                     error,
                 ));
             }
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
+
+        let metadata = file
+            .metadata()
+            .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+        if !metadata.file_type().is_file() {
             return Err(VibexError::storage(
                 "remote_connectivity_settings_invalid",
                 "remote connectivity settings must be a regular file",
             ));
         }
-        enforce_private_permissions(&self.path)?;
-        let mut encoded = String::new();
-        File::open(&self.path)
-            .and_then(|mut file| file.read_to_string(&mut encoded))
+        if metadata.len() > MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64 {
+            return Err(VibexError::storage(
+                "remote_connectivity_settings_invalid",
+                "remote connectivity settings file exceeds the maximum allowed size",
+            ));
+        }
+        enforce_private_file_handle_permissions(&file, &metadata)?;
+
+        let initial_cap = usize::try_from(
+            metadata
+                .len()
+                .min(MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64)
+                .min(64 * 1024),
+        )
+        .unwrap_or(0);
+        let mut raw = Vec::with_capacity(initial_cap);
+        file.take(MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
             .map_err(|error| store_io_error("remote_connectivity_settings_read_failed", error))?;
+        if raw.len() > MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES {
+            return Err(VibexError::storage(
+                "remote_connectivity_settings_invalid",
+                "remote connectivity settings file exceeds the maximum allowed size",
+            ));
+        }
+        let encoded = String::from_utf8(raw).map_err(|_| {
+            VibexError::storage(
+                "remote_connectivity_settings_invalid",
+                "remote connectivity settings file is invalid",
+            )
+        })?;
         let mut settings: RemoteConnectivitySettingsV1 =
             serde_json::from_str(&encoded).map_err(|_| {
                 VibexError::storage(
@@ -563,21 +496,73 @@ impl RemoteConnectivityStore {
                 ));
             }
         }
-        let backup = self
-            .path
-            .with_file_name(format!("remote-access.invalid-{now_ms}.json"));
+        let backup = self.next_quarantine_backup_path(now_ms)?;
         fs::rename(&self.path, &backup).map_err(|error| {
             store_io_error("remote_connectivity_settings_quarantine_failed", error)
         })?;
         let metadata = fs::symlink_metadata(&backup).map_err(|error| {
             store_io_error("remote_connectivity_settings_quarantine_stat_failed", error)
         })?;
-        if metadata.is_file() {
+        if metadata.file_type().is_file() {
             enforce_private_permissions(&backup)?;
-        } else if metadata.is_dir() {
+        } else if metadata.file_type().is_dir() {
             enforce_private_directory_permissions(&backup)?;
         }
+        if let Some(parent) = backup.parent() {
+            prune_old_invalid_backups(parent, &backup);
+        }
         Ok(Some(backup))
+    }
+
+    fn next_quarantine_backup_path(&self, now_ms: i64) -> VibexResult<PathBuf> {
+        let first = self.path.with_file_name(format!(
+            "{INVALID_BACKUP_PREFIX}{now_ms}{INVALID_BACKUP_SUFFIX}"
+        ));
+        match fs::symlink_metadata(&first) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(first),
+            Ok(_) => {}
+            Err(error) => {
+                return Err(store_io_error(
+                    "remote_connectivity_settings_quarantine_stat_failed",
+                    error,
+                ));
+            }
+        }
+        for suffix in 1..=1_000_u32 {
+            let candidate = self.path.with_file_name(format!(
+                "{INVALID_BACKUP_PREFIX}{now_ms}-{suffix}{INVALID_BACKUP_SUFFIX}"
+            ));
+            match fs::symlink_metadata(&candidate) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Ok(_) => continue,
+                Err(error) => {
+                    return Err(store_io_error(
+                        "remote_connectivity_settings_quarantine_stat_failed",
+                        error,
+                    ));
+                }
+            }
+        }
+        for _ in 0..16 {
+            let candidate = self.path.with_file_name(format!(
+                "{INVALID_BACKUP_PREFIX}{now_ms}-{}{INVALID_BACKUP_SUFFIX}",
+                RequestId::new().into_string()
+            ));
+            match fs::symlink_metadata(&candidate) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Ok(_) => continue,
+                Err(error) => {
+                    return Err(store_io_error(
+                        "remote_connectivity_settings_quarantine_stat_failed",
+                        error,
+                    ));
+                }
+            }
+        }
+        Err(VibexError::storage(
+            "remote_connectivity_settings_quarantine_failed",
+            "remote connectivity settings quarantine backup name collided",
+        ))
     }
 }
 
@@ -662,8 +647,75 @@ pub enum DirectProbeProxyPolicy {
 
 #[derive(Debug, Clone)]
 pub struct HttpDirectPublicationProbe {
-    system_proxy_client: reqwest::Client,
+    system_proxy_client: Arc<std::sync::Mutex<(u64, reqwest::Client)>>,
     direct_client: Option<reqwest::Client>,
+}
+
+fn build_system_proxy_probe_client() -> Option<reqwest::Client> {
+    crate::network_proxy::async_client_builder()
+        .ok()
+        .and_then(|builder| {
+            builder
+                .timeout(DIRECT_PROBE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok()
+        })
+}
+
+fn initial_system_proxy_probe_client() -> (u64, reqwest::Client) {
+    let revision = crate::network_proxy::revision();
+    let client = build_system_proxy_probe_client().unwrap_or_else(|| {
+        reqwest::Client::builder()
+            .timeout(DIRECT_PROBE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    });
+    (revision, client)
+}
+
+fn cached_system_proxy_probe_client(
+    cache: &std::sync::Mutex<(u64, reqwest::Client)>,
+) -> reqwest::Client {
+    cached_system_proxy_probe_client_with(
+        cache,
+        crate::network_proxy::revision,
+        build_system_proxy_probe_client,
+    )
+}
+
+fn cached_system_proxy_probe_client_with(
+    cache: &std::sync::Mutex<(u64, reqwest::Client)>,
+    read_revision: impl Fn() -> u64,
+    build_client: impl FnOnce() -> Option<reqwest::Client>,
+) -> reqwest::Client {
+    let current_rev = read_revision();
+    {
+        let cached = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cached.0 == current_rev {
+            return cached.1.clone();
+        }
+    }
+    let rebuilt = build_client();
+    let mut cached = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let latest_rev = read_revision();
+    if cached.0 == latest_rev {
+        return cached.1.clone();
+    }
+    match rebuilt {
+        Some(fresh_client) => {
+            if latest_rev == current_rev && cached.0 != current_rev {
+                *cached = (current_rev, fresh_client.clone());
+            }
+            fresh_client
+        }
+        None => cached.1.clone(),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -683,12 +735,7 @@ impl Default for WebPkiDirectPublicationProbe {
 
 impl Default for HttpDirectPublicationProbe {
     fn default() -> Self {
-        let system_proxy_client = crate::network_proxy::async_client_builder()
-            .unwrap_or_else(|_| reqwest::Client::builder())
-            .timeout(DIRECT_PROBE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let (revision, system_proxy_client) = initial_system_proxy_probe_client();
         let direct_client = reqwest::Client::builder()
             .no_proxy()
             .timeout(DIRECT_PROBE_TIMEOUT)
@@ -696,9 +743,15 @@ impl Default for HttpDirectPublicationProbe {
             .build()
             .ok();
         Self {
-            system_proxy_client,
+            system_proxy_client: Arc::new(std::sync::Mutex::new((revision, system_proxy_client))),
             direct_client,
         }
+    }
+}
+
+impl HttpDirectPublicationProbe {
+    fn system_proxy_client(&self) -> reqwest::Client {
+        cached_system_proxy_probe_client(&self.system_proxy_client)
     }
 }
 
@@ -712,16 +765,7 @@ impl DirectPublicationProbe for HttpDirectPublicationProbe {
         let origin = normalize_https_origin(origin)?;
         let url = format!("{origin}/api/v2/info");
         let client = match proxy_policy {
-            DirectProbeProxyPolicy::System => crate::network_proxy::async_client_builder()
-                .ok()
-                .and_then(|builder| {
-                    builder
-                        .timeout(DIRECT_PROBE_TIMEOUT)
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()
-                        .ok()
-                })
-                .unwrap_or_else(|| self.system_proxy_client.clone()),
+            DirectProbeProxyPolicy::System => self.system_proxy_client(),
             DirectProbeProxyPolicy::Bypass => self.direct_client.clone().ok_or_else(|| {
                 VibexError::process(
                     "remote_direct_probe_client_unavailable",
@@ -898,56 +942,30 @@ fn gateway_authority_allowlists(network_origins: Vec<String>) -> (Vec<String>, V
     (allowed_hosts, allowed_origins)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayPublicationInfo {
-    pub protocol_version: RelayProtocolVersion,
-    pub features: RelayPublicationFeatures,
-    #[serde(default)]
-    pub traffic_quota: RelayTrafficQuotaStatus,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayPublicationFeatures {
-    pub pc_websocket: bool,
-    pub device_websocket: bool,
-    pub websocket_frames: bool,
-    pub http_pair_bridge: bool,
-    #[serde(default = "default_true")]
-    pub phone_live_preview: bool,
-}
-
-impl RelayPublicationInfo {
-    fn validate_transport_capabilities(&self) -> VibexResult<()> {
-        if self.protocol_version != RelayProtocolVersion::foundation() {
-            return Err(VibexError::capability(
-                "relay_protocol_incompatible",
-                "the Relay protocol is incompatible",
-            ));
-        }
-        if !self.features.pc_websocket
-            || !self.features.device_websocket
-            || !self.features.websocket_frames
-            || !self.features.http_pair_bridge
-        {
-            return Err(VibexError::capability(
-                "relay_transport_unavailable",
-                "the Relay does not expose the required mobile transport surface",
-            ));
-        }
-        if self.traffic_quota.exceeded {
-            return Err(VibexError::process(
-                RelayErrorCode::TrafficLimitExceeded.as_str(),
-                "the Relay traffic limit has been reached",
-            ));
-        }
-        Ok(())
+fn validate_relay_transport_capabilities(info: &RelayPublicationInfo) -> VibexResult<()> {
+    if info.protocol_version != RelayProtocolVersion::foundation() {
+        return Err(VibexError::capability(
+            "relay_protocol_incompatible",
+            "the Relay protocol is incompatible",
+        ));
     }
+    if !info.features.pc_websocket
+        || !info.features.device_websocket
+        || !info.features.websocket_frames
+        || !info.features.http_pair_bridge
+    {
+        return Err(VibexError::capability(
+            "relay_transport_unavailable",
+            "the Relay does not expose the required mobile transport surface",
+        ));
+    }
+    if info.traffic_quota.exceeded {
+        return Err(VibexError::process(
+            RelayErrorCode::TrafficLimitExceeded.as_str(),
+            "the Relay traffic limit has been reached",
+        ));
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -957,18 +975,21 @@ pub trait RelayPublicationProbe: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct HttpRelayPublicationProbe {
-    client: reqwest::Client,
+    client: Arc<std::sync::Mutex<(u64, reqwest::Client)>>,
 }
 
 impl Default for HttpRelayPublicationProbe {
     fn default() -> Self {
-        let client = crate::network_proxy::async_client_builder()
-            .unwrap_or_else(|_| reqwest::Client::builder())
-            .timeout(DIRECT_PROBE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { client }
+        let (revision, client) = initial_system_proxy_probe_client();
+        Self {
+            client: Arc::new(std::sync::Mutex::new((revision, client))),
+        }
+    }
+}
+
+impl HttpRelayPublicationProbe {
+    fn system_proxy_client(&self) -> reqwest::Client {
+        cached_system_proxy_probe_client(&self.client)
     }
 }
 
@@ -976,16 +997,7 @@ impl Default for HttpRelayPublicationProbe {
 impl RelayPublicationProbe for HttpRelayPublicationProbe {
     async fn probe(&self, origin: &str) -> VibexResult<RelayPublicationInfo> {
         let origin = normalize_https_origin(origin)?;
-        let client = crate::network_proxy::async_client_builder()
-            .ok()
-            .and_then(|builder| {
-                builder
-                    .timeout(DIRECT_PROBE_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .ok()
-            });
-        let client = client.as_ref().unwrap_or(&self.client);
+        let client = self.system_proxy_client();
         let response = client
             .get(format!("{origin}/api/info"))
             .send()
@@ -1116,6 +1128,20 @@ pub trait ProcessRunner: Send + Sync {
 #[derive(Debug, Clone, Default)]
 pub struct TokioProcessRunner;
 
+fn build_tailscale_command(program: &str, args: &[String]) -> Command {
+    let mut command = Command::new(program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(command.as_std_mut());
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
 #[async_trait]
 impl ProcessRunner for TokioProcessRunner {
     async fn run(&self, program: &str, args: &[String]) -> VibexResult<ProcessOutput> {
@@ -1125,15 +1151,7 @@ impl ProcessRunner for TokioProcessRunner {
                 "remote publication commands must use the fixed Tailscale executable",
             ));
         }
-        let mut command = Command::new(program);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut command = build_tailscale_command(program, args);
         let mut child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => VibexError::capability(
                 "tailscale_binary_missing",
@@ -2018,11 +2036,44 @@ impl RemoteConnectivityController {
         let relay_refusal_code = relay_status_is_refusal(&relay_status)
             .then(|| relay_status.last_error_code.clone())
             .flatten();
+        let gateway_config = self.inner.gateway.current_config();
+        let is_headless = self.is_headless();
         let methods = RemoteConnectivityMethod::ALL
             .into_iter()
             .map(|method| {
                 let runtime = state.methods.get(&method).expect("all methods initialized");
                 let desired_enabled = desired_for(&state.settings, method);
+                if is_headless && !desired_enabled && runtime.candidate.is_none() {
+                    let external_candidate = match method {
+                        RemoteConnectivityMethod::Direct => gateway_config
+                            .pairing_routes
+                            .direct_candidates
+                            .iter()
+                            .find(|c| c.transport == RemotePairingTransport::Direct),
+                        RemoteConnectivityMethod::TailscaleServe => gateway_config
+                            .pairing_routes
+                            .direct_candidates
+                            .iter()
+                            .find(|c| c.transport == RemotePairingTransport::Tailnet),
+                        RemoteConnectivityMethod::SelfHostedRelay => {
+                            gateway_config.pairing_routes.relay_candidate.as_ref()
+                        }
+                    };
+                    if let Some(candidate) = external_candidate {
+                        return RemoteMethodSnapshot {
+                            method,
+                            desired_enabled: true,
+                            state: RemoteMethodState::Online,
+                            origin: Some(candidate.url.clone()),
+                            https_port: None,
+                            candidate_available: true,
+                            last_validated_at_ms: None,
+                            ownership: RemoteRouteOwnership::External,
+                            error_code: None,
+                            recovery_action: RemoteRecoveryAction::None,
+                        };
+                    }
+                }
                 let is_exhausted_relay = method == RemoteConnectivityMethod::SelfHostedRelay
                     && desired_enabled
                     && relay_quota_exhausted;
@@ -2710,7 +2761,7 @@ impl RemoteConnectivityController {
         }
         let publication = self.inner.relay_probe.probe(&origin).await;
         let publication_info = match publication.and_then(|info| {
-            info.validate_transport_capabilities()?;
+            validate_relay_transport_capabilities(&info)?;
             Ok(info)
         }) {
             Ok(info) => info,
@@ -3222,6 +3273,12 @@ impl RemoteConnectivityController {
         &self,
         enabled: bool,
     ) -> VibexResult<RemoteConnectivitySnapshot> {
+        if self.is_headless() {
+            return Err(VibexError::capability(
+                "remote_local_clients_headless_unsupported",
+                "headless servers manage listeners via VIBEX_BIND_ADDR rather than the desktop local-client switch",
+            ));
+        }
         let _lifecycle = self.inner.lifecycle_operation.write().await;
         {
             let mut state = self.inner.state.lock().await;
@@ -3365,6 +3422,26 @@ impl RemoteConnectivityController {
         listener_enabled: bool,
     ) -> VibexResult<()> {
         let previous = self.inner.gateway.current_config();
+        if self.is_headless() {
+            // Headless servers (`vibex-server`) own their HTTP/WS listener via
+            // `VIBEX_BIND_ADDR` and external routes via `VIBEX_PUBLIC_HOST`.
+            // Merge controller-managed routes (such as Relay) into pairing
+            // routes without stopping or rebinding the headless listener.
+            let mut merged = routes;
+            for candidate in &previous.pairing_routes.direct_candidates {
+                if !merged
+                    .direct_candidates
+                    .iter()
+                    .any(|existing| existing.url == candidate.url)
+                {
+                    merged.direct_candidates.push(candidate.clone());
+                }
+            }
+            merged.direct_candidates.truncate(MAX_DIRECT_CANDIDATES);
+            self.inner.gateway.set_pairing_routes(merged)?;
+            self.stop_lan_advertiser_if_inactive();
+            return Ok(());
+        }
         if previous.pairing_routes != routes {
             let _ = self.inner.zero_config_lan_advertiser.stop();
             self.inner.gateway.cancel_zero_config_lan_pairing().await?;
@@ -3697,7 +3774,7 @@ impl RemoteConnectivityController {
         };
         let publication = self.inner.relay_probe.probe(&origin).await;
         let publication_info = match publication.and_then(|info| {
-            info.validate_transport_capabilities()?;
+            validate_relay_transport_capabilities(&info)?;
             Ok(info)
         }) {
             Ok(info) => info,
@@ -4033,21 +4110,145 @@ fn store_io_error(code: &'static str, error: std::io::Error) -> VibexError {
 }
 
 #[cfg(unix)]
-fn enforce_private_permissions(path: &Path) -> VibexResult<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let metadata = fs::metadata(path)
-        .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+fn enforce_private_file_handle_permissions(
+    file: &File,
+    metadata: &fs::Metadata,
+) -> VibexResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+
     if metadata.mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-            store_io_error("remote_connectivity_settings_permissions_failed", error)
-        })?;
+        loop {
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o600 as libc::mode_t) };
+            if rc == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(store_io_error(
+                "remote_connectivity_settings_permissions_failed",
+                error,
+            ));
+        }
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
+fn enforce_private_file_handle_permissions(
+    _file: &File,
+    _metadata: &fs::Metadata,
+) -> VibexResult<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_private_permissions(path: &Path) -> VibexResult<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options
+        .open(path)
+        .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| store_io_error("remote_connectivity_settings_stat_failed", error))?;
+    if !metadata.file_type().is_file() {
+        return Err(VibexError::storage(
+            "remote_connectivity_settings_invalid",
+            "remote connectivity settings must be a regular file",
+        ));
+    }
+    enforce_private_file_handle_permissions(&file, &metadata)
+}
+
+#[cfg(not(unix))]
 fn enforce_private_permissions(_path: &Path) -> VibexResult<()> {
     Ok(())
+}
+
+fn parse_invalid_backup_order(file_name: &str) -> Option<(Option<i64>, u64)> {
+    let stem = file_name
+        .strip_prefix(INVALID_BACKUP_PREFIX)?
+        .strip_suffix(INVALID_BACKUP_SUFFIX)?;
+    if stem.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = stem.parse::<i64>() {
+        return Some((Some(ts), 0));
+    }
+    let split_pos = if let Some(rest) = stem.strip_prefix('-') {
+        rest.find('-').map(|pos| pos + 1)
+    } else {
+        stem.find('-')
+    };
+    if let Some(pos) = split_pos
+        && let Ok(ts) = stem[..pos].parse::<i64>()
+    {
+        let seq = stem[pos + 1..].parse::<u64>().unwrap_or(u64::MAX);
+        return Some((Some(ts), seq));
+    }
+    Some((None, 0))
+}
+
+fn prune_old_invalid_backups(parent: &Path, newest_backup: &Path) {
+    struct InvalidBackupEntry {
+        path: PathBuf,
+        is_newest: bool,
+        parsed_ts: Option<i64>,
+        parsed_seq: u64,
+        modified: Option<std::time::SystemTime>,
+        file_name: String,
+    }
+
+    let Ok(read_dir) = fs::read_dir(parent) else {
+        return;
+    };
+    let mut backups = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some((parsed_ts, parsed_seq)) = parse_invalid_backup_order(&file_name) else {
+            continue;
+        };
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.file_type().is_file() {
+            continue;
+        }
+        backups.push(InvalidBackupEntry {
+            is_newest: path == newest_backup,
+            path,
+            parsed_ts,
+            parsed_seq,
+            modified: metadata.modified().ok(),
+            file_name,
+        });
+    }
+    if backups.len() <= MAX_QUARANTINED_INVALID_BACKUPS {
+        return;
+    }
+    backups.sort_by(|left, right| {
+        right
+            .is_newest
+            .cmp(&left.is_newest)
+            .then_with(|| right.parsed_ts.cmp(&left.parsed_ts))
+            .then_with(|| right.parsed_seq.cmp(&left.parsed_seq))
+            .then_with(|| right.modified.cmp(&left.modified))
+            .then_with(|| right.file_name.cmp(&left.file_name))
+    });
+    for stale in backups.into_iter().skip(MAX_QUARANTINED_INVALID_BACKUPS) {
+        let _ = fs::remove_file(stale.path);
+    }
 }
 
 #[cfg(unix)]
@@ -4207,7 +4408,10 @@ mod tests {
     #[tokio::test]
     async fn direct_probe_fails_closed_when_bypass_client_is_unavailable() {
         let probe = HttpDirectPublicationProbe {
-            system_proxy_client: reqwest::Client::new(),
+            system_proxy_client: Arc::new(StdMutex::new((
+                crate::network_proxy::revision(),
+                reqwest::Client::new(),
+            ))),
             direct_client: None,
         };
 
@@ -4712,6 +4916,162 @@ mod tests {
         assert!(loaded.recovered_corrupt_state);
         assert!(!loaded.settings.desired_enabled);
         assert!(loaded.corrupt_backup_path.unwrap().exists());
+    }
+
+    #[test]
+    fn settings_load_rejects_symlinks_directories_fifos_and_oversized_files_and_tightens_mode() {
+        let directory = tempdir().unwrap();
+        let store = RemoteConnectivityStore::for_home(directory.path());
+
+        // Oversized (> 1 MiB) regular file is rejected as invalid and quarantined.
+        let oversized = File::create(store.path()).unwrap();
+        oversized
+            .set_len((MAX_REMOTE_CONNECTIVITY_SETTINGS_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized);
+        assert_eq!(
+            store.load().unwrap_err().code,
+            "remote_connectivity_settings_invalid"
+        );
+        let recovered = store.load_or_default(100).unwrap();
+        assert!(recovered.recovered_corrupt_state);
+        assert!(recovered.corrupt_backup_path.unwrap().exists());
+
+        // Directory at settings path is rejected as invalid.
+        fs::create_dir(store.path()).unwrap();
+        assert_eq!(
+            store.load().unwrap_err().code,
+            "remote_connectivity_settings_invalid"
+        );
+        fs::remove_dir(store.path()).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+            // Symlink at settings path is rejected via O_NOFOLLOW without tightening target.
+            let target = directory.path().join("external-settings.json");
+            let valid = RemoteConnectivitySettingsV1::default();
+            fs::write(&target, serde_json::to_vec(&valid).unwrap()).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, store.path()).unwrap();
+            assert_eq!(
+                store.load().unwrap_err().code,
+                "remote_connectivity_settings_invalid"
+            );
+            assert_eq!(
+                fs::metadata(&target).unwrap().mode() & 0o777,
+                0o644,
+                "rejected symlink must not chmod its target"
+            );
+            fs::remove_file(store.path()).unwrap();
+
+            // FIFO at settings path fails immediately via O_NONBLOCK without hanging.
+            let c_path = CString::new(store.path().as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert_eq!(
+                store.load().unwrap_err().code,
+                "remote_connectivity_settings_invalid"
+            );
+            fs::remove_file(store.path()).unwrap();
+
+            // Valid regular file with loose 0o644 permissions is loaded and tightened to 0o600 via fchmod.
+            fs::write(store.path(), serde_json::to_vec(&valid).unwrap()).unwrap();
+            fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+            let loaded = store.load().unwrap().expect("regular settings should load");
+            assert_eq!(loaded, valid);
+            assert_eq!(fs::metadata(store.path()).unwrap().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn quarantine_invalid_avoids_collisions_and_prunes_to_latest_five_backups() {
+        let directory = tempdir().unwrap();
+        let store = RemoteConnectivityStore::for_home(directory.path());
+
+        // First quarantine at timestamp 500 uses the primary filename.
+        fs::write(store.path(), b"corrupt-a").unwrap();
+        let first = store
+            .load_or_default(500)
+            .unwrap()
+            .corrupt_backup_path
+            .unwrap();
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("remote-access.invalid-500.json")
+        );
+
+        // Second quarantine at the SAME timestamp 500 disambiguates instead of overwriting.
+        fs::write(store.path(), b"corrupt-b").unwrap();
+        let second = store
+            .load_or_default(500)
+            .unwrap()
+            .corrupt_backup_path
+            .unwrap();
+        assert_eq!(
+            second.file_name().and_then(|name| name.to_str()),
+            Some("remote-access.invalid-500-1.json")
+        );
+        assert_eq!(fs::read(&first).unwrap(), b"corrupt-a");
+        assert_eq!(fs::read(&second).unwrap(), b"corrupt-b");
+
+        // Pre-existing directory at remote-access.invalid-600.json does not collide or get deleted.
+        let blocking_dir = directory.path().join("remote-access.invalid-600.json");
+        fs::create_dir(&blocking_dir).unwrap();
+        fs::write(store.path(), b"corrupt-c").unwrap();
+        let third = store
+            .load_or_default(600)
+            .unwrap()
+            .corrupt_backup_path
+            .unwrap();
+        assert_eq!(
+            third.file_name().and_then(|name| name.to_str()),
+            Some("remote-access.invalid-600-1.json")
+        );
+        assert!(blocking_dir.is_dir());
+
+        // Additional quarantines prune older regular-file invalid backups to at most 5 retained.
+        for ts in [700_i64, 800, 900, 1000, 1100] {
+            fs::write(store.path(), format!("corrupt-{ts}")).unwrap();
+            let backup = store
+                .load_or_default(ts)
+                .unwrap()
+                .corrupt_backup_path
+                .unwrap();
+            assert!(backup.is_file());
+        }
+
+        let mut remaining_files: Vec<String> = fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                fs::symlink_metadata(entry.path())
+                    .map(|meta| meta.file_type().is_file())
+                    .unwrap_or(false)
+            })
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| {
+                name.starts_with(INVALID_BACKUP_PREFIX) && name.ends_with(INVALID_BACKUP_SUFFIX)
+            })
+            .collect();
+        remaining_files.sort();
+        assert_eq!(
+            remaining_files,
+            vec![
+                "remote-access.invalid-1000.json",
+                "remote-access.invalid-1100.json",
+                "remote-access.invalid-700.json",
+                "remote-access.invalid-800.json",
+                "remote-access.invalid-900.json",
+            ]
+        );
+        assert!(
+            blocking_dir.is_dir(),
+            "pruning must only delete regular files, never directories"
+        );
     }
 
     #[test]
@@ -5604,16 +5964,20 @@ mod tests {
             },
             traffic_quota: RelayTrafficQuotaStatus::default(),
         };
-        info.validate_transport_capabilities().unwrap();
+        validate_relay_transport_capabilities(&info).unwrap();
         info.traffic_quota.exceeded = true;
         assert_eq!(
-            info.validate_transport_capabilities().unwrap_err().code,
+            validate_relay_transport_capabilities(&info)
+                .unwrap_err()
+                .code,
             RelayErrorCode::TrafficLimitExceeded.as_str()
         );
         info.traffic_quota.exceeded = false;
         info.features.websocket_frames = false;
         assert_eq!(
-            info.validate_transport_capabilities().unwrap_err().code,
+            validate_relay_transport_capabilities(&info)
+                .unwrap_err()
+                .code,
             "relay_transport_unavailable"
         );
     }
@@ -6064,6 +6428,372 @@ mod tests {
         assert_eq!(
             loaded_custom.relay.origin.as_deref(),
             Some("https://relay.example.com")
+        );
+    }
+
+    struct NetworkProxyRestoreGuard {
+        original: vibex_desktop_model::NetworkProxyUiState,
+    }
+
+    impl NetworkProxyRestoreGuard {
+        fn capture() -> Self {
+            Self {
+                original: crate::network_proxy::current_settings(),
+            }
+        }
+    }
+
+    impl Drop for NetworkProxyRestoreGuard {
+        fn drop(&mut self) {
+            let _ = crate::network_proxy::configure(&self.original);
+        }
+    }
+
+    async fn spawn_keep_alive_test_server() -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepted_task = Arc::clone(&accepted);
+        let requests_task = Arc::clone(&requests);
+
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepted_task.fetch_add(1, Ordering::SeqCst);
+                let requests_conn = Arc::clone(&requests_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 512];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    buf.drain(..end + 4);
+                                    requests_conn.fetch_add(1, Ordering::SeqCst);
+                                    let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                                    if stream.write_all(response).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, accepted, requests, handle)
+    }
+
+    #[tokio::test]
+    async fn http_publication_probes_reuse_pooled_client_and_rebuild_on_proxy_revision_change() {
+        let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let _restore = NetworkProxyRestoreGuard::capture();
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1".to_string(),
+        })
+        .unwrap();
+
+        let (direct_addr, direct_accepts, direct_requests, direct_server) =
+            spawn_keep_alive_test_server().await;
+        let direct_url = format!("http://{direct_addr}/api/v2/info");
+        let direct_probe = HttpDirectPublicationProbe::default();
+        let rev1 = crate::network_proxy::revision();
+        assert_eq!(direct_probe.system_proxy_client.lock().unwrap().0, rev1);
+
+        for _ in 0..2 {
+            let body = direct_probe
+                .system_proxy_client()
+                .get(&direct_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            direct_accepts.load(Ordering::SeqCst),
+            1,
+            "consecutive Direct probes at the same proxy revision must reuse the pooled client connection"
+        );
+        assert_eq!(direct_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(direct_probe.system_proxy_client.lock().unwrap().0, rev1);
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1,::1".to_string(),
+        })
+        .unwrap();
+        let rev2 = crate::network_proxy::revision();
+        assert_ne!(rev2, rev1);
+
+        for _ in 0..2 {
+            let body = direct_probe
+                .system_proxy_client()
+                .get(&direct_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            direct_accepts.load(Ordering::SeqCst),
+            2,
+            "advancing proxy revision must rebuild the Direct probe client and reuse the new pool"
+        );
+        assert_eq!(direct_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(direct_probe.system_proxy_client.lock().unwrap().0, rev2);
+        direct_server.abort();
+
+        let (relay_addr, relay_accepts, relay_requests, relay_server) =
+            spawn_keep_alive_test_server().await;
+        let relay_url = format!("http://{relay_addr}/api/info");
+        let relay_probe = HttpRelayPublicationProbe::default();
+        assert_eq!(relay_probe.client.lock().unwrap().0, rev2);
+
+        for _ in 0..2 {
+            let body = relay_probe
+                .system_proxy_client()
+                .get(&relay_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            relay_accepts.load(Ordering::SeqCst),
+            1,
+            "consecutive Relay probes at the same proxy revision must reuse the pooled client connection"
+        );
+        assert_eq!(relay_requests.load(Ordering::SeqCst), 2);
+        assert_eq!(relay_probe.client.lock().unwrap().0, rev2);
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1,::1,10.0.0.0/8".to_string(),
+        })
+        .unwrap();
+        let rev3 = crate::network_proxy::revision();
+        assert_ne!(rev3, rev2);
+
+        for _ in 0..2 {
+            let body = relay_probe
+                .system_proxy_client()
+                .get(&relay_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok");
+        }
+        assert_eq!(
+            relay_accepts.load(Ordering::SeqCst),
+            2,
+            "advancing proxy revision must rebuild the Relay probe client and reuse the new pool"
+        );
+        assert_eq!(relay_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(relay_probe.client.lock().unwrap().0, rev3);
+        relay_server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_publication_probes_recover_poisoned_cache_and_refresh_on_probe() {
+        let _guard = CONTROLLER_TEST_LOCK.lock().await;
+        let _restore = NetworkProxyRestoreGuard::capture();
+
+        crate::network_proxy::configure(&vibex_desktop_model::NetworkProxyUiState {
+            mode: vibex_desktop_model::NetworkProxyMode::Direct,
+            proxy_url: None,
+            bypass: "localhost,127.0.0.1".to_string(),
+        })
+        .unwrap();
+
+        let current_rev = crate::network_proxy::revision();
+        let cache = Arc::new(StdMutex::new((current_rev, reqwest::Client::new())));
+        let build_calls = AtomicUsize::new(0);
+        let _ = cached_system_proxy_probe_client_with(
+            &cache,
+            || current_rev,
+            || {
+                build_calls.fetch_add(1, Ordering::SeqCst);
+                Some(reqwest::Client::new())
+            },
+        );
+        assert_eq!(
+            build_calls.load(Ordering::SeqCst),
+            0,
+            "matching revision must not invoke client builder"
+        );
+
+        let next_rev = current_rev.wrapping_add(1);
+        let _ = cached_system_proxy_probe_client_with(
+            &cache,
+            || next_rev,
+            || {
+                build_calls.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        );
+        assert_eq!(build_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache.lock().unwrap().0,
+            current_rev,
+            "builder failure must fall back to existing client without advancing cached revision"
+        );
+
+        // Poison the mutexes on both probes and confirm probe() recovers and refreshes stale revisions.
+        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let closed_origin = format!("https://127.0.0.1:{closed_port}");
+
+        let direct_probe = HttpDirectPublicationProbe::default();
+        {
+            let mut guard = direct_probe.system_proxy_client.lock().unwrap();
+            guard.0 = current_rev.wrapping_sub(1);
+        }
+        let poison_direct = Arc::clone(&direct_probe.system_proxy_client);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_direct.lock().unwrap();
+            panic!("poison direct probe client cache");
+        })
+        .join();
+        assert!(direct_probe.system_proxy_client.is_poisoned());
+        let _ = direct_probe
+            .probe(&closed_origin, DirectProbeProxyPolicy::System)
+            .await;
+        assert_eq!(
+            direct_probe
+                .system_proxy_client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0,
+            current_rev
+        );
+
+        let relay_probe = HttpRelayPublicationProbe::default();
+        {
+            let mut guard = relay_probe.client.lock().unwrap();
+            guard.0 = current_rev.wrapping_sub(1);
+        }
+        let poison_relay = Arc::clone(&relay_probe.client);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_relay.lock().unwrap();
+            panic!("poison relay probe client cache");
+        })
+        .join();
+        assert!(relay_probe.client.is_poisoned());
+        let _ = relay_probe.probe(&closed_origin).await;
+        assert_eq!(
+            relay_probe
+                .client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0,
+            current_rev
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tokio_process_runner_sanitizes_inherited_appimage_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if std::env::var_os("VIBEX_REMOTE_TEST_TAILSCALE_APPIMAGE_SANITIZE").is_some() {
+            let output = TokioProcessRunner
+                .run("tailscale", &["status".to_string()])
+                .await
+                .expect("run stub tailscale");
+            assert_eq!(output.status, Some(0));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("APPDIR=\n"),
+                "APPDIR must be stripped before spawning tailscale: {stdout}"
+            );
+            assert!(
+                stdout.contains("APPIMAGE=\n"),
+                "APPIMAGE must be stripped before spawning tailscale: {stdout}"
+            );
+            assert!(
+                stdout.contains("LD_LIBRARY_PATH=/opt/host/lib\n"),
+                "mount-local LD_LIBRARY_PATH must be stripped while retaining host paths: {stdout}"
+            );
+            assert!(
+                !stdout.contains("/tmp/.mount_vibex-test"),
+                "no AppImage mount entries may leak into tailscale env: {stdout}"
+            );
+            return;
+        }
+
+        let rejected = TokioProcessRunner
+            .run("not-tailscale", &[])
+            .await
+            .expect_err("non-tailscale executable must be rejected");
+        assert_eq!(rejected.code, "remote_process_command_invalid");
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = temp_dir.path().join("bin");
+        fs::create_dir(&bin_dir).expect("mkdir bin");
+        let stub_tailscale = bin_dir.join("tailscale");
+        fs::write(
+            &stub_tailscale,
+            "#!/bin/sh\nprintf 'APPDIR=%s\\nAPPIMAGE=%s\\nLD_LIBRARY_PATH=%s\\nPATH=%s\\n' \"${APPDIR-}\" \"${APPIMAGE-}\" \"${LD_LIBRARY_PATH-}\" \"${PATH-}\"\n",
+        )
+        .expect("write stub tailscale");
+        fs::set_permissions(&stub_tailscale, fs::Permissions::from_mode(0o755))
+            .expect("chmod stub tailscale");
+
+        let test_path = format!(
+            "/tmp/.mount_vibex-test/usr/bin:{}:/usr/bin:/bin",
+            bin_dir.display()
+        );
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "remote_connectivity::tests::tokio_process_runner_sanitizes_inherited_appimage_environment",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_REMOTE_TEST_TAILSCALE_APPIMAGE_SANITIZE", "1")
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/home/test/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .env("PATH", test_path)
+            .output()
+            .expect("run tailscale appimage sanitize subprocess");
+        assert!(
+            output.status.success(),
+            "tailscale sanitize subprocess failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

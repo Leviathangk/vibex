@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,18 +9,23 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use regex::{Regex, RegexBuilder};
 use sha2::{Digest as _, Sha256};
 use vibex_core::{
-    FileEncoding, FileEntryKind, FileLineEnding, FileMutationRequest, FilePreviewKind,
-    FileReadRequest, FileReadResponse, FileSearchRequest, FileSearchResult, FileTreeEntry,
-    FileTreeRequest, FileWriteRequest, VibexError, VibexResult, WorkspaceId, unix_timestamp_ms,
+    FILE_WRITE_BYTES_MAX_TOTAL_BYTES, FileEncoding, FileEntryKind, FileLineEnding,
+    FileMutationRequest, FilePreviewKind, FileReadRequest, FileReadResponse, FileSearchRequest,
+    FileSearchResult, FileTreeEntry, FileTreeRequest, FileWriteBytesResponse, FileWriteRequest,
+    VibexError, VibexResult, WorkspaceId, unix_timestamp_ms,
 };
 
 const DEFAULT_MAX_READ_BYTES: u64 = 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 200;
+const MAX_SEARCH_DEPTH: usize = 64;
 const MAX_SEARCH_SNIPPET_CHARS: usize = 240;
 const MAX_TREE_ENTRIES: usize = 2000;
 pub const MAX_NATIVE_TREE_ENTRIES: usize = 100_000;
 pub const MAX_MENTION_INDEX_ENTRIES: usize = 10_000;
 const FILE_READ_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_COPY_DEPTH: usize = 64;
+const MAX_COPY_ENTRIES: usize = 16_384;
+const MAX_COPY_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Lightweight workspace entry for composer `@` file mention indexing and matching.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,8 +41,117 @@ pub struct MentionFileEntry {
 static ACTIVE_MUTATIONS: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
 static TEMP_FILE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn read_bounded_search_content<R: Read>(reader: R, max_bytes: u64) -> Option<String> {
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes as usize {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 struct FileMutationGuard {
     paths: Vec<PathBuf>,
+}
+
+/// RAII scope guard keeping `nested_ignores` push/pop balanced across early
+/// returns and error exits during recursive directory search.
+struct NestedIgnoreScope<'a> {
+    ignores: &'a mut Vec<Gitignore>,
+    pushed: bool,
+}
+
+impl<'a> NestedIgnoreScope<'a> {
+    fn enter(ignores: &'a mut Vec<Gitignore>, dir: &Path, load_gitignore: bool) -> Self {
+        let pushed = if load_gitignore {
+            let candidate = dir.join(".gitignore");
+            if candidate.is_file() {
+                let mut builder = GitignoreBuilder::new(dir);
+                let _ = builder.add(&candidate);
+                if let Ok(gi) = builder.build() {
+                    ignores.push(gi);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Self { ignores, pushed }
+    }
+}
+
+impl Drop for NestedIgnoreScope<'_> {
+    fn drop(&mut self) {
+        if self.pushed {
+            self.ignores.pop();
+        }
+    }
 }
 
 struct FileSearchMatcher {
@@ -579,6 +693,134 @@ impl WorkspaceFileService {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_bytes(
+        &self,
+        workspace_id: &WorkspaceId,
+        relative: &str,
+        bytes: &[u8],
+        offset: u64,
+        truncate: bool,
+        create_if_missing: bool,
+        overwrite: bool,
+    ) -> VibexResult<FileWriteBytesResponse> {
+        self.ensure_workspace(workspace_id)?;
+        let end_offset = offset
+            .checked_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "file_write_bytes_limit_exceeded",
+                    "binary file write offset overflows maximum file size",
+                )
+            })?;
+        if end_offset > FILE_WRITE_BYTES_MAX_TOTAL_BYTES {
+            return Err(VibexError::capability(
+                "file_write_bytes_limit_exceeded",
+                "binary file write exceeds the 64 MiB limit",
+            )
+            .with_diagnostic("endOffset", end_offset.to_string())
+            .with_diagnostic("limitBytes", FILE_WRITE_BYTES_MAX_TOTAL_BYTES.to_string()));
+        }
+        let path = self.resolve_for_write(relative)?;
+        let _mutation = FileMutationGuard::claim([path.clone()])?;
+        let existing_meta = inspect_target_metadata(&path)?;
+        if let Some(meta) = existing_meta.as_ref() {
+            if is_symbolic_link(&path, meta.file_type()) {
+                return Err(VibexError::validation(
+                    "file_write_symlink_rejected",
+                    "file writes do not replace symbolic links",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(VibexError::validation(
+                    "file_write_target_is_directory",
+                    "cannot write file content to a directory",
+                ));
+            }
+            if offset == 0 && !overwrite {
+                return Err(VibexError::conflict(
+                    "file_write_target_exists",
+                    "target file already exists and overwrite is false",
+                ));
+            }
+        } else if !create_if_missing {
+            return Err(VibexError::validation(
+                "file_write_target_missing",
+                "file does not exist and createIfMissing is false",
+            ));
+        }
+
+        let total_size = if offset == 0 && truncate {
+            atomic_replace(&path, bytes)?;
+            bytes.len() as u64
+        } else {
+            let mut options = OpenOptions::new();
+            options.write(true);
+            if create_if_missing {
+                options.create(true);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(unix_o_nofollow_flag());
+            }
+            let mut file = options.open(&path).map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to open file for binary write")
+                    .with_diagnostic("path", path.display().to_string())
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            let current_len = file
+                .metadata()
+                .map_err(|err| {
+                    VibexError::storage("file_metadata_failed", "failed to read file metadata")
+                        .with_diagnostic("error", err.to_string())
+                })?
+                .len();
+            if offset > current_len {
+                return Err(VibexError::validation(
+                    "file_write_bytes_offset_invalid",
+                    "binary write offset cannot exceed current file length",
+                )
+                .with_diagnostic("offset", offset.to_string())
+                .with_diagnostic("currentLen", current_len.to_string()));
+            }
+            file.seek(SeekFrom::Start(offset)).map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to seek file for binary write")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            file.write_all(bytes).map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to write binary file chunk")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            if truncate {
+                file.set_len(end_offset).map_err(|err| {
+                    VibexError::storage("file_write_failed", "failed to truncate binary file")
+                        .with_diagnostic("error", err.to_string())
+                })?;
+            }
+            file.sync_all().map_err(|err| {
+                VibexError::storage("file_write_failed", "failed to synchronize binary file")
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            file.metadata()
+                .map_err(|err| {
+                    VibexError::storage("file_metadata_failed", "failed to read file metadata")
+                        .with_diagnostic("error", err.to_string())
+                })?
+                .len()
+        };
+
+        let rel_path = self
+            .relative_path(&path)?
+            .unwrap_or_else(|| relative.to_string());
+        Ok(FileWriteBytesResponse {
+            workspace_id: self.workspace_id.clone(),
+            path: rel_path,
+            bytes_written: bytes.len() as u64,
+            total_size,
+        })
+    }
+
     pub fn create_directory(&self, request: &FileMutationRequest) -> VibexResult<FileTreeEntry> {
         self.ensure_workspace(&request.workspace_id)?;
         let path = self.resolve_for_write(&request.path)?;
@@ -651,7 +893,7 @@ impl WorkspaceFileService {
                 "copy target must differ from source",
             ));
         }
-        if target.exists() && !request.overwrite {
+        if inspect_target_metadata(&target)?.is_some() && !request.overwrite {
             return Err(VibexError::conflict(
                 "file_copy_target_exists",
                 "copy target already exists",
@@ -666,6 +908,12 @@ impl WorkspaceFileService {
             return Err(VibexError::capability(
                 "file_copy_symlink_unsupported",
                 "copying symbolic links is not supported",
+            ));
+        }
+        if !source_metadata.is_dir() && !source_metadata.is_file() {
+            return Err(VibexError::validation(
+                "file_copy_special_file_unsupported",
+                "copying special files is not supported",
             ));
         }
         if source_metadata.is_dir() {
@@ -802,6 +1050,7 @@ impl WorkspaceFileService {
             request.include_ignored,
             match_rel_path,
             limit,
+            0,
             &mut nested_ignores,
             &mut results,
         )?;
@@ -887,45 +1136,45 @@ impl WorkspaceFileService {
         include_ignored: bool,
         match_rel_path: bool,
         limit: usize,
+        depth: usize,
         nested_ignores: &mut Vec<Gitignore>,
         results: &mut Vec<FileSearchResult>,
     ) -> VibexResult<()> {
-        if results.len() >= limit {
+        if depth >= MAX_SEARCH_DEPTH || results.len() >= limit {
             return Ok(());
         }
-        let pushed_nested = if !include_ignored && dir != self.root {
-            let candidate = dir.join(".gitignore");
-            if candidate.is_file() {
-                let mut builder = GitignoreBuilder::new(dir);
-                let _ = builder.add(&candidate);
-                if let Ok(gi) = builder.build() {
-                    nested_ignores.push(gi);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
+        let ignore_scope =
+            NestedIgnoreScope::enter(nested_ignores, dir, !include_ignored && dir != self.root);
+        let read_dir = match fs::read_dir(dir) {
+            Ok(read_dir) => read_dir,
+            Err(err)
+                if dir != self.root
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    ) =>
+            {
+                return Ok(());
             }
-        } else {
-            false
+            Err(_) if depth > 0 => {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "file_search_read_failed",
+                    "failed to read directory during search",
+                )
+                .with_diagnostic("path", dir.display().to_string())
+                .with_diagnostic("error", err.to_string()));
+            }
         };
-        let read_dir = fs::read_dir(dir).map_err(|err| {
-            VibexError::storage(
-                "file_search_read_failed",
-                "failed to read directory during search",
-            )
-            .with_diagnostic("path", dir.display().to_string())
-            .with_diagnostic("error", err.to_string())
-        })?;
         for entry in read_dir {
             if results.len() >= limit {
                 break;
             }
-            let entry = entry.map_err(|err| {
-                VibexError::storage("file_search_entry_failed", "failed to read search entry")
-                    .with_diagnostic("error", err.to_string())
-            })?;
+            let Ok(entry) = entry else {
+                continue;
+            };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
             if name == ".git" {
@@ -939,7 +1188,9 @@ impl WorkspaceFileService {
                 continue;
             };
             let is_dir = kind == FileEntryKind::Directory;
-            if !include_ignored && self.is_path_ignored_with_nested(&path, is_dir, nested_ignores) {
+            if !include_ignored
+                && self.is_path_ignored_with_nested(&path, is_dir, ignore_scope.ignores)
+            {
                 continue;
             }
             let rel_path = self.relative_path(&path)?.unwrap_or_default();
@@ -988,7 +1239,8 @@ impl WorkspaceFileService {
                     include_ignored,
                     match_rel_path,
                     limit,
-                    nested_ignores,
+                    depth + 1,
+                    ignore_scope.ignores,
                     results,
                 )?;
             // Never follow symlinks (or inspect special files) for content
@@ -1001,9 +1253,6 @@ impl WorkspaceFileService {
             {
                 self.search_file_content(&path, matcher, limit, results)?;
             }
-        }
-        if pushed_nested {
-            nested_ignores.pop();
         }
         Ok(())
     }
@@ -1039,19 +1288,44 @@ impl WorkspaceFileService {
         // The file may have disappeared or changed type since the directory
         // entry was read. Search should skip that entry rather than turning a
         // transient per-file race into a user-visible search failure.
-        let Ok(metadata) = fs::symlink_metadata(path) else {
+        let Ok(sym_meta) = fs::symlink_metadata(path) else {
             return Ok(());
         };
-        if !metadata.file_type().is_file() {
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
             return Ok(());
         }
-        if metadata.len() > DEFAULT_MAX_READ_BYTES
+        if sym_meta.len() > DEFAULT_MAX_READ_BYTES
             || preview_kind(path) == FilePreviewKind::Image
             || binary_preview_kind(path)
         {
             return Ok(());
         }
-        let Ok(content) = fs::read_to_string(path) else {
+
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(unix_o_nofollow_flag());
+        }
+        let Ok(file) = options.open(path) else {
+            return Ok(());
+        };
+        let Ok(open_meta) = file.metadata() else {
+            return Ok(());
+        };
+        if !open_meta.is_file() || open_meta.len() > DEFAULT_MAX_READ_BYTES {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if open_meta.dev() != sym_meta.dev() || open_meta.ino() != sym_meta.ino() {
+                return Ok(());
+            }
+        }
+
+        let Some(content) = read_bounded_search_content(file, DEFAULT_MAX_READ_BYTES) else {
             return Ok(());
         };
         for (index, line) in content.lines().enumerate() {
@@ -1696,39 +1970,309 @@ fn path_metadata(path: &Path) -> VibexResult<fs::Metadata> {
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CopyBudget {
+    max_depth: usize,
+    max_entries: usize,
+    max_bytes: u64,
+    entries_copied: usize,
+    bytes_copied: u64,
+}
+
+impl CopyBudget {
+    fn default_limits() -> Self {
+        Self {
+            max_depth: MAX_COPY_DEPTH,
+            max_entries: MAX_COPY_ENTRIES,
+            max_bytes: MAX_COPY_TOTAL_BYTES,
+            entries_copied: 0,
+            bytes_copied: 0,
+        }
+    }
+
+    fn reserve_entry(&mut self) -> VibexResult<()> {
+        if self.entries_copied >= self.max_entries {
+            return Err(VibexError::validation(
+                "file_copy_limit_exceeded",
+                format!("copy exceeded maximum entry limit ({})", self.max_entries),
+            ));
+        }
+        self.entries_copied += 1;
+        Ok(())
+    }
+
+    fn remaining_bytes(&self) -> u64 {
+        self.max_bytes.saturating_sub(self.bytes_copied)
+    }
+
+    fn record_bytes(&mut self, count: u64) -> VibexResult<()> {
+        let next = self.bytes_copied.saturating_add(count);
+        if next > self.max_bytes {
+            return Err(VibexError::validation(
+                "file_copy_limit_exceeded",
+                format!(
+                    "copy exceeded maximum byte limit ({} bytes)",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.bytes_copied = next;
+        Ok(())
+    }
+}
+
+fn inspect_target_metadata(target: &Path) -> VibexResult<Option<fs::Metadata>> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(VibexError::storage(
+            "file_metadata_failed",
+            "failed to read file metadata",
+        )
+        .with_diagnostic("path", target.display().to_string())
+        .with_diagnostic("error", err.to_string())),
+    }
+}
+
+fn create_copy_temp(target: &Path) -> VibexResult<(PathBuf, File)> {
+    let name = target
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("copy");
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0..16_u64 {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = target.with_file_name(format!(
+            ".{name}.vibex-copy-tmp-{}-{timestamp}-{sequence}-{attempt}",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(VibexError::storage(
+                    "file_copy_failed",
+                    "failed to create temporary file for copy",
+                )
+                .with_diagnostic("path", temporary.display().to_string())
+                .with_diagnostic("error", error.to_string()));
+            }
+        }
+    }
+    Err(VibexError::conflict(
+        "file_copy_temp_collision",
+        "could not allocate a temporary file for copy",
+    ))
+}
+
 fn copy_file(source: &Path, target: &Path, overwrite: bool) -> VibexResult<()> {
-    if target.exists() {
+    let mut budget = CopyBudget::default_limits();
+    copy_file_bounded(source, target, overwrite, &mut budget)
+}
+
+fn copy_file_bounded(
+    source: &Path,
+    target: &Path,
+    overwrite: bool,
+    budget: &mut CopyBudget,
+) -> VibexResult<()> {
+    if let Some(target_meta) = inspect_target_metadata(target)? {
         if !overwrite {
             return Err(VibexError::conflict(
                 "file_copy_target_exists",
                 "copy target already exists",
             ));
         }
-        if target.is_dir() {
+        if !target_meta.file_type().is_symlink() && target_meta.is_dir() {
             return Err(VibexError::validation(
                 "file_copy_target_is_directory",
                 "cannot overwrite a directory with a file",
             ));
         }
     }
-    fs::copy(source, target).map_err(|err| {
-        VibexError::storage("file_copy_failed", "failed to copy file")
-            .with_diagnostic("from", source.display().to_string())
-            .with_diagnostic("to", target.display().to_string())
+
+    let source_lstat = fs::symlink_metadata(source).map_err(|err| {
+        VibexError::storage("file_metadata_failed", "failed to read file metadata")
+            .with_diagnostic("path", source.display().to_string())
             .with_diagnostic("error", err.to_string())
     })?;
-    Ok(())
+    if source_lstat.file_type().is_symlink() {
+        return Err(VibexError::capability(
+            "file_copy_symlink_unsupported",
+            "copying symbolic links is not supported",
+        ));
+    }
+    if !source_lstat.file_type().is_file() {
+        return Err(VibexError::validation(
+            "file_copy_special_file_unsupported",
+            "copying special files is not supported",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let mut source_file = options.open(source).map_err(|err| {
+        VibexError::storage("file_copy_failed", "failed to open source file for copy")
+            .with_diagnostic("from", source.display().to_string())
+            .with_diagnostic("error", err.to_string())
+    })?;
+    let source_fstat = source_file.metadata().map_err(|err| {
+        VibexError::storage("file_metadata_failed", "failed to read file metadata")
+            .with_diagnostic("path", source.display().to_string())
+            .with_diagnostic("error", err.to_string())
+    })?;
+    if !source_fstat.file_type().is_file() {
+        return Err(VibexError::validation(
+            "file_copy_special_file_unsupported",
+            "copying special files is not supported",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (source_lstat.dev(), source_lstat.ino()) != (source_fstat.dev(), source_fstat.ino()) {
+            return Err(VibexError::storage(
+                "file_copy_failed",
+                "source file changed while copying",
+            )
+            .with_diagnostic("from", source.display().to_string()));
+        }
+    }
+    if source_fstat.len() > MAX_COPY_TOTAL_BYTES || source_fstat.len() > budget.remaining_bytes() {
+        return Err(VibexError::validation(
+            "file_copy_limit_exceeded",
+            format!(
+                "copy exceeded maximum byte limit ({} bytes)",
+                budget.max_bytes
+            ),
+        ));
+    }
+
+    let (temp_path, mut temp_file) = create_copy_temp(target)?;
+    let result = (|| -> VibexResult<()> {
+        let mut buf = vec![0u8; FILE_READ_CHUNK_BYTES];
+        let mut copied_this_file = 0u64;
+        loop {
+            let read_len = source_file.read(&mut buf).map_err(|err| {
+                VibexError::storage("file_copy_failed", "failed to read source file during copy")
+                    .with_diagnostic("from", source.display().to_string())
+                    .with_diagnostic("error", err.to_string())
+            })?;
+            if read_len == 0 {
+                break;
+            }
+            copied_this_file = copied_this_file.saturating_add(read_len as u64);
+            if copied_this_file > MAX_COPY_TOTAL_BYTES {
+                return Err(VibexError::validation(
+                    "file_copy_limit_exceeded",
+                    format!(
+                        "copy exceeded maximum file size limit ({} bytes)",
+                        MAX_COPY_TOTAL_BYTES
+                    ),
+                ));
+            }
+            budget.record_bytes(read_len as u64)?;
+            temp_file.write_all(&buf[..read_len]).map_err(|err| {
+                VibexError::storage("file_copy_failed", "failed to write copied file content")
+                    .with_diagnostic("to", target.display().to_string())
+                    .with_diagnostic("error", err.to_string())
+            })?;
+        }
+        temp_file
+            .set_permissions(source_fstat.permissions())
+            .map_err(|err| {
+                VibexError::storage("file_copy_failed", "failed to preserve file permissions")
+                    .with_diagnostic("to", target.display().to_string())
+                    .with_diagnostic("error", err.to_string())
+            })?;
+        drop(temp_file);
+
+        if !overwrite && inspect_target_metadata(target)?.is_some() {
+            return Err(VibexError::conflict(
+                "file_copy_target_exists",
+                "copy target already exists",
+            ));
+        }
+        replace_file(&temp_path, target).map_err(|err| {
+            VibexError::storage("file_copy_failed", "failed to copy file")
+                .with_diagnostic("from", source.display().to_string())
+                .with_diagnostic("to", target.display().to_string())
+                .with_diagnostic("error", err.to_string())
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
 }
 
 fn copy_directory_recursive(source: &Path, target: &Path, overwrite: bool) -> VibexResult<()> {
-    if target.exists() {
+    let mut budget = CopyBudget::default_limits();
+    copy_directory_recursive_bounded(source, target, overwrite, 0, &mut budget)
+}
+
+fn copy_directory_recursive_bounded(
+    source: &Path,
+    target: &Path,
+    overwrite: bool,
+    depth: usize,
+    budget: &mut CopyBudget,
+) -> VibexResult<()> {
+    if depth > budget.max_depth {
+        return Err(VibexError::validation(
+            "file_copy_limit_exceeded",
+            format!(
+                "copy exceeded maximum recursion depth ({})",
+                budget.max_depth
+            ),
+        ));
+    }
+    let source_meta = fs::symlink_metadata(source).map_err(|err| {
+        VibexError::storage("file_metadata_failed", "failed to read file metadata")
+            .with_diagnostic("path", source.display().to_string())
+            .with_diagnostic("error", err.to_string())
+    })?;
+    if source_meta.file_type().is_symlink() {
+        return Err(VibexError::capability(
+            "file_copy_symlink_unsupported",
+            "copying symbolic links is not supported",
+        ));
+    }
+    if !source_meta.is_dir() {
+        return Err(VibexError::validation(
+            "file_copy_special_file_unsupported",
+            "copying special files is not supported",
+        ));
+    }
+
+    if let Some(target_meta) = inspect_target_metadata(target)? {
         if !overwrite {
             return Err(VibexError::conflict(
                 "file_copy_target_exists",
                 "copy target already exists",
             ));
         }
-        if !target.is_dir() {
+        if target_meta.file_type().is_symlink() {
+            return Err(VibexError::capability(
+                "file_copy_symlink_unsupported",
+                "overwriting a symbolic link with a directory is not supported",
+            ));
+        }
+        if !target_meta.is_dir() {
             return Err(VibexError::validation(
                 "file_copy_target_is_file",
                 "cannot overwrite a file with a directory",
@@ -1753,6 +2297,7 @@ fn copy_directory_recursive(source: &Path, target: &Path, overwrite: bool) -> Vi
         .with_diagnostic("path", source.display().to_string())
         .with_diagnostic("error", err.to_string())
     })? {
+        budget.reserve_entry()?;
         let entry = entry.map_err(|err| {
             VibexError::storage(
                 "file_copy_directory_entry_failed",
@@ -1774,9 +2319,20 @@ fn copy_directory_recursive(source: &Path, target: &Path, overwrite: bool) -> Vi
             ));
         }
         if metadata.is_dir() {
-            copy_directory_recursive(&source_child, &target_child, overwrite)?;
+            copy_directory_recursive_bounded(
+                &source_child,
+                &target_child,
+                overwrite,
+                depth + 1,
+                budget,
+            )?;
+        } else if metadata.is_file() {
+            copy_file_bounded(&source_child, &target_child, overwrite, budget)?;
         } else {
-            copy_file(&source_child, &target_child, overwrite)?;
+            return Err(VibexError::validation(
+                "file_copy_special_file_unsupported",
+                "copying special files is not supported",
+            ));
         }
     }
     Ok(())
@@ -2381,6 +2937,151 @@ mod tests {
         cleanup(root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn search_skips_unreadable_subdirectories_and_balances_nested_ignores() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = temp_root("search-unreadable-subdir");
+        let locked_dir = root.join("a_locked");
+        let exec_only_dir = root.join("b_exec_only");
+        let sibling_dir = root.join("c_sibling");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::create_dir_all(&exec_only_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+
+        fs::write(locked_dir.join("hidden.txt"), "search needle\n").unwrap();
+        // Execute-only dir allows stat/read of `.gitignore` while `read_dir` fails
+        // with PermissionDenied, proving `nested_ignores` pops on early return.
+        fs::write(exec_only_dir.join(".gitignore"), "*.txt\n").unwrap();
+        fs::write(exec_only_dir.join("ignored.txt"), "search needle\n").unwrap();
+        fs::write(sibling_dir.join("visible.txt"), "search needle\n").unwrap();
+        let locked_file = sibling_dir.join("unreadable.txt");
+        fs::write(&locked_file, "search needle\n").unwrap();
+
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&exec_only_dir, fs::Permissions::from_mode(0o111)).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestorePermissions(Vec<(PathBuf, u32)>, PathBuf);
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                for (path, mode) in &self.0 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+                }
+                let _ = fs::remove_dir_all(&self.1);
+            }
+        }
+        let _restore = RestorePermissions(
+            vec![
+                (locked_dir.clone(), 0o755),
+                (exec_only_dir.clone(), 0o755),
+                (locked_file.clone(), 0o644),
+            ],
+            root.clone(),
+        );
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let name_hits = service
+            .search(&search_req(
+                workspace_id.clone(),
+                "visible",
+                false,
+                Some(10),
+            ))
+            .unwrap();
+        assert_eq!(name_hits.len(), 1);
+        assert_eq!(name_hits[0].path, "c_sibling/visible.txt");
+
+        let content_hits = service
+            .search(&search_req(workspace_id.clone(), "needle", true, Some(10)))
+            .unwrap();
+        assert_eq!(content_hits.len(), 1);
+        assert_eq!(content_hits[0].path, "c_sibling/visible.txt");
+
+        // Direct `search_dir` on unreadable/missing subdirectories keeps `nested_ignores` balanced.
+        let matcher =
+            FileSearchMatcher::new(&search_req(workspace_id, "needle", true, Some(10))).unwrap();
+        let mut nested_ignores = Vec::new();
+        let mut results = Vec::new();
+        service
+            .search_dir(
+                &exec_only_dir,
+                &matcher,
+                true,
+                false,
+                false,
+                10,
+                1,
+                &mut nested_ignores,
+                &mut results,
+            )
+            .unwrap();
+        assert!(
+            nested_ignores.is_empty(),
+            "nested_ignores must be balanced after unreadable subdir early return"
+        );
+
+        let missing_dir = root.join("disappeared_subdir");
+        service
+            .search_dir(
+                &missing_dir,
+                &matcher,
+                true,
+                false,
+                false,
+                10,
+                1,
+                &mut nested_ignores,
+                &mut results,
+            )
+            .unwrap();
+        assert!(nested_ignores.is_empty());
+    }
+
+    #[test]
+    fn search_enforces_max_recursion_depth() {
+        let root = temp_root("search-max-depth");
+        fs::create_dir_all(&root).unwrap();
+
+        let mut current = root.clone();
+        let mut shallow_dir = root.clone();
+        for level in 0..(MAX_SEARCH_DEPTH + 4) {
+            current = current.join(format!("d{level}"));
+            fs::create_dir(&current).unwrap();
+            if level == 4 {
+                shallow_dir = current.clone();
+            }
+        }
+        fs::write(shallow_dir.join("shallow_needle.txt"), "depth needle\n").unwrap();
+        fs::write(current.join("deep_needle.txt"), "depth needle\n").unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let name_hits = service
+            .search(&search_req(workspace_id.clone(), "needle", false, Some(20)))
+            .unwrap();
+        assert!(
+            name_hits.iter().any(|hit| hit.name == "shallow_needle.txt"),
+            "shallow file within MAX_SEARCH_DEPTH must be found"
+        );
+        assert!(
+            name_hits.iter().all(|hit| hit.name != "deep_needle.txt"),
+            "file beyond MAX_SEARCH_DEPTH must not be traversed"
+        );
+
+        let content_hits = service
+            .search(&search_req(workspace_id, "depth needle", true, Some(20)))
+            .unwrap();
+        assert_eq!(content_hits.len(), 1);
+        assert_eq!(content_hits[0].name, "shallow_needle.txt");
+
+        cleanup(root);
+    }
+
     #[test]
     fn preserves_utf8_bom_and_crlf_and_rejects_a_stale_revision() {
         let root = temp_root("revision-crlf-bom");
@@ -2969,6 +3670,493 @@ mod tests {
                 .iter()
                 .any(|entry| entry.path == "node_modules/deep.js" && entry.ignored)
         );
+        cleanup(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn content_search_skips_symlinks_pointing_outside_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("search-symlink-workspace");
+        let outside = temp_root("search-symlink-outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_secret = outside.join("secret.txt");
+        fs::write(&outside_secret, "shared_needle outside_secret_token\n").unwrap();
+        fs::write(root.join("inside.txt"), "shared_needle inside_ok\n").unwrap();
+        let link_path = root.join("outside-link.txt");
+        symlink(&outside_secret, &link_path).unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+        let req = search_req(workspace_id, "shared_needle", true, Some(10));
+        let hits = service.search(&req).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "inside.txt");
+
+        // Directly calling `search_file_content` on a symlink must also skip it
+        // without following the symlink to read outside target contents.
+        let matcher = FileSearchMatcher::new(&req).unwrap();
+        let mut direct_hits = Vec::new();
+        service
+            .search_file_content(&link_path, &matcher, 10, &mut direct_hits)
+            .unwrap();
+        assert!(
+            direct_hits.is_empty(),
+            "search_file_content must skip symlinks instead of reading target contents"
+        );
+
+        cleanup(root);
+        cleanup(outside);
+    }
+
+    #[test]
+    fn content_search_skips_oversized_files_and_bounds_streaming_reads() {
+        struct CountingReader {
+            remaining: usize,
+            bytes_read: usize,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b'a');
+                self.remaining -= n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let root = temp_root("search-oversized-file");
+        fs::create_dir_all(&root).unwrap();
+
+        let needle = b"needle_hit\n";
+        let mut exact_bytes = vec![b'x'; DEFAULT_MAX_READ_BYTES as usize - needle.len()];
+        exact_bytes.extend_from_slice(needle);
+        assert_eq!(exact_bytes.len() as u64, DEFAULT_MAX_READ_BYTES);
+        fs::write(root.join("exact.txt"), &exact_bytes).unwrap();
+
+        let mut oversized_bytes = Vec::with_capacity(DEFAULT_MAX_READ_BYTES as usize + 64);
+        oversized_bytes.extend_from_slice(needle);
+        oversized_bytes.resize(DEFAULT_MAX_READ_BYTES as usize + 64, b'y');
+        fs::write(root.join("oversized.txt"), &oversized_bytes).unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+        let hits = service
+            .search(&search_req(workspace_id, "needle_hit", true, Some(10)))
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "exact.txt");
+
+        // Even if a file grows past DEFAULT_MAX_READ_BYTES mid-read, the bounded
+        // reader stops at DEFAULT_MAX_READ_BYTES + 1 bytes and returns None.
+        let mut growing = CountingReader {
+            remaining: DEFAULT_MAX_READ_BYTES as usize + 8192,
+            bytes_read: 0,
+        };
+        assert!(read_bounded_search_content(&mut growing, DEFAULT_MAX_READ_BYTES).is_none());
+        assert_eq!(growing.bytes_read, DEFAULT_MAX_READ_BYTES as usize + 1);
+
+        let mut at_limit = CountingReader {
+            remaining: DEFAULT_MAX_READ_BYTES as usize,
+            bytes_read: 0,
+        };
+        let exact = read_bounded_search_content(&mut at_limit, DEFAULT_MAX_READ_BYTES)
+            .expect("content at exact limit should succeed");
+        assert_eq!(exact.len(), DEFAULT_MAX_READ_BYTES as usize);
+        assert_eq!(at_limit.bytes_read, DEFAULT_MAX_READ_BYTES as usize);
+
+        cleanup(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_path_never_follows_dangling_or_live_symlink_targets() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_root("copy-symlink-target");
+        let outside = temp_root("copy-symlink-outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("src.txt"), "new-payload\n").unwrap();
+
+        let outside_missing = outside.join("should-not-exist.txt");
+        let outside_secret = outside.join("secret.txt");
+        fs::write(&outside_secret, "original-secret\n").unwrap();
+        let outside_dir = outside.join("secret-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        symlink(&outside_missing, root.join("dangling.txt")).unwrap();
+        symlink(&outside_secret, root.join("live-link.txt")).unwrap();
+        symlink(&outside_dir, root.join("dir-link")).unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        // 1. overwrite=false rejects dangling and live symlinks with file_copy_target_exists.
+        let err = service
+            .copy_path(&FileMutationRequest {
+                workspace_id: workspace_id.clone(),
+                path: "src.txt".into(),
+                new_path: Some("dangling.txt".into()),
+                recursive: false,
+                overwrite: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "file_copy_target_exists");
+        assert!(!outside_missing.exists());
+
+        let err = service
+            .copy_path(&FileMutationRequest {
+                workspace_id: workspace_id.clone(),
+                path: "src.txt".into(),
+                new_path: Some("live-link.txt".into()),
+                recursive: false,
+                overwrite: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "file_copy_target_exists");
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "original-secret\n"
+        );
+
+        // 2. overwrite=true atomically replaces dangling/live symlinks without touching referents.
+        service
+            .copy_path(&FileMutationRequest {
+                workspace_id: workspace_id.clone(),
+                path: "src.txt".into(),
+                new_path: Some("dangling.txt".into()),
+                recursive: false,
+                overwrite: true,
+            })
+            .unwrap();
+        assert!(
+            !fs::symlink_metadata(root.join("dangling.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dangling.txt")).unwrap(),
+            "new-payload\n"
+        );
+        assert!(!outside_missing.exists());
+
+        service
+            .copy_path(&FileMutationRequest {
+                workspace_id: workspace_id.clone(),
+                path: "src.txt".into(),
+                new_path: Some("live-link.txt".into()),
+                recursive: false,
+                overwrite: true,
+            })
+            .unwrap();
+        assert!(
+            !fs::symlink_metadata(root.join("live-link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("live-link.txt")).unwrap(),
+            "new-payload\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "original-secret\n"
+        );
+
+        // 3. Recursive directory copy rejects overwriting a symlink target (and target_child symlinks).
+        fs::create_dir_all(root.join("src-dir")).unwrap();
+        fs::write(root.join("src-dir").join("child.txt"), "child-payload\n").unwrap();
+        let err = service
+            .copy_path(&FileMutationRequest {
+                workspace_id: workspace_id.clone(),
+                path: "src-dir".into(),
+                new_path: Some("dir-link".into()),
+                recursive: true,
+                overwrite: true,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "file_copy_symlink_unsupported");
+        assert!(
+            !outside_dir.join("child.txt").exists(),
+            "recursive copy must never write through a directory symlink"
+        );
+
+        fs::create_dir_all(root.join("dst-dir")).unwrap();
+        symlink(&outside_secret, root.join("dst-dir").join("child.txt")).unwrap();
+        service
+            .copy_path(&FileMutationRequest {
+                workspace_id,
+                path: "src-dir".into(),
+                new_path: Some("dst-dir".into()),
+                recursive: true,
+                overwrite: true,
+            })
+            .unwrap();
+        assert!(
+            !fs::symlink_metadata(root.join("dst-dir").join("child.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dst-dir").join("child.txt")).unwrap(),
+            "child-payload\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_secret).unwrap(),
+            "original-secret\n"
+        );
+
+        cleanup(root);
+        cleanup(outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_path_rejects_fifo_special_files_without_blocking() {
+        let root = temp_root("copy-fifo");
+        fs::create_dir_all(root.join("dir-with-fifo")).unwrap();
+        let fifo = root.join("pipe.fifo");
+        let nested_fifo = root.join("dir-with-fifo").join("nested.fifo");
+
+        for path in [&fifo, &nested_fifo] {
+            let status = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("spawn mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+        }
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let start = std::time::Instant::now();
+        let err = service
+            .copy_path(&FileMutationRequest {
+                workspace_id: workspace_id.clone(),
+                path: "pipe.fifo".into(),
+                new_path: Some("pipe-copy".into()),
+                recursive: false,
+                overwrite: false,
+            })
+            .unwrap_err();
+        assert_eq!(err.code, "file_copy_special_file_unsupported");
+
+        let dir_err = service
+            .copy_path(&FileMutationRequest {
+                workspace_id,
+                path: "dir-with-fifo".into(),
+                new_path: Some("dir-copy".into()),
+                recursive: true,
+                overwrite: false,
+            })
+            .unwrap_err();
+        assert_eq!(dir_err.code, "file_copy_special_file_unsupported");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "FIFO rejection must not block"
+        );
+
+        cleanup(root);
+    }
+
+    #[test]
+    fn copy_directory_enforces_depth_entry_and_byte_limits() {
+        let defaults = CopyBudget::default_limits();
+        assert_eq!(defaults.max_depth, 64);
+        assert_eq!(defaults.max_entries, 16_384);
+        assert_eq!(defaults.max_bytes, 1024 * 1024 * 1024);
+
+        // 1. Real depth cap (> 64) enforced end-to-end through copy_path.
+        let root = temp_root("copy-limits");
+        let mut deep = root.join("deep-src");
+        for level in 0..=MAX_COPY_DEPTH {
+            deep = deep.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("leaf.txt"), "x").unwrap();
+
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+        let depth_err = service
+            .copy_path(&FileMutationRequest {
+                workspace_id,
+                path: "deep-src".into(),
+                new_path: Some("deep-dst".into()),
+                recursive: true,
+                overwrite: false,
+            })
+            .unwrap_err();
+        assert_eq!(depth_err.code, "file_copy_limit_exceeded");
+
+        // 2. Entry cap enforced by bounded recursive copier.
+        let many_src = root.join("many-src");
+        fs::create_dir_all(&many_src).unwrap();
+        for idx in 0..6 {
+            fs::write(many_src.join(format!("f{idx}.txt")), "hi").unwrap();
+        }
+        let mut entry_budget = CopyBudget {
+            max_depth: MAX_COPY_DEPTH,
+            max_entries: 4,
+            max_bytes: MAX_COPY_TOTAL_BYTES,
+            entries_copied: 0,
+            bytes_copied: 0,
+        };
+        let entry_err = copy_directory_recursive_bounded(
+            &many_src,
+            &root.join("many-dst"),
+            false,
+            0,
+            &mut entry_budget,
+        )
+        .unwrap_err();
+        assert_eq!(entry_err.code, "file_copy_limit_exceeded");
+
+        // 3. Cumulative byte cap enforced across files and single-file copies.
+        let bytes_src = root.join("bytes-src");
+        fs::create_dir_all(&bytes_src).unwrap();
+        fs::write(bytes_src.join("a.bin"), vec![b'a'; 60]).unwrap();
+        fs::write(bytes_src.join("b.bin"), vec![b'b'; 60]).unwrap();
+        let mut byte_budget = CopyBudget {
+            max_depth: MAX_COPY_DEPTH,
+            max_entries: MAX_COPY_ENTRIES,
+            max_bytes: 100,
+            entries_copied: 0,
+            bytes_copied: 0,
+        };
+        let byte_err = copy_directory_recursive_bounded(
+            &bytes_src,
+            &root.join("bytes-dst"),
+            false,
+            0,
+            &mut byte_budget,
+        )
+        .unwrap_err();
+        assert_eq!(byte_err.code, "file_copy_limit_exceeded");
+
+        cleanup(root);
+    }
+
+    #[test]
+    fn write_bytes_supports_single_and_chunked_writes_and_rejects_unsafe_targets() {
+        let root = temp_root("write-bytes");
+        fs::create_dir_all(root.join("assets")).unwrap();
+        let workspace_id = WorkspaceId::new();
+        let service = WorkspaceFileService::new(&root, workspace_id.clone()).unwrap();
+
+        let first = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"hello ",
+                0,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(first.path, "assets/image.bin");
+        assert_eq!(first.bytes_written, 6);
+        assert_eq!(first.total_size, 6);
+
+        let second = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"world!",
+                6,
+                false,
+                true,
+                true,
+            )
+            .unwrap();
+        assert_eq!(second.bytes_written, 6);
+        assert_eq!(second.total_size, 12);
+        assert_eq!(
+            fs::read(root.join("assets/image.bin")).unwrap(),
+            b"hello world!"
+        );
+
+        // Truncating mid-file shrinks length to end_offset.
+        let shrunk = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"!",
+                5,
+                true,
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(shrunk.total_size, 6);
+        assert_eq!(fs::read(root.join("assets/image.bin")).unwrap(), b"hello!");
+
+        // Offset beyond current length fails cleanly.
+        let oob = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"x",
+                100,
+                false,
+                false,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(oob.code, "file_write_bytes_offset_invalid");
+
+        // Directory target is rejected.
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        let dir_err = service
+            .write_bytes(&workspace_id, "subdir", b"x", 0, true, true, true)
+            .unwrap_err();
+        assert_eq!(dir_err.code, "file_write_target_is_directory");
+
+        // Exceeding total size limit is rejected before touching disk.
+        let over_limit = service
+            .write_bytes(
+                &workspace_id,
+                "assets/image.bin",
+                b"x",
+                vibex_core::FILE_WRITE_BYTES_MAX_TOTAL_BYTES,
+                false,
+                true,
+                true,
+            )
+            .unwrap_err();
+        assert_eq!(over_limit.code, "file_write_bytes_limit_exceeded");
+
+        #[cfg(unix)]
+        {
+            let outside = temp_root("write-bytes-outside");
+            fs::create_dir_all(&outside).unwrap();
+            let target = outside.join("secret.bin");
+            fs::write(&target, b"original").unwrap();
+            std::os::unix::fs::symlink(&target, root.join("link.bin")).unwrap();
+            let link_err = service
+                .write_bytes(&workspace_id, "link.bin", b"pwned", 0, true, true, true)
+                .unwrap_err();
+            assert!(
+                link_err.code == "file_write_symlink_rejected"
+                    || link_err.code == "file_path_outside_workspace"
+                    || link_err.code == "file_symlink_blocked",
+                "unexpected symlink error code: {}",
+                link_err.code
+            );
+            assert_eq!(fs::read(&target).unwrap(), b"original");
+            cleanup(outside);
+        }
+
         cleanup(root);
     }
 

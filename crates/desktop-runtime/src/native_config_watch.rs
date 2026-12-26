@@ -12,7 +12,6 @@
 //! Agent readiness within ~500ms without polling or spawning subprocesses.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock, Weak};
@@ -23,6 +22,9 @@ use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, Recurs
 use tokio::sync::mpsc;
 
 use crate::DesktopRuntime;
+use crate::bounded_fs;
+
+const MAX_NATIVE_CLI_CONFIG_BYTES: usize = 4 * 1024 * 1024;
 
 /// Trailing debounce interval coalescing rapid atomic config writes.
 pub const NATIVE_CONFIG_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -135,7 +137,11 @@ fn push_watched_file(targets: &mut Vec<WatchTargetDir>, file_path: &Path) {
 }
 
 fn resolve_codex_model_catalog_path(codex_dir: &Path, home_dir: &Path) -> Option<PathBuf> {
-    let raw = fs::read_to_string(codex_dir.join("config.toml")).ok()?;
+    let raw = bounded_fs::read_regular_file_to_string_bounded(
+        &codex_dir.join("config.toml"),
+        MAX_NATIVE_CLI_CONFIG_BYTES,
+    )
+    .ok()?;
     for raw_line in raw.lines() {
         let mut in_double = false;
         let mut in_single = false;
@@ -474,6 +480,22 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn event_matches_shared_targets(event: &Event, targets: &RwLock<Vec<WatchTargetDir>>) -> bool {
+    let targets = targets
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    is_relevant_native_config_event(event, &targets)
+}
+
+fn replace_shared_targets(
+    shared_targets: &RwLock<Vec<WatchTargetDir>>,
+    updated_targets: Vec<WatchTargetDir>,
+) {
+    *shared_targets
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = updated_targets;
+}
+
 pub(crate) fn spawn_native_config_watcher(
     weak_runtime: Weak<DesktopRuntime>,
 ) -> tokio::task::JoinHandle<()> {
@@ -496,10 +518,7 @@ pub(crate) fn spawn_native_config_watcher(
                 let Ok(event) = event_res else {
                     return;
                 };
-                let Ok(targets) = targets_for_cb.read() else {
-                    return;
-                };
-                if is_relevant_native_config_event(&event, &targets) {
+                if event_matches_shared_targets(&event, &targets_for_cb) {
                     let _ = tx.try_send(());
                 }
             },
@@ -562,9 +581,7 @@ pub(crate) fn spawn_native_config_watcher(
                     watched_dirs.insert(target.dir.clone());
                 }
             }
-            if let Ok(mut guard) = shared_targets.write() {
-                *guard = updated_targets;
-            }
+            replace_shared_targets(&shared_targets, updated_targets);
 
             if let Err(error) = runtime.reconcile_agent_readiness().await {
                 tracing::debug!(
@@ -860,5 +877,80 @@ mod tests {
             rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "modifying a watched config file must still trigger the native config watcher"
         );
+    }
+
+    #[test]
+    fn resolve_codex_model_catalog_path_allows_symlinks_and_rejects_dir_oversize_and_fifo() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path();
+
+        // Directory in place of config.toml is ignored.
+        let dir_codex = home.join("codex-dir");
+        std::fs::create_dir_all(dir_codex.join("config.toml")).expect("mkdir config.toml");
+        assert!(resolve_codex_model_catalog_path(&dir_codex, home).is_none());
+
+        // Oversized (> 4 MiB) config.toml is ignored.
+        let huge_codex = home.join("codex-huge");
+        std::fs::create_dir_all(&huge_codex).expect("mkdir codex-huge");
+        let huge_file =
+            std::fs::File::create(huge_codex.join("config.toml")).expect("create config.toml");
+        huge_file
+            .set_len((MAX_NATIVE_CLI_CONFIG_BYTES as u64) + 1)
+            .expect("set_len");
+        assert!(resolve_codex_model_catalog_path(&huge_codex, home).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Dotfile symlink to regular config.toml continues to resolve.
+            let link_codex = home.join("codex-link");
+            std::fs::create_dir_all(&link_codex).expect("mkdir codex-link");
+            let real_config = home.join("dotfiles-codex.toml");
+            std::fs::write(
+                &real_config,
+                "model_catalog_json = \"custom-models.json\"\n",
+            )
+            .expect("write real config");
+            symlink(&real_config, link_codex.join("config.toml")).expect("symlink config.toml");
+            assert_eq!(
+                resolve_codex_model_catalog_path(&link_codex, home),
+                Some(link_codex.join("custom-models.json"))
+            );
+
+            // FIFO at config.toml is rejected without blocking via O_NONBLOCK.
+            let fifo_codex = home.join("codex-fifo");
+            std::fs::create_dir_all(&fifo_codex).expect("mkdir codex-fifo");
+            let fifo = fifo_codex.join("config.toml");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert!(resolve_codex_model_catalog_path(&fifo_codex, home).is_none());
+        }
+    }
+
+    #[test]
+    fn shared_watch_targets_recover_from_poisoned_rwlock() {
+        use notify::event::{DataChange, ModifyKind};
+
+        let home = Path::new("/home/alice");
+        let initial = native_config_watch_targets(home, None);
+        let shared = Arc::new(RwLock::new(initial));
+        let poison = Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.write().unwrap();
+            panic!("poison native config watch targets");
+        })
+        .join();
+        assert!(shared.is_poisoned());
+
+        let updated = native_config_watch_targets(home, Some(Path::new("/opt/codex-custom")));
+        replace_shared_targets(&shared, updated);
+
+        let event = Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(PathBuf::from("/opt/codex-custom/auth.json"));
+        assert!(event_matches_shared_targets(&event, &shared));
     }
 }

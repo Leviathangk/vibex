@@ -18,10 +18,10 @@ use vibex_core::{
 use vibex_nsh_ui::{
     FilterChipItem, NshLocale, NshTheme, SegmentItem, accent_cta_btn, bind_card_grid_reveal_slot,
     callout_banner, card_grid, card_grid_columns, centered_stage, danger_btn, empty_state,
-    format_bytes, format_compact_number, ghost_btn, icons, modal_dialog_custom, muted_pill,
-    outline_action_btn, pill_filter_bar, search_bar, search_bar_submit, secondary_btn,
+    format_bytes, format_compact_number, ghost_btn, icon_btn, icons, modal_dialog_custom,
+    muted_pill, outline_action_btn, pill_filter_bar, search_bar, search_bar_submit, secondary_btn,
     section_card, segmented_control, status_badge, status_pill, text_field, toggle_switch,
-    tonal_tile, tonal_tooltip,
+    tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{
@@ -89,8 +89,10 @@ pub type ScreenshotLightboxState = (Vec<(String, Option<String>)>, usize);
 pub struct PluginsLocalState {
     pub market_query_nonce: Signal<u64>,
     pub market_query: Signal<String>,
+    pub market_favorites_only: Signal<bool>,
     pub installed_search: Signal<String>,
     pub installed_source_filter: Signal<InstalledSourceFilter>,
+    pub installed_favorites_only: Signal<bool>,
     pub turned_off_expanded: Signal<bool>,
     pub detail_tab: Signal<PluginDetailTab>,
     pub last_detail_plugin_id: Signal<Option<String>>,
@@ -103,6 +105,7 @@ pub struct PluginsLocalState {
     pub external_link_confirm: Signal<Option<String>>,
     pub screenshot_lightbox: Signal<Option<ScreenshotLightboxState>>,
     pub uninstall_confirm: Signal<Option<(String, String)>>,
+    pub withdraw_confirm: Signal<Option<(String, String, String)>>,
     pub secret_drafts: Signal<BTreeMap<String, String>>,
     pub secret_reveals: Signal<BTreeMap<String, Signal<bool>>>,
     pub settings_drafts: Signal<BTreeMap<String, String>>,
@@ -123,8 +126,10 @@ impl PluginsLocalState {
         Self {
             market_query_nonce: signal(0),
             market_query: signal(String::new()),
+            market_favorites_only: signal(false),
             installed_search: signal(String::new()),
             installed_source_filter: signal(InstalledSourceFilter::All),
+            installed_favorites_only: signal(false),
             turned_off_expanded: signal(false),
             detail_tab: signal(PluginDetailTab::Overview),
             last_detail_plugin_id: signal(None),
@@ -137,6 +142,7 @@ impl PluginsLocalState {
             external_link_confirm: signal(None),
             screenshot_lightbox: signal(None),
             uninstall_confirm: signal(None),
+            withdraw_confirm: signal(None),
             secret_drafts: signal(BTreeMap::new()),
             secret_reveals: signal(BTreeMap::new()),
             settings_drafts: signal(BTreeMap::new()),
@@ -313,6 +319,16 @@ pub fn render_plugins_workbench_live(
                 theme,
                 b_body.clone(),
             ));
+        } else if let Some((plugin_id, display_name, version)) = local.withdraw_confirm.get() {
+            root = root.child(render_withdraw_confirm_modal(
+                plugin_id,
+                display_name,
+                version,
+                local,
+                locale,
+                theme,
+                b_body.clone(),
+            ));
         } else if let Some(url) = local.external_link_confirm.get() {
             root = root.child(render_external_link_guard_modal(
                 url,
@@ -356,9 +372,9 @@ fn render_plugins_overview(
 
     let summary = Some(if installed_count > 0 {
         locale.tr_fmt(
-            "{enabled} active of {total} installed · themes, native UI & tool bundles",
-            "已启用 {enabled} / {total} 个 · 主题皮肤、原生界面与工具扩展",
-            "已啟用 {enabled} / {total} 個 · 主題外觀、原生介面與工具擴充",
+            "{enabled} active of {total} installed · themes, native panels & connectors",
+            "已启用 {enabled} / {total} 个 · 主题皮肤、原生面板与连接器扩展",
+            "已啟用 {enabled} / {total} 個 · 主題外觀、原生面板與連接器擴充",
             &[
                 ("enabled", enabled_count.to_string()),
                 ("total", installed_count.to_string()),
@@ -367,9 +383,9 @@ fn render_plugins_overview(
     } else {
         locale
             .tr(
-                "Discover themes, native UI panels, and MCP/Skill bundles or create your own",
-                "发现主题皮肤、原生界面插件与 MCP/Skill 能力包，或用 AI 自主创建",
-                "探索主題外觀、原生介面外掛與 MCP/Skill 能力包，或用 AI 自主建立",
+                "Discover themes, native panels, connectors, and MCP/Skill bundles or create your own",
+                "发现主题皮肤、原生面板、连接器与 MCP/Skill 能力包，或用 AI 自主创建",
+                "探索主題外觀、原生面板、連接器與 MCP/Skill 能力包，或用 AI 自主建立",
             )
             .to_string()
     });
@@ -391,9 +407,9 @@ fn render_plugins_overview(
                         )
                     } else {
                         locale.tr(
-                            "Install plugin from a public https:// .vbxpkg URL",
-                            "通过公开 https:// .vbxpkg 链接安装插件",
-                            "透過公開 https:// .vbxpkg 連結安裝外掛",
+                            "Upload a .vbxpkg archive or install from a public https:// URL",
+                            "上传 .vbxpkg 压缩包，或通过公开 https:// 链接安装插件",
+                            "上傳 .vbxpkg 壓縮檔，或透過公開 https:// 連結安裝外掛",
                         )
                     },
                     theme,
@@ -418,9 +434,9 @@ fn render_plugins_overview(
                         )
                     } else {
                         locale.tr(
-                            "Creating a plugin with AI requires a local Vibex runtime",
-                            "用 AI 创建插件仅支持本地 Vibex 运行时",
-                            "用 AI 建立外掛僅支援本機 Vibex 執行階段",
+                            "Scaffold a new plugin on the remote runtime with AI",
+                            "在远程运行时上用 AI 生成新插件脚手架",
+                            "在遠端執行階段上用 AI 建立新外掛範本",
                         )
                     },
                     theme,
@@ -428,7 +444,7 @@ fn render_plugins_overview(
                 .child(accent_cta_btn(
                     locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
                     Some(icons::sparkles()),
-                    !is_local,
+                    false,
                     30.0,
                     theme,
                     move || b_create.send(ManagementCommand::StartCreatePluginWithAi),
@@ -491,6 +507,42 @@ fn render_plugins_overview(
         .gap(px(16.0))
         .child(header);
 
+    if plugins.safe_mode {
+        let b_exit_safe = bridge.clone();
+        let safe_msg = if plugins.auto_safe_mode {
+            locale.tr(
+                "Automatic Safe Mode is active after consecutive startup crashes. Third-party plugins and themes are paused so you can disable or uninstall suspect plugins before resuming.",
+                "检测到连续启动异常，Vibex 已自动进入安全模式。第三方插件与主题已暂时停用，你可以在下方禁用或卸载可疑插件后再恢复加载。",
+                "偵測到連續啟動異常，Vibex 已自動進入安全模式。第三方外掛與主題已暫時停用，你可以在下方停用或解除安裝可疑外掛後再恢復載入。",
+            )
+        } else {
+            locale.tr(
+                "Safe Mode is active (--safe-mode). Third-party plugins, themes, and native panel slots are paused for this session.",
+                "安全模式已开启（--safe-mode）。本次会话暂不加载第三方插件、主题与原生面板槽位。",
+                "安全模式已開啟（--safe-mode）。本次工作階段暫不載入第三方外掛、主題與原生面板槽位。",
+            )
+        };
+        stage_col = stage_col.child(callout_banner(
+            icons::shield_alert(),
+            safe_msg,
+            theme.warning,
+            Some(secondary_btn(
+                locale.tr(
+                    "Exit Safe Mode & reload",
+                    "退出安全模式并重载插件",
+                    "退出安全模式並重載外掛",
+                ),
+                Some(icons::refresh()),
+                plugins.busy_action.is_some(),
+                false,
+                26.0,
+                theme,
+                move || b_exit_safe.send(ManagementCommand::ExitPluginSafeMode),
+            )),
+            theme,
+        ));
+    }
+
     if let Some(busy_msg) = plugins.busy_message.as_deref() {
         stage_col = stage_col.child(render_busy_progress_banner(busy_msg, theme));
     }
@@ -502,7 +554,9 @@ fn render_plugins_overview(
         PluginsSubView::Installed => {
             render_installed_view(snap, local, switcher, locale, theme, bridge)
         }
-        PluginsSubView::Published => render_published_view(snap, switcher, locale, theme, bridge),
+        PluginsSubView::Published => {
+            render_published_view(snap, local, switcher, locale, theme, bridge)
+        }
     };
 
     stage_col = stage_col.child(sub_content);
@@ -537,6 +591,32 @@ fn render_discover_view(
     let cur_category = plugins.market_category;
     let cur_official = plugins.market_official_only;
     let cur_sort = plugins.market_sort;
+    let cur_fav_only = local.market_favorites_only.get();
+    let fav_count = plugins.favorite_plugin_ids.len();
+
+    let fav_label = if fav_count > 0 {
+        format!(
+            "{} ({fav_count})",
+            locale.tr("Favorites", "已收藏", "已收藏")
+        )
+    } else {
+        locale.tr("Favorites", "已收藏", "已收藏").to_string()
+    };
+    let favorites_toggle = ghost_btn(
+        fav_label,
+        Some(if cur_fav_only {
+            icons::star_filled()
+        } else {
+            icons::star()
+        }),
+        cur_fav_only,
+        false,
+        28.0,
+        theme,
+        move || {
+            local.market_favorites_only.set(!cur_fav_only);
+        },
+    );
 
     let b_trust = bridge.clone();
     let trust_toggle = ghost_btn(
@@ -608,6 +688,7 @@ fn render_discover_view(
         .gap(px(8.0))
         .child(switcher)
         .child(toolbar_divider(theme))
+        .child(favorites_toggle)
         .child(trust_toggle)
         .child(sort_btn)
         .child(refresh_btn)
@@ -649,9 +730,11 @@ fn render_discover_view(
         ("theme", PluginCategory::Theme),
         ("mcp_bundle", PluginCategory::McpBundle),
         ("bot_extension", PluginCategory::BotExtension),
+        ("connector", PluginCategory::Connector),
         ("development", PluginCategory::Development),
         ("data", PluginCategory::Data),
         ("productivity", PluginCategory::Productivity),
+        ("other", PluginCategory::Other),
     ];
     let active_cat_id = match cur_category.unwrap_or(PluginCategory::All) {
         PluginCategory::All => "all",
@@ -659,9 +742,11 @@ fn render_discover_view(
         PluginCategory::Theme => "theme",
         PluginCategory::McpBundle => "mcp_bundle",
         PluginCategory::BotExtension => "bot_extension",
+        PluginCategory::Connector => "connector",
         PluginCategory::Development => "development",
         PluginCategory::Data => "data",
         PluginCategory::Productivity => "productivity",
+        PluginCategory::Other => "other",
     };
     let chips: Vec<FilterChipItem> = categories
         .iter()
@@ -673,9 +758,11 @@ fn render_discover_view(
             "theme" => Some(PluginCategory::Theme),
             "mcp_bundle" => Some(PluginCategory::McpBundle),
             "bot_extension" => Some(PluginCategory::BotExtension),
+            "connector" => Some(PluginCategory::Connector),
             "development" => Some(PluginCategory::Development),
             "data" => Some(PluginCategory::Data),
             "productivity" => Some(PluginCategory::Productivity),
+            "other" => Some(PluginCategory::Other),
             _ => None,
         };
         b_search.send(ManagementCommand::SearchPluginMarket {
@@ -760,7 +847,70 @@ fn render_discover_view(
         return body.into_element();
     }
 
-    if plugins.market_entries.is_empty() {
+    let visible_entries: Vec<&PluginMarketEntry> = if cur_fav_only {
+        plugins
+            .market_entries
+            .iter()
+            .filter(|entry| {
+                plugins
+                    .favorite_plugin_ids
+                    .contains(entry.plugin_id.as_str())
+            })
+            .collect()
+    } else {
+        plugins.market_entries.iter().collect()
+    };
+
+    if visible_entries.is_empty() {
+        if cur_fav_only {
+            let has_any_favorites = !plugins.favorite_plugin_ids.is_empty();
+            body = body.child(reveal_block(
+                empty_state(
+                    icons::star(),
+                    if has_any_favorites {
+                        locale.tr(
+                            "No favorited plugins match your filter",
+                            "当前筛选条件下暂无已收藏插件",
+                            "目前篩選條件下暫無已收藏外掛",
+                        )
+                    } else {
+                        locale.tr(
+                            "No favorite plugins yet",
+                            "暂无收藏的插件",
+                            "暫無收藏的外掛",
+                        )
+                    },
+                    Some(
+                        if has_any_favorites {
+                            locale.tr(
+                                "Switch category or clear search to view your other saved plugins.",
+                                "可切换分类或清空搜索词，查看其余已收藏插件。",
+                                "可切換分類或清除搜尋詞，檢視其餘已收藏外掛。",
+                            )
+                        } else {
+                            locale.tr(
+                                "Click the star on any plugin card or detail page to save it here.",
+                                "点击插件卡片或详情页上的星标，即可将常用插件收藏到这里。",
+                                "點擊外掛卡片或詳情頁上的星標，即可將常用外掛收藏到這裡。",
+                            )
+                        }
+                        .to_string(),
+                    ),
+                    Some(secondary_btn(
+                        locale.tr("Browse all plugins", "浏览全部插件", "瀏覽全部外掛"),
+                        None,
+                        false,
+                        false,
+                        30.0,
+                        theme,
+                        move || local.market_favorites_only.set(false),
+                    )),
+                    theme,
+                ),
+                2,
+            ));
+            return body.into_element();
+        }
         let b_import_empty = bridge.clone();
         body = body.child(reveal_block(
             empty_state(
@@ -779,9 +929,9 @@ fn render_discover_view(
                         )
                     } else {
                         locale.tr(
-                            "Adjust filters or install from a public https:// .vbxpkg release link.",
-                            "可调整筛选条件，或直接通过公开 https:// .vbxpkg 发布链接安装。",
-                            "可調整篩選條件，或直接透過公開 https:// .vbxpkg 發佈連結安裝。",
+                            "Adjust filters, upload a local .vbxpkg archive, or install from a public https:// release link.",
+                            "可调整筛选条件、上传本地 .vbxpkg 压缩包，或通过公开 https:// 发布链接安装。",
+                            "可調整篩選條件、上傳本機 .vbxpkg 壓縮檔，或透過公開 https:// 發佈連結安裝。",
                         )
                     }
                     .to_string(),
@@ -802,9 +952,8 @@ fn render_discover_view(
         return body.into_element();
     }
 
-    let cards: Vec<AnyElement> = plugins
-        .market_entries
-        .iter()
+    let cards: Vec<AnyElement> = visible_entries
+        .into_iter()
         .map(|entry| render_discover_card(snap, entry, locale, theme, bridge.clone()))
         .collect();
     body = body.child(card_grid(cards, columns, 16.0));
@@ -869,6 +1018,30 @@ pub(super) fn localized_plugin_description<'a>(
     localized_plugin_text(default_desc, locales, locale)
 }
 
+/// Resolves the best plugin icon data URI for the active light/dark mode
+/// (`plugin:<id>:dark` / `plugin:<id>:light` with fallback to `plugin:<id>`).
+pub(super) fn resolve_plugin_icon_uri<'a>(
+    snap: &'a ManagementSnapshot,
+    plugin_id: &str,
+) -> Option<&'a str> {
+    let base = format!("plugin:{plugin_id}");
+    let primary = if snap.dark_mode {
+        format!("{base}:dark")
+    } else {
+        format!("{base}:light")
+    };
+    let secondary = if snap.dark_mode {
+        format!("{base}:light")
+    } else {
+        format!("{base}:dark")
+    };
+    snap.market_icons
+        .get(&primary)
+        .or_else(|| snap.market_icons.get(&base))
+        .or_else(|| snap.market_icons.get(&secondary))
+        .map(String::as_str)
+}
+
 fn render_discover_card(
     snap: &ManagementSnapshot,
     entry: &PluginMarketEntry,
@@ -888,10 +1061,11 @@ fn render_discover_card(
         .iter()
         .find(|u| u.plugin_id == entry.plugin_id);
 
-    let icon_key = format!("plugin:{}", entry.plugin_id.as_str());
-    let icon_uri = snap.market_icons.get(&icon_key).map(String::as_str);
+    let icon_uri = resolve_plugin_icon_uri(snap, entry.plugin_id.as_str());
     let fallback_icon = if entry.has_themes {
         icons::palette()
+    } else if entry.category == PluginCategory::Connector {
+        icons::plug()
     } else {
         icons::extension_puzzle()
     };
@@ -948,13 +1122,49 @@ fn render_discover_card(
     }
 
     let footer_label = format!(
-        "@{} · v{} · ★ {} · ↓ {}",
+        "@{} · v{} · ↓ {}",
         entry.publisher,
         entry.latest_version,
-        format_compact_number(entry.stars),
         format_compact_number(entry.downloads),
     );
     let footer_meta = card_footer_meta_text(footer_label, false, None, theme);
+
+    let is_fav = snap.plugins.favorite_plugin_ids.contains(&plugin_id_str);
+    let id_fav = plugin_id_str.clone();
+    let b_fav = bridge.clone();
+    let fav_btn = Some(
+        view()
+            .tooltip(tonal_tooltip(
+                if is_fav {
+                    locale.tr("Remove from favorites", "取消收藏", "取消收藏")
+                } else {
+                    locale.tr("Favorite", "收藏", "收藏")
+                },
+                theme,
+            ))
+            .child(icon_btn(
+                if is_fav {
+                    icons::star_filled()
+                } else {
+                    icons::star()
+                },
+                24.0,
+                12.5,
+                if is_fav {
+                    theme.warning
+                } else {
+                    with_alpha(theme.fg_muted, 0.70)
+                },
+                false,
+                theme,
+                move || {
+                    b_fav.send(ManagementCommand::TogglePluginFavorite {
+                        plugin_id: id_fav.clone(),
+                    });
+                },
+            ))
+            .into_element(),
+    );
 
     let id_open = plugin_id_str.clone();
     let b_open = bridge.clone();
@@ -1051,7 +1261,7 @@ fn render_discover_card(
         display_name,
         title_badge,
         None,
-        None,
+        fav_btn,
         body_col.into_element(),
         footer_meta,
         trailing_action,
@@ -1080,6 +1290,36 @@ fn render_installed_view(
     let plugins = &snap.plugins;
     let query = local.installed_search.get();
     let source_filter = local.installed_source_filter.get();
+    let fav_only = local.installed_favorites_only.get();
+    let installed_fav_count = plugins
+        .installed
+        .iter()
+        .filter(|p| plugins.favorite_plugin_ids.contains(p.plugin_id.as_str()))
+        .count();
+
+    let fav_label = if installed_fav_count > 0 {
+        format!(
+            "{} ({installed_fav_count})",
+            locale.tr("Favorites", "已收藏", "已收藏")
+        )
+    } else {
+        locale.tr("Favorites", "已收藏", "已收藏").to_string()
+    };
+    let favorites_toggle = ghost_btn(
+        fav_label,
+        Some(if fav_only {
+            icons::star_filled()
+        } else {
+            icons::star()
+        }),
+        fav_only,
+        false,
+        28.0,
+        theme,
+        move || {
+            local.installed_favorites_only.set(!fav_only);
+        },
+    );
 
     let b_check = bridge.clone();
     let update_count = plugins.update_candidates.len();
@@ -1126,6 +1366,7 @@ fn render_installed_view(
         .gap(px(8.0))
         .child(switcher)
         .child(toolbar_divider(theme))
+        .child(favorites_toggle)
         .child(update_btn)
         .into_element();
 
@@ -1234,6 +1475,60 @@ fn render_installed_view(
         ));
     }
 
+    // Version incompatibility banners surfaced by startup compatibility reconciliation (P0-3).
+    let incompatible_plugins: Vec<_> = plugins
+        .installed
+        .iter()
+        .filter(|p| p.lifecycle_state == PluginLifecycleState::Incompatible)
+        .collect();
+    if !incompatible_plugins.is_empty() {
+        let names = incompatible_plugins
+            .iter()
+            .map(|p| format!("{} v{}", p.display_name, p.installed_version))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail_hint = incompatible_plugins
+            .first()
+            .and_then(|p| p.last_error_message.as_deref())
+            .unwrap_or_default();
+        let msg = if detail_hint.is_empty() {
+            format!(
+                "{}: {names}",
+                locale.tr(
+                    "Paused due to host version incompatibility (settings preserved)",
+                    "因与当前 Vibex / nsh 版本不兼容已暂停（配置与密钥已保留）",
+                    "因與目前 Vibex / nsh 版本不相容已暫停（設定與金鑰已保留）",
+                )
+            )
+        } else {
+            format!(
+                "{}: {names} — {detail_hint}",
+                locale.tr(
+                    "Paused due to host version incompatibility (settings preserved)",
+                    "因与当前 Vibex / nsh 版本不兼容已暂停（配置与密钥已保留）",
+                    "因與目前 Vibex / nsh 版本不相容已暫停（設定與金鑰已保留）",
+                )
+            )
+        };
+        let b_check = bridge.clone();
+        let check_action = secondary_btn(
+            locale.tr("Check compatible updates", "检查适配更新", "檢查適配更新"),
+            Some(icons::refresh()),
+            false,
+            false,
+            26.0,
+            theme,
+            move || b_check.send(ManagementCommand::CheckPluginUpdates),
+        );
+        body = body.child(callout_banner(
+            icons::alert_triangle(),
+            msg,
+            theme.warning,
+            Some(check_action.into_element()),
+            theme,
+        ));
+    }
+
     // Conditional 30-day idle cleanup banner.
     if !plugins.idle_plugin_ids.is_empty() {
         let idle_count = plugins.idle_plugin_ids.len();
@@ -1274,6 +1569,7 @@ fn render_installed_view(
         .iter()
         .filter(|p| {
             source_filter.matches(p.source_kind)
+                && (!fav_only || plugins.favorite_plugin_ids.contains(p.plugin_id.as_str()))
                 && (q_lower.is_empty()
                     || p.display_name.to_ascii_lowercase().contains(&q_lower)
                     || p.slug.to_ascii_lowercase().contains(&q_lower)
@@ -1286,6 +1582,51 @@ fn render_installed_view(
         .collect();
 
     if filtered.is_empty() {
+        if fav_only {
+            body = body.child(empty_state(
+                icons::star(),
+                if installed_fav_count > 0 {
+                    locale.tr(
+                        "No favorited installed plugins match your filter",
+                        "当前筛选条件下暂无已收藏的已安装插件",
+                        "目前篩選條件下暫無已收藏的已安裝外掛",
+                    )
+                } else {
+                    locale.tr(
+                        "No favorited installed plugins yet",
+                        "暂无已收藏的已安装插件",
+                        "暫無已收藏的已安裝外掛",
+                    )
+                },
+                Some(
+                    if installed_fav_count > 0 {
+                        locale.tr(
+                            "Switch source filter or clear search to view your other favorited plugins.",
+                            "可切换来源筛选或清空搜索词，查看其余已收藏插件。",
+                            "可切換來源篩選或清除搜尋詞，檢視其餘已收藏外掛。",
+                        )
+                    } else {
+                        locale.tr(
+                            "Click the star on any installed plugin row or detail page to save it here.",
+                            "点击已安装插件右侧或详情页上的星标，即可将其加入收藏。",
+                            "點擊已安裝外掛右側或詳情頁上的星標，即可將其加入收藏。",
+                        )
+                    }
+                    .to_string(),
+                ),
+                Some(secondary_btn(
+                    locale.tr("Show all installed", "显示全部已安装", "顯示全部已安裝"),
+                    None,
+                    false,
+                    false,
+                    30.0,
+                    theme,
+                    move || local.installed_favorites_only.set(false),
+                )),
+                theme,
+            ));
+            return body.into_element();
+        }
         let b_disc = bridge;
         body = body.child(empty_state(
             icons::extension_puzzle(),
@@ -1397,12 +1738,11 @@ fn render_installed_row(
         .iter()
         .find(|u| u.plugin_id == plugin.plugin_id);
 
-    let icon_key = format!("plugin:{}", plugin.plugin_id.as_str());
-    let icon_uri = snap.market_icons.get(&icon_key).map(String::as_str);
-    let fallback_icon = if plugin.category == PluginCategory::Theme {
-        icons::palette()
-    } else {
-        icons::extension_puzzle()
+    let icon_uri = resolve_plugin_icon_uri(snap, plugin.plugin_id.as_str());
+    let fallback_icon = match plugin.category {
+        PluginCategory::Theme => icons::palette(),
+        PluginCategory::Connector => icons::plug(),
+        _ => icons::extension_puzzle(),
     };
 
     let mut badges = view()
@@ -1484,6 +1824,42 @@ fn render_installed_row(
             },
         ));
     }
+
+    let is_fav = snap.plugins.favorite_plugin_ids.contains(&pid);
+    let pid_fav = pid.clone();
+    let b_fav = bridge.clone();
+    trailing = trailing.child(
+        view()
+            .tooltip(tonal_tooltip(
+                if is_fav {
+                    locale.tr("Remove from favorites", "取消收藏", "取消收藏")
+                } else {
+                    locale.tr("Favorite", "收藏", "收藏")
+                },
+                theme,
+            ))
+            .child(icon_btn(
+                if is_fav {
+                    icons::star_filled()
+                } else {
+                    icons::star()
+                },
+                26.0,
+                13.0,
+                if is_fav {
+                    theme.warning
+                } else {
+                    with_alpha(theme.fg_muted, 0.70)
+                },
+                false,
+                theme,
+                move || {
+                    b_fav.send(ManagementCommand::TogglePluginFavorite {
+                        plugin_id: pid_fav.clone(),
+                    });
+                },
+            )),
+    );
 
     let pid_detail = pid.clone();
     let b_detail = bridge.clone();
@@ -1594,12 +1970,13 @@ fn render_installed_row(
 
 fn render_published_view(
     snap: &ManagementSnapshot,
+    local: PluginsLocalState,
     switcher: AnyElement,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
-    publish::render_published_workbench(snap, switcher, locale, theme, bridge)
+    publish::render_published_workbench(snap, local, switcher, locale, theme, bridge)
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,45 +2177,41 @@ fn render_import_modal(
             )
         } else {
             locale.tr(
-                "Connected to a remote runtime. Paste a public https:// .vbxpkg release URL to install on the host.",
-                "当前连接的是远程运行时，请粘贴公开 https:// .vbxpkg 发布链接以在宿主机安装（远程不支持选择本地目录或本地文件）。",
-                "目前連線的是遠端執行階段，請貼上公開 https:// .vbxpkg 發佈連結以在主機安裝（遠端不支援選擇本機資料夾或本機檔案）。",
+                "Connected to a remote runtime. Select a local .vbxpkg archive to upload, or paste a public https:// release URL to install on the host.",
+                "当前连接的是远程运行时：可选择本机 .vbxpkg 压缩包上传安装，或粘贴公开 https:// 发布链接（不支持直接挂载宿主机本地目录）。",
+                "目前連線的是遠端執行階段：可選擇本機 .vbxpkg 壓縮檔上傳安裝，或貼上公開 https:// 發佈連結（不支援直接掛載主機本機資料夾）。",
             )
         })
         .text_size(px(12.5))
         .text_color(theme.fg_secondary),
     );
 
+    let mut picker_row = view().flex_row().items_center().gap(px(8.0));
     if is_local {
-        body = body.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    locale.tr("Load local folder", "选择本地目录", "選擇本機資料夾"),
-                    Some(icons::folder()),
-                    false,
-                    true,
-                    28.0,
-                    theme,
-                    move || b_folder.send(ManagementCommand::PickLocalPluginFolder),
-                ))
-                .child(secondary_btn(
-                    locale.tr(
-                        "Select .vbxpkg archive",
-                        "选择 .vbxpkg 压缩包",
-                        "選擇 .vbxpkg 壓縮檔",
-                    ),
-                    Some(icons::archive()),
-                    false,
-                    true,
-                    28.0,
-                    theme,
-                    move || b_archive.send(ManagementCommand::PickLocalPluginArchive),
-                )),
-        );
+        picker_row = picker_row.child(secondary_btn(
+            locale.tr("Load local folder", "选择本地目录", "選擇本機資料夾"),
+            Some(icons::folder()),
+            false,
+            true,
+            28.0,
+            theme,
+            move || b_folder.send(ManagementCommand::PickLocalPluginFolder),
+        ));
     }
+    picker_row = picker_row.child(secondary_btn(
+        locale.tr(
+            "Select .vbxpkg archive",
+            "选择 .vbxpkg 压缩包",
+            "選擇 .vbxpkg 壓縮檔",
+        ),
+        Some(icons::archive()),
+        false,
+        true,
+        28.0,
+        theme,
+        move || b_archive.send(ManagementCommand::PickLocalPluginArchive),
+    ));
+    body = body.child(picker_row);
 
     body = body.child(text_field(
         local.import_path_input,
@@ -1850,9 +2223,9 @@ fn render_import_modal(
             )
         } else {
             locale.tr(
-                "https://.../plugin-1.0.0.vbxpkg",
-                "https://.../plugin-1.0.0.vbxpkg",
-                "https://.../plugin-1.0.0.vbxpkg",
+                "/path/to/plugin.vbxpkg or https://.../plugin-1.0.0.vbxpkg",
+                "/本机/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
+                "/本機/plugin.vbxpkg 或 https://.../plugin-1.0.0.vbxpkg",
             )
         },
         true,
@@ -1917,10 +2290,20 @@ fn render_import_modal(
     }
 
     let path_trimmed = local.import_path_input.get().trim().to_string();
+    let lower_path = path_trimmed.to_ascii_lowercase();
+    let looks_like_upload_archive = !path_trimmed.is_empty()
+        && !lower_path.starts_with("http://")
+        && !lower_path.starts_with("https://")
+        && !lower_path.starts_with("file://")
+        && (lower_path.ends_with(".vbxpkg")
+            || lower_path.ends_with(".vbx")
+            || lower_path.ends_with(".zip")
+            || lower_path.ends_with(".tar.gz")
+            || lower_path.ends_with(".tgz"));
     let can_submit = if is_local {
         !path_trimmed.is_empty()
     } else {
-        vibex_core::is_valid_plugin_public_https_url(&path_trimmed)
+        vibex_core::is_valid_plugin_public_https_url(&path_trimmed) || looks_like_upload_archive
     };
     let b_cancel = bridge;
     let footer_leading = if is_local {
@@ -2618,6 +3001,81 @@ fn render_uninstall_confirm_modal(
         Some(footer),
         theme,
         move || local.uninstall_confirm.set(None),
+    )
+}
+
+fn render_withdraw_confirm_modal(
+    plugin_id: String,
+    display_name: String,
+    version: String,
+    local: PluginsLocalState,
+    locale: NshLocale,
+    theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
+) -> AnyElement {
+    let body = text(locale.tr_fmt(
+        "Withdraw \"{name}\" v{version}? This marks the GitHub release as withdrawn so new installations and auto-updates skip it.",
+        "确定撤回“{name}” v{version}？该版本将被标记为已撤回，新安装与自动更新都将跳过该版本。",
+        "確定撤回「{name}」 v{version}？該版本將被標記為已撤回，新安裝與自動更新都將跳過該版本。",
+        &[("name", display_name), ("version", version.clone())],
+    ))
+    .text_size(px(13.0))
+    .text_color(theme.fg_secondary)
+    .into_element();
+
+    let footer = view()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(20.0))
+        .py(px(14.0))
+        .border_t_1()
+        .border_color(theme.divider_border)
+        .bg(theme.footer_bg())
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .child(ghost_btn(
+            locale.tr("Cancel", "取消", "取消"),
+            None,
+            false,
+            false,
+            30.0,
+            theme,
+            move || local.withdraw_confirm.set(None),
+        ))
+        .child(danger_btn(
+            locale.tr("Withdraw version", "确认撤回", "確認撤回"),
+            None,
+            true,
+            false,
+            30.0,
+            theme,
+            move || {
+                bridge.send(ManagementCommand::WithdrawPublishedPluginVersion {
+                    plugin_id: plugin_id.clone(),
+                    version: version.clone(),
+                });
+                local.withdraw_confirm.set(None);
+            },
+        ))
+        .into_element();
+
+    modal_dialog_custom(
+        text(locale.tr(
+            "Withdraw published version",
+            "撤回已发布版本",
+            "撤回已發佈版本",
+        ))
+        .text_size(px(15.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.fg)
+        .into_element(),
+        460.0,
+        body,
+        Some(footer),
+        theme,
+        move || local.withdraw_confirm.set(None),
     )
 }
 

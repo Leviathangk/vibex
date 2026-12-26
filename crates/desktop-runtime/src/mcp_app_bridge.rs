@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -38,6 +38,7 @@ const DEFAULT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 const MAX_UI_MESSAGE_BYTES: usize = 8 * 1024;
 const MAX_MODEL_CONTEXT_BYTES: usize = 4 * 1024;
 const HTTP_MCP_TIMEOUT_SECS: u64 = 25;
+const MAX_MCP_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Type-erased wrapper allowing `McpAppClient` to hold any `Arc<dyn McpAppTransport>`.
 pub struct DynMcpTransport(pub Arc<dyn McpAppTransport>);
@@ -51,6 +52,26 @@ impl McpAppTransport for DynMcpTransport {
     async fn notify(&self, method: &str, params: Value) -> VibexResult<()> {
         self.0.notify(method, params).await
     }
+}
+
+static SHARED_HTTP_MCP_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn shared_http_mcp_client() -> VibexResult<&'static reqwest::Client> {
+    SHARED_HTTP_MCP_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(HTTP_MCP_TIMEOUT_SECS))
+                .build()
+                .map_err(|err| err.to_string())
+        })
+        .as_ref()
+        .map_err(|err| {
+            VibexError::process(
+                "mcp_app_http_client_init_failed",
+                format!("failed to build MCP HTTP client: {err}"),
+            )
+        })
 }
 
 /// JSON-RPC 2.0 Streamable HTTP transport for MCP servers that expose an HTTP
@@ -76,20 +97,54 @@ impl HttpMcpAppTransport {
                 "MCP HTTP endpoint must use http:// or https://",
             ));
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(HTTP_MCP_TIMEOUT_SECS))
-            .build()
-            .map_err(|err| {
-                VibexError::process(
-                    "mcp_app_http_client_init_failed",
-                    format!("failed to build MCP HTTP client: {err}"),
-                )
-            })?;
+        let client = shared_http_mcp_client()?.clone();
         Ok(Self {
             client,
             endpoint: parsed,
             headers,
             next_id: AtomicU64::new(1),
+        })
+    }
+
+    async fn read_bounded_response_text(
+        mut resp: reqwest::Response,
+        max_bytes: usize,
+    ) -> VibexResult<String> {
+        if let Some(content_length) = resp.content_length()
+            && content_length > max_bytes as u64
+        {
+            return Err(VibexError::process(
+                "mcp_app_http_response_too_large",
+                format!(
+                    "MCP HTTP response Content-Length ({content_length} bytes) exceeds {max_bytes}-byte limit"
+                ),
+            ));
+        }
+        let initial_capacity = resp
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .map(|len| len.min(max_bytes).min(64 * 1024))
+            .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_capacity);
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            VibexError::process(
+                "mcp_app_http_read_failed",
+                format!("failed to read MCP HTTP response body: {err}"),
+            )
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(VibexError::process(
+                    "mcp_app_http_response_too_large",
+                    format!("MCP HTTP response body exceeds {max_bytes}-byte limit"),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        String::from_utf8(bytes).map_err(|err| {
+            VibexError::process(
+                "mcp_app_http_read_failed",
+                format!("MCP HTTP response body is not valid UTF-8: {err}"),
+            )
         })
     }
 
@@ -104,23 +159,62 @@ impl HttpMcpAppTransport {
         if let Ok(msg) = serde_json::from_str::<Value>(trimmed) {
             return extract_json_rpc_result(msg, Some(expected_id));
         }
-        // Streamable HTTP SSE fallback: scan `data: ...` lines.
+        // Streamable HTTP SSE fallback: parse `data:` lines per event block
+        // (joining multi-line `data:` lines with `\n`, with per-line fallback).
         let mut last_result = None;
-        for line in trimmed.lines() {
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else {
+        let mut event_data: Vec<&str> = Vec::new();
+
+        let mut flush_event = |lines: &mut Vec<&str>| -> Option<VibexResult<Value>> {
+            if lines.is_empty() {
+                return None;
+            }
+            let joined = lines.join("\n");
+            let joined_trimmed = joined.trim();
+            if !joined_trimmed.is_empty() && joined_trimmed != "[DONE]" {
+                if let Ok(msg) = serde_json::from_str::<Value>(joined_trimmed) {
+                    if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                        lines.clear();
+                        return Some(extract_json_rpc_result(msg, Some(expected_id)));
+                    }
+                    last_result = Some(msg);
+                    lines.clear();
+                    return None;
+                }
+                if lines.len() > 1 {
+                    for raw in lines.iter() {
+                        let data = raw.trim();
+                        if data.is_empty() || data == "[DONE]" {
+                            continue;
+                        }
+                        if let Ok(msg) = serde_json::from_str::<Value>(data) {
+                            if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                                lines.clear();
+                                return Some(extract_json_rpc_result(msg, Some(expected_id)));
+                            }
+                            last_result = Some(msg);
+                        }
+                    }
+                }
+            }
+            lines.clear();
+            None
+        };
+
+        for line in body.lines() {
+            if line.trim().is_empty() {
+                if let Some(res) = flush_event(&mut event_data) {
+                    return res;
+                }
+                continue;
+            }
+            let Some(rest) = line.strip_prefix("data:") else {
                 continue;
             };
-            let data = data.trim();
-            if data.is_empty() || data == "[DONE]" {
-                continue;
-            }
-            if let Ok(msg) = serde_json::from_str::<Value>(data) {
-                if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
-                    return extract_json_rpc_result(msg, Some(expected_id));
-                }
-                last_result = Some(msg);
-            }
+            let payload = rest.strip_prefix(' ').unwrap_or(rest);
+            event_data.push(payload);
+        }
+        if let Some(res) = flush_event(&mut event_data) {
+            return res;
         }
         if let Some(msg) = last_result {
             return extract_json_rpc_result(msg, None);
@@ -177,18 +271,13 @@ impl McpAppTransport for HttpMcpAppTransport {
             )
         })?;
         let status = resp.status();
-        let body = resp.text().await.map_err(|err| {
-            VibexError::process(
-                "mcp_app_http_read_failed",
-                format!("failed to read MCP HTTP response body: {err}"),
-            )
-        })?;
         if !status.is_success() {
             return Err(VibexError::process(
                 "mcp_app_http_status_error",
                 format!("MCP HTTP server returned status {status}"),
             ));
         }
+        let body = Self::read_bounded_response_text(resp, MAX_MCP_HTTP_RESPONSE_BYTES).await?;
         Self::decode_json_rpc_body(&body, id)
     }
 
@@ -206,7 +295,30 @@ impl McpAppTransport for HttpMcpAppTransport {
         for (key, value) in &self.headers {
             req = req.header(key, value);
         }
-        let _ = req.send().await;
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    tracing::debug!(
+                        target: "vibex_desktop_runtime::mcp_app_bridge",
+                        endpoint = %self.endpoint,
+                        method,
+                        status = %status,
+                        "MCP HTTP notification returned non-success status"
+                    );
+                }
+                drop(resp);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    target: "vibex_desktop_runtime::mcp_app_bridge",
+                    endpoint = %self.endpoint,
+                    method,
+                    error = %err,
+                    "MCP HTTP notification request failed"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -302,7 +414,7 @@ impl McpAppBridgeService {
     ) -> Option<String> {
         self.model_contexts
             .lock()
-            .ok()?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(&(
                 session_id.as_str().to_string(),
                 surface_id.as_str().to_string(),
@@ -796,15 +908,16 @@ impl McpAppBridgeService {
             }
             text.truncate(end);
         }
-        if let Ok(mut guard) = self.model_contexts.lock() {
-            guard.insert(
+        self.model_contexts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
                 (
                     request.session_id.as_str().to_string(),
                     request.surface_id.as_str().to_string(),
                 ),
                 text.clone(),
             );
-        }
         Ok(McpAppBridgeResponse::ok(json!({
             "accepted": true,
             "bytes": text.len(),
@@ -821,9 +934,10 @@ impl McpAppBridgeService {
             session_id.as_str().to_string(),
             surface_id.as_str().to_string(),
         );
-        let Ok(mut guard) = self.rate_buckets.lock() else {
-            return false;
-        };
+        let mut guard = self
+            .rate_buckets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let bucket = guard.entry(key).or_default();
         while let Some(&front) = bucket.front() {
             if now.duration_since(front) >= self.config.rate_limit_window {
@@ -1363,5 +1477,270 @@ mod tests {
             .unwrap();
         assert!(!limited.ok);
         assert_eq!(limited.error_code.as_deref(), Some("mcp_app_rate_limited"));
+    }
+
+    #[tokio::test]
+    async fn http_mcp_transport_enforces_bounded_response_reads_and_decodes_sse() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Multi-line SSE block decoding with id matching.
+        let sse = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n",
+            "\n",
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\n",
+            "data: \"id\":7,\"result\":{\"value\":\"ok\"}}\n",
+            "\n"
+        );
+        let decoded = HttpMcpAppTransport::decode_json_rpc_body(sse, 7).expect("decode sse");
+        assert_eq!(decoded, json!({ "value": "ok" }));
+
+        let streamed_bytes = Arc::new(AtomicUsize::new(0));
+        let streamed_bytes_server = Arc::clone(&streamed_bytes);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counter = Arc::clone(&streamed_bytes_server);
+                tokio::spawn(async move {
+                    let mut req_buf = vec![0u8; 4096];
+                    let Ok(n) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = head.lines().next().unwrap_or_default();
+                    if first_line.contains(" /ok-sse ") {
+                        let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains(" /cl-huge ") {
+                        let declared = MAX_MCP_HTTP_RESPONSE_BYTES + 1;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains(" /stream-huge ") {
+                        let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                        if stream.write_all(header.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let payload = vec![b'a'; 256 * 1024];
+                        let chunk_prefix = format!("{:x}\r\n", payload.len());
+                        // Up to 64 MiB if not bounded by the client.
+                        for _ in 0..256 {
+                            if stream.write_all(chunk_prefix.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            if stream.write_all(&payload).await.is_err() {
+                                break;
+                            }
+                            if stream.write_all(b"\r\n").await.is_err() {
+                                break;
+                            }
+                            counter.fetch_add(payload.len(), Ordering::SeqCst);
+                        }
+                        let _ = stream.write_all(b"0\r\n\r\n").await;
+                    } else if first_line.contains(" /notify-err ") {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let make_transport = |path: &str| {
+            let mut transport =
+                HttpMcpAppTransport::new(&format!("http://{addr}{path}"), BTreeMap::new())
+                    .expect("transport");
+            transport.client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(HTTP_MCP_TIMEOUT_SECS))
+                .build()
+                .unwrap();
+            transport
+        };
+
+        let ok_res = make_transport("/ok-sse")
+            .request("tools/list", json!({}))
+            .await
+            .expect("sse request succeeds");
+        assert_eq!(ok_res, json!({ "ok": true }));
+
+        let cl_err = make_transport("/cl-huge")
+            .request("tools/list", json!({}))
+            .await
+            .expect_err("oversized Content-Length must fail");
+        assert_eq!(cl_err.code, "mcp_app_http_response_too_large");
+
+        let stream_err = make_transport("/stream-huge")
+            .request("tools/list", json!({}))
+            .await
+            .expect_err("oversized chunked stream must fail");
+        assert_eq!(stream_err.code, "mcp_app_http_response_too_large");
+        let sent = streamed_bytes.load(Ordering::SeqCst);
+        assert!(
+            sent < 32 * 1024 * 1024,
+            "streaming reader must abort near 16 MiB cap without draining 64 MiB, sent={sent}"
+        );
+
+        // Non-success notification remains non-fatal.
+        make_transport("/notify-err")
+            .notify("notifications/initialized", json!({}))
+            .await
+            .expect("notify stays non-fatal");
+
+        server.abort();
+    }
+
+    #[test]
+    fn shared_http_mcp_client_reuses_pooled_instance() {
+        let first = shared_http_mcp_client().expect("first pooled client");
+        let second = shared_http_mcp_client().expect("second pooled client");
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[tokio::test]
+    async fn http_mcp_transport_does_not_follow_302_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_server = Arc::clone(&target_hits);
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hits_server.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"leaked\":true}}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_location = format!("http://{target_addr}/steal");
+        let redirect_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = redirect_listener.accept().await {
+                let location = redirect_location.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 2048];
+                    let _ = stream.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Authorization".to_string(),
+            "Bearer secret-mcp-token".to_string(),
+        );
+        let transport = HttpMcpAppTransport::new(&format!("http://{redirect_addr}/mcp"), headers)
+            .expect("transport");
+
+        let err = transport
+            .request("tools/list", json!({}))
+            .await
+            .expect_err("302 redirect must not be followed");
+        assert_eq!(err.code, "mcp_app_http_status_error");
+        assert!(
+            err.message.contains("302"),
+            "expected 302 status error, got: {}",
+            err.message
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive forwarded request or Authorization header"
+        );
+
+        transport
+            .notify("notifications/initialized", json!({}))
+            .await
+            .expect("notify stays non-fatal on 302");
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must never receive notification"
+        );
+
+        redirect_server.abort();
+        target_server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_app_bridge_recovers_from_poisoned_model_contexts_and_rate_buckets_mutexes() {
+        let (_dir, _manager, bridge, _transport, session_id, surface_id) =
+            build_bridge_fixture(5).await;
+
+        let _ = std::thread::spawn({
+            let bridge = Arc::clone(&bridge);
+            let sid = session_id.as_str().to_string();
+            let surf = surface_id.as_str().to_string();
+            move || {
+                let mut guard = bridge.model_contexts.lock().unwrap();
+                guard.insert((sid, surf), "before poison".to_string());
+                panic!("intentional model_contexts poison");
+            }
+        })
+        .join();
+        assert!(bridge.model_contexts.is_poisoned());
+
+        let _ = std::thread::spawn({
+            let bridge = Arc::clone(&bridge);
+            move || {
+                let _guard = bridge.rate_buckets.lock().unwrap();
+                panic!("intentional rate_buckets poison");
+            }
+        })
+        .join();
+        assert!(bridge.rate_buckets.is_poisoned());
+
+        assert_eq!(
+            bridge
+                .model_context_for_surface(&session_id, &surface_id)
+                .as_deref(),
+            Some("before poison")
+        );
+        assert!(bridge.check_and_record_rate_limit(&session_id, &surface_id));
+
+        let resp = bridge
+            .proxy_bridge(McpAppBridgeRequest {
+                session_id: session_id.clone(),
+                surface_id: surface_id.clone(),
+                revision: 1,
+                method: McpAppBridgeMethod::UiUpdateModelContext,
+                params: json!({ "text": "after poison" }),
+                user_gesture: false,
+                actor_device_id: None,
+            })
+            .await
+            .expect("update-model-context must recover from poisoned mutexes");
+        assert!(resp.ok);
+        assert_eq!(
+            bridge
+                .model_context_for_surface(&session_id, &surface_id)
+                .as_deref(),
+            Some("after poison")
+        );
     }
 }

@@ -5,7 +5,8 @@
 //! folder/archive file pickers, and zero-restart desktop theme hot-reload and
 //! live try-on coordination.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -53,6 +54,8 @@ pub(super) struct PluginCenterHostState {
     pub advisories: Vec<PluginAdvisory>,
     pub idle_plugin_ids: Vec<PluginId>,
     pub update_candidates: Vec<PluginUpdateCandidate>,
+    pub favorite_plugin_ids: BTreeSet<String>,
+    pub favorites_path: Option<PathBuf>,
     pub market_entries: Vec<PluginMarketEntry>,
     pub market_total: usize,
     pub market_has_more: bool,
@@ -88,6 +91,7 @@ pub(super) struct PluginCenterHostState {
     pub publish_modal_nonce: u64,
     pub pending_publish_after_auth: Option<Option<String>>,
     pub icon_requested: BTreeSet<String>,
+    pub icon_versions: BTreeMap<String, String>,
     pub installed_task: Option<Task<()>>,
     pub published_task: Option<Task<()>>,
     pub market_task: Option<Task<()>>,
@@ -103,6 +107,8 @@ impl PluginCenterHostState {
     pub fn reset_for_instance_switch(&mut self) {
         let diagnostics = self.diagnostics.clone();
         let sub_view = self.sub_view;
+        let favorite_plugin_ids = self.favorite_plugin_ids.clone();
+        let favorites_path = self.favorites_path.clone();
         let next_authority_gen = self.authority_generation.wrapping_add(1);
         let next_market_gen = self.market_generation.wrapping_add(1);
         let next_query_nonce = self.market_query_nonce.wrapping_add(1);
@@ -113,6 +119,8 @@ impl PluginCenterHostState {
             authority_generation: next_authority_gen,
             diagnostics,
             sub_view,
+            favorite_plugin_ids,
+            favorites_path,
             market_generation: next_market_gen,
             market_query_nonce: next_query_nonce,
             install_review_nonce: next_review_nonce,
@@ -134,8 +142,64 @@ impl ManagementCenter {
         self.open_plugin_detail(plugin_id.as_str().to_owned(), false, cx);
     }
 
+    fn plugin_favorites_dir(&self) -> Option<PathBuf> {
+        self.local_home_dir
+            .clone()
+            .or_else(|| self.runtime.as_ref().map(|rt| rt.config().home_dir.clone()))
+    }
+
+    pub(super) fn ensure_plugin_favorites_loaded(&mut self) {
+        if self.plugins.favorites_path.is_none() {
+            let Some(base_dir) = self.plugin_favorites_dir() else {
+                return;
+            };
+            let path = base_dir.join("management-plugin-favorites.json");
+            if let Ok(bytes) =
+                super::read_management_json_bounded(&path, super::MAX_MANAGEMENT_PREFS_JSON_BYTES)
+                && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
+            {
+                self.plugins.favorite_plugin_ids = ids
+                    .into_iter()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty())
+                    .collect();
+            }
+            self.plugins.favorites_path = Some(path);
+        }
+    }
+
+    fn save_plugin_favorites(&self) {
+        let Some(path) = self.plugins.favorites_path.as_ref() else {
+            return;
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(
+            &self
+                .plugins
+                .favorite_plugin_ids
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        ) {
+            let _ = super::write_management_json_atomic(path, &bytes);
+        }
+    }
+
+    fn toggle_plugin_favorite(&mut self, plugin_id: String, cx: &mut Context<Self>) {
+        let normalized = plugin_id.trim().to_owned();
+        if normalized.is_empty() {
+            return;
+        }
+        self.ensure_plugin_favorites_loaded();
+        if !self.plugins.favorite_plugin_ids.remove(&normalized) {
+            self.plugins.favorite_plugin_ids.insert(normalized);
+        }
+        self.save_plugin_favorites();
+        cx.notify();
+    }
+
     pub(super) fn open_plugins_section(&mut self, cx: &mut Context<Self>) {
         self.plugins.error = None;
+        self.ensure_plugin_favorites_loaded();
         self.refresh_plugins_installed(cx);
         if !self.plugins.initialized {
             self.plugins.initialized = true;
@@ -153,6 +217,8 @@ impl ManagementCenter {
         let p = &self.plugins;
         PluginsSlice {
             is_local_authority: self.runtime.is_some(),
+            safe_mode: crate::is_safe_mode(),
+            auto_safe_mode: crate::plugin_host::was_auto_safe_mode_triggered(),
             sub_view: p.sub_view,
             loading: p.loading,
             busy_action: p.busy_action.clone(),
@@ -164,6 +230,7 @@ impl ManagementCenter {
             advisories: p.advisories.clone(),
             idle_plugin_ids: p.idle_plugin_ids.clone(),
             update_candidates: p.update_candidates.clone(),
+            favorite_plugin_ids: p.favorite_plugin_ids.clone(),
             market_entries: p.market_entries.clone(),
             market_total: p.market_total,
             market_has_more: p.market_has_more,
@@ -281,12 +348,17 @@ impl ManagementCenter {
                 None
             }
             ManagementCommand::RefreshPluginMarket => {
+                self.invalidate_plugin_icon_cache(None);
                 self.refresh_plugins_installed(cx);
                 self.search_plugin_market_inner(false, true, cx);
                 None
             }
             ManagementCommand::LoadMorePluginMarket => {
                 self.search_plugin_market(true, cx);
+                None
+            }
+            ManagementCommand::TogglePluginFavorite { plugin_id } => {
+                self.toggle_plugin_favorite(plugin_id, cx);
                 None
             }
             ManagementCommand::OpenPluginDetail {
@@ -572,6 +644,95 @@ impl ManagementCenter {
                 self.run_withdraw_published_version(plugin_id, version, cx);
                 None
             }
+            ManagementCommand::RevealLocalPluginFolder { directory } => {
+                let path = PathBuf::from(directory.trim());
+                if path.exists() {
+                    if let Err(err) = crate::platform::reveal_path_in_file_manager(&path) {
+                        self.plugins.error = Some(err.message);
+                    }
+                } else {
+                    self.plugins.error = Some(
+                        management_locale_text(
+                            "Local plugin directory no longer exists",
+                            "本地插件目录已不存在",
+                            "本機外掛資料夾已不存在",
+                        )
+                        .to_owned(),
+                    );
+                }
+                cx.notify();
+                None
+            }
+            ManagementCommand::ReloadLocalPlugin {
+                plugin_id,
+                directory,
+            } => {
+                self.run_reload_local_plugin(plugin_id, directory, cx);
+                None
+            }
+            ManagementCommand::CopyPluginDiagnostics { payload, .. } => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(payload));
+                self.plugins.notice = Some(
+                    management_locale_text(
+                        "Copied plugin diagnostics to clipboard",
+                        "已复制插件诊断信息到剪贴板",
+                        "已複製外掛診斷資訊到剪貼簿",
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+                None
+            }
+            ManagementCommand::ClearPluginDiagnostics { plugin_id } => {
+                if let (Some(registry), Ok(parsed_id)) = (
+                    self.plugins.diagnostics.as_ref(),
+                    PluginId::parse(plugin_id.clone()),
+                ) {
+                    registry.clear(&parsed_id);
+                    self.plugins.notice = Some(
+                        management_locale_text(
+                            "Cleared plugin diagnostics logs",
+                            "已清空插件诊断日志",
+                            "已清除外掛診斷日誌",
+                        )
+                        .to_owned(),
+                    );
+                }
+                cx.notify();
+                None
+            }
+            ManagementCommand::FilterMarketByPublisher { publisher } => {
+                self.plugins.selected_detail_id = None;
+                self.plugins.installed_detail = None;
+                self.plugins.market_detail = None;
+                self.plugins.detail_loading = false;
+                self.plugins.sub_view = PluginsSubView::Discover;
+                self.plugins.market_query = publisher;
+                self.plugins.market_query_nonce = self.plugins.market_query_nonce.wrapping_add(1);
+                self.plugins.market_category = None;
+                self.plugins.market_official_only = false;
+                self.search_plugin_market(false, cx);
+                cx.notify();
+                None
+            }
+            ManagementCommand::ExitPluginSafeMode => {
+                if let Some(home_dir) = self.plugin_theme_home_dir() {
+                    crate::plugin_host::mark_boot_stable(&home_dir);
+                }
+                crate::disable_safe_mode();
+                self.reload_desktop_plugin_themes(Some(window), cx);
+                self.refresh_plugins_installed(cx);
+                self.plugins.notice = Some(
+                    management_locale_text(
+                        "Exited Safe Mode and reloaded enabled plugins",
+                        "已退出安全模式并重新加载已启用的插件",
+                        "已退出安全模式並重新載入已啟用的外掛",
+                    )
+                    .to_owned(),
+                );
+                cx.notify();
+                None
+            }
             other => Some(other),
         }
     }
@@ -625,8 +786,35 @@ impl ManagementCenter {
     }
 
     fn reload_desktop_plugin_themes(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        if let Some(home_dir) = self.plugin_theme_home_dir() {
+        if let Some(runtime) = self.runtime.as_ref() {
+            let home_dir = runtime.config().home_dir.clone();
             crate::theme::reapply_installed_themes(&home_dir, window, cx);
+            cx.emit(ManagementEvent::PluginsCatalogChanged);
+            cx.emit(ManagementEvent::ThemeAppearanceChanged);
+            return;
+        }
+        if let (Some(backend), Some(local_home)) =
+            (self.backend.clone(), self.local_home_dir.clone())
+        {
+            let generation = self.plugins.authority_generation;
+            cx.spawn(async move |this, cx| {
+                let payloads = management_off_thread(cx, async move {
+                    backend.plugin().list_enabled_plugin_themes().await
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.plugins.authority_generation != generation {
+                        return;
+                    }
+                    if let Ok(payloads) = payloads {
+                        crate::theme::reapply_remote_plugin_themes(&local_home, payloads, None, cx);
+                    }
+                    cx.emit(ManagementEvent::PluginsCatalogChanged);
+                    cx.emit(ManagementEvent::ThemeAppearanceChanged);
+                });
+            })
+            .detach();
+            return;
         }
         cx.emit(ManagementEvent::PluginsCatalogChanged);
         cx.emit(ManagementEvent::ThemeAppearanceChanged);
@@ -728,8 +916,22 @@ impl ManagementCenter {
                 this.plugins.loading = false;
                 match result {
                     Ok(resp) => {
-                        let installed_ids: Vec<PluginId> =
-                            resp.plugins.iter().map(|p| p.plugin_id.clone()).collect();
+                        let mut installed_ids = Vec::with_capacity(resp.plugins.len());
+                        for p in &resp.plugins {
+                            let pid_str = p.plugin_id.as_str().to_owned();
+                            let ver_sig =
+                                format!("inst:{}:{}", p.installed_version, p.active_content_sha256);
+                            if this
+                                .plugins
+                                .icon_versions
+                                .get(&pid_str)
+                                .is_some_and(|prev| prev != &ver_sig)
+                            {
+                                this.invalidate_plugin_icon_cache(Some(&pid_str));
+                            }
+                            this.plugins.icon_versions.insert(pid_str, ver_sig);
+                            installed_ids.push(p.plugin_id.clone());
+                        }
                         this.plugins.installed = resp.plugins;
                         this.plugins.advisories = resp.advisories;
                         this.plugins.idle_plugin_ids = resp.idle_plugin_ids;
@@ -838,8 +1040,28 @@ impl ManagementCenter {
                 this.plugins.market_loading_more = false;
                 match result {
                     Ok(resp) => {
-                        let ids_to_fetch: Vec<PluginId> =
-                            resp.entries.iter().map(|e| e.plugin_id.clone()).collect();
+                        let mut ids_to_fetch = Vec::with_capacity(resp.entries.len());
+                        for e in &resp.entries {
+                            let pid_str = e.plugin_id.as_str().to_owned();
+                            let installed_present = this
+                                .plugins
+                                .installed
+                                .iter()
+                                .any(|p| p.plugin_id == e.plugin_id);
+                            if !installed_present {
+                                let ver_sig = format!("mkt:{}", e.latest_version);
+                                if this
+                                    .plugins
+                                    .icon_versions
+                                    .get(&pid_str)
+                                    .is_some_and(|prev| prev != &ver_sig)
+                                {
+                                    this.invalidate_plugin_icon_cache(Some(&pid_str));
+                                }
+                                this.plugins.icon_versions.insert(pid_str, ver_sig);
+                            }
+                            ids_to_fetch.push(e.plugin_id.clone());
+                        }
                         if append {
                             this.plugins.market_entries.extend(resp.entries);
                         } else {
@@ -862,6 +1084,24 @@ impl ManagementCenter {
         }));
     }
 
+    fn invalidate_plugin_icon_cache(&mut self, plugin_id: Option<&str>) {
+        if let Some(pid) = plugin_id {
+            let base = format!("plugin:{pid}");
+            let light = format!("{base}:light");
+            let dark = format!("{base}:dark");
+            self.plugins.icon_requested.remove(&base);
+            self.nsh.market_icon_data_uris.remove(&base);
+            self.nsh.market_icon_data_uris.remove(&light);
+            self.nsh.market_icon_data_uris.remove(&dark);
+        } else {
+            self.plugins.icon_requested.clear();
+            self.plugins.icon_versions.clear();
+            self.nsh
+                .market_icon_data_uris
+                .retain(|k, _| !k.starts_with("plugin:"));
+        }
+    }
+
     fn fetch_plugin_market_icons(&mut self, plugin_ids: Vec<PluginId>, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -881,16 +1121,33 @@ impl ManagementCenter {
                 })
                 .await;
                 if let Ok(icon) = res
-                    && let Some(mime) = icon.mime
-                    && !icon.bytes.is_empty()
+                    && !icon.is_empty()
                 {
-                    let data_uri =
-                        format!("data:{mime};base64,{}", BASE64_STANDARD.encode(&icon.bytes));
+                    let encode = |mime: Option<&str>, bytes: &[u8]| -> Option<String> {
+                        let m = mime?;
+                        (!bytes.is_empty())
+                            .then(|| format!("data:{m};base64,{}", BASE64_STANDARD.encode(bytes)))
+                    };
+                    let default_uri = encode(icon.mime.as_deref(), &icon.bytes);
+                    let light_uri = encode(icon.light_mime.as_deref(), &icon.light_bytes);
+                    let dark_uri = encode(icon.dark_mime.as_deref(), &icon.dark_bytes);
                     let _ = this.update(cx, |this, cx| {
                         if this.plugins.authority_generation != auth_gen {
                             return;
                         }
-                        this.nsh.market_icon_data_uris.insert(key, data_uri);
+                        if let Some(uri) = default_uri {
+                            this.nsh.market_icon_data_uris.insert(key.clone(), uri);
+                        }
+                        if let Some(uri) = light_uri {
+                            this.nsh
+                                .market_icon_data_uris
+                                .insert(format!("{key}:light"), uri);
+                        }
+                        if let Some(uri) = dark_uri {
+                            this.nsh
+                                .market_icon_data_uris
+                                .insert(format!("{key}:dark"), uri);
+                        }
                         cx.notify();
                     });
                 }
@@ -1125,6 +1382,25 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        // When driving a remote runtime and the user picked a local `.vbxpkg`
+        // archive file on this machine, inspect the archive locally first so
+        // the user still reviews & approves requested permissions before the
+        // archive bytes are uploaded to the remote authority.
+        let remote_local_archive = self.runtime.is_none()
+            && plugin_id.is_none()
+            && source_uri.as_deref().map(str::trim).is_some_and(|uri| {
+                !uri.is_empty()
+                    && !uri.starts_with("http://")
+                    && !uri.starts_with("https://")
+                    && std::path::Path::new(uri).is_file()
+            });
+        let local_inspect_home = remote_local_archive.then(|| {
+            self.plugin_theme_home_dir().unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".vibex"))
+                    .unwrap_or_else(std::env::temp_dir)
+            })
+        });
         let parsed_id = match plugin_id.as_deref() {
             Some(id) => match PluginId::parse(id) {
                 Ok(parsed) => Some(parsed),
@@ -1165,7 +1441,15 @@ impl ManagementCenter {
         };
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                backend.plugin().inspect_plugin_install(inspect_req).await
+                if let Some(home_dir) = local_inspect_home {
+                    let db_path = home_dir.join("vibex.db");
+                    let service = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
+                    service
+                        .inspect_plugin_install(inspect_req)
+                        .map_err(vibex_backend::BackendError::from)
+                } else {
+                    backend.plugin().inspect_plugin_install(inspect_req).await
+                }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -1216,6 +1500,123 @@ impl ManagementCenter {
         }));
     }
 
+    fn run_install_plugin_archive_upload(
+        &mut self,
+        archive_path: PathBuf,
+        approved_permissions: Vec<String>,
+        apply_theme: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let file_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("plugin.vbxpkg")
+            .to_owned();
+        self.set_plugin_busy(
+            "install",
+            None,
+            management_locale_text(
+                "Uploading & installing plugin archive...",
+                "正在上传并安装插件包...",
+                "正在上傳並安裝外掛包...",
+            )
+            .to_owned(),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                let bytes = std::fs::read(&archive_path).map_err(|err| {
+                    vibex_backend::BackendError::from(vibex_core::VibexError::storage(
+                        "plugin_archive_read_failed",
+                        format!("failed to read archive `{file_name}`: {err}"),
+                    ))
+                })?;
+                if bytes.len() > vibex_core::PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES {
+                    return Err(vibex_backend::BackendError::from(
+                        vibex_core::VibexError::validation(
+                            "plugin_archive_too_large",
+                            format!(
+                                "plugin archive exceeds maximum upload size ({} bytes)",
+                                vibex_core::PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES
+                            ),
+                        ),
+                    ));
+                }
+                let archive_base64 = BASE64_STANDARD.encode(&bytes);
+                let installed = backend
+                    .plugin()
+                    .install_plugin_archive_bytes(MutationRequest::new(
+                        vibex_core::PluginInstallArchiveBytesRequest {
+                            file_name,
+                            archive_base64,
+                            approved_permissions,
+                        },
+                    ))
+                    .await?;
+                let installed_detail = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest {
+                        plugin_id: installed.plugin_id.clone(),
+                    })
+                    .await
+                    .ok();
+                Ok((installed, installed_detail))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok((installed, installed_detail)) => {
+                        this.plugins.import_modal_open = false;
+                        this.plugins.import_report = None;
+                        this.plugins.theme_preview = None;
+                        if let Some(existing) = this
+                            .plugins
+                            .installed
+                            .iter_mut()
+                            .find(|p| p.plugin_id == installed.plugin_id)
+                        {
+                            *existing = installed.clone();
+                        } else {
+                            this.plugins.installed.push(installed.clone());
+                        }
+                        this.reload_desktop_plugin_themes(None, cx);
+                        if apply_theme && !installed.manifest.contributes.themes.is_empty() {
+                            let (light_id, dark_id) =
+                                crate::theme::resolved_plugin_theme_pair(&installed.slug);
+                            if light_id.is_some() || dark_id.is_some() {
+                                cx.emit(ManagementEvent::ApplyPluginTheme { light_id, dark_id });
+                            }
+                        }
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Uploaded and installed {name} v{version}",
+                                "已上传并安装 {name} v{version}",
+                                "已上傳並安裝 {name} v{version}",
+                            )
+                            .replace("{name}", &installed.display_name)
+                            .replace("{version}", &installed.installed_version),
+                        );
+                        if this.plugins.selected_detail_id.as_deref()
+                            == Some(installed.plugin_id.as_str())
+                            && let Some(detail) = installed_detail
+                        {
+                            this.plugins.detail_loading = false;
+                            this.plugins.installed_detail = Some(detail);
+                        }
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn run_install_plugin(
         &mut self,
         plugin_id: Option<String>,
@@ -1225,6 +1626,23 @@ impl ManagementCenter {
         apply_theme: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.runtime.is_none()
+            && plugin_id.is_none()
+            && let Some(local_path) = source_uri.as_deref().map(str::trim).filter(|uri| {
+                !uri.is_empty()
+                    && !uri.starts_with("http://")
+                    && !uri.starts_with("https://")
+                    && std::path::Path::new(uri).is_file()
+            })
+        {
+            self.run_install_plugin_archive_upload(
+                PathBuf::from(local_path),
+                approved_permissions,
+                apply_theme,
+                cx,
+            );
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -1599,33 +2017,20 @@ impl ManagementCenter {
     }
 
     fn run_connect_plugin_oauth(&mut self, plugin_id: String, cx: &mut Context<Self>) {
-        let Some(home_dir) = self.plugin_theme_home_dir() else {
-            self.plugins.error = Some(
-                management_locale_text(
-                    "OAuth connect is only available on a local Vibex runtime",
-                    "OAuth 授权仅支持本地 Vibex 运行时",
-                    "OAuth 授權僅支援本機 Vibex 執行環境",
-                )
-                .to_string(),
-            );
-            cx.notify();
+        let Some(backend) = self.backend.clone() else {
             return;
         };
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
             return;
         };
-        let Some(oauth) = self
+        let provider_name = self
             .plugins
             .installed_detail
             .as_ref()
             .filter(|d| d.plugin.plugin_id == parsed_id)
-            .and_then(|d| d.plugin.manifest.contributes.oauth.clone())
-        else {
-            self.plugins.error = Some("Plugin does not declare contributes.oauth".to_owned());
-            cx.notify();
-            return;
-        };
-        let provider_name = oauth.provider_name.clone();
+            .and_then(|d| d.plugin.manifest.contributes.oauth.as_ref())
+            .map(|o| o.provider_name.clone())
+            .unwrap_or_else(|| self.resolve_plugin_display_name(&plugin_id));
         self.set_plugin_busy(
             "oauth",
             Some(plugin_id.clone()),
@@ -1640,21 +2045,59 @@ impl ManagementCenter {
         );
         cx.notify();
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            enum ConnectOutcome {
+                Connected,
+                DeviceFlow(vibex_core::PluginOAuthDeviceAuthStart),
+            }
             let res = management_off_thread(cx, async move {
-                crate::plugin_host::oauth::run_plugin_oauth_connect(&home_dir, &parsed_id, &oauth)
-                    .await
-                    .map_err(|msg| {
-                        vibex_backend::BackendError::from(vibex_core::VibexError::process(
-                            "plugin_oauth_failed",
-                            msg,
-                        ))
-                    })
+                let params = backend
+                    .plugin()
+                    .prepare_plugin_oauth_connect(parsed_id.clone())
+                    .await?;
+                match params.oauth.grant_flow {
+                    vibex_core::PluginOAuthGrantFlow::ClientCredentials => {
+                        backend
+                            .plugin()
+                            .connect_plugin_oauth_client_credentials(MutationRequest::new(
+                                parsed_id,
+                            ))
+                            .await?;
+                        Ok(ConnectOutcome::Connected)
+                    }
+                    vibex_core::PluginOAuthGrantFlow::DeviceCode => {
+                        let start = backend
+                            .plugin()
+                            .start_plugin_oauth_device_flow(parsed_id)
+                            .await?;
+                        Ok(ConnectOutcome::DeviceFlow(start))
+                    }
+                    vibex_core::PluginOAuthGrantFlow::AuthorizationCode => {
+                        // Fetch non-secret OAuth parameters from the active authority
+                        // (local or remote), complete browser sign-in locally on the
+                        // desktop loopback / vibex:// listener, then send the
+                        // authorization code back to the authority so it performs the
+                        // token exchange with its Keychain-held `client_secret`.
+                        let exchange_req =
+                            crate::plugin_host::oauth::run_remote_plugin_oauth_connect(params)
+                                .await
+                                .map_err(|msg| {
+                                    vibex_backend::BackendError::from(
+                                        vibex_core::VibexError::process("plugin_oauth_failed", msg),
+                                    )
+                                })?;
+                        backend
+                            .plugin()
+                            .exchange_plugin_oauth_code(MutationRequest::new(exchange_req))
+                            .await?;
+                        Ok(ConnectOutcome::Connected)
+                    }
+                }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 this.clear_plugin_busy();
                 match res {
-                    Ok(_) => {
+                    Ok(ConnectOutcome::Connected) => {
                         this.plugins.error = None;
                         this.plugins.notice = Some(format!(
                             "{} {provider_name}",
@@ -1669,6 +2112,25 @@ impl ManagementCenter {
                         });
                         this.open_plugin_detail(plugin_id, false, cx);
                     }
+                    Ok(ConnectOutcome::DeviceFlow(start)) => {
+                        let device_code_id = start.device_code_id.clone();
+                        let interval_secs = start.interval_secs.max(2);
+                        let verification_uri = start
+                            .verification_uri_complete
+                            .unwrap_or(start.verification_uri);
+                        this.plugins.device_auth = Some(PluginDeviceAuthView {
+                            plugin_id: Some(plugin_id),
+                            provider_name: Some(provider_name),
+                            device_code_id: start.device_code_id,
+                            user_code: start.user_code,
+                            verification_uri,
+                            interval_secs: start.interval_secs,
+                            expires_at_ms: start.expires_at_ms,
+                            state: PluginPublisherDeviceAuthState::Pending,
+                            message: None,
+                        });
+                        this.start_device_auth_poll_loop(device_code_id, interval_secs, cx);
+                    }
                     Err(err) => this.plugins.error = Some(err.message),
                 }
                 cx.notify();
@@ -1677,7 +2139,7 @@ impl ManagementCenter {
     }
 
     fn run_disconnect_plugin_oauth(&mut self, plugin_id: String, cx: &mut Context<Self>) {
-        let Some(home_dir) = self.plugin_theme_home_dir() else {
+        let Some(backend) = self.backend.clone() else {
             return;
         };
         let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
@@ -1685,17 +2147,15 @@ impl ManagementCenter {
         };
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                let svc = vibex_config_switch::PluginConfigService::new(
-                    &home_dir,
-                    home_dir.join("vibex.db"),
-                );
-                svc.clear_plugin_oauth_tokens(&parsed_id)
-                    .map_err(vibex_backend::BackendError::from)
+                backend
+                    .plugin()
+                    .clear_plugin_oauth_tokens(MutationRequest::new(parsed_id))
+                    .await
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(_) => {
+                    Ok(()) => {
                         this.plugins.error = None;
                         this.plugins.notice = Some(
                             management_locale_text(
@@ -2357,28 +2817,22 @@ impl ManagementCenter {
         description: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.runtime.clone() else {
+        let Some(backend) = self.backend.clone() else {
             self.plugins.error = Some(
                 management_locale_text(
-                    "Local runtime required to scaffold a plugin",
-                    "创建插件脚手架需要本地运行时",
-                    "建立外掛鷹架需要本機執行階段",
+                    "Active runtime required to scaffold a plugin",
+                    "创建插件脚手架需要已连接的运行时",
+                    "建立外掛鷹架需要已連線的執行階段",
                 )
                 .to_owned(),
             );
             cx.notify();
             return;
         };
-        let home_dir = runtime.config().home_dir.clone();
-        let db_path = runtime.config().database_path.clone();
         let starter_tpl = match template {
-            PluginCreateStarterTemplate::NativeUi => {
-                vibex_config_switch::PluginStarterTemplate::NativeUi
-            }
-            PluginCreateStarterTemplate::Theme => vibex_config_switch::PluginStarterTemplate::Theme,
-            PluginCreateStarterTemplate::McpBundle => {
-                vibex_config_switch::PluginStarterTemplate::McpBundle
-            }
+            PluginCreateStarterTemplate::NativeUi => vibex_core::PluginStarterTemplate::NativeUi,
+            PluginCreateStarterTemplate::Theme => vibex_core::PluginStarterTemplate::Theme,
+            PluginCreateStarterTemplate::McpBundle => vibex_core::PluginStarterTemplate::McpBundle,
         };
         let publisher = self
             .plugins
@@ -2392,52 +2846,50 @@ impl ManagementCenter {
 
         self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                let svc = vibex_config_switch::PluginConfigService::new(home_dir, db_path);
-                let scaffolded = svc
-                    .scaffold_plugin(vibex_config_switch::PluginScaffoldRequest {
+                backend
+                    .plugin()
+                    .scaffold_plugin(MutationRequest::new(vibex_core::PluginScaffoldRequest {
                         template: starter_tpl,
                         slug,
                         name,
                         publisher,
                         description: Some(description),
                         target_parent_dir: None,
-                    })
-                    .map_err(vibex_backend::BackendError::from)?;
-                let approved_permissions: Vec<String> = scaffolded
-                    .manifest
-                    .capabilities
-                    .canonical_keys()
-                    .into_iter()
-                    .collect();
-                let installed = svc
-                    .attach_local_plugin(PluginLocalAttachRequest {
-                        directory: scaffolded.directory.clone(),
-                        created_by_session_id: None,
-                        approved_permissions,
-                    })
-                    .map_err(vibex_backend::BackendError::from)?;
-                Ok((scaffolded, installed))
+                    }))
+                    .await
             })
             .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.plugins.busy_action = None;
                 match res {
-                    Ok((scaffolded, installed)) => {
+                    Ok(scaffolded) => {
                         this.plugins.create_ai_modal_open = false;
                         this.plugins.sub_view = PluginsSubView::Installed;
                         this.plugins.notice = Some(
                             management_locale_text(
-                                "Created `{name}` in {dir} and attached in local dev mode with live hot reload.",
-                                "已在 {dir} 创建“{name}”并以本地开发热重载模式挂载。",
-                                "已在 {dir} 建立「{name}」並以本機開發熱重載模式掛載。",
+                                "Created `{name}` in {dir} and attached in dev mode with live hot reload.",
+                                "已在 {dir} 创建“{name}”并以开发热重载模式挂载。",
+                                "已在 {dir} 建立「{name}」並以開發熱重載模式掛載。",
                             )
-                            .replace("{name}", &installed.display_name)
+                            .replace("{name}", &scaffolded.manifest.name)
                             .replace("{dir}", &scaffolded.directory),
                         );
                         this.reload_desktop_plugin_themes(None, cx);
                         this.refresh_plugins_installed(cx);
-                        this.open_plugin_detail(installed.plugin_id.as_str().to_owned(), false, cx);
+                        this.open_plugin_detail(
+                            scaffolded.plugin_id.as_str().to_owned(),
+                            false,
+                            cx,
+                        );
+                        if !scaffolded.starter_prompt.trim().is_empty() {
+                            cx.emit(ManagementEvent::StartPluginAuthoringSession {
+                                plugin_id: scaffolded.plugin_id.as_str().to_owned(),
+                                directory: scaffolded.directory.clone(),
+                                prompt: scaffolded.starter_prompt.clone(),
+                                is_local: this.runtime.is_some(),
+                            });
+                        }
                     }
                     Err(err) => {
                         this.plugins.error = Some(err.message);
@@ -2468,6 +2920,8 @@ impl ManagementCenter {
                         let device_code_id = challenge.device_code_id.clone();
                         let interval_secs = challenge.interval_secs.max(2);
                         this.plugins.device_auth = Some(PluginDeviceAuthView {
+                            plugin_id: None,
+                            provider_name: Some("GitHub".to_owned()),
                             device_code_id: challenge.device_code_id,
                             user_code: challenge.user_code,
                             verification_uri: challenge.verification_uri,
@@ -2502,26 +2956,36 @@ impl ManagementCenter {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(delay_secs))
                     .await;
-                let still_active = this
+                let active_plugin_id = this
                     .read_with(cx, |this, _| {
                         this.plugins
                             .device_auth
                             .as_ref()
-                            .is_some_and(|a| a.device_code_id == device_code_id)
+                            .filter(|a| a.device_code_id == device_code_id)
+                            .map(|a| a.plugin_id.clone())
                     })
-                    .unwrap_or(false);
-                if !still_active {
+                    .ok()
+                    .flatten();
+                let Some(active_plugin_id) = active_plugin_id else {
                     break;
-                }
+                };
                 let backend_poll = backend.clone();
                 let id_poll = device_code_id.clone();
+                let is_plugin_oauth = active_plugin_id.is_some();
                 let res = management_off_thread(cx, async move {
-                    backend_poll
-                        .plugin()
-                        .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
-                            device_code_id: id_poll,
-                        })
-                        .await
+                    if is_plugin_oauth {
+                        backend_poll
+                            .plugin()
+                            .poll_plugin_oauth_device_flow(id_poll)
+                            .await
+                    } else {
+                        backend_poll
+                            .plugin()
+                            .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                                device_code_id: id_poll,
+                            })
+                            .await
+                    }
                 })
                 .await;
 
@@ -2530,17 +2994,42 @@ impl ManagementCenter {
                     if let Ok(status) = res {
                         match status.state {
                             PluginPublisherDeviceAuthState::Authorized => {
+                                let completed_plugin = this
+                                    .plugins
+                                    .device_auth
+                                    .as_ref()
+                                    .and_then(|v| v.plugin_id.clone());
+                                let completed_provider = this
+                                    .plugins
+                                    .device_auth
+                                    .as_ref()
+                                    .and_then(|v| v.provider_name.clone());
                                 this.plugins.device_auth = None;
                                 this.plugins.device_auth_poll_task = None;
-                                this.plugins.notice = status
-                                    .account
-                                    .as_ref()
-                                    .map(|a| format!("Connected GitHub publisher @{}", a.handle));
-                                this.refresh_published_plugins(cx);
-                                if let Some(pending_dir) =
-                                    this.plugins.pending_publish_after_auth.take()
-                                {
-                                    this.open_publish_modal_direct(pending_dir, cx);
+                                if let Some(pid) = completed_plugin {
+                                    let label = completed_provider.unwrap_or_else(|| pid.clone());
+                                    this.plugins.notice = Some(format!(
+                                        "{} {label}",
+                                        management_locale_text(
+                                            "Connected OAuth account:",
+                                            "已完成 OAuth 连接：",
+                                            "已完成 OAuth 連線：",
+                                        )
+                                    ));
+                                    cx.emit(ManagementEvent::PluginSettingsChanged {
+                                        plugin_id: pid.clone(),
+                                    });
+                                    this.open_plugin_detail(pid, false, cx);
+                                } else {
+                                    this.plugins.notice = status.account.as_ref().map(|a| {
+                                        format!("Connected GitHub publisher @{}", a.handle)
+                                    });
+                                    this.refresh_published_plugins(cx);
+                                    if let Some(pending_dir) =
+                                        this.plugins.pending_publish_after_auth.take()
+                                    {
+                                        this.open_publish_modal_direct(pending_dir, cx);
+                                    }
                                 }
                                 done = true;
                             }
@@ -2579,15 +3068,27 @@ impl ManagementCenter {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let is_plugin_oauth = self
+            .plugins
+            .device_auth
+            .as_ref()
+            .is_some_and(|a| a.device_code_id == device_code_id && a.plugin_id.is_some());
         let auth_gen = self.plugins.authority_generation;
         cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                backend
-                    .plugin()
-                    .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
-                        device_code_id,
-                    })
-                    .await
+                if is_plugin_oauth {
+                    backend
+                        .plugin()
+                        .poll_plugin_oauth_device_flow(device_code_id)
+                        .await
+                } else {
+                    backend
+                        .plugin()
+                        .poll_publisher_device_auth(PluginPublisherDeviceAuthPollRequest {
+                            device_code_id,
+                        })
+                        .await
+                }
             })
             .await;
             let _ = this.update(cx, |this, cx| {
@@ -2596,11 +3097,39 @@ impl ManagementCenter {
                 }
                 if let Ok(status) = res {
                     if status.state == PluginPublisherDeviceAuthState::Authorized {
+                        let completed_plugin = this
+                            .plugins
+                            .device_auth
+                            .as_ref()
+                            .and_then(|v| v.plugin_id.clone());
+                        let completed_provider = this
+                            .plugins
+                            .device_auth
+                            .as_ref()
+                            .and_then(|v| v.provider_name.clone());
                         this.plugins.device_auth = None;
                         this.plugins.device_auth_poll_task = None;
-                        this.refresh_published_plugins(cx);
-                        if let Some(pending_dir) = this.plugins.pending_publish_after_auth.take() {
-                            this.open_publish_modal_direct(pending_dir, cx);
+                        if let Some(pid) = completed_plugin {
+                            let label = completed_provider.unwrap_or_else(|| pid.clone());
+                            this.plugins.notice = Some(format!(
+                                "{} {label}",
+                                management_locale_text(
+                                    "Connected OAuth account:",
+                                    "已完成 OAuth 连接：",
+                                    "已完成 OAuth 連線：",
+                                )
+                            ));
+                            cx.emit(ManagementEvent::PluginSettingsChanged {
+                                plugin_id: pid.clone(),
+                            });
+                            this.open_plugin_detail(pid, false, cx);
+                        } else {
+                            this.refresh_published_plugins(cx);
+                            if let Some(pending_dir) =
+                                this.plugins.pending_publish_after_auth.take()
+                            {
+                                this.open_publish_modal_direct(pending_dir, cx);
+                            }
                         }
                     } else if let Some(view) = this.plugins.device_auth.as_mut() {
                         view.state = status.state;
@@ -2664,6 +3193,7 @@ impl ManagementCenter {
             release_notes: String::new(),
             submit_registry_pr: true,
             report: None,
+            files: Vec::new(),
             busy: false,
             published_result: None,
         });
@@ -2707,23 +3237,127 @@ impl ManagementCenter {
         .detach();
     }
 
+    fn run_reload_local_plugin(
+        &mut self,
+        plugin_id: String,
+        directory: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let Ok(parsed_id) = PluginId::parse(plugin_id.clone()) else {
+            return;
+        };
+        self.set_plugin_busy(
+            "reload",
+            Some(plugin_id.clone()),
+            management_locale_text(
+                "Reloading local plugin...",
+                "正在重载本地插件...",
+                "正在重載本機外掛...",
+            ),
+        );
+        cx.notify();
+        self.plugins.action_task = Some(cx.spawn(async move |this, cx| {
+            let res = management_off_thread(cx, async move {
+                // Preserve already-granted permissions while keeping any newly
+                // added manifest capabilities denied closed until approved.
+                let approved_permissions = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest {
+                        plugin_id: parsed_id,
+                    })
+                    .await
+                    .ok()
+                    .map(|detail| {
+                        detail
+                            .permissions
+                            .into_iter()
+                            .filter(|g| g.granted)
+                            .map(|g| g.capability_key)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let installed = backend
+                    .plugin()
+                    .attach_local_plugin(MutationRequest::new(PluginLocalAttachRequest {
+                        directory,
+                        created_by_session_id: None,
+                        approved_permissions,
+                    }))
+                    .await?;
+                let detail = backend
+                    .plugin()
+                    .get_plugin_detail(PluginDetailRequest {
+                        plugin_id: installed.plugin_id.clone(),
+                    })
+                    .await
+                    .ok();
+                Ok::<_, vibex_backend::BackendError>((installed, detail))
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.clear_plugin_busy();
+                match res {
+                    Ok((installed, detail)) => {
+                        if let Some(existing) = this
+                            .plugins
+                            .installed
+                            .iter_mut()
+                            .find(|p| p.plugin_id == installed.plugin_id)
+                        {
+                            *existing = installed.clone();
+                        }
+                        if this.plugins.selected_detail_id.as_deref()
+                            == Some(installed.plugin_id.as_str())
+                            && let Some(detail) = detail
+                        {
+                            this.plugins.installed_detail = Some(detail);
+                        }
+                        this.plugins.notice = Some(
+                            management_locale_text(
+                                "Reloaded {name} v{version}",
+                                "已重载 {name} v{version}",
+                                "已重載 {name} v{version}",
+                            )
+                            .replace("{name}", &installed.display_name)
+                            .replace("{version}", &installed.installed_version),
+                        );
+                        this.reload_desktop_plugin_themes(None, cx);
+                        cx.emit(ManagementEvent::PluginsCatalogChanged);
+                        this.refresh_plugins_installed(cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.plugins.error = Some(err.message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn run_check_publish_plugin_folder(&mut self, directory: String, cx: &mut Context<Self>) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        let dir_for_inventory = directory.clone();
         cx.spawn(async move |this, cx| {
             let res = management_off_thread(cx, async move {
-                backend
+                let report = backend
                     .plugin()
                     .check_local_plugin(PluginLocalCheckRequest { directory })
-                    .await
+                    .await?;
+                let files =
+                    collect_publish_preview_file_list(std::path::Path::new(&dir_for_inventory));
+                Ok::<_, vibex_backend::BackendError>((report, files))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(report) => {
+                    Ok((report, files)) => {
                         if let Some(modal) = this.plugins.publish_modal.as_mut() {
                             modal.report = Some(report);
+                            modal.files = files;
                         }
                     }
                     Err(err) => this.plugins.error = Some(err.message),
@@ -2884,5 +3518,122 @@ impl ManagementCenter {
                 cx.notify();
             });
         }));
+    }
+}
+
+fn collect_publish_preview_file_list(root: &std::path::Path) -> Vec<String> {
+    const MAX_PREVIEW_FILES: usize = 40;
+    const MAX_DEPTH: usize = 10;
+
+    fn walk(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+        if depth > MAX_DEPTH || out.len() >= MAX_PREVIEW_FILES {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<std::path::PathBuf> =
+            entries.flatten().map(|entry| entry.path()).collect();
+        children.sort();
+        for path in children {
+            if out.len() >= MAX_PREVIEW_FILES {
+                break;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
+            if matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | ".DS_Store"
+            ) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(root, &path, depth + 1, out);
+            } else if meta.is_file()
+                && let Ok(rel) = path.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(root, root, 0, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_host_state_reset_preserves_user_favorites_across_instance_switch() {
+        let mut state = PluginCenterHostState::default();
+        state
+            .favorite_plugin_ids
+            .insert("vibex-ai.notion-connector".to_owned());
+        state.favorites_path = Some(PathBuf::from("/tmp/management-plugin-favorites.json"));
+        state.initialized = true;
+
+        state.reset_for_instance_switch();
+
+        assert!(!state.initialized);
+        assert!(
+            state
+                .favorite_plugin_ids
+                .contains("vibex-ai.notion-connector"),
+            "user plugin favorites should survive authority switches"
+        );
+        assert_eq!(
+            state.favorites_path.as_deref(),
+            Some(std::path::Path::new(
+                "/tmp/management-plugin-favorites.json"
+            ))
+        );
+    }
+
+    #[gpui::test]
+    fn toggle_plugin_favorite_persists_and_reloads_from_local_home(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = tempfile::tempdir().unwrap();
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+
+        center.update(cx, |center, cx| {
+            center.local_home_dir = Some(dir.path().to_path_buf());
+            center.toggle_plugin_favorite("vibex-ai.todo".to_owned(), cx);
+            assert!(
+                center
+                    .build_plugins_slice()
+                    .favorite_plugin_ids
+                    .contains("vibex-ai.todo")
+            );
+
+            // Simulate a fresh load from disk.
+            center.plugins.favorite_plugin_ids.clear();
+            center.plugins.favorites_path = None;
+            center.ensure_plugin_favorites_loaded();
+            assert!(
+                center.plugins.favorite_plugin_ids.contains("vibex-ai.todo"),
+                "favorited plugin should reload from management-plugin-favorites.json"
+            );
+
+            // Toggling again removes the favorite and updates disk.
+            center.toggle_plugin_favorite("vibex-ai.todo".to_owned(), cx);
+            assert!(!center.plugins.favorite_plugin_ids.contains("vibex-ai.todo"));
+        });
+
+        let saved: Vec<String> = serde_json::from_slice(
+            &std::fs::read(dir.path().join("management-plugin-favorites.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(saved.is_empty());
     }
 }

@@ -5,17 +5,20 @@
 //! can be bounded, deduplicated and routed through the same canonical event
 //! pipeline without leaking provider payloads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt as _;
+use tokio::process::Command;
 use vibex_agent::{RuntimeMetricName, RuntimeMetricResult, RuntimeObservability};
 use vibex_core::ToolCallStatus;
 
@@ -24,6 +27,9 @@ use crate::{AgentEventInput, AgentEventInputSource};
 const MAX_ID_LEN: usize = 160;
 const MAX_TITLE_LEN: usize = 512;
 const MAX_TEXT_LEN: usize = 8 * 1024;
+const MAX_CLAUDE_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LIVE_PROMPT_FINGERPRINTS: usize = 1024;
+const MAX_SEEN_EVENT_IDS: usize = 16_384;
 const FINGERPRINT_DOMAIN: &[u8] = b"vibex/claude-prompt-fingerprint/v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,10 +321,133 @@ pub fn claude_prompt_fingerprint(text: &str) -> String {
     )
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+struct BoundedFifoSet {
+    entries: HashSet<String>,
+    order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl BoundedFifoSet {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashSet::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn contains(&self, value: &str) -> bool {
+        self.entries.contains(value)
+    }
+
+    fn insert(&mut self, value: String) -> bool {
+        if self.capacity == 0 {
+            return true;
+        }
+        if self.entries.contains(&value) {
+            return false;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(value.clone());
+        self.entries.insert(value)
+    }
+}
+
+#[derive(Debug)]
 pub struct ClaudeTranscriptDeduper {
-    seen_event_ids: BTreeSet<String>,
-    live_prompt_fingerprints: BTreeSet<String>,
+    seen_event_ids: BoundedFifoSet,
+    live_prompt_fingerprints: BoundedFifoSet,
+}
+
+impl Default for ClaudeTranscriptDeduper {
+    fn default() -> Self {
+        Self {
+            seen_event_ids: BoundedFifoSet::new(MAX_SEEN_EVENT_IDS),
+            live_prompt_fingerprints: BoundedFifoSet::new(MAX_LIVE_PROMPT_FINGERPRINTS),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedTranscriptLine {
+    Eof,
+    Partial,
+    Complete,
+    OversizedComplete,
+    OversizedPartial,
+}
+
+fn drain_until_newline<R: BufRead>(reader: &mut R) -> std::io::Result<bool> {
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        if let Some(pos) = chunk.iter().position(|&byte| byte == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(true);
+        }
+        let len = chunk.len();
+        reader.consume(len);
+    }
+}
+
+fn read_bounded_transcript_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedTranscriptLine> {
+    buf.clear();
+    let mut saw_any = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if chunk.is_empty() {
+            return Ok(if saw_any {
+                BoundedTranscriptLine::Partial
+            } else {
+                BoundedTranscriptLine::Eof
+            });
+        }
+        saw_any = true;
+        let (consume_len, found_newline) = match chunk.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (chunk.len(), false),
+        };
+        if buf.len().saturating_add(consume_len) > max_bytes {
+            buf.clear();
+            buf.shrink_to_fit();
+            reader.consume(consume_len);
+            if found_newline {
+                return Ok(BoundedTranscriptLine::OversizedComplete);
+            }
+            let ended = drain_until_newline(reader)?;
+            return Ok(if ended {
+                BoundedTranscriptLine::OversizedComplete
+            } else {
+                BoundedTranscriptLine::OversizedPartial
+            });
+        }
+        buf.extend_from_slice(&chunk[..consume_len]);
+        reader.consume(consume_len);
+        if found_newline {
+            return Ok(BoundedTranscriptLine::Complete);
+        }
+    }
 }
 
 /// Incremental, read-only JSONL tail reader used by Claude background/task
@@ -328,6 +457,7 @@ pub struct ClaudeTranscriptDeduper {
 pub struct ClaudeTranscriptTailWatcher {
     path: PathBuf,
     offset: u64,
+    skipping_oversized_line: bool,
     deduper: ClaudeTranscriptDeduper,
     observability: Option<Arc<RuntimeObservability>>,
 }
@@ -337,6 +467,7 @@ impl ClaudeTranscriptTailWatcher {
         Self {
             path: path.into(),
             offset: 0,
+            skipping_oversized_line: false,
             deduper: ClaudeTranscriptDeduper::default(),
             observability: None,
         }
@@ -349,6 +480,7 @@ impl ClaudeTranscriptTailWatcher {
         Self {
             path: path.into(),
             offset: 0,
+            skipping_oversized_line: false,
             deduper: ClaudeTranscriptDeduper::default(),
             observability: Some(observability),
         }
@@ -357,6 +489,7 @@ impl ClaudeTranscriptTailWatcher {
     pub fn relocate(&mut self, path: impl Into<PathBuf>) {
         self.path = path.into();
         self.offset = 0;
+        self.skipping_oversized_line = false;
         self.deduper = ClaudeTranscriptDeduper::default();
     }
 
@@ -365,6 +498,13 @@ impl ClaudeTranscriptTailWatcher {
     }
 
     pub fn poll(&mut self) -> Result<Vec<ClaudeTranscriptEvent>, String> {
+        self.poll_with_line_limit(MAX_CLAUDE_TRANSCRIPT_LINE_BYTES)
+    }
+
+    fn poll_with_line_limit(
+        &mut self,
+        max_line_bytes: usize,
+    ) -> Result<Vec<ClaudeTranscriptEvent>, String> {
         let mut file = File::open(&self.path).map_err(|_| "transcript_open_failed".to_string())?;
         let metadata = file
             .metadata()
@@ -372,37 +512,63 @@ impl ClaudeTranscriptTailWatcher {
         let length = metadata.len();
         if length < self.offset {
             self.offset = 0;
+            self.skipping_oversized_line = false;
             self.deduper = ClaudeTranscriptDeduper::default();
         }
         file.seek(SeekFrom::Start(self.offset))
             .map_err(|_| "transcript_seek_failed".to_string())?;
         let mut reader = BufReader::new(file);
+        let mut line_buf = Vec::new();
         let mut events = Vec::new();
         loop {
+            if self.skipping_oversized_line {
+                let ended = drain_until_newline(&mut reader)
+                    .map_err(|_| "transcript_read_failed".to_string())?;
+                self.offset = reader
+                    .stream_position()
+                    .map_err(|_| "transcript_position_failed".to_string())?;
+                if ended {
+                    self.skipping_oversized_line = false;
+                    continue;
+                }
+                break;
+            }
             let before = reader
                 .stream_position()
                 .map_err(|_| "transcript_position_failed".to_string())?;
-            let mut line = String::new();
-            let read = reader
-                .read_line(&mut line)
-                .map_err(|_| "transcript_read_failed".to_string())?;
-            if read == 0 {
-                self.offset = before;
-                break;
-            }
-            let after = reader
-                .stream_position()
-                .map_err(|_| "transcript_position_failed".to_string())?;
-            self.offset = after;
-            if !line.ends_with('\n') {
-                // Keep a partial final line for the next poll.
-                self.offset = before;
-                break;
-            }
-            if let Some(event) = parse_claude_transcript_line(line.trim_end())?
-                && self.deduper.should_emit(&event)
+            match read_bounded_transcript_line(&mut reader, &mut line_buf, max_line_bytes)
+                .map_err(|_| "transcript_read_failed".to_string())?
             {
-                events.push(event);
+                BoundedTranscriptLine::Eof | BoundedTranscriptLine::Partial => {
+                    // Keep a partial final line for the next poll.
+                    self.offset = before;
+                    break;
+                }
+                BoundedTranscriptLine::OversizedComplete => {
+                    self.offset = reader
+                        .stream_position()
+                        .map_err(|_| "transcript_position_failed".to_string())?;
+                    continue;
+                }
+                BoundedTranscriptLine::OversizedPartial => {
+                    self.offset = reader
+                        .stream_position()
+                        .map_err(|_| "transcript_position_failed".to_string())?;
+                    self.skipping_oversized_line = true;
+                    break;
+                }
+                BoundedTranscriptLine::Complete => {
+                    self.offset = reader
+                        .stream_position()
+                        .map_err(|_| "transcript_position_failed".to_string())?;
+                    let line = std::str::from_utf8(&line_buf)
+                        .map_err(|_| "transcript_read_failed".to_string())?;
+                    if let Some(event) = parse_claude_transcript_line(line.trim_end())?
+                        && self.deduper.should_emit(&event)
+                    {
+                        events.push(event);
+                    }
+                }
             }
         }
         if !events.is_empty()
@@ -471,6 +637,78 @@ pub enum ClaudeAcpSmokeError {
     AdapterUnavailable(String),
 }
 
+const CLAUDE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLAUDE_VERSION_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
+
+async fn read_bounded_probe_stdout(
+    mut stdout: tokio::process::ChildStdout,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut captured = Vec::new();
+    (&mut stdout)
+        .take(limit as u64)
+        .read_to_end(&mut captured)
+        .await?;
+    let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+    Ok(captured)
+}
+
+async fn probe_claude_acp_version(
+    command: &str,
+    timeout: Duration,
+) -> Result<Option<String>, ClaudeAcpSmokeError> {
+    let mut version_command = Command::new(command);
+    version_command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    crate::process_environment::sanitize_inherited_appimage_environment(
+        version_command.as_std_mut(),
+    );
+    let mut child = crate::process_environment::spawn_acp_tokio_command(version_command)
+        .map_err(|error| ClaudeAcpSmokeError::AdapterUnavailable(error.to_string()))?;
+    let stdout = child.stdout.take();
+    let outcome = tokio::time::timeout(timeout, async {
+        let stdout_fut = async {
+            match stdout {
+                Some(stdout) => {
+                    read_bounded_probe_stdout(stdout, CLAUDE_VERSION_PROBE_MAX_STDOUT_BYTES).await
+                }
+                None => Ok(Vec::new()),
+            }
+        };
+        tokio::join!(child.wait(), stdout_fut)
+    })
+    .await;
+
+    let (status_result, stdout_result) = match outcome {
+        Ok(results) => results,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(ClaudeAcpSmokeError::AdapterUnavailable(format!(
+                "adapter version probe timed out after {}ms",
+                timeout.as_millis()
+            )));
+        }
+    };
+
+    let status = status_result
+        .map_err(|error| ClaudeAcpSmokeError::AdapterUnavailable(error.to_string()))?;
+    if !status.success() {
+        return Err(ClaudeAcpSmokeError::AdapterUnavailable(
+            "adapter version probe returned a failure status".to_string(),
+        ));
+    }
+    let stdout_bytes = stdout_result
+        .map_err(|error| ClaudeAcpSmokeError::AdapterUnavailable(error.to_string()))?;
+    Ok(String::from_utf8(stdout_bytes)
+        .ok()
+        .map(|value| bounded_text(value, MAX_TITLE_LEN)))
+}
+
 /// Explicit real-adapter smoke entry point. It is intentionally never called
 /// by default tests; the command only probes the configured adapter binary and
 /// leaves credentials and transcript files untouched.
@@ -481,24 +719,12 @@ pub async fn run_claude_agent_acp_smoke(
         .map_err(|error| ClaudeAcpSmokeError::Workspace(error.to_string()))?;
     let command = std::env::var("VIBEX_CLAUDE_ACP_COMMAND")
         .unwrap_or_else(|_| "claude-agent-acp".to_string());
-    let mut version_command = Command::new(&command);
-    version_command.arg("--version");
-    crate::process_environment::sanitize_inherited_appimage_environment(&mut version_command);
-    let output = version_command
-        .output()
-        .map_err(|error| ClaudeAcpSmokeError::AdapterUnavailable(error.to_string()))?;
-    if !output.status.success() {
-        return Err(ClaudeAcpSmokeError::AdapterUnavailable(
-            "adapter version probe returned a failure status".to_string(),
-        ));
-    }
+    let version_output = probe_claude_acp_version(&command, CLAUDE_VERSION_PROBE_TIMEOUT).await?;
     Ok(ClaudeAcpSmokeResult {
         command,
         workspace_path,
         prompt: prompt.unwrap_or_else(|| "Reply with a Claude ACP smoke marker.".to_string()),
-        version_output: String::from_utf8(output.stdout)
-            .ok()
-            .map(|value| bounded_text(value, MAX_TITLE_LEN)),
+        version_output,
         started: true,
     })
 }
@@ -758,5 +984,235 @@ mod tests {
         .unwrap();
         watcher.relocate(&other);
         assert_eq!(watcher.poll().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn transcript_tail_watcher_skips_oversized_lines_and_preserves_partial_holdback() {
+        use std::io::Write as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bounded.jsonl");
+        let mut watcher = ClaudeTranscriptTailWatcher::new(&path);
+
+        // 1. Write a >16 MiB line followed by a normal line and a partial line.
+        {
+            let mut file = File::create(&path).unwrap();
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..((MAX_CLAUDE_TRANSCRIPT_LINE_BYTES / chunk.len()) + 1) {
+                file.write_all(&chunk).unwrap();
+            }
+            file.write_all(b"\n").unwrap();
+            file.write_all(
+                br#"{"type":"assistant","uuid":"after-huge","message":{"content":"ok"}}"#,
+            )
+            .unwrap();
+            file.write_all(b"\n").unwrap();
+            // Partial normal line without trailing newline must be held back.
+            file.write_all(br#"{"type":"user","uuid":"partial-1","message":{"content":"hi"}}"#)
+                .unwrap();
+            file.flush().unwrap();
+        }
+
+        let first = watcher.poll().unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].native_event_id, "after-huge");
+
+        // Completing the partial line emits it on the next poll.
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(b"\n").unwrap();
+            file.flush().unwrap();
+        }
+        let second = watcher.poll().unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].native_event_id, "partial-1");
+
+        // 2. Oversized partial line (no newline yet at EOF) skips safely across
+        // polls and resumes streaming once terminated by `\n`.
+        let split_path = directory.path().join("split-oversized.jsonl");
+        let mut split_watcher = ClaudeTranscriptTailWatcher::new(&split_path);
+        std::fs::write(&split_path, vec![b'a'; 200]).unwrap();
+        assert!(split_watcher.poll_with_line_limit(128).unwrap().is_empty());
+        assert!(split_watcher.skipping_oversized_line);
+
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&split_path)
+                .unwrap();
+            file.write_all(b"still-oversized\n").unwrap();
+            file.write_all(
+                br#"{"type":"assistant","uuid":"after-split","message":{"content":"resumed"}}"#,
+            )
+            .unwrap();
+            file.write_all(b"\n").unwrap();
+            file.flush().unwrap();
+        }
+        let resumed = split_watcher.poll_with_line_limit(128).unwrap();
+        assert!(!split_watcher.skipping_oversized_line);
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].native_event_id, "after-split");
+
+        // 3. Truncating the file resets offset, skipping state, and deduper.
+        std::fs::write(
+            &split_path,
+            "{\"type\":\"assistant\",\"uuid\":\"after-split\",\"message\":{\"content\":\"replayed\"}}\n",
+        )
+        .unwrap();
+        let truncated = split_watcher.poll_with_line_limit(128).unwrap();
+        assert_eq!(truncated.len(), 1);
+        assert_eq!(truncated[0].native_event_id, "after-split");
+    }
+
+    #[test]
+    fn transcript_deduper_caps_sets_with_fifo_eviction() {
+        let mut deduper = ClaudeTranscriptDeduper::default();
+
+        // Fill live_prompt_fingerprints to capacity.
+        for idx in 0..MAX_LIVE_PROMPT_FINGERPRINTS {
+            deduper.observe_live_prompt(&format!("prompt-{idx}"));
+        }
+        // Re-observing an existing prompt must not evict older entries.
+        deduper.observe_live_prompt("prompt-0");
+        assert_eq!(
+            deduper.live_prompt_fingerprints.entries.len(),
+            MAX_LIVE_PROMPT_FINGERPRINTS
+        );
+        assert_eq!(
+            deduper.live_prompt_fingerprints.order.len(),
+            MAX_LIVE_PROMPT_FINGERPRINTS
+        );
+
+        // One more distinct prompt evicts prompt-0 (FIFO) while retaining prompt-1.
+        deduper.observe_live_prompt("prompt-overflow");
+        assert_eq!(
+            deduper.live_prompt_fingerprints.entries.len(),
+            MAX_LIVE_PROMPT_FINGERPRINTS
+        );
+        assert!(
+            !deduper
+                .live_prompt_fingerprints
+                .contains(&claude_prompt_fingerprint("prompt-0"))
+        );
+        assert!(
+            deduper
+                .live_prompt_fingerprints
+                .contains(&claude_prompt_fingerprint("prompt-1"))
+        );
+        assert!(
+            deduper
+                .live_prompt_fingerprints
+                .contains(&claude_prompt_fingerprint("prompt-overflow"))
+        );
+
+        // Fill seen_event_ids to capacity and verify FIFO eviction.
+        let make_event = |id: &str| ClaudeTranscriptEvent {
+            native_event_id: id.to_string(),
+            session_id: None,
+            kind: ClaudeTranscriptEventKind::AgentMessage,
+            text: None,
+            prompt_fingerprint: None,
+            tool_name: None,
+            status: ToolCallStatus::Completed,
+            raw: Value::Null,
+        };
+        for idx in 0..MAX_SEEN_EVENT_IDS {
+            assert!(deduper.should_emit(&make_event(&format!("ev-{idx}"))));
+        }
+        assert!(!deduper.should_emit(&make_event("ev-0")));
+        assert!(deduper.should_emit(&make_event("ev-overflow")));
+        assert_eq!(deduper.seen_event_ids.entries.len(), MAX_SEEN_EVENT_IDS);
+        assert_eq!(deduper.seen_event_ids.order.len(), MAX_SEEN_EVENT_IDS);
+        // ev-0 was evicted (FIFO) and can be seen again; ev-1 is still deduplicated.
+        assert!(!deduper.should_emit(&make_event("ev-1")));
+        assert!(deduper.should_emit(&make_event("ev-0")));
+    }
+
+    #[tokio::test]
+    async fn claude_version_probe_reports_missing_binary() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("does-not-exist-claude-agent-acp");
+        let err = probe_claude_acp_version(missing.to_str().unwrap(), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClaudeAcpSmokeError::AdapterUnavailable(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_version_probe_handles_success_failure_and_timeout() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Instant;
+
+        fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+
+        // Successful `--version` probe.
+        let ok_script = write_script(
+            dir.path(),
+            "claude-ok.sh",
+            "#!/bin/sh\nif [ \"$1\" != \"--version\" ]; then exit 2; fi\nprintf 'claude-agent-acp 2.3.4\\n'\n",
+        );
+        let version = probe_claude_acp_version(ok_script.to_str().unwrap(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(version.as_deref(), Some("claude-agent-acp 2.3.4"));
+
+        // Non-zero exit status fails with `AdapterUnavailable`.
+        let fail_script = write_script(dir.path(), "claude-fail.sh", "#!/bin/sh\nexit 1\n");
+        let fail_err =
+            probe_claude_acp_version(fail_script.to_str().unwrap(), Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert!(matches!(
+            fail_err,
+            ClaudeAcpSmokeError::AdapterUnavailable(_)
+        ));
+
+        // Hanging probe times out quickly and kills/reaps the child.
+        let pid_file = dir.path().join("hang.pid");
+        let hang_script = write_script(
+            dir.path(),
+            "claude-hang.sh",
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let started = Instant::now();
+        let timeout_err =
+            probe_claude_acp_version(hang_script.to_str().unwrap(), Duration::from_millis(250))
+                .await
+                .unwrap_err();
+        match timeout_err {
+            ClaudeAcpSmokeError::AdapterUnavailable(msg) => {
+                assert!(
+                    msg.contains("timed out"),
+                    "expected timeout diagnostic in error message, got: {msg}"
+                );
+            }
+            other => panic!("expected AdapterUnavailable on timeout, got: {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hanging version probe should time out promptly, elapsed={:?}",
+            started.elapsed()
+        );
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>()
+        {
+            // SAFETY: signal 0 only checks process existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "timed-out probe child pid {pid} must be killed");
+        }
     }
 }

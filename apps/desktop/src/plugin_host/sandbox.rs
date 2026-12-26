@@ -9,15 +9,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use nsh_core::access::Capabilities as NshCapabilities;
-use nsh_engine::{Bundle, Limits, Policy};
+use nsh_core::element::description::SetDescription;
+use nsh_engine::{BYTECODE_VERSION, Bundle, Chunk, Limits, Policy};
 use serde_json::{Value, json};
 use url::Url;
+use vibex_config_switch::PluginBytecodeCache;
 use vibex_core::{
-    PluginHttpRule, PluginId, PluginManifest, PluginSourceKind, VibexError, VibexResult,
-    is_safe_plugin_relative_path,
+    PLUGIN_VIRTUAL_SHIM_VERSION, PluginHttpRule, PluginId, PluginManifest, PluginSourceKind,
+    PluginUiShimProfile, VibexError, VibexResult, is_cloud_metadata_host,
+    is_safe_plugin_relative_path, is_valid_plugin_private_host_pattern, plugin_virtual_shim_chunks,
 };
 
 /// Default per-instance QuickJS heap ceiling (64 MiB).
@@ -41,7 +45,8 @@ pub const PLUGIN_WORKSPACE_FILE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Canonical list of all `@vibex/api` `HostChannel` RPC method names.
 pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
-    // Host environment & own settings (always-allowed read-only)
+    // Host environment, capability negotiation & own settings (always-allowed read-only)
+    "vibex.app.capabilities",
     "vibex.app.locale",
     "vibex.app.settings",
     // Workspace
@@ -51,13 +56,14 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.workspace.readFile",
     "vibex.workspace.writeFile",
     "vibex.workspace.openFileAt",
-    // Git
+    // Git & Forge
     "vibex.git.status",
     "vibex.git.diff",
     "vibex.git.branches",
     "vibex.git.log",
     "vibex.git.stage",
     "vibex.git.commit",
+    "vibex.git.forge.summary",
     // Agent & Bot
     "vibex.agent.activeSession",
     "vibex.agent.usageSnapshot",
@@ -74,6 +80,7 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.bot.subscribeTimeline",
     // UI
     "vibex.ui.toast",
+    "vibex.ui.confirm",
     "vibex.ui.openSlot",
     "vibex.ui.closeSlot",
     "vibex.ui.openWindow",
@@ -90,6 +97,7 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     "vibex.storage.kv.delete",
     "vibex.storage.kv.list",
     "vibex.secrets.has",
+    "vibex.secrets.requestSet",
     "vibex.http.request",
     "vibex.auth.status",
     "vibex.auth.connect",
@@ -97,6 +105,7 @@ pub const ALL_VIBEX_HOST_METHODS: &[&str] = &[
     // MCP
     "vibex.mcp.status",
     "vibex.mcp.listOwnTools",
+    "vibex.mcp.callOwnTool",
 ];
 
 /// Returns the authoritative QuickJS resource limits from
@@ -150,6 +159,8 @@ pub struct EffectivePluginGrants {
     pub allowed_host_rpcs: BTreeSet<String>,
     pub allowed_http_hosts: Vec<String>,
     pub allowed_http_rules: Vec<PluginHttpRule>,
+    pub allowed_private_hosts: Vec<String>,
+    pub allow_insecure_private_http: bool,
     pub allowed_sockets: Vec<String>,
     pub allowed_open_url_schemes: Vec<String>,
     pub max_windows: u8,
@@ -205,9 +216,10 @@ impl EffectivePluginGrants {
         let has_key = |k: &str| granted_keys.contains(k);
 
         let mut allowed_host_rpcs = BTreeSet::new();
-        // Zero-privilege host environment metadata and the plugin's own
-        // non-secret settings are always readable so every UI plugin can
-        // localize cleanly and honor its declared settingsSchema.
+        // Zero-privilege host environment metadata, capability negotiation, and
+        // the plugin's own non-secret settings are always readable so every UI
+        // plugin can feature-detect, localize cleanly, and honor settingsSchema.
+        allowed_host_rpcs.insert("vibex.app.capabilities".to_owned());
         allowed_host_rpcs.insert("vibex.app.locale".to_owned());
         allowed_host_rpcs.insert("vibex.app.settings".to_owned());
         if has_key("workspace.read") {
@@ -237,6 +249,9 @@ impl EffectivePluginGrants {
         if has_key("git.write") {
             allowed_host_rpcs.insert("vibex.git.stage".to_owned());
             allowed_host_rpcs.insert("vibex.git.commit".to_owned());
+        }
+        if has_key("forge.read") {
+            allowed_host_rpcs.insert("vibex.git.forge.summary".to_owned());
         }
         if has_key("agent.read") {
             for method in [
@@ -269,11 +284,13 @@ impl EffectivePluginGrants {
         }
         if has_key("notifications") {
             allowed_host_rpcs.insert("vibex.ui.toast".to_owned());
+            allowed_host_rpcs.insert("vibex.ui.confirm".to_owned());
             allowed_host_rpcs.insert("vibex.ui.setStatusBadge".to_owned());
         }
         if !manifest.contributes.views.is_empty() {
-            // A plugin may ask the host to open/close its own declared slots
-            // or dynamically register commands for the command palette.
+            // A plugin may ask the host to open/close its own declared slots,
+            // prompt the user for confirmation, or register commands.
+            allowed_host_rpcs.insert("vibex.ui.confirm".to_owned());
             allowed_host_rpcs.insert("vibex.ui.openSlot".to_owned());
             allowed_host_rpcs.insert("vibex.ui.closeSlot".to_owned());
             allowed_host_rpcs.insert("vibex.ui.registerCommand".to_owned());
@@ -311,6 +328,7 @@ impl EffectivePluginGrants {
         let declares_settings = manifest.contributes.settings_schema.is_some();
         if declares_settings || has_key("storage") {
             allowed_host_rpcs.insert("vibex.secrets.has".to_owned());
+            allowed_host_rpcs.insert("vibex.secrets.requestSet".to_owned());
         }
         if manifest.contributes.oauth.is_some() {
             allowed_host_rpcs.insert("vibex.auth.status".to_owned());
@@ -323,6 +341,7 @@ impl EffectivePluginGrants {
         if has_own_mcp_servers {
             allowed_host_rpcs.insert("vibex.mcp.status".to_owned());
             allowed_host_rpcs.insert("vibex.mcp.listOwnTools".to_owned());
+            allowed_host_rpcs.insert("vibex.mcp.callOwnTool".to_owned());
         }
 
         let mut allowed_http_hosts = Vec::new();
@@ -366,7 +385,27 @@ impl EffectivePluginGrants {
                 });
             }
         }
-        if !allowed_http_hosts.is_empty() || !allowed_http_rules.is_empty() {
+        let mut allowed_private_hosts = Vec::new();
+        for private_pat in &manifest.capabilities.network.private_hosts {
+            let trimmed = private_pat.trim();
+            let key = format!("network.private_host:{}", trimmed.to_ascii_lowercase());
+            if has_key(&key)
+                && is_valid_plugin_private_host_pattern(trimmed)
+                && !is_cloud_metadata_host(trimmed)
+            {
+                allowed_private_hosts.push(trimmed.to_owned());
+            }
+        }
+        allowed_private_hosts.sort();
+        allowed_private_hosts.dedup();
+        let allow_insecure_private_http = manifest.capabilities.network.allow_insecure_http
+            && !allowed_private_hosts.is_empty()
+            && has_key("network.private_http_insecure");
+
+        if !allowed_http_hosts.is_empty()
+            || !allowed_http_rules.is_empty()
+            || !allowed_private_hosts.is_empty()
+        {
             allowed_host_rpcs.insert("vibex.http.request".to_owned());
         }
 
@@ -404,6 +443,8 @@ impl EffectivePluginGrants {
             allowed_host_rpcs,
             allowed_http_hosts,
             allowed_http_rules,
+            allowed_private_hosts,
+            allow_insecure_private_http,
             allowed_sockets,
             allowed_open_url_schemes,
             has_own_mcp_servers,
@@ -495,18 +536,51 @@ impl EffectivePluginGrants {
     }
 }
 
+fn desktop_ui_set_description() -> &'static SetDescription {
+    static DESC: OnceLock<SetDescription> = OnceLock::new();
+    DESC.get_or_init(|| (&nsh_base::registry()).into())
+}
+
 /// Builds a hardened, capability-confined [`nsh_engine::Bundle`] from hydrated
-/// UI bundle bytes.
-///
-/// Raw unsigned QuickJS bytecode (`.nshc`) is refused unconditionally because
-/// QuickJS does not validate untrusted bytecode; plugins ship JS source bundles
-/// (or verified signed packages).
+/// UI bundle bytes with host-injected `@vibex/api` and `@vibex/ui` virtual
+/// module shims (headless profile, no disk cache).
 pub fn build_sandboxed_bundle(
     plugin_id: &PluginId,
     entry_path: &str,
     bundle_bytes: &[u8],
     grants: &EffectivePluginGrants,
     harden: bool,
+) -> VibexResult<Bundle> {
+    build_sandboxed_bundle_for_surface(
+        plugin_id,
+        entry_path,
+        bundle_bytes,
+        grants,
+        harden,
+        PluginUiShimProfile::Headless,
+        None,
+    )
+}
+
+/// Builds a hardened, capability-confined [`nsh_engine::Bundle`] from hydrated
+/// UTF-8 JS source bytes with host-injected `@vibex/api` / `@vibex/ui` virtual
+/// module shims and optional host-local HMAC-authenticated AOT QuickJS
+/// bytecode caching keyed by [`nsh_engine::BYTECODE_VERSION`].
+///
+/// Raw unsigned QuickJS bytecode (`.nshc`) in plugin packages is refused
+/// unconditionally because QuickJS does not validate untrusted bytecode; only
+/// bytecode freshly compiled by this host (or HMAC-verified against the
+/// host-private `.cache-key` for the exact current `BYTECODE_VERSION`) is
+/// passed to `Bundle::bytecode`. Any compilation or cache I/O failure falls
+/// back cleanly to `Bundle::source` + source virtual module chunks.
+pub fn build_sandboxed_bundle_for_surface(
+    plugin_id: &PluginId,
+    entry_path: &str,
+    bundle_bytes: &[u8],
+    grants: &EffectivePluginGrants,
+    harden: bool,
+    profile: PluginUiShimProfile,
+    home_dir: Option<&Path>,
 ) -> VibexResult<Bundle> {
     if !is_safe_plugin_relative_path(entry_path) {
         return Err(VibexError::validation(
@@ -520,12 +594,22 @@ pub fn build_sandboxed_bundle(
             "unsigned raw QuickJS bytecode (.nshc) is refused; ship a JS bundle (.js)",
         ));
     }
-    let source = String::from_utf8(bundle_bytes.to_vec()).map_err(|err| {
+    let raw_source = String::from_utf8(bundle_bytes.to_vec()).map_err(|err| {
         VibexError::validation(
             "plugin_bundle_invalid_utf8",
             format!("plugin JS bundle `{entry_path}` is not valid UTF-8: {err}"),
         )
     })?;
+    let source = raw_source
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&raw_source)
+        .to_owned();
+    if source.trim().is_empty() {
+        return Err(VibexError::validation(
+            "plugin_bundle_empty",
+            format!("plugin JS bundle `{entry_path}` is empty"),
+        ));
+    }
     let caps = grants.to_nsh_capabilities()?;
     let mut policy = if harden {
         Policy::default()
@@ -535,9 +619,87 @@ pub fn build_sandboxed_bundle(
     policy.declared = Some(caps.clone());
     policy.granted = Some(caps);
 
+    let app_id = format!("vibex.plugin.{}", plugin_id.as_str());
+    let shims = plugin_virtual_shim_chunks(profile);
+
+    if let Some(home) = home_dir {
+        let strip = if harden {
+            nsh_js::Strip::Source
+        } else {
+            nsh_js::Strip::Nothing
+        };
+        let profile_tag = format!(
+            "{}:{}",
+            profile.cache_profile_tag(),
+            if harden { "rel" } else { "dev" }
+        );
+        let cache = PluginBytecodeCache::for_home(home);
+        if let Ok(compiled) = cache.get_or_compile(
+            BYTECODE_VERSION,
+            &profile_tag,
+            PLUGIN_VIRTUAL_SHIM_VERSION,
+            shims,
+            &source,
+            || compile_entry_and_shims_to_bytecode(&source, shims, profile, strip),
+        ) {
+            let runtime_chunks: Vec<Chunk> = compiled
+                .shim_chunks
+                .into_iter()
+                // SAFETY: Bytecode was either freshly compiled by this process's
+                // `nsh_js::compile_chunk_bytecode` or verified with constant-time
+                // HMAC-SHA256 using the host-private `.cache-key` bound to the
+                // exact current `BYTECODE_VERSION`, shim sources, and JS source.
+                .map(|(id, bytes)| unsafe { Chunk::bytecode(id, bytes) })
+                .collect();
+            // SAFETY: Same host-authenticated `BYTECODE_VERSION` invariant.
+            return Ok(unsafe { Bundle::bytecode(compiled.entry_bytecode) }
+                .with_chunks(runtime_chunks)
+                .with_app_id(Some(&app_id))
+                .with_policy(policy));
+        }
+    }
+
+    let source_chunks: Vec<Chunk> = shims
+        .iter()
+        .map(|&(id, code)| Chunk::source(id, code.to_owned()))
+        .collect();
     Ok(Bundle::source(source)
-        .with_app_id(Some(&format!("vibex.plugin.{}", plugin_id.as_str())))
+        .with_chunks(source_chunks)
+        .with_app_id(Some(&app_id))
         .with_policy(policy))
+}
+
+type CompiledEntryAndShims = (Vec<u8>, Vec<(String, Vec<u8>)>);
+
+fn compile_entry_and_shims_to_bytecode(
+    source: &str,
+    shims: &[(&str, &str)],
+    profile: PluginUiShimProfile,
+    strip: nsh_js::Strip,
+) -> Result<CompiledEntryAndShims, String> {
+    let ui_sets: Vec<SetDescription> = match profile {
+        PluginUiShimProfile::Desktop => vec![desktop_ui_set_description().clone()],
+        PluginUiShimProfile::Headless => Vec::new(),
+    };
+    let mut compile_list: Vec<(&str, &str)> = Vec::with_capacity(shims.len() + 1);
+    compile_list.push((nsh_js::BUNDLE_NAME, source));
+    compile_list.extend_from_slice(shims);
+    let mut compiled = nsh_js::compile_chunk_bytecode(source, &compile_list, strip, &ui_sets)
+        .map_err(|err| err.message)?;
+    if compiled.len() != shims.len() + 1 {
+        return Err(format!(
+            "unexpected compiled chunk count: got {}, expected {}",
+            compiled.len(),
+            shims.len() + 1
+        ));
+    }
+    let entry_bytecode = compiled.remove(0);
+    let shim_chunks = shims
+        .iter()
+        .zip(compiled)
+        .map(|(&(id, _), bytes)| (id.to_owned(), bytes))
+        .collect();
+    Ok((entry_bytecode, shim_chunks))
 }
 
 /// Parsed, verified outbound URL ready for host phishing confirmation.

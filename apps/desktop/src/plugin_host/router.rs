@@ -7,11 +7,11 @@
 //! engine thread: they dispatch onto the provided Tokio runtime handle and
 //! resolve/reject [`nsh_engine::HostCall`] asynchronously.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -20,15 +20,24 @@ use nsh_engine::{HostCall, HostChannel, OpenUrlRequest};
 use serde_json::{Map, Value, json};
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
-    AgentUsageStatisticsRequest, FileReadRequest, FileTreeRequest, FileWriteRequest,
+    AgentUsageStatisticsRequest, CURRENT_NSH_RUNTIME_VERSION, ChangeRequestListQuery,
+    FileEntryKind, FileReadRequest, FileTreeRequest, FileWriteRequest, GitChangeKind,
     GitCommitRequest, GitDiffRequest, GitHistoryRequest, GitStageRequest, HelperCompletionRequest,
-    HelperTarget, PluginDetailRequest, PluginId, PluginManifest, PluginSlotKind, WorkspaceId,
+    HelperTarget, IssueListQuery, PLUGIN_API_VERSION, PluginApiCapabilitiesV1,
+    PluginApiFileEntryV1, PluginApiFileReadV1, PluginApiFileWriteV1, PluginApiGitStatusEntryV1,
+    PluginApiGitStatusV1, PluginApiHttpResponseV1, PluginApiOAuthStatusV1, PluginApiSessionV1,
+    PluginApiThemeV1, PluginApiWorkspaceV1, PluginCallOwnMcpToolRequest, PluginDetailRequest,
+    PluginId, PluginKvDeleteRequest, PluginKvGetRequest, PluginKvListRequest, PluginKvSetRequest,
+    PluginManifest, PluginOAuthStatus, PluginProxyHttpRequest, PluginSlotKind, WorkspaceId,
+    is_cloud_metadata_host, is_valid_plugin_public_https_url,
 };
 
 use super::agent_tools::PendingAgentToolCalls;
 use super::diagnostics::{PluginDiagnosticLevel, PluginDiagnosticsRegistry};
-use super::http_proxy::execute_plugin_http_request;
-use super::oauth::run_plugin_oauth_connect;
+use super::http_proxy::{
+    execute_plugin_http_request, is_http_request_allowed, is_private_http_request_allowed,
+};
+use super::oauth::{run_plugin_oauth_connect, run_remote_plugin_oauth_connect};
 use super::sandbox::{
     ALL_VIBEX_HOST_METHODS, EffectivePluginGrants, PLUGIN_WORKSPACE_FILE_MAX_BYTES,
     inspect_plugin_outbound_url, resolve_confined_workspace_path,
@@ -36,9 +45,116 @@ use super::sandbox::{
 
 const MAX_KV_KEYS_PER_PLUGIN: usize = 500;
 const MAX_KV_BYTES_PER_PLUGIN: usize = 1024 * 1024;
+const MAX_KV_FILE_READ_BYTES: usize = 4 * 1024 * 1024;
 const THEME_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(500);
 const AGENT_SEND_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const AGENT_SEND_MAX_CHARS: usize = 8_000;
+const TOAST_BURST_CAPACITY: usize = 3;
+const TOAST_REFILL_INTERVAL: Duration = Duration::from_secs(2);
+const HTTP_MAX_CONCURRENT_PER_PLUGIN: usize = 4;
+const HTTP_MAX_REQUESTS_PER_MINUTE: usize = 60;
+const KV_MAX_WRITES_PER_SECOND: usize = 10;
+const MAX_IN_FLIGHT_ASYNC_RPCS_PER_PLUGIN: usize = 16;
+
+/// Error returned by [`read_regular_file_bounded`].
+#[derive(Debug)]
+pub(super) enum BoundedPluginReadError {
+    TooLarge,
+    NotRegularFile,
+    Io(std::io::Error),
+}
+
+/// Error returned by [`read_regular_file_utf8_bounded`].
+#[derive(Debug)]
+pub(super) enum BoundedPluginUtf8ReadError {
+    TooLarge,
+    NotRegularFile,
+    InvalidUtf8(std::string::FromUtf8Error),
+    Io(std::io::Error),
+}
+
+/// Opens a regular non-symlink file once (with `O_NOFOLLOW` on Linux/macOS),
+/// verifies `lstat`/`fstat` identity and size on the open descriptor, and reads
+/// at most `max_bytes` bytes.
+pub(super) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedPluginReadError> {
+    use std::io::Read as _;
+
+    let lstat = fs::symlink_metadata(path).map_err(BoundedPluginReadError::Io)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(BoundedPluginReadError::NotRegularFile);
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100` (stable Darwin ABI).
+        options.custom_flags(0x0100);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(BoundedPluginReadError::NotRegularFile);
+        }
+        #[cfg(target_os = "macos")]
+        Err(err) if err.raw_os_error() == Some(62) => {
+            return Err(BoundedPluginReadError::NotRegularFile);
+        }
+        Err(err) => return Err(BoundedPluginReadError::Io(err)),
+    };
+
+    let fstat = file.metadata().map_err(BoundedPluginReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedPluginReadError::NotRegularFile);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedPluginReadError::Io(std::io::Error::other(
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedPluginReadError::TooLarge);
+    }
+
+    let initial_cap = (fstat.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(BoundedPluginReadError::Io)?;
+    if buf.len() > max_bytes {
+        return Err(BoundedPluginReadError::TooLarge);
+    }
+    Ok(buf)
+}
+
+/// Reads a regular non-symlink UTF-8 file once up to `max_bytes` bytes.
+pub(super) fn read_regular_file_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedPluginUtf8ReadError> {
+    let bytes = read_regular_file_bounded(path, max_bytes).map_err(|err| match err {
+        BoundedPluginReadError::TooLarge => BoundedPluginUtf8ReadError::TooLarge,
+        BoundedPluginReadError::NotRegularFile => BoundedPluginUtf8ReadError::NotRegularFile,
+        BoundedPluginReadError::Io(io_err) => BoundedPluginUtf8ReadError::Io(io_err),
+    })?;
+    String::from_utf8(bytes).map_err(BoundedPluginUtf8ReadError::InvalidUtf8)
+}
 
 /// Active desktop workspace metadata projected into plugin RPCs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +223,24 @@ pub enum PluginUiHostAction {
         title: String,
         message: String,
         level: String,
+    },
+    ConfirmDialog {
+        plugin_id: PluginId,
+        plugin_name: String,
+        title: String,
+        message: String,
+        confirm_label: Option<String>,
+        cancel_label: Option<String>,
+        destructive: bool,
+        responder: tokio::sync::oneshot::Sender<bool>,
+    },
+    RequestSetSecret {
+        plugin_id: PluginId,
+        plugin_name: String,
+        setting_key: String,
+        setting_title: String,
+        reason: Option<String>,
+        responder: tokio::sync::oneshot::Sender<Result<bool, String>>,
     },
     SetStatusBadge {
         plugin_id: PluginId,
@@ -183,6 +317,95 @@ pub enum PluginUiHostAction {
 }
 
 static KV_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_WRITE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn rename_workspace_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_confined_workspace_file_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::ffi::OsString;
+
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "workspace file path must include a file name",
+        ));
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let existing_permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = WORKSPACE_WRITE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(permissions) = existing_permissions.as_ref() {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            options.mode(permissions.mode() & 0o777);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for workspace write",
+        ));
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        if let Some(permissions) = existing_permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_workspace_file_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
 
 fn canonicalize_kv_home_dir(home_dir: Option<&Path>) -> Option<PathBuf> {
     home_dir.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
@@ -231,12 +454,14 @@ fn persist_kv_atomic(path: &Path, serialized: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+type PluginKvStoreMap = HashMap<(Option<PathBuf>, PluginId), Arc<PluginKvStore>>;
+
 /// Shared registry ensuring all mounted plugin views and headless agent tool
 /// workers for the same `(home_dir, plugin_id)` share one authoritative
 /// [`Arc<PluginKvStore>`] instead of disconnected copies.
 #[derive(Clone, Default)]
 pub struct PluginKvStoreRegistry {
-    stores: Arc<Mutex<HashMap<(Option<PathBuf>, PluginId), Arc<PluginKvStore>>>>,
+    stores: Arc<Mutex<PluginKvStoreMap>>,
 }
 
 impl PluginKvStoreRegistry {
@@ -309,7 +534,7 @@ impl PluginKvStore {
         });
         let initial = storage_path
             .as_ref()
-            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|path| read_regular_file_utf8_bounded(path, MAX_KV_FILE_READ_BYTES).ok())
             .and_then(|raw| serde_json::from_str::<BTreeMap<String, Value>>(&raw).ok())
             .unwrap_or_default();
         Self {
@@ -382,6 +607,117 @@ impl PluginKvStore {
     }
 }
 
+/// Global per-plugin HostChannel rate & concurrency limiter (P0-2).
+struct PluginRpcRateLimiter {
+    toast_tokens: Mutex<(usize, Instant)>,
+    http_window: Mutex<VecDeque<Instant>>,
+    http_in_flight: Arc<AtomicUsize>,
+    kv_write_window: Mutex<VecDeque<Instant>>,
+    total_in_flight: Arc<AtomicUsize>,
+}
+
+impl Default for PluginRpcRateLimiter {
+    fn default() -> Self {
+        Self {
+            toast_tokens: Mutex::new((TOAST_BURST_CAPACITY, Instant::now())),
+            http_window: Mutex::new(VecDeque::new()),
+            http_in_flight: Arc::new(AtomicUsize::new(0)),
+            kv_write_window: Mutex::new(VecDeque::new()),
+            total_in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+struct CounterGuard(Arc<AtomicUsize>);
+
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl PluginRpcRateLimiter {
+    fn check_toast(&self) -> Result<(), String> {
+        let mut guard = self.toast_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let elapsed_secs = now.duration_since(guard.1).as_secs();
+        let refill = (elapsed_secs / TOAST_REFILL_INTERVAL.as_secs()) as usize;
+        if refill > 0 {
+            guard.0 = (guard.0 + refill).min(TOAST_BURST_CAPACITY);
+            guard.1 = now;
+        }
+        if guard.0 == 0 {
+            return Err(
+                "permission/plugin_rate_limited: vibex.ui.toast exceeded burst/rate limit"
+                    .to_owned(),
+            );
+        }
+        guard.0 -= 1;
+        Ok(())
+    }
+
+    fn check_kv_write(&self) -> Result<(), String> {
+        let mut guard = self
+            .kv_write_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) >= Duration::from_secs(1) {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        if guard.len() >= KV_MAX_WRITES_PER_SECOND {
+            return Err(format!(
+                "permission/plugin_rate_limited: vibex.storage.kv.set is capped at {KV_MAX_WRITES_PER_SECOND}/sec"
+            ));
+        }
+        guard.push_back(now);
+        Ok(())
+    }
+
+    fn acquire_http_slot(&self) -> Result<CounterGuard, String> {
+        {
+            let mut guard = self.http_window.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            while let Some(&front) = guard.front() {
+                if now.duration_since(front) >= Duration::from_secs(60) {
+                    guard.pop_front();
+                } else {
+                    break;
+                }
+            }
+            if guard.len() >= HTTP_MAX_REQUESTS_PER_MINUTE {
+                return Err(format!(
+                    "permission/plugin_rate_limited: vibex.http.request is capped at {HTTP_MAX_REQUESTS_PER_MINUTE}/min"
+                ));
+            }
+            guard.push_back(now);
+        }
+        let prev = self.http_in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= HTTP_MAX_CONCURRENT_PER_PLUGIN {
+            self.http_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(format!(
+                "permission/plugin_rate_limited: vibex.http.request is capped at {HTTP_MAX_CONCURRENT_PER_PLUGIN} concurrent requests"
+            ));
+        }
+        Ok(CounterGuard(Arc::clone(&self.http_in_flight)))
+    }
+
+    fn acquire_async_rpc_slot(&self) -> Result<CounterGuard, String> {
+        let prev = self.total_in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_IN_FLIGHT_ASYNC_RPCS_PER_PLUGIN {
+            self.total_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(format!(
+                "permission/plugin_rate_limited: max {MAX_IN_FLIGHT_ASYNC_RPCS_PER_PLUGIN} concurrent async RPCs exceeded"
+            ));
+        }
+        Ok(CounterGuard(Arc::clone(&self.total_in_flight)))
+    }
+}
+
 /// Execution context bound to one mounted plugin `HostChannel`.
 pub struct PluginHostContext {
     pub plugin_id: PluginId,
@@ -400,6 +736,7 @@ pub struct PluginHostContext {
     pub pending_tool_calls: Option<Arc<PendingAgentToolCalls>>,
     theme_last_preview: Mutex<Option<Instant>>,
     agent_last_send: Mutex<Option<Instant>>,
+    rate_limiter: PluginRpcRateLimiter,
 }
 
 impl PluginHostContext {
@@ -435,6 +772,7 @@ impl PluginHostContext {
             pending_tool_calls: None,
             theme_last_preview: Mutex::new(None),
             agent_last_send: Mutex::new(None),
+            rate_limiter: PluginRpcRateLimiter::default(),
         }
     }
 
@@ -496,6 +834,15 @@ pub fn attach_vibex_host_channel(channel: &HostChannel, ctx: Arc<PluginHostConte
         "slot".to_owned(),
         serde_json::to_value(ctx.slot).unwrap_or(Value::Null),
     );
+    params.insert(
+        "apiVersion".to_owned(),
+        Value::String(PLUGIN_API_VERSION.to_owned()),
+    );
+    params.insert(
+        "nshRuntimeVersion".to_owned(),
+        Value::String(CURRENT_NSH_RUNTIME_VERSION.to_owned()),
+    );
+    params.insert("surface".to_owned(), Value::String("desktop".to_owned()));
     params.insert(
         "grantedCapabilities".to_owned(),
         json!(ctx.grants.granted_keys.iter().collect::<Vec<_>>()),
@@ -586,11 +933,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             match ws {
-                Some(ws) => call.resolve(json!({
-                    "workspaceId": ws.workspace_id.as_str(),
-                    "projectName": ws.project_name,
-                    "rootPath": ws.root_path.to_string_lossy(),
-                })),
+                Some(ws) => {
+                    let v1 = PluginApiWorkspaceV1 {
+                        workspace_id: ws.workspace_id.as_str().to_owned(),
+                        project_name: ws.project_name,
+                        root_path: ws.root_path.to_string_lossy().into_owned(),
+                        branch: None,
+                    };
+                    call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                }
                 None => call.resolve(Value::Null),
             }
         }
@@ -601,7 +952,16 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     .list_workspaces()
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(items).map_err(|e| e.to_string())
+                let v1: Vec<PluginApiWorkspaceV1> = items
+                    .into_iter()
+                    .map(|item| PluginApiWorkspaceV1 {
+                        workspace_id: item.workspace.id.as_str().to_owned(),
+                        project_name: item.project.name,
+                        root_path: item.workspace.root_path,
+                        branch: item.git_branch,
+                    })
+                    .collect();
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.workspace.listFiles" => {
@@ -639,10 +999,24 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                         })
                         .await;
                     match res {
-                        Ok(entries) => match serde_json::to_value(entries) {
-                            Ok(val) => call.resolve(val),
-                            Err(err) => call.reject(err.to_string()),
-                        },
+                        Ok(entries) => {
+                            let v1: Vec<PluginApiFileEntryV1> = entries
+                                .into_iter()
+                                .map(|entry| PluginApiFileEntryV1 {
+                                    name: entry.name,
+                                    path: entry.path,
+                                    kind: match entry.kind {
+                                        FileEntryKind::Directory => "directory".to_owned(),
+                                        _ => "file".to_owned(),
+                                    },
+                                    size_bytes: entry.size_bytes,
+                                })
+                                .collect();
+                            match serde_json::to_value(v1) {
+                                Ok(val) => call.resolve(val),
+                                Err(err) => call.reject(err.to_string()),
+                            }
+                        }
                         Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
                     }
                 });
@@ -657,23 +1031,41 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                             }
                         }
                     }
-                    _ => ws.root_path,
+                    _ => ws.root_path.clone(),
                 };
                 match fs::read_dir(&target) {
                     Ok(rd) => {
-                        let mut names: Vec<Value> = rd
+                        let base_rel = requested_path
+                            .as_deref()
+                            .map(|s| s.trim().trim_matches('/'))
+                            .filter(|s| !s.is_empty());
+                        let mut entries: Vec<PluginApiFileEntryV1> = rd
                             .flatten()
                             .take(200)
                             .map(|entry| {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                let path = match base_rel {
+                                    Some(prefix) => format!("{prefix}/{name}"),
+                                    None => name.clone(),
+                                };
                                 let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-                                json!({
-                                    "name": entry.file_name().to_string_lossy(),
-                                    "kind": if is_dir { "directory" } else { "file" },
-                                })
+                                let size_bytes = (!is_dir)
+                                    .then(|| entry.metadata().ok().map(|m| m.len()))
+                                    .flatten();
+                                PluginApiFileEntryV1 {
+                                    name,
+                                    path,
+                                    kind: if is_dir {
+                                        "directory".to_owned()
+                                    } else {
+                                        "file".to_owned()
+                                    },
+                                    size_bytes,
+                                }
                             })
                             .collect();
-                        names.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-                        call.resolve(Value::Array(names));
+                        entries.sort_by(|a, b| a.name.cmp(&b.name));
+                        call.resolve(serde_json::to_value(entries).unwrap_or(Value::Array(vec![])));
                     }
                     Err(err) => call.reject(format!("storage/list_files_failed: {err}")),
                 }
@@ -708,7 +1100,13 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
                         match read_confined_utf8(&confined) {
                             Ok(content) => {
-                                call.resolve(json!({ "path": rel_path, "content": content }))
+                                let v1 = PluginApiFileReadV1 {
+                                    path: rel_path,
+                                    content,
+                                    revision: None,
+                                    truncated: false,
+                                };
+                                call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
                             }
                             Err(msg) => call.reject(msg),
                         }
@@ -744,7 +1142,13 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     })
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                let v1 = PluginApiFileReadV1 {
+                    path: res.path,
+                    content: res.content.unwrap_or_default(),
+                    revision: (!res.content_revision.is_empty()).then_some(res.content_revision),
+                    truncated: res.truncated,
+                };
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.workspace.writeFile" => {
@@ -787,14 +1191,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
             ) {
                 Ok(Some(confined)) => {
                     if ctx.backend.is_none() || ctx.tokio_handle.is_none() {
-                        if let Some(parent) = confined.parent()
-                            && let Err(err) = fs::create_dir_all(parent)
-                        {
-                            call.reject(format!("storage/write_failed: {err}"));
-                            return;
-                        }
-                        match fs::write(&confined, content.as_bytes()) {
-                            Ok(()) => call.resolve(json!({ "ok": true, "path": rel_path })),
+                        match write_confined_workspace_file_atomic(&confined, content.as_bytes()) {
+                            Ok(()) => {
+                                let v1 = PluginApiFileWriteV1 {
+                                    ok: true,
+                                    path: rel_path,
+                                    revision: None,
+                                };
+                                call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                            }
                             Err(err) => call.reject(format!("storage/write_failed: {err}")),
                         }
                         return;
@@ -833,7 +1238,12 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     }))
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                let v1 = PluginApiFileWriteV1 {
+                    ok: true,
+                    path: res.path,
+                    revision: (!res.content_revision.is_empty()).then_some(res.content_revision),
+                };
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.workspace.openFileAt" => {
@@ -894,7 +1304,34 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                     .git_status(workspace_id)
                     .await
                     .map_err(|e| format!("{}: {}", e.code, e.message))?;
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                let v1 = PluginApiGitStatusV1 {
+                    branch: res.branch,
+                    clean: !res.dirty,
+                    ahead: 0,
+                    behind: 0,
+                    entries: res
+                        .changes
+                        .into_iter()
+                        .map(|ch| PluginApiGitStatusEntryV1 {
+                            path: ch.path,
+                            status: match ch.kind {
+                                GitChangeKind::Added => "added",
+                                GitChangeKind::Modified => "modified",
+                                GitChangeKind::Deleted => "deleted",
+                                GitChangeKind::Renamed => "renamed",
+                                GitChangeKind::Copied => "copied",
+                                GitChangeKind::TypeChanged => "type_changed",
+                                GitChangeKind::Untracked => "untracked",
+                                GitChangeKind::Unmerged => "unmerged",
+                                GitChangeKind::Unknown => "unknown",
+                            }
+                            .to_owned(),
+                            staged: ch.staged,
+                            unstaged: ch.unstaged,
+                        })
+                        .collect(),
+                };
+                serde_json::to_value(v1).map_err(|e| e.to_string())
             });
         }
         "vibex.git.diff" => {
@@ -1048,6 +1485,80 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 serde_json::to_value(res).map_err(|e| e.to_string())
             });
         }
+        "vibex.git.forge.summary" => {
+            let Some(workspace_id) =
+                parse_workspace_id(call.data()).or_else(|| active_workspace_id(ctx))
+            else {
+                call.reject("validation/workspace_missing: no active workspace");
+                return;
+            };
+            let branch_override = call
+                .data()
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let limit = call
+                .data()
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| (v as u32).clamp(1, 25))
+                .unwrap_or(10);
+            spawn_backend_rpc(ctx, call, move |backend| async move {
+                let (readiness, capabilities, repo) = backend
+                    .forge()
+                    .probe_readiness(workspace_id.clone())
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                let branch_status = backend
+                    .forge()
+                    .get_branch_status(workspace_id.clone(), branch_override)
+                    .await
+                    .ok();
+                let open_change_requests = backend
+                    .forge()
+                    .list_change_requests(ChangeRequestListQuery {
+                        workspace_id: Some(workspace_id.clone()),
+                        repo: repo.clone(),
+                        state: Some("open".to_owned()),
+                        author: None,
+                        review_requested: false,
+                        search: None,
+                        limit,
+                        cursor: None,
+                    })
+                    .await
+                    .ok()
+                    .map(|p| p.items)
+                    .unwrap_or_default();
+                let open_issues = backend
+                    .forge()
+                    .list_issues(IssueListQuery {
+                        workspace_id: Some(workspace_id),
+                        repo: repo.clone(),
+                        state: Some("open".to_owned()),
+                        author: None,
+                        assignee: None,
+                        label: None,
+                        search: None,
+                        limit,
+                        cursor: None,
+                    })
+                    .await
+                    .ok()
+                    .map(|p| p.items)
+                    .unwrap_or_default();
+                Ok(json!({
+                    "readiness": readiness,
+                    "capabilities": capabilities,
+                    "repo": repo,
+                    "branchStatus": branch_status,
+                    "openChangeRequests": open_change_requests,
+                    "openIssues": open_issues,
+                }))
+            });
+        }
 
         // -------------------------------------------------------------------
         // vibex.agent.* & vibex.bot.*
@@ -1060,12 +1571,15 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             match session {
-                Some(s) => call.resolve(json!({
-                    "sessionId": s.session_id,
-                    "mode": s.mode,
-                    "title": s.title,
-                    "workspaceId": s.workspace_id,
-                })),
+                Some(s) => {
+                    let v1 = PluginApiSessionV1 {
+                        session_id: s.session_id,
+                        mode: s.mode,
+                        title: s.title,
+                        workspace_id: s.workspace_id,
+                    };
+                    call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                }
                 None => call.resolve(Value::Null),
             }
         }
@@ -1248,6 +1762,17 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.ui.*
         // -------------------------------------------------------------------
         "vibex.ui.toast" => {
+            if let Err(err) = ctx.rate_limiter.check_toast() {
+                ctx.diagnostics.record(
+                    &ctx.plugin_id,
+                    PluginDiagnosticLevel::Warn,
+                    "rate_limit",
+                    "plugin_rate_limited",
+                    &err,
+                );
+                call.reject(err);
+                return;
+            }
             let title = call
                 .data()
                 .get("title")
@@ -1277,6 +1802,74 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 level,
             });
             call.resolve(json!({ "ok": true }));
+        }
+        "vibex.ui.confirm" => {
+            let Some(message) = call
+                .data()
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(1_000).collect::<String>())
+            else {
+                call.reject("validation/missing_message: non-empty `message` string is required");
+                return;
+            };
+            let title = call
+                .data()
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&ctx.manifest.name)
+                .chars()
+                .take(100)
+                .collect();
+            let confirm_label = call
+                .data()
+                .get("confirmLabel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(48).collect());
+            let cancel_label = call
+                .data()
+                .get("cancelLabel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(48).collect());
+            let destructive = call
+                .data()
+                .get("destructive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (Some(ui_tx), Some(handle)) = (ctx.ui_tx.clone(), ctx.tokio_handle.clone()) else {
+                // Fail closed in headless environments without a user dialog.
+                call.resolve(json!({ "confirmed": false }));
+                return;
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if ui_tx
+                .unbounded_send(PluginUiHostAction::ConfirmDialog {
+                    plugin_id: ctx.plugin_id.clone(),
+                    plugin_name: ctx.manifest.name.clone(),
+                    title,
+                    message,
+                    confirm_label,
+                    cancel_label,
+                    destructive,
+                    responder: tx,
+                })
+                .is_err()
+            {
+                call.resolve(json!({ "confirmed": false }));
+                return;
+            }
+            handle.spawn(async move {
+                let confirmed = rx.await.unwrap_or(false);
+                call.resolve(json!({ "confirmed": confirmed }));
+            });
         }
         "vibex.ui.setStatusBadge" => {
             let text = call
@@ -1422,14 +2015,17 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             match theme {
-                Some(t) => call.resolve(json!({
-                    "themeId": t.theme_id,
-                    "mode": t.mode,
-                    "isDark": t.is_dark,
-                    "catalogGeneration": t.catalog_generation,
-                    "reducedMotion": t.reduced_motion,
-                    "ambientShaderAllowed": !t.reduced_motion,
-                })),
+                Some(t) => {
+                    let v1 = PluginApiThemeV1 {
+                        theme_id: t.theme_id,
+                        mode: t.mode,
+                        is_dark: t.is_dark,
+                        catalog_generation: t.catalog_generation,
+                        reduced_motion: t.reduced_motion,
+                        ambient_shader_allowed: !t.reduced_motion,
+                    };
+                    call.resolve(serde_json::to_value(v1).unwrap_or(Value::Null));
+                }
                 None => call.resolve(Value::Null),
             }
         }
@@ -1480,14 +2076,41 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.storage.kv.* & vibex.secrets.has
         // -------------------------------------------------------------------
         "vibex.storage.kv.get" => {
-            let Some(key) = call.data().get("key").and_then(Value::as_str) else {
+            let Some(key) = call
+                .data()
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
                 call.reject("validation/missing_key: `key` string is required");
                 return;
             };
-            let val = ctx.kv_store.get(key).unwrap_or(Value::Null);
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    backend
+                        .plugin()
+                        .plugin_kv_get(PluginKvGetRequest { plugin_id, key })
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))
+                });
+                return;
+            }
+            let val = ctx.kv_store.get(&key).unwrap_or(Value::Null);
             call.resolve(val);
         }
         "vibex.storage.kv.set" => {
+            if let Err(err) = ctx.rate_limiter.check_kv_write() {
+                ctx.diagnostics.record(
+                    &ctx.plugin_id,
+                    PluginDiagnosticLevel::Warn,
+                    "rate_limit",
+                    "plugin_rate_limited",
+                    &err,
+                );
+                call.reject(err);
+                return;
+            }
             let Some(key) = call
                 .data()
                 .get("key")
@@ -1498,24 +2121,76 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 return;
             };
             let value = call.data().get("value").cloned().unwrap_or(Value::Null);
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    backend
+                        .plugin()
+                        .plugin_kv_set(MutationRequest::new(PluginKvSetRequest {
+                            plugin_id,
+                            key,
+                            value,
+                        }))
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    Ok(json!({ "ok": true }))
+                });
+                return;
+            }
             match ctx.kv_store.set(key, value) {
                 Ok(()) => call.resolve(json!({ "ok": true })),
                 Err(err) => call.reject(format!("storage/plugin_kv_failed: {err}")),
             }
         }
         "vibex.storage.kv.delete" => {
-            let Some(key) = call.data().get("key").and_then(Value::as_str) else {
+            let Some(key) = call
+                .data()
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
                 call.reject("validation/missing_key: `key` string is required");
                 return;
             };
-            match ctx.kv_store.delete(key) {
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let deleted = backend
+                        .plugin()
+                        .plugin_kv_delete(MutationRequest::new(PluginKvDeleteRequest {
+                            plugin_id,
+                            key,
+                        }))
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    Ok(json!({ "deleted": deleted }))
+                });
+                return;
+            }
+            match ctx.kv_store.delete(&key) {
                 Ok(deleted) => call.resolve(json!({ "deleted": deleted })),
                 Err(err) => call.reject(format!("storage/plugin_kv_failed: {err}")),
             }
         }
         "vibex.storage.kv.list" => {
-            let prefix = call.data().get("prefix").and_then(Value::as_str);
-            let keys = ctx.kv_store.list_keys(prefix);
+            let prefix = call
+                .data()
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let res = backend
+                        .plugin()
+                        .plugin_kv_list(PluginKvListRequest { plugin_id, prefix })
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    Ok(json!({ "keys": res.keys }))
+                });
+                return;
+            }
+            let keys = ctx.kv_store.list_keys(prefix.as_deref());
             call.resolve(json!({ "keys": keys }));
         }
         "vibex.secrets.has" => {
@@ -1546,10 +2221,96 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 Ok(json!({ "configured": configured }))
             });
         }
+        "vibex.secrets.requestSet" => {
+            let Some(setting_key) = call
+                .data()
+                .get("key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                call.reject("validation/missing_key: `key` string is required");
+                return;
+            };
+            let secret_prop = ctx
+                .manifest
+                .contributes
+                .settings_schema
+                .as_ref()
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+                .and_then(|props| props.get(&setting_key));
+            let is_declared_secret = secret_prop
+                .and_then(|p| p.get("format"))
+                .and_then(Value::as_str)
+                == Some("secret");
+            if !is_declared_secret {
+                call.reject(format!(
+                    "permission/plugin_capability_denied: `{setting_key}` is not declared as a `format: \"secret\"` setting in vibex-plugin.json"
+                ));
+                return;
+            }
+            let setting_title = secret_prop
+                .and_then(|p| p.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&setting_key)
+                .chars()
+                .take(80)
+                .collect();
+            let reason = call
+                .data()
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(400).collect());
+            let (Some(ui_tx), Some(handle)) = (ctx.ui_tx.clone(), ctx.tokio_handle.clone()) else {
+                call.resolve(json!({ "configured": false, "cancelled": true }));
+                return;
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if ui_tx
+                .unbounded_send(PluginUiHostAction::RequestSetSecret {
+                    plugin_id: ctx.plugin_id.clone(),
+                    plugin_name: ctx.manifest.name.clone(),
+                    setting_key,
+                    setting_title,
+                    reason,
+                    responder: tx,
+                })
+                .is_err()
+            {
+                call.resolve(json!({ "configured": false, "cancelled": true }));
+                return;
+            }
+            handle.spawn(async move {
+                match rx.await {
+                    Ok(Ok(true)) => call.resolve(json!({ "configured": true, "cancelled": false })),
+                    Ok(Ok(false)) | Err(_) => {
+                        call.resolve(json!({ "configured": false, "cancelled": true }))
+                    }
+                    Ok(Err(err)) => call.reject(err),
+                }
+            });
+        }
 
         // -------------------------------------------------------------------
-        // vibex.app.* (host locale & plugin's own non-secret settings)
+        // vibex.app.* (capability negotiation, host locale & non-secret settings)
         // -------------------------------------------------------------------
+        "vibex.app.capabilities" => {
+            let caps = PluginApiCapabilitiesV1::desktop_default(
+                env!("CARGO_PKG_VERSION"),
+                ctx.grants.allowed_host_rpcs.iter().cloned().collect(),
+                ctx.grants.granted_keys.iter().cloned().collect(),
+            );
+            match serde_json::to_value(caps) {
+                Ok(val) => call.resolve(val),
+                Err(err) => call.reject(format!("internal/serialize_failed: {err}")),
+            }
+        }
         "vibex.app.locale" => {
             let nsh_locale = crate::nsh_host::current_nsh_locale();
             call.resolve(json!({
@@ -1628,14 +2389,167 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 .collect();
             call.resolve(json!({ "tools": tools }));
         }
+        "vibex.mcp.callOwnTool" => {
+            let Some(tool_name) = call
+                .data()
+                .get("name")
+                .or_else(|| call.data().get("toolName"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            else {
+                call.reject("validation/missing_tool_name: non-empty `name` string is required");
+                return;
+            };
+            let server_id = call
+                .data()
+                .get("serverId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let arguments = call
+                .data()
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let req = PluginCallOwnMcpToolRequest {
+                plugin_id: ctx.plugin_id.clone(),
+                server_id,
+                tool_name,
+                arguments,
+            };
+            spawn_backend_rpc(ctx, call, move |backend| async move {
+                backend
+                    .plugin()
+                    .call_plugin_own_mcp_tool(req)
+                    .await
+                    .map_err(|e| format!("{}: {}", e.code, e.message))
+            });
+        }
 
         // -------------------------------------------------------------------
         // vibex.http.request (host-signed, secret-injected HTTP proxy)
         // -------------------------------------------------------------------
         "vibex.http.request" => {
+            let http_guard = match ctx.rate_limiter.acquire_http_slot() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    ctx.diagnostics.record(
+                        &ctx.plugin_id,
+                        PluginDiagnosticLevel::Warn,
+                        "rate_limit",
+                        "plugin_rate_limited",
+                        &err,
+                    );
+                    call.reject(err);
+                    return;
+                }
+            };
+            if ctx.home_dir.is_none() && ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let raw_url = match call
+                    .data()
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(url) => url.to_owned(),
+                    None => {
+                        call.reject("validation/missing_url: `url` string is required");
+                        return;
+                    }
+                };
+                let parsed = match url::Url::parse(&raw_url) {
+                    Ok(u) => u,
+                    Err(err) => {
+                        call.reject(format!(
+                            "validation/invalid_url: failed to parse url: {err}"
+                        ));
+                        return;
+                    }
+                };
+                let Some(host) = parsed.host_str() else {
+                    call.reject("validation/invalid_url: URL has no host");
+                    return;
+                };
+                if is_cloud_metadata_host(host) {
+                    call.reject(
+                        "permission/plugin_network_denied: cloud instance metadata endpoints are strictly forbidden",
+                    );
+                    return;
+                }
+                let method_str = call
+                    .data()
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .trim()
+                    .to_ascii_uppercase();
+                let public_ok = is_valid_plugin_public_https_url(&raw_url)
+                    && is_http_request_allowed(&ctx.grants, host, &method_str, parsed.path());
+                let private_ok = !public_ok
+                    && (is_private_http_request_allowed(
+                        None,
+                        &ctx.plugin_id,
+                        &ctx.grants,
+                        &raw_url,
+                        host,
+                        parsed.port_or_known_default(),
+                        parsed.path(),
+                    ) || ctx
+                        .grants
+                        .allowed_private_hosts
+                        .iter()
+                        .any(|p| p.trim().starts_with("${setting:")));
+                if !public_ok && !private_ok {
+                    call.reject(format!(
+                        "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved public or private network capabilities",
+                        parsed.path()
+                    ));
+                    return;
+                }
+                let mut headers = BTreeMap::new();
+                if let Some(obj) = call.data().get("headers").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            headers.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+                let body = call.data().get("body").cloned();
+                let timeout_ms = call.data().get("timeoutMs").and_then(Value::as_u64);
+                let req = PluginProxyHttpRequest {
+                    plugin_id: ctx.plugin_id.clone(),
+                    url: raw_url,
+                    method: Some(method_str),
+                    headers,
+                    body,
+                    timeout_ms,
+                };
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let _http_guard = http_guard;
+                    let res = backend
+                        .plugin()
+                        .proxy_plugin_http_request(req)
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    let v1 = PluginApiHttpResponseV1::from(res);
+                    serde_json::to_value(v1).map_err(|e| e.to_string())
+                });
+                return;
+            }
             let Some(handle) = ctx.tokio_handle.clone() else {
                 call.reject("capability/runtime_unavailable: async runtime handle is unavailable");
                 return;
+            };
+            let rpc_guard = match ctx.rate_limiter.acquire_async_rpc_slot() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    call.reject(err);
+                    return;
+                }
             };
             let home_dir = ctx.home_dir.clone();
             let plugin_id = ctx.plugin_id.clone();
@@ -1643,6 +2557,8 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
             let oauth = ctx.manifest.contributes.oauth.clone();
             let params = call.data().clone();
             handle.spawn(async move {
+                let _http_guard = http_guard;
+                let _rpc_guard = rpc_guard;
                 match execute_plugin_http_request(
                     home_dir.as_deref(),
                     &plugin_id,
@@ -1662,30 +2578,47 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
         // vibex.auth.* (plugin-level OAuth 2.0 / PKCE hosted exclusively in Rust)
         // -------------------------------------------------------------------
         "vibex.auth.status" => {
-            let Some(home) = ctx.home_dir.as_deref() else {
-                call.resolve(json!({
-                    "connected": false,
-                    "providerName": ctx
-                        .manifest
-                        .contributes
-                        .oauth
-                        .as_ref()
-                        .map(|o| o.provider_name.as_str())
-                        .unwrap_or(&ctx.manifest.name),
-                    "accountLabel": Value::Null,
-                    "expiresAtMs": Value::Null,
-                    "scopes": [],
-                }));
+            if let Some(home) = ctx.home_dir.as_deref() {
+                let svc =
+                    vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+                match svc.plugin_oauth_status(&ctx.plugin_id) {
+                    Ok(status) => {
+                        match serde_json::to_value(PluginApiOAuthStatusV1::from(status)) {
+                            Ok(val) => call.resolve(val),
+                            Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                        }
+                    }
+                    Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+                }
                 return;
-            };
-            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
-            match svc.plugin_oauth_status(&ctx.plugin_id) {
-                Ok(status) => match serde_json::to_value(status) {
-                    Ok(val) => call.resolve(val),
-                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                },
-                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
             }
+            if ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let status = backend
+                        .plugin()
+                        .get_plugin_oauth_status(plugin_id)
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    serde_json::to_value(PluginApiOAuthStatusV1::from(status))
+                        .map_err(|err| format!("auth/serialize_failed: {err}"))
+                });
+                return;
+            }
+            let fallback = PluginApiOAuthStatusV1 {
+                connected: false,
+                provider_name: ctx
+                    .manifest
+                    .contributes
+                    .oauth
+                    .as_ref()
+                    .map(|o| o.provider_name.clone())
+                    .unwrap_or_else(|| ctx.manifest.name.clone()),
+                account_label: None,
+                expires_at_ms: None,
+                scopes: Vec::new(),
+            };
+            call.resolve(serde_json::to_value(fallback).unwrap_or(Value::Null));
         }
         "vibex.auth.connect" => {
             let Some(oauth) = ctx.manifest.contributes.oauth.clone() else {
@@ -1694,35 +2627,106 @@ fn dispatch_host_rpc(ctx: &Arc<PluginHostContext>, method: &'static str, call: H
                 );
                 return;
             };
-            let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone())
-            else {
-                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
+            if let (Some(home), Some(handle)) = (ctx.home_dir.clone(), ctx.tokio_handle.clone()) {
+                let plugin_id = ctx.plugin_id.clone();
+                handle.spawn(async move {
+                    match run_plugin_oauth_connect(&home, &plugin_id, &oauth).await {
+                        Ok(status) => {
+                            match serde_json::to_value(PluginApiOAuthStatusV1::from(status)) {
+                                Ok(val) => call.resolve(val),
+                                Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                            }
+                        }
+                        Err(err) => call.reject(err),
+                    }
+                });
                 return;
-            };
-            let plugin_id = ctx.plugin_id.clone();
-            handle.spawn(async move {
-                match run_plugin_oauth_connect(&home, &plugin_id, &oauth).await {
-                    Ok(status) => match serde_json::to_value(status) {
-                        Ok(val) => call.resolve(val),
-                        Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                    },
-                    Err(err) => call.reject(err),
-                }
-            });
+            }
+            if ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    let params = backend
+                        .plugin()
+                        .prepare_plugin_oauth_connect(plugin_id.clone())
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    let status = match params.oauth.grant_flow {
+                        vibex_core::PluginOAuthGrantFlow::ClientCredentials => backend
+                            .plugin()
+                            .connect_plugin_oauth_client_credentials(MutationRequest::new(
+                                plugin_id,
+                            ))
+                            .await
+                            .map_err(|e| format!("{}: {}", e.code, e.message))?,
+                        vibex_core::PluginOAuthGrantFlow::DeviceCode => {
+                            return Err(
+                                "auth/device_code_requires_settings_ui: connect this plugin from Config Center -> Plugins -> Settings to display the one-time device verification code"
+                                    .to_owned(),
+                            );
+                        }
+                        vibex_core::PluginOAuthGrantFlow::AuthorizationCode => {
+                            let exchange_req = run_remote_plugin_oauth_connect(params).await?;
+                            backend
+                                .plugin()
+                                .exchange_plugin_oauth_code(MutationRequest::new(exchange_req))
+                                .await
+                                .map_err(|e| format!("{}: {}", e.code, e.message))?
+                        }
+                    };
+                    serde_json::to_value(PluginApiOAuthStatusV1::from(status))
+                        .map_err(|err| format!("auth/serialize_failed: {err}"))
+                });
+                return;
+            }
+            call.reject("capability/runtime_unavailable: OAuth host is unavailable");
         }
         "vibex.auth.disconnect" => {
-            let Some(home) = ctx.home_dir.as_deref() else {
-                call.reject("capability/runtime_unavailable: local OAuth host is unavailable");
+            if let Some(home) = ctx.home_dir.as_deref() {
+                let svc =
+                    vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
+                match svc.clear_plugin_oauth_tokens(&ctx.plugin_id) {
+                    Ok(status) => {
+                        match serde_json::to_value(PluginApiOAuthStatusV1::from(status)) {
+                            Ok(val) => call.resolve(val),
+                            Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
+                        }
+                    }
+                    Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
+                }
                 return;
-            };
-            let svc = vibex_config_switch::PluginConfigService::new(home, home.join("vibex.db"));
-            match svc.clear_plugin_oauth_tokens(&ctx.plugin_id) {
-                Ok(status) => match serde_json::to_value(status) {
-                    Ok(val) => call.resolve(val),
-                    Err(err) => call.reject(format!("auth/serialize_failed: {err}")),
-                },
-                Err(err) => call.reject(format!("{}: {}", err.code, err.message)),
             }
+            if ctx.backend.is_some() && ctx.tokio_handle.is_some() {
+                let plugin_id = ctx.plugin_id.clone();
+                let provider_name = ctx
+                    .manifest
+                    .contributes
+                    .oauth
+                    .as_ref()
+                    .map(|o| o.provider_name.clone())
+                    .unwrap_or_else(|| ctx.manifest.name.clone());
+                spawn_backend_rpc(ctx, call, move |backend| async move {
+                    backend
+                        .plugin()
+                        .clear_plugin_oauth_tokens(MutationRequest::new(plugin_id.clone()))
+                        .await
+                        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+                    let status = backend
+                        .plugin()
+                        .get_plugin_oauth_status(plugin_id)
+                        .await
+                        .unwrap_or(PluginOAuthStatus {
+                            connected: false,
+                            provider_name,
+                            account_label: None,
+                            expires_at_ms: None,
+                            scopes: Vec::new(),
+                        });
+                    serde_json::to_value(PluginApiOAuthStatusV1::from(status))
+                        .map_err(|err| format!("auth/serialize_failed: {err}"))
+                });
+                return;
+            }
+            call.reject("capability/runtime_unavailable: OAuth host is unavailable");
         }
         _ => {
             call.reject(format!(
@@ -1741,7 +2745,22 @@ where
         call.reject("capability/backend_unavailable: host backend is not attached");
         return;
     };
+    let rpc_guard = match ctx.rate_limiter.acquire_async_rpc_slot() {
+        Ok(guard) => guard,
+        Err(err) => {
+            ctx.diagnostics.record(
+                &ctx.plugin_id,
+                PluginDiagnosticLevel::Warn,
+                "rate_limit",
+                "plugin_rate_limited",
+                &err,
+            );
+            call.reject(err);
+            return;
+        }
+    };
     handle.spawn(async move {
+        let _rpc_guard = rpc_guard;
         match f(backend).await {
             Ok(val) => call.resolve(val),
             Err(err) => call.reject(err),
@@ -1792,18 +2811,19 @@ fn validate_workspace_relative_path(
 }
 
 fn read_confined_utf8(path: &std::path::Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|err| format!("storage/read_failed: {err}"))?;
-    if !meta.is_file() {
-        return Err("validation/not_a_file: requested path is not a regular file".to_owned());
-    }
-    if meta.len() as usize > PLUGIN_WORKSPACE_FILE_MAX_BYTES {
-        return Err(format!(
+    match read_regular_file_utf8_bounded(path, PLUGIN_WORKSPACE_FILE_MAX_BYTES) {
+        Ok(text) => Ok(text),
+        Err(BoundedPluginUtf8ReadError::NotRegularFile) => {
+            Err("validation/not_a_file: requested path is not a regular file".to_owned())
+        }
+        Err(BoundedPluginUtf8ReadError::TooLarge) => Err(format!(
             "validation/file_too_large: readFile exceeds {PLUGIN_WORKSPACE_FILE_MAX_BYTES} bytes"
-        ));
+        )),
+        Err(BoundedPluginUtf8ReadError::InvalidUtf8(err)) => Err(format!(
+            "validation/not_utf8: file is not valid UTF-8: {err}"
+        )),
+        Err(BoundedPluginUtf8ReadError::Io(err)) => Err(format!("storage/read_failed: {err}")),
     }
-    let bytes = fs::read(path).map_err(|err| format!("storage/read_failed: {err}"))?;
-    String::from_utf8(bytes)
-        .map_err(|err| format!("validation/not_utf8: file is not valid UTF-8: {err}"))
 }
 
 #[cfg(test)]
@@ -1980,5 +3000,192 @@ mod tests {
             vec![format!("{}.json", plugin_id.as_str())],
             "failed atomic writes must not leave orphan temp files behind"
         );
+    }
+
+    #[test]
+    fn write_confined_workspace_file_atomic_preserves_permissions_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // 1. Fresh nested file creates missing parent dirs cleanly.
+        let nested = root.join("nested").join("dir").join("notes.txt");
+        write_confined_workspace_file_atomic(&nested, b"hello world")
+            .expect("write fresh nested workspace file");
+        assert_eq!(
+            fs::read_to_string(&nested).expect("read nested"),
+            "hello world"
+        );
+
+        // 2. Existing 0755 executable script and 0600 private file retain their permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let script = root.join("deploy.sh");
+            fs::write(&script, b"#!/bin/sh\necho old\n").expect("seed script");
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+            write_confined_workspace_file_atomic(&script, b"#!/bin/sh\necho new\n")
+                .expect("overwrite script");
+            assert_eq!(
+                fs::read_to_string(&script).expect("read script"),
+                "#!/bin/sh\necho new\n"
+            );
+            assert_eq!(
+                fs::metadata(&script)
+                    .expect("script meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "executable script permissions must be preserved"
+            );
+
+            let secret = root.join("secret.env");
+            fs::write(&secret, b"TOKEN=old\n").expect("seed secret");
+            fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+            write_confined_workspace_file_atomic(&secret, b"TOKEN=new\n")
+                .expect("overwrite secret");
+            assert_eq!(
+                fs::read_to_string(&secret).expect("read secret"),
+                "TOKEN=new\n"
+            );
+            assert_eq!(
+                fs::metadata(&secret)
+                    .expect("secret meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600,
+                "private file permissions must be preserved"
+            );
+        }
+
+        // 3. Rename failure onto a non-empty directory returns Err and cleans up sibling temp file.
+        let blocker_dir = root.join("blocked-dir");
+        fs::create_dir_all(&blocker_dir).expect("create blocking dir");
+        fs::write(blocker_dir.join("child"), b"busy").expect("populate blocking dir");
+        assert!(
+            write_confined_workspace_file_atomic(&blocker_dir, b"cannot overwrite dir").is_err(),
+            "rename onto non-empty directory must fail"
+        );
+
+        for entry in fs::read_dir(root).expect("read root dir") {
+            let name = entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !name.contains(".tmp."),
+                "failed workspace write must not leave sibling temp file: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_confined_utf8_preserves_error_prefixes_and_rejects_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let valid = root.join("hello.txt");
+        fs::write(&valid, "hello utf8").expect("write valid file");
+        assert_eq!(read_confined_utf8(&valid), Ok("hello utf8".to_owned()));
+
+        let missing = root.join("missing.txt");
+        let missing_err = read_confined_utf8(&missing).expect_err("missing must fail");
+        assert!(
+            missing_err.starts_with("storage/read_failed:"),
+            "unexpected missing error: {missing_err}"
+        );
+
+        let subdir = root.join("subdir");
+        fs::create_dir(&subdir).expect("create subdir");
+        let dir_err = read_confined_utf8(&subdir).expect_err("directory must fail");
+        assert!(
+            dir_err.starts_with("validation/not_a_file:"),
+            "unexpected dir error: {dir_err}"
+        );
+
+        let invalid_utf8 = root.join("binary.bin");
+        fs::write(&invalid_utf8, [0xff, 0xfe, 0xfd]).expect("write invalid utf8");
+        let utf8_err = read_confined_utf8(&invalid_utf8).expect_err("invalid utf8 must fail");
+        assert!(
+            utf8_err.starts_with("validation/not_utf8:"),
+            "unexpected utf8 error: {utf8_err}"
+        );
+
+        let oversized = root.join("huge.txt");
+        let oversized_file = fs::File::create(&oversized).expect("create oversized");
+        oversized_file
+            .set_len((PLUGIN_WORKSPACE_FILE_MAX_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(oversized_file);
+        let too_large_err = read_confined_utf8(&oversized).expect_err("oversized must fail");
+        assert!(
+            too_large_err.starts_with("validation/file_too_large:"),
+            "unexpected oversized error: {too_large_err}"
+        );
+
+        // Exact boundary passes bounded reader; cap + 1 rejects.
+        let exact = root.join("exact.bin");
+        fs::write(&exact, b"0123456789abcdef").expect("write 16 bytes");
+        assert_eq!(
+            read_regular_file_bounded(&exact, 16).expect("exact cap"),
+            b"0123456789abcdef"
+        );
+        assert!(matches!(
+            read_regular_file_bounded(&exact, 15),
+            Err(BoundedPluginReadError::TooLarge)
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link.txt");
+            std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
+            let symlink_err = read_confined_utf8(&link).expect_err("symlink must fail");
+            assert!(
+                symlink_err.starts_with("validation/not_a_file:"),
+                "unexpected symlink error: {symlink_err}"
+            );
+            assert!(matches!(
+                read_regular_file_bounded(&link, 1024),
+                Err(BoundedPluginReadError::NotRegularFile)
+            ));
+        }
+    }
+
+    #[test]
+    fn kv_store_open_rejects_symlinks_and_oversized_files() {
+        let home = tempfile::tempdir().expect("kv open home");
+        let kv_dir = home.path().join("plugins").join("kv");
+        fs::create_dir_all(&kv_dir).expect("create kv dir");
+
+        let oversized_id = PluginId::parse("acme.kv-oversized").expect("valid id");
+        let oversized_path = kv_dir.join(format!("{}.json", oversized_id.as_str()));
+        let oversized_file = fs::File::create(&oversized_path).expect("create oversized kv");
+        oversized_file
+            .set_len((MAX_KV_FILE_READ_BYTES as u64) + 1)
+            .expect("extend oversized kv");
+        drop(oversized_file);
+        let store = PluginKvStore::open(Some(home.path()), &oversized_id);
+        assert!(
+            store.list_keys(None).is_empty(),
+            "oversized KV file must be rejected without allocating"
+        );
+
+        #[cfg(unix)]
+        {
+            let target = home.path().join("outside-kv.json");
+            fs::write(&target, r#"{"leaked":"secret"}"#).expect("write outside kv");
+            let symlink_id = PluginId::parse("acme.kv-symlink").expect("valid id");
+            let link_path = kv_dir.join(format!("{}.json", symlink_id.as_str()));
+            std::os::unix::fs::symlink(&target, &link_path).expect("symlink kv");
+            let linked_store = PluginKvStore::open(Some(home.path()), &symlink_id);
+            assert_eq!(
+                linked_store.get("leaked"),
+                None,
+                "symlinked KV store file must be rejected"
+            );
+        }
     }
 }

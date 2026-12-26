@@ -28,6 +28,8 @@ use crate::types::{
 
 /// The largest file a Lark message may bring in.
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// The largest JSON control-plane API response body accepted from Lark.
+const MAX_IM_API_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct LarkAdapter {
     channel_id: ImChannelId,
@@ -37,6 +39,7 @@ pub struct LarkAdapter {
     client: Client,
     api_base: String,
     tenant_token: RwLock<Option<(String, i64)>>,
+    token_refresh_lock: tokio::sync::Mutex<()>,
     status: Arc<Mutex<ImChannelStatus>>,
 }
 
@@ -62,6 +65,7 @@ impl LarkAdapter {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .redirect(crate::im_http_redirect_policy())
             .build()
             .map_err(|_| ImError::Internal)?;
         Ok(Self {
@@ -72,6 +76,7 @@ impl LarkAdapter {
             client,
             api_base: api_base.unwrap_or_else(|| ImLarkRegion::Feishu.api_base().to_string()),
             tenant_token: RwLock::new(None),
+            token_refresh_lock: tokio::sync::Mutex::new(()),
             status,
         })
     }
@@ -173,6 +178,12 @@ impl LarkAdapter {
         {
             return Ok(token.clone());
         }
+        let _refresh_guard = self.token_refresh_lock.lock().await;
+        if let Some((token, expires_at_ms)) = self.tenant_token.read().await.as_ref()
+            && *expires_at_ms > unix_timestamp_ms()
+        {
+            return Ok(token.clone());
+        }
         let response = self
             .client
             .post(format!(
@@ -183,7 +194,7 @@ impl LarkAdapter {
             .send()
             .await
             .map_err(|_| ImError::Transport)?;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if value.get("code").and_then(Value::as_i64) != Some(0) {
             return Err(provider_error(&value));
         }
@@ -193,10 +204,8 @@ impl LarkAdapter {
             .ok_or(ImError::AuthFailed)?
             .to_string();
         let expire = value.get("expire").and_then(Value::as_i64).unwrap_or(7200);
-        *self.tenant_token.write().await = Some((
-            token.clone(),
-            unix_timestamp_ms().saturating_add(expire.saturating_sub(300) * 1000),
-        ));
+        *self.tenant_token.write().await = tenant_token_cache_ttl_ms(expire)
+            .map(|ttl_ms| (token.clone(), unix_timestamp_ms().saturating_add(ttl_ms)));
         Ok(token)
     }
 
@@ -208,7 +217,7 @@ impl LarkAdapter {
             .send()
             .await
             .map_err(|_| ImError::Transport)?;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if value.get("code").and_then(Value::as_i64) != Some(0) {
             return Err(provider_error(&value));
         }
@@ -242,7 +251,7 @@ impl LarkAdapter {
             .send()
             .await
             .map_err(|_| ImError::Transport)?;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if value.get("code").and_then(Value::as_i64) != Some(0) {
             return Err(provider_error(&value));
         }
@@ -288,7 +297,7 @@ impl LarkAdapter {
             Ok(resp) => resp,
             Err(_) => return self.send_text(target, &plain_caption, buttons).await,
         };
-        let upload_value: Value = match upload_resp.json().await {
+        let upload_value = match read_bounded_json(upload_resp, MAX_IM_API_JSON_BYTES).await {
             Ok(v) => v,
             Err(_) => return self.send_text(target, &plain_caption, buttons).await,
         };
@@ -315,7 +324,7 @@ impl LarkAdapter {
             .send()
             .await
             .map_err(|_| ImError::Transport)?;
-        let send_value: Value = send_resp.json().await.map_err(|_| ImError::Transport)?;
+        let send_value = read_bounded_json(send_resp, MAX_IM_API_JSON_BYTES).await?;
         if send_value.get("code").and_then(Value::as_i64) != Some(0) {
             return self.send_text(target, &plain_caption, buttons).await;
         }
@@ -366,7 +375,7 @@ impl LarkAdapter {
             .send()
             .await
             .map_err(|_| ImError::Transport)?;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if value.get("code").and_then(Value::as_i64) != Some(0) {
             return Err(provider_error(&value));
         }
@@ -392,7 +401,7 @@ impl LarkAdapter {
                 .send()
                 .await
                 .map_err(|_| ImError::Transport)?;
-            let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+            let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
             if value.get("code").and_then(Value::as_i64) != Some(0) {
                 return Err(provider_error(&value));
             }
@@ -664,30 +673,36 @@ impl LarkAdapter {
     }
 
     fn set_state(&self, state: ImChannelState, error_code: Option<String>, retry_after_ms: u64) {
-        if let Ok(mut status) = self.status.lock() {
-            status.state = state;
-            status.since_ms = unix_timestamp_ms();
-            status.generation = status.generation.saturating_add(1);
-            status.last_error = error_code.map(|code| vibex_core::ImChannelErrorView {
-                code,
-                message: "Lark connection reported an error".to_string(),
-                retry_at_ms: (retry_after_ms > 0)
-                    .then(|| unix_timestamp_ms().saturating_add(retry_after_ms as i64)),
-            });
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.state = state;
+        status.since_ms = unix_timestamp_ms();
+        status.generation = status.generation.saturating_add(1);
+        status.last_error = error_code.map(|code| vibex_core::ImChannelErrorView {
+            code,
+            message: "Lark connection reported an error".to_string(),
+            retry_at_ms: (retry_after_ms > 0)
+                .then(|| unix_timestamp_ms().saturating_add(retry_after_ms as i64)),
+        });
     }
 
     fn mark_inbound(&self) {
-        if let Ok(mut status) = self.status.lock() {
-            status.last_inbound_at_ms = Some(unix_timestamp_ms());
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.last_inbound_at_ms = Some(unix_timestamp_ms());
     }
 
     fn mark_outbound(&self) {
-        if let Ok(mut status) = self.status.lock() {
-            status.last_outbound_at_ms = Some(unix_timestamp_ms());
-            status.state = ImChannelState::Connected;
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.last_outbound_at_ms = Some(unix_timestamp_ms());
+        status.state = ImChannelState::Connected;
     }
 }
 
@@ -792,6 +807,44 @@ fn message_body(text: &str, buttons: &[ImButton]) -> MessageBody {
         msg_type: "interactive",
         content: card.to_string(),
     }
+}
+
+fn tenant_token_cache_ttl_ms(expire_secs: i64) -> Option<i64> {
+    if expire_secs <= 0 {
+        return None;
+    }
+    let cache_secs = if expire_secs > 300 {
+        expire_secs - 300
+    } else {
+        (expire_secs / 2).max(1)
+    };
+    Some(cache_secs.saturating_mul(1000))
+}
+
+async fn read_bounded_json(mut response: reqwest::Response, max_bytes: usize) -> ImResult<Value> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(ImError::Transport);
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map(|length| length.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response.chunk().await.map_err(|_| ImError::Transport)? {
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > max_bytes)
+        {
+            return Err(ImError::Transport);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ImError::Transport)
 }
 
 fn provider_error(value: &Value) -> ImError {
@@ -1218,6 +1271,315 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(*captured_uri.lock().unwrap(), None);
+
+        server.abort();
+    }
+
+    #[test]
+    fn tenant_token_cache_ttl_handles_standard_short_and_non_positive_expire() {
+        assert_eq!(tenant_token_cache_ttl_ms(-10), None);
+        assert_eq!(tenant_token_cache_ttl_ms(0), None);
+        assert_eq!(tenant_token_cache_ttl_ms(1), Some(1_000));
+        assert_eq!(tenant_token_cache_ttl_ms(2), Some(1_000));
+        assert_eq!(tenant_token_cache_ttl_ms(120), Some(60_000));
+        assert_eq!(tenant_token_cache_ttl_ms(300), Some(150_000));
+        assert_eq!(tenant_token_cache_ttl_ms(301), Some(1_000));
+        assert_eq!(tenant_token_cache_ttl_ms(7200), Some(6_900_000));
+        assert_eq!(tenant_token_cache_ttl_ms(i64::MAX), Some(i64::MAX));
+    }
+
+    #[tokio::test]
+    async fn tenant_token_refreshes_single_flight_and_caches_short_ttl() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_handler = Arc::clone(&token_hits);
+
+        let router = axum::Router::new().route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(move || {
+                let hits = Arc::clone(&token_hits_handler);
+                async move {
+                    let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": format!("t-short-{count}"),
+                        "expire": 120
+                    }))
+                }
+            }),
+        );
+        let (api_base, server) = spawn_mock_lark_server(router).await;
+        let adapter = Arc::new(mock_lark_adapter(api_base));
+
+        // Launch 8 concurrent callers; single-flight lock must issue only 1 HTTP request.
+        let results = futures_util::future::join_all((0..8).map(|_| {
+            let adapter = Arc::clone(&adapter);
+            async move { adapter.tenant_token().await }
+        }))
+        .await;
+        for result in results {
+            assert_eq!(result.expect("token"), "t-short-1");
+        }
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        // Short-TTL token (`expire: 120`) must remain cached on subsequent calls instead of thrashing.
+        assert_eq!(
+            adapter.tenant_token().await.expect("cached token"),
+            "t-short-1"
+        );
+        assert_eq!(token_hits.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn tenant_token_does_not_cache_non_positive_expire() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let token_hits = Arc::new(AtomicUsize::new(0));
+        let token_hits_handler = Arc::clone(&token_hits);
+
+        let router = axum::Router::new().route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(move || {
+                let hits = Arc::clone(&token_hits_handler);
+                async move {
+                    let count = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    let expire = if count == 1 { 0 } else { -10 };
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": format!("t-ephemeral-{count}"),
+                        "expire": expire
+                    }))
+                }
+            }),
+        );
+        let (api_base, server) = spawn_mock_lark_server(router).await;
+        let adapter = mock_lark_adapter(api_base);
+
+        assert_eq!(
+            adapter.tenant_token().await.expect("first token"),
+            "t-ephemeral-1"
+        );
+        assert!(adapter.tenant_token.read().await.is_none());
+        assert_eq!(
+            adapter.tenant_token().await.expect("second token"),
+            "t-ephemeral-2"
+        );
+        assert!(adapter.tenant_token.read().await.is_none());
+        assert_eq!(token_hits.load(Ordering::SeqCst), 2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn json_api_rejects_oversized_responses_as_transport_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let streamed_bytes = Arc::new(AtomicUsize::new(0));
+        let streamed_bytes_handler = Arc::clone(&streamed_bytes);
+
+        let oversized_token_router = axum::Router::new().route(
+            "/open-apis/auth/v3/tenant_access_token/internal",
+            post(move || {
+                let counter = Arc::clone(&streamed_bytes_handler);
+                async move {
+                    let chunk = vec![b'a'; 256 * 1024];
+                    let total_chunks = 128_usize; // 32 MiB if not aborted
+                    let stream = futures_util::stream::unfold(0_usize, move |sent| {
+                        let counter = Arc::clone(&counter);
+                        let chunk = chunk.clone();
+                        async move {
+                            if sent >= total_chunks {
+                                return None;
+                            }
+                            let piece = if sent == 0 {
+                                let mut prefix = br#"{"code":0,"tenant_access_token":""#.to_vec();
+                                prefix.extend_from_slice(&chunk);
+                                prefix
+                            } else {
+                                chunk
+                            };
+                            counter.fetch_add(piece.len(), Ordering::SeqCst);
+                            Some((Ok::<_, std::io::Error>(piece), sent + 1))
+                        }
+                    });
+                    (StatusCode::OK, Body::from_stream(stream)).into_response()
+                }
+            }),
+        );
+        let (token_api_base, token_server) = spawn_mock_lark_server(oversized_token_router).await;
+        let token_adapter = mock_lark_adapter(token_api_base);
+
+        let err = token_adapter
+            .tenant_token()
+            .await
+            .expect_err("oversized chunked JSON response must fail");
+        assert!(matches!(err, ImError::Transport));
+        let produced = streamed_bytes.load(Ordering::SeqCst);
+        assert!(
+            produced > MAX_IM_API_JSON_BYTES && produced < 16 * 1024 * 1024,
+            "streaming JSON cap should abort near MAX_IM_API_JSON_BYTES without reading 32 MiB, produced={produced}"
+        );
+        token_server.abort();
+
+        // Also verify Content-Length > 4 MiB is rejected on probe().
+        let probe_router = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-ok",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/chats/oc_test",
+                get(|| async {
+                    let declared = MAX_IM_API_JSON_BYTES + 1024;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_LENGTH, declared.to_string())],
+                        vec![b' '; declared],
+                    )
+                        .into_response()
+                }),
+            );
+        let (probe_api_base, probe_server) = spawn_mock_lark_server(probe_router).await;
+        let probe_adapter = mock_lark_adapter(probe_api_base);
+
+        let probe_err = probe_adapter
+            .probe()
+            .await
+            .expect_err("oversized probe JSON must fail");
+        assert!(matches!(probe_err, ImError::Transport));
+        probe_server.abort();
+    }
+
+    #[test]
+    fn lark_adapter_status_updates_recover_from_poisoned_mutex() {
+        let status = Arc::new(Mutex::new(ImChannelStatus::default()));
+        let adapter = LarkAdapter::new(
+            ImChannelId::new(),
+            "cli_test".to_string(),
+            "secret".to_string(),
+            Some("oc_test".to_string()),
+            None,
+            Arc::clone(&status),
+        )
+        .expect("adapter");
+
+        let status_for_poison = Arc::clone(&status);
+        let _ = std::thread::spawn(move || {
+            let _guard = status_for_poison.lock().unwrap();
+            panic!("intentional lark status poison");
+        })
+        .join();
+        assert!(status.is_poisoned());
+
+        adapter.set_state(
+            ImChannelState::Degraded,
+            Some("ws_closed".to_string()),
+            2_000,
+        );
+        adapter.mark_inbound();
+        adapter.mark_outbound();
+
+        let guard = status.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.state, ImChannelState::Connected);
+        assert_eq!(guard.generation, 1);
+        assert!(guard.last_inbound_at_ms.is_some());
+        assert!(guard.last_outbound_at_ms.is_some());
+        assert_eq!(
+            guard.last_error.as_ref().map(|e| e.code.as_str()),
+            Some("ws_closed")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_adapter_enforces_hardened_redirect_hop_limit_and_allows_local_redirect() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let router = axum::Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    axum::Json(json!({
+                        "code": 0,
+                        "tenant_access_token": "t-token",
+                        "expire": 7200
+                    }))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_redir/resources/img_one_hop",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/cdn/final.jpg")]).into_response()
+                }),
+            )
+            .route(
+                "/cdn/final.jpg",
+                get(|| async { (StatusCode::OK, b"LARKIMG".to_vec()).into_response() }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_loop/resources/img_too_many",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/hop/1")]).into_response()
+                }),
+            )
+            .route(
+                "/hop/{n}",
+                get(
+                    |axum::extract::Path(n): axum::extract::Path<usize>| async move {
+                        if n < 8 {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, format!("/hop/{}", n + 1))],
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, b"SHOULD_NOT_REACH".to_vec()).into_response()
+                        }
+                    },
+                ),
+            );
+        let (api_base, server) = spawn_mock_lark_server(router).await;
+        let adapter = mock_lark_adapter(api_base);
+
+        // 1-hop local redirect succeeds.
+        let one_hop_msg = json!({
+            "message_id": "om_redir",
+            "content": json!({ "image_key": "img_one_hop" }).to_string(),
+        });
+        let attachments = adapter.download_lark_attachments(&one_hop_msg).await;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].bytes, b"LARKIMG");
+
+        // >5 redirect hops is rejected by im_http_redirect_policy (default reqwest allows 10).
+        let loop_msg = json!({
+            "message_id": "om_loop",
+            "content": json!({ "image_key": "img_too_many" }).to_string(),
+        });
+        assert!(
+            adapter
+                .download_lark_attachments(&loop_msg)
+                .await
+                .is_empty(),
+            "LarkAdapter must reject redirect chains exceeding 5 hops"
+        );
 
         server.abort();
     }

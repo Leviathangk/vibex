@@ -15,9 +15,7 @@ use vibex_core::{
 
 use crate::credentials::ClientDeviceIdentity;
 use crate::pairing::{pairing_claim_request, validate_pairing_offer};
-use crate::transport::http_json;
-#[cfg(target_os = "android")]
-use crate::transport::remote_http_client;
+use crate::transport::{http_json, remote_http_client_for_url};
 
 const LAN_DISCOVERY_PATH: &str = "/api/v2/pairing/lan";
 const LAN_REQUEST_PATH: &str = "/api/v2/pairing/lan/request";
@@ -107,7 +105,7 @@ impl LanPairingSession {
     ) -> BackendResult<Self> {
         let origin = normalize_lan_https_origin(&origin.into())?;
         let display_name = validate_display_name(display_name)?;
-        let client = lan_http_client()?;
+        let client = lan_http_client_for_origin(&origin)?;
         let discovery: RemoteLanPairingDiscoverySummary =
             http_json(client.get(endpoint_url(&origin, LAN_DISCOVERY_PATH)?)).await?;
         let info: LanGatewayInfo =
@@ -388,22 +386,9 @@ fn invalid_discovery() -> BackendError {
     )
 }
 
-#[cfg(target_os = "android")]
-fn lan_http_client() -> BackendResult<reqwest::Client> {
-    remote_http_client()
-}
-
-#[cfg(not(target_os = "android"))]
-fn lan_http_client() -> BackendResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| {
-            BackendError::failed(
-                "remote_http_client_build_failed",
-                "LAN pairing HTTP TLS client could not be initialized",
-            )
-        })
+fn lan_http_client_for_origin(origin: &str) -> BackendResult<reqwest::Client> {
+    let url = Url::parse(origin).map_err(|_| invalid_discovery())?;
+    remote_http_client_for_url(&url)
 }
 
 fn random_token() -> BackendResult<String> {
@@ -520,7 +505,7 @@ mod tests {
         let identity = ClientDeviceIdentity::generate(DeviceId::new()).unwrap();
         let private_key = identity.private_key_base64();
         let session = LanPairingSession {
-            client: lan_http_client().unwrap(),
+            client: lan_http_client_for_origin("https://desktop.example").unwrap(),
             origin: "https://desktop.example".into(),
             discovery: discovery(10_000),
             request_id: RequestId::new(),
@@ -535,6 +520,149 @@ mod tests {
         assert!(!debug.contains("client-nonce-secret"));
         assert!(!debug.contains("request-secret-value"));
         assert!(!debug.contains(&private_key));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn lan_http_client_reuses_pooled_instance_and_does_not_follow_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        for local_origin in [
+            "https://192.168.1.20:8443",
+            "https://macbook.local:8443",
+            "https://localhost:8443",
+            "https://sub.localhost:8443",
+            "https://127.0.0.1:8443",
+            "https://10.0.0.5:8443",
+            "https://172.16.0.5:8443",
+            "https://169.254.1.2:8443",
+            "https://100.64.1.2:8443",
+            "https://[fd12::1]:8443",
+            "https://[fe80::1]:8443",
+            "https://[::1]:8443",
+            "https://[::ffff:192.168.1.20]:8443",
+        ] {
+            let parsed = Url::parse(local_origin).unwrap();
+            assert!(
+                crate::transport::is_proxy_bypassed_remote_url(&parsed),
+                "LAN origin must bypass proxy: {local_origin}"
+            );
+            assert!(
+                lan_http_client_for_origin(local_origin).is_ok(),
+                "LAN origin must resolve pooled direct client: {local_origin}"
+            );
+        }
+
+        for public_origin in [
+            "https://vibex.example.com",
+            "https://desktop.example",
+            "https://notlocal.example:8443",
+            "https://1.1.1.1:8443",
+        ] {
+            let parsed = Url::parse(public_origin).unwrap();
+            assert!(
+                !crate::transport::is_proxy_bypassed_remote_url(&parsed),
+                "public origin must not bypass proxy: {public_origin}"
+            );
+            assert!(
+                lan_http_client_for_origin(public_origin).is_ok(),
+                "public origin must resolve pooled default client: {public_origin}"
+            );
+        }
+
+        assert_eq!(
+            lan_http_client_for_origin("not a valid origin")
+                .unwrap_err()
+                .code,
+            "remote_lan_discovery_invalid"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let followed_hits = Arc::new(AtomicUsize::new(0));
+        let accepts_task = Arc::clone(&accepts);
+        let followed_task = Arc::clone(&followed_hits);
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                accepts_task.fetch_add(1, Ordering::SeqCst);
+                let followed_conn = Arc::clone(&followed_task);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(pos) =
+                                    buf.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                                    buf.drain(..pos + 4);
+                                    let response: &[u8] = if head.starts_with("GET /redirect ") {
+                                        b"HTTP/1.1 302 Found\r\nLocation: /followed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                                    } else if head.starts_with("GET /followed ") {
+                                        followed_conn.fetch_add(1, Ordering::SeqCst);
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nfollowed"
+                                    } else {
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                                    };
+                                    if stream.write_all(response).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client_direct = crate::transport::direct_remote_http_client().unwrap();
+        let client_rfc1918 = lan_http_client_for_origin("https://192.168.1.20:8443").unwrap();
+        let client_mdns = lan_http_client_for_origin("https://macbook.local:8443").unwrap();
+        let client_localhost = lan_http_client_for_origin("https://localhost:8443").unwrap();
+        let client_loopback = lan_http_client_for_origin(&format!("http://{addr}")).unwrap();
+
+        for client in [
+            &client_direct,
+            &client_rfc1918,
+            &client_mdns,
+            &client_localhost,
+            &client_loopback,
+        ] {
+            let ok_res = client
+                .get(format!("http://{addr}/ping"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+            assert_eq!(ok_res.text().await.unwrap(), "ok");
+
+            let redirect_res = client
+                .get(format!("http://{addr}/redirect"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(redirect_res.status(), reqwest::StatusCode::FOUND);
+        }
+
+        assert_eq!(
+            followed_hits.load(Ordering::SeqCst),
+            0,
+            "lan_http_client_for_origin must never follow HTTP redirects"
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "local-network LAN origins must all share the pooled no_proxy direct_remote_http_client keep-alive connection"
+        );
+
+        server.abort();
     }
 
     fn discovery(expires_at_ms: i64) -> RemoteLanPairingDiscoverySummary {

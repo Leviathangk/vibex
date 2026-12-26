@@ -22,14 +22,17 @@
 //! start it: the process that spawns the engine is the process its OS grants
 //! attach to, and a gateway's identity is not the user's desktop identity.
 
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
 
 use vibex_core::{ComputerApplication, ComputerScreenshot, ComputerUnavailableReason};
@@ -64,6 +67,17 @@ pub const HELPER_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 pub const HELPER_IDLE_RELEASE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How many times the client restarts a helper that died mid-session.
 const HELPER_RESTART_ATTEMPTS: usize = 1;
+/// Maximum size of one newline-delimited JSON-RPC reply line read from the
+/// helper child stdout (32 MiB, matching `driver_mcp`).
+const MAX_HELPER_REPLY_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum size of one NDJSON request frame accepted before the client
+/// completes the `hello` handshake (64 KiB).
+const MAX_PREAUTH_HELPER_FRAME_BYTES: usize = 64 * 1024;
+/// Maximum size of one NDJSON request frame accepted after `hello`
+/// authentication (4 MiB).
+const MAX_HELPER_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Bounded wait while reaping a killed helper child process.
+const HELPER_TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// One helper request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,6 +460,158 @@ pub struct HelperOwnerLock {
     path: PathBuf,
 }
 
+static HELPER_OWNER_LOCK_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_lock_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = HELPER_OWNER_LOCK_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary lock file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_lock_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Maximum size of a computer-use helper owner lock file (4 KiB).
+const MAX_HELPER_OWNER_LOCK_BYTES: usize = 4096;
+
+fn read_regular_lock_file_bounded(path: &Path) -> std::io::Result<(String, std::fs::Metadata)> {
+    let lstat = std::fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "lock path is not a regular file",
+        ));
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened lock handle is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock file changed concurrently while opening",
+            ));
+        }
+    }
+    if fstat.len() > MAX_HELPER_OWNER_LOCK_BYTES as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lock file exceeded maximum size",
+        ));
+    }
+
+    let initial_cap = usize::try_from(fstat.len())
+        .unwrap_or(0)
+        .min(MAX_HELPER_OWNER_LOCK_BYTES);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((MAX_HELPER_OWNER_LOCK_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_HELPER_OWNER_LOCK_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "lock file exceeded maximum size",
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    Ok((text, fstat))
+}
+
+#[cfg(unix)]
+fn tighten_owned_lock_permissions(
+    path: &Path,
+    expected_meta: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    if (expected_meta.permissions().mode() & 0o777) == 0o600 {
+        return Ok(());
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file()
+        || (fstat.dev(), fstat.ino()) != (expected_meta.dev(), expected_meta.ino())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "lock file changed concurrently while tightening permissions",
+        ));
+    }
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+fn lock_storage_error(message: &str, error: std::io::Error) -> ComputerError {
+    ComputerError::storage("computer_helper_lock_failed", message)
+        .with_diagnostic("error", error.to_string())
+}
+
 impl HelperOwnerLock {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -453,45 +619,187 @@ impl HelperOwnerLock {
 
     /// Claims the lock, returning an error when a live helper owns it.
     pub fn claim(&self) -> ComputerResult<()> {
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Some(existing) = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-            && existing != std::process::id() as i32
-            && process_is_alive(existing)
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
         {
-            return Err(ComputerError::conflict(
+            std::fs::create_dir_all(parent).map_err(|error| {
+                lock_storage_error(
+                    "the computer-use helper could not create its lock directory",
+                    error,
+                )
+            })?;
+        }
+
+        let my_pid = std::process::id() as i32;
+        let payload = format!("{my_pid}\n");
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+
+        match options.open(&self.path) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&self.path);
+                        return Err(lock_storage_error(
+                            "the computer-use helper could not secure its lock file",
+                            error,
+                        ));
+                    }
+                }
+                let write_result = file
+                    .write_all(payload.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = write_result {
+                    let _ = std::fs::remove_file(&self.path);
+                    return Err(lock_storage_error(
+                        "the computer-use helper could not claim its lock file",
+                        error,
+                    ));
+                }
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(lock_storage_error(
+                    "the computer-use helper could not claim its lock file",
+                    error,
+                ));
+            }
+        }
+
+        if let Ok((text, fstat)) = read_regular_lock_file_bounded(&self.path)
+            && let Some(existing) = text.trim().parse::<i32>().ok()
+        {
+            if existing == my_pid {
+                #[cfg(unix)]
+                {
+                    if let Err(error) = tighten_owned_lock_permissions(&self.path, &fstat) {
+                        return Err(lock_storage_error(
+                            "the computer-use helper could not secure its lock file",
+                            error,
+                        ));
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = fstat;
+                return Ok(());
+            }
+            if process_is_alive(existing) {
+                return Err(ComputerError::conflict(
+                    "computer_helper_already_owned",
+                    "another computer-use helper already owns this runtime",
+                )
+                .with_diagnostic("owner_pid", existing.to_string()));
+            }
+        }
+
+        let file_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                ComputerError::storage(
+                    "computer_helper_lock_failed",
+                    "the computer-use helper lock path must include a file name",
+                )
+            })?;
+
+        let (tmp, mut file) = create_unique_lock_temp(&self.path, &file_name).map_err(|error| {
+            lock_storage_error(
+                "the computer-use helper could not create a temporary lock file",
+                error,
+            )
+        })?;
+        let write_result = file
+            .write_all(payload.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(lock_storage_error(
+                "the computer-use helper could not write its temporary lock file",
+                error,
+            ));
+        }
+        if let Err(error) = rename_lock_file_replacing(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(lock_storage_error(
+                "the computer-use helper could not replace its stale lock file",
+                error,
+            ));
+        }
+
+        let observed = read_regular_lock_file_bounded(&self.path)
+            .ok()
+            .and_then(|(text, _)| text.trim().parse::<i32>().ok());
+        match observed {
+            Some(pid) if pid == my_pid => Ok(()),
+            Some(other) if process_is_alive(other) => Err(ComputerError::conflict(
                 "computer_helper_already_owned",
                 "another computer-use helper already owns this runtime",
             )
-            .with_diagnostic("owner_pid", existing.to_string()));
-        }
-        std::fs::write(&self.path, std::process::id().to_string()).map_err(|error| {
-            ComputerError::storage(
+            .with_diagnostic("owner_pid", other.to_string())),
+            _ => Err(ComputerError::storage(
                 "computer_helper_lock_failed",
-                "the computer-use helper could not claim its lock file",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
-        Ok(())
+                "the computer-use helper could not verify ownership of its lock file",
+            )),
+        }
     }
 
     /// Releases the lock when this process owns it.
     pub fn release(&self) {
-        if let Some(owner) = std::fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| text.trim().parse::<i32>().ok())
-            && owner == std::process::id() as i32
-        {
-            let _ = std::fs::remove_file(&self.path);
+        let Ok((text, fstat)) = read_regular_lock_file_bounded(&self.path) else {
+            return;
+        };
+        let Some(owner) = text.trim().parse::<i32>().ok() else {
+            return;
+        };
+        if owner != std::process::id() as i32 {
+            return;
         }
+        let Ok(current) = std::fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if current.file_type().is_symlink() || !current.file_type().is_file() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (current.dev(), current.ino()) != (fstat.dev(), fstat.ino()) {
+                return;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = fstat;
+        let _ = std::fs::remove_file(&self.path);
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_proc_stat_is_alive(stat: &str) -> bool {
+    !stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+        .is_some_and(|state| matches!(state, 'Z' | 'X'))
 }
 
 fn process_is_alive(pid: i32) -> bool {
@@ -500,13 +808,30 @@ fn process_is_alive(pid: i32) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new(&format!("/proc/{pid}")).exists()
+        if Path::new("/proc").is_dir() {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => return linux_proc_stat_is_alive(&stat),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+                Err(_) => {}
+            }
+        }
+        // SAFETY: `kill` with signal 0 only probes for the process's existence
+        // and changes nothing.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         // SAFETY: `kill` with signal 0 only probes for the process's existence
         // and changes nothing.
-        unsafe { libc::kill(pid, 0) == 0 }
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            true
+        } else {
+            std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
     }
     #[cfg(windows)]
     {
@@ -553,6 +878,126 @@ fn windows_process_is_alive(pid: u32) -> bool {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HelperFrameRead {
+    Line(String),
+    Oversized { max_bytes: usize },
+    Eof,
+}
+
+/// Cancellation-safe bounded NDJSON frame reader for the helper request stream.
+///
+/// Retains partially buffered line bytes and oversized-drain state across
+/// `tokio::select!` polls so winning watchdog or reply branches never drop
+/// partial frames.
+struct BoundedHelperFrameReader<R> {
+    reader: BufReader<R>,
+    accumulated: Vec<u8>,
+    discarding_oversized: bool,
+    oversized_cap: usize,
+}
+
+impl<R> BoundedHelperFrameReader<R>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    fn new(input: R) -> Self {
+        Self {
+            reader: BufReader::new(input),
+            accumulated: Vec::new(),
+            discarding_oversized: false,
+            oversized_cap: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_capacity(capacity: usize, input: R) -> Self {
+        Self {
+            reader: BufReader::with_capacity(capacity, input),
+            accumulated: Vec::new(),
+            discarding_oversized: false,
+            oversized_cap: 0,
+        }
+    }
+
+    async fn next_frame(&mut self, max_bytes: usize) -> std::io::Result<HelperFrameRead> {
+        loop {
+            let available = match self.reader.fill_buf().await {
+                Ok(available) => available,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            if available.is_empty() {
+                if self.discarding_oversized {
+                    self.discarding_oversized = false;
+                    self.accumulated = Vec::new();
+                    let cap = self.oversized_cap;
+                    self.oversized_cap = 0;
+                    return Ok(HelperFrameRead::Oversized { max_bytes: cap });
+                }
+                if self.accumulated.is_empty() {
+                    return Ok(HelperFrameRead::Eof);
+                }
+                let bytes = std::mem::take(&mut self.accumulated);
+                let line = String::from_utf8(bytes)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                return Ok(HelperFrameRead::Line(line));
+            }
+
+            let newline_pos = available.iter().position(|&byte| byte == b'\n');
+            if self.discarding_oversized {
+                match newline_pos {
+                    Some(pos) => {
+                        self.reader.consume(pos + 1);
+                        self.discarding_oversized = false;
+                        let cap = self.oversized_cap;
+                        self.oversized_cap = 0;
+                        return Ok(HelperFrameRead::Oversized { max_bytes: cap });
+                    }
+                    None => {
+                        let len = available.len();
+                        self.reader.consume(len);
+                        continue;
+                    }
+                }
+            }
+
+            match newline_pos {
+                Some(pos) => {
+                    let remaining = max_bytes.saturating_sub(self.accumulated.len());
+                    if pos > remaining {
+                        self.accumulated = Vec::new();
+                        self.reader.consume(pos + 1);
+                        return Ok(HelperFrameRead::Oversized { max_bytes });
+                    }
+                    self.accumulated.extend_from_slice(&available[..pos]);
+                    self.reader.consume(pos + 1);
+                    if self.accumulated.last() == Some(&b'\r') {
+                        self.accumulated.pop();
+                    }
+                    let bytes = std::mem::take(&mut self.accumulated);
+                    let line = String::from_utf8(bytes).map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+                    })?;
+                    return Ok(HelperFrameRead::Line(line));
+                }
+                None => {
+                    let remaining = max_bytes.saturating_sub(self.accumulated.len());
+                    if available.len() > remaining {
+                        self.accumulated = Vec::new();
+                        self.discarding_oversized = true;
+                        self.oversized_cap = max_bytes;
+                    } else {
+                        self.accumulated.extend_from_slice(available);
+                    }
+                    let len = available.len();
+                    self.reader.consume(len);
+                }
+            }
+        }
+    }
+}
+
 /// Runs the helper until `shutdown`, stdin EOF or a fatal error.
 ///
 /// The reader, the action worker and the reply writer are separate tasks on
@@ -565,7 +1010,35 @@ pub async fn run_helper_with_engine<R, W>(
     owner: Option<HelperOwnerLock>,
     parent_pid: Option<u32>,
     input: R,
+    output: W,
+) -> ComputerResult<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    run_helper_with_engine_and_frame_limits(
+        engine,
+        token,
+        owner,
+        parent_pid,
+        input,
+        output,
+        MAX_PREAUTH_HELPER_FRAME_BYTES,
+        MAX_HELPER_FRAME_BYTES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_helper_with_engine_and_frame_limits<R, W>(
+    engine: Arc<dyn ComputerEngine>,
+    token: String,
+    owner: Option<HelperOwnerLock>,
+    parent_pid: Option<u32>,
+    input: R,
     mut output: W,
+    preauth_max_frame_bytes: usize,
+    postauth_max_frame_bytes: usize,
 ) -> ComputerResult<()>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -574,7 +1047,7 @@ where
     if let Some(owner) = &owner {
         owner.claim()?;
     }
-    let mut reader = BufReader::new(input).lines();
+    let mut reader = BoundedHelperFrameReader::new(input);
     let mut authenticated = false;
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (queue_tx, queue_rx) = tokio::sync::mpsc::channel(vibex_core::COMPUTER_MAX_QUEUED_INPUTS);
@@ -592,11 +1065,16 @@ where
     tokio::pin!(auth_deadline);
 
     let outcome: ComputerResult<()> = loop {
+        let max_frame_bytes = if authenticated {
+            postauth_max_frame_bytes
+        } else {
+            preauth_max_frame_bytes
+        };
         tokio::select! {
-            line = reader.next_line() => {
-                match line {
+            frame = reader.next_frame(max_frame_bytes) => {
+                match frame {
                     // The parent closed the pipe: release held input and go.
-                    Ok(None) => break Ok(()),
+                    Ok(HelperFrameRead::Eof) => break Ok(()),
                     Err(error) => {
                         break Err(ComputerError::process(
                             codes::HELPER_FAILED,
@@ -604,7 +1082,21 @@ where
                         )
                         .with_diagnostic("error", error.to_string()));
                     }
-                    Ok(Some(line)) => {
+                    Ok(HelperFrameRead::Oversized { max_bytes }) => {
+                        let reply = HelperReply::error(
+                            0,
+                            &ComputerError::validation(
+                                "computer_helper_frame_invalid",
+                                format!("helper request frame exceeded {max_bytes} bytes"),
+                            ),
+                        );
+                        write_reply(&mut output, &reply).await?;
+                        if !authenticated {
+                            break Ok(());
+                        }
+                        continue;
+                    }
+                    Ok(HelperFrameRead::Line(line)) => {
                         let request = match parse_helper_request(&line) {
                             Ok(request) => request,
                             Err(message) => {
@@ -1242,18 +1734,20 @@ impl HelperEngine {
                 )
                 .with_diagnostic("error", error.to_string())
             })?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            ComputerError::process(
+        let Some(stdin) = child.stdin.take() else {
+            reap_helper_child(&mut child).await;
+            return Err(ComputerError::process(
                 codes::HELPER_FAILED,
                 "the computer-use helper has no request pipe",
-            )
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            ComputerError::process(
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            reap_helper_child(&mut child).await;
+            return Err(ComputerError::process(
                 codes::HELPER_FAILED,
                 "the computer-use helper has no reply pipe",
-            )
-        })?;
+            ));
+        };
         let mut connection = HelperConnection {
             child,
             stdin,
@@ -1267,8 +1761,20 @@ impl HelperEngine {
             method: methods::HELLO.to_string(),
             params: json!({ "token": self.token }),
         };
-        let reply = exchange(&mut connection, &hello, HELPER_REQUEST_TIMEOUT).await?;
-        reply.into_result()?;
+        let hello_timeout = self.timeout.min(HELPER_REQUEST_TIMEOUT);
+        let reply = match exchange(&mut connection, &hello, hello_timeout).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                teardown_helper_connection(connection).await;
+                *self.state.lock().await = HelperState::Exited;
+                return Err(error);
+            }
+        };
+        if let Err(error) = reply.into_result() {
+            teardown_helper_connection(connection).await;
+            *self.state.lock().await = HelperState::Exited;
+            return Err(error);
+        }
         *self.state.lock().await = HelperState::Ready;
         *guard = Some(connection);
         Ok(guard)
@@ -1298,7 +1804,9 @@ impl HelperEngine {
                     }
                 },
                 Err(error) => {
-                    *guard = None;
+                    if let Some(failed_connection) = guard.take() {
+                        teardown_helper_connection(failed_connection).await;
+                    }
                     *self.state.lock().await = HelperState::Exited;
                     if self.closed.load(std::sync::atomic::Ordering::SeqCst)
                         || attempt >= HELPER_RESTART_ATTEMPTS
@@ -1349,18 +1857,66 @@ impl HelperEngine {
     pub async fn shutdown(&self) {
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut guard = self.connection.lock().await;
-        if let Some(connection) = guard.as_mut() {
+        if let Some(mut connection) = guard.take() {
             let request = HelperRequest {
                 id: u64::MAX,
                 method: methods::SHUTDOWN.to_string(),
                 params: Value::Null,
             };
-            let _ = exchange(connection, &request, Duration::from_secs(2)).await;
-            let _ = connection.child.start_kill();
-            let _ = connection.child.wait().await;
+            let _ = exchange(&mut connection, &request, Duration::from_secs(2)).await;
+            teardown_helper_connection(connection).await;
         }
-        *guard = None;
         *self.state.lock().await = HelperState::Exited;
+    }
+}
+
+async fn reap_helper_child(child: &mut tokio::process::Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(HELPER_TEARDOWN_WAIT_TIMEOUT, child.wait()).await;
+}
+
+async fn teardown_helper_connection(mut connection: HelperConnection) {
+    drop(connection.stdin);
+    drop(connection.stdout);
+    reap_helper_child(&mut connection.child).await;
+}
+
+async fn read_bounded_helper_line<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut total_read = 0usize;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            return Ok(total_read);
+        }
+        let (to_take, found_newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let remaining = max_bytes.saturating_sub(total_read);
+        if to_take > remaining {
+            reader.consume(remaining);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the computer-use helper reply exceeded maximum frame size",
+            ));
+        }
+        buf.extend_from_slice(&available[..to_take]);
+        reader.consume(to_take);
+        total_read += to_take;
+        if found_newline {
+            return Ok(total_read);
+        }
     }
 }
 
@@ -1380,17 +1936,28 @@ async fn exchange(
     let exchange = async {
         connection.stdin.write_all(&encoded).await?;
         connection.stdin.flush().await?;
-        let mut line = String::new();
-        let read = connection.stdout.read_line(&mut line).await?;
+        let mut buf = Vec::new();
+        let read = read_bounded_helper_line(
+            &mut connection.stdout,
+            &mut buf,
+            MAX_HELPER_REPLY_LINE_BYTES,
+        )
+        .await?;
         if read == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "the helper closed its reply stream",
             ));
         }
-        Ok::<_, std::io::Error>(line)
+        std::str::from_utf8(&buf).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the helper returned invalid UTF-8: {error}"),
+            )
+        })?;
+        Ok::<_, std::io::Error>(buf)
     };
-    let line = tokio::time::timeout(timeout, exchange)
+    let buf = tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| {
             ComputerError::process(
@@ -1406,6 +1973,13 @@ async fn exchange(
             )
             .with_diagnostic("error", error.to_string())
         })?;
+    let line = std::str::from_utf8(&buf).map_err(|error| {
+        ComputerError::process(
+            codes::HELPER_FAILED,
+            "the computer-use helper returned an unreadable reply",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
     serde_json::from_str::<HelperReply>(line.trim()).map_err(|error| {
         ComputerError::process(
             codes::HELPER_FAILED,
@@ -1742,6 +2316,93 @@ fn decode_action(value: Value) -> ComputerResult<EngineActionResult> {
     Ok(result.into())
 }
 
+/// Maximum Unix domain socket path length kept safely below the ~104-108 byte
+/// `sockaddr_un.sun_path` ceiling on Linux and macOS.
+#[cfg(unix)]
+const MAX_VIRTUAL_DESKTOP_SOCKET_BYTES: usize = 96;
+
+fn non_empty_absolute_dir(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    raw.filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn fits_virtual_desktop_socket_limit(dir: &Path, socket_name: &str) -> bool {
+    #[cfg(unix)]
+    {
+        dir.join(socket_name).as_os_str().as_encoded_bytes().len()
+            < MAX_VIRTUAL_DESKTOP_SOCKET_BYTES
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, socket_name);
+        true
+    }
+}
+
+fn resolve_default_virtual_desktop_dir_from(
+    pid: u32,
+    vibex_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    tmpdir: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
+    let socket_name = format!("cua-vdesk-{pid}.sock");
+
+    if let Some(vibex_home) = non_empty_absolute_dir(vibex_home) {
+        let candidate = vibex_home.join("tmp").join("vdesk");
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    let home_dir = non_empty_absolute_dir(home);
+    if let Some(home_dir) = &home_dir {
+        let candidate = home_dir.join(".vibex").join("tmp").join("vdesk");
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    #[cfg(unix)]
+    let uid_dir = {
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        format!("vibex-vdesk-{}", unsafe { libc::geteuid() })
+    };
+    #[cfg(not(unix))]
+    let uid_dir = "vibex-vdesk".to_string();
+
+    if let Some(tmpdir) = non_empty_absolute_dir(tmpdir) {
+        let candidate = tmpdir.join(&uid_dir);
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    if let Some(home_dir) = &home_dir {
+        let candidate = home_dir.join("tmp").join(&uid_dir);
+        if fits_virtual_desktop_socket_limit(&candidate, &socket_name) {
+            return candidate;
+        }
+    }
+
+    fallback_temp.join(uid_dir)
+}
+
+fn default_virtual_desktop_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+    resolve_default_virtual_desktop_dir_from(
+        std::process::id(),
+        std::env::var_os("VIBEX_HOME"),
+        home,
+        std::env::var_os("TMPDIR"),
+        std::env::temp_dir(),
+    )
+}
+
 /// Runs the helper entry point from its environment, until its parent goes
 /// away.
 ///
@@ -1763,8 +2424,9 @@ pub fn run_helper_from_environment() -> Result<(), String> {
         == Some("1");
     let virtual_desktop = if wants_virtual_desktop {
         let state_dir = std::env::var_os(crate::virtual_desktop::HELPER_VIRTUAL_DESKTOP_DIR_ENV)
+            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("vibex-virtual-desktop"));
+            .unwrap_or_else(default_virtual_desktop_dir);
         match crate::virtual_desktop::VirtualDesktop::start(&state_dir) {
             Ok(Some(desktop)) => Some(desktop),
             Ok(None) => None,
@@ -2175,6 +2837,361 @@ mod tests {
         assert!(parent_is_alive(current_pid));
     }
 
+    #[test]
+    fn linux_proc_stat_parser_treats_zombie_and_dead_states_as_not_alive() {
+        assert!(linux_proc_stat_is_alive(
+            "1234 (vibex-helper) S 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(linux_proc_stat_is_alive(
+            "1234 (vibex-helper) R 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(linux_proc_stat_is_alive(
+            "1234 (vibex (nested) name) D 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(!linux_proc_stat_is_alive(
+            "1234 (vibex-helper) Z 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(!linux_proc_stat_is_alive(
+            "1234 (vibex (nested) name) Z 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(!linux_proc_stat_is_alive(
+            "1234 (vibex-helper) X 1 1234 1234 0 -1 4194304"
+        ));
+        assert!(linux_proc_stat_is_alive("malformed-without-paren"));
+    }
+
+    fn helper_lock_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read lock dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn owner_lock_claim_enforces_0600_replaces_stale_and_refuses_live_pid() {
+        let directory = tempfile::tempdir().unwrap();
+        let lock = HelperOwnerLock::new(directory.path().join("nested").join("helper.owner"));
+
+        // Fresh exclusive claim writes current pid with 0600 permissions.
+        lock.claim().unwrap();
+        let recorded = std::fs::read_to_string(lock.path())
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert_eq!(recorded, std::process::id());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(lock.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "fresh lock file must have 0600 permissions");
+
+            // Re-claiming an owned regular lock file tightens looser permissions back to 0600.
+            std::fs::set_permissions(lock.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+            lock.claim().unwrap();
+            let tightened = std::fs::metadata(lock.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o600, "re-claim must tighten lock file to 0600");
+        }
+
+        // Stale PID and corrupt lock files are atomically replaced with 0600 permissions.
+        std::fs::write(lock.path(), "2147483646\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(lock.path(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        lock.claim().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(lock.path()).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(lock.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "replaced stale lock file must be 0600");
+        }
+        assert!(
+            helper_lock_tmp_entries(lock.path().parent().unwrap()).is_empty(),
+            "stale lock replacement must leave no sibling .tmp. files"
+        );
+
+        std::fs::write(lock.path(), "not-a-pid").unwrap();
+        lock.claim().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(lock.path()).unwrap().trim(),
+            std::process::id().to_string()
+        );
+
+        // Live foreign PID is refused with computer_helper_already_owned and owner_pid diagnostic.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn live foreign process");
+            let child_pid = child.id();
+            std::fs::write(lock.path(), format!("{child_pid}\n")).unwrap();
+
+            let err = lock
+                .claim()
+                .expect_err("live foreign owner must be refused");
+            assert_eq!(err.code, "computer_helper_already_owned");
+            assert_eq!(
+                err.diagnostics
+                    .iter()
+                    .find(|(key, _)| key == "owner_pid")
+                    .map(|(_, value)| value.as_str()),
+                Some(child_pid.to_string().as_str())
+            );
+            assert_eq!(
+                std::fs::read_to_string(lock.path()).unwrap().trim(),
+                child_pid.to_string(),
+                "refused claim must not overwrite live owner's lock file"
+            );
+
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        // Blocked parent directory returns computer_helper_lock_failed instead of panicking.
+        let blocked_parent = directory.path().join("blocked-parent");
+        std::fs::write(&blocked_parent, b"file-not-dir").unwrap();
+        let blocked_lock = HelperOwnerLock::new(blocked_parent.join("helper.owner"));
+        let err = blocked_lock
+            .claim()
+            .expect_err("file blocking parent directory must fail");
+        assert_eq!(err.code, "computer_helper_lock_failed");
+
+        // Blocking directory at lock path cleans up temp file on rename failure.
+        let dir_lock_path = directory.path().join("blocking-dir.owner");
+        std::fs::create_dir_all(&dir_lock_path).unwrap();
+        let dir_lock = HelperOwnerLock::new(&dir_lock_path);
+        let err = dir_lock
+            .claim()
+            .expect_err("directory at lock path must fail");
+        assert_eq!(err.code, "computer_helper_lock_failed");
+        assert!(
+            helper_lock_tmp_entries(directory.path()).is_empty(),
+            "failed lock replacement must clean up sibling .tmp. files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lock_claim_replaces_symlink_without_overwriting_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let victim = directory.path().join("victim.txt");
+        let victim_content = format!("{}\n", std::process::id());
+        std::fs::write(&victim, &victim_content).unwrap();
+
+        let lock_path = directory.path().join("helper.owner");
+        symlink(&victim, &lock_path).unwrap();
+
+        let lock = HelperOwnerLock::new(&lock_path);
+        lock.claim().unwrap();
+
+        let meta = std::fs::symlink_metadata(&lock_path).unwrap();
+        assert!(
+            meta.file_type().is_file() && !meta.file_type().is_symlink(),
+            "lock path must be replaced with a regular file"
+        );
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            victim_content,
+            "symlink target must remain untouched"
+        );
+
+        // Also test dangling symlink replacement.
+        std::fs::remove_file(&lock_path).unwrap();
+        let dangling_target = directory.path().join("does-not-exist.txt");
+        symlink(&dangling_target, &lock_path).unwrap();
+
+        lock.claim().unwrap();
+        let meta = std::fs::symlink_metadata(&lock_path).unwrap();
+        assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must not be created"
+        );
+        assert!(
+            helper_lock_tmp_entries(directory.path()).is_empty(),
+            "symlink replacement must leave no sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    fn owner_lock_bounded_reader_and_release_reject_directories_and_oversized_files() {
+        let directory = tempfile::tempdir().unwrap();
+
+        // Directory is rejected by bounded reader and untouched by release.
+        let dir_path = directory.path().join("dir.owner");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert_eq!(
+            read_regular_lock_file_bounded(&dir_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        HelperOwnerLock::new(&dir_path).release();
+        assert!(dir_path.is_dir());
+
+        // Oversized (> 4 KiB) lock file starting with our PID is rejected without slurping:
+        // release leaves it alone, while claim atomically replaces it.
+        let oversized_path = directory.path().join("oversized.owner");
+        let mut oversized = format!("{}\n", std::process::id()).into_bytes();
+        oversized.resize(MAX_HELPER_OWNER_LOCK_BYTES + 1, b' ');
+        std::fs::write(&oversized_path, &oversized).unwrap();
+        assert_eq!(
+            read_regular_lock_file_bounded(&oversized_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let oversized_lock = HelperOwnerLock::new(&oversized_path);
+        oversized_lock.release();
+        assert!(
+            oversized_path.is_file(),
+            "release must not delete an oversized lock file"
+        );
+
+        oversized_lock.claim().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&oversized_path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+        oversized_lock.release();
+        assert!(
+            !oversized_path.exists(),
+            "release must remove an owned regular lock file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_lock_rejects_symlinks_and_fifos_in_claim_and_release() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+
+        // Symlink pointing to a file containing our own PID must be rejected by
+        // read_regular_lock_file_bounded and left untouched by release().
+        let victim = directory.path().join("victim-pid.txt");
+        let victim_content = format!("{}\n", std::process::id());
+        std::fs::write(&victim, &victim_content).unwrap();
+        let link_path = directory.path().join("symlink.owner");
+        symlink(&victim, &link_path).unwrap();
+
+        assert_eq!(
+            read_regular_lock_file_bounded(&link_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        HelperOwnerLock::new(&link_path).release();
+        assert!(
+            std::fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "release must never unlink a symlink"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), victim_content);
+
+        // Named pipe (FIFO) must never hang claim() or release().
+        let fifo_path = directory.path().join("fifo.owner");
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+        let start = std::time::Instant::now();
+        assert_eq!(
+            read_regular_lock_file_bounded(&fifo_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        let fifo_lock = HelperOwnerLock::new(&fifo_path);
+        fifo_lock.release();
+        assert!(
+            std::fs::symlink_metadata(&fifo_path).is_ok(),
+            "release must not unlink a FIFO"
+        );
+        fifo_lock.claim().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FIFO claim/release must not block"
+        );
+        assert!(
+            std::fs::symlink_metadata(&fifo_path)
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "claim must atomically replace a FIFO with a regular lock file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fifo_path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_unreaped_zombie_pid_is_treated_as_dead_and_lock_is_reclaimed() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived child");
+        let zombie_pid = child.id() as i32;
+
+        // Wait briefly for the child to exit and transition to zombie state ('Z').
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut became_zombie = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{zombie_pid}/stat"))
+                && !linux_proc_stat_is_alive(&stat)
+            {
+                became_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            became_zombie,
+            "child {zombie_pid} did not enter zombie state"
+        );
+        assert!(
+            !process_is_alive(zombie_pid),
+            "unreaped Linux zombie must not be treated as alive"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let lock = HelperOwnerLock::new(directory.path().join("helper.owner"));
+        std::fs::write(lock.path(), format!("{zombie_pid}\n")).unwrap();
+        lock.claim()
+            .expect("lock owned by an unreaped zombie must be reclaimed");
+        assert_eq!(
+            std::fs::read_to_string(lock.path()).unwrap().trim(),
+            std::process::id().to_string()
+        );
+
+        let _ = child.wait();
+    }
+
     #[tokio::test]
     async fn shut_down_helper_refuses_new_calls_without_spawning() {
         let helper = HelperEngine::new("/nonexistent/vibex-helper-binary", "token");
@@ -2185,6 +3202,415 @@ mod tests {
             error.message.contains("shut down"),
             "unexpected error: {}",
             error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_helper_line_reads_normal_frames_and_rejects_oversized_lines() {
+        assert_eq!(MAX_HELPER_REPLY_LINE_BYTES, 32 * 1024 * 1024);
+
+        let stream = b"{\"id\":0,\"ok\":true}\n{\"id\":1,\"ok\":true}\n";
+        let mut reader = BufReader::with_capacity(8, &stream[..]);
+        let mut buf = Vec::new();
+
+        let n1 = read_bounded_helper_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("first line should succeed");
+        assert_eq!(n1, 19);
+        assert_eq!(buf, b"{\"id\":0,\"ok\":true}\n");
+
+        buf.clear();
+        let n2 = read_bounded_helper_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("second line should succeed");
+        assert_eq!(n2, 19);
+        assert_eq!(buf, b"{\"id\":1,\"ok\":true}\n");
+
+        buf.clear();
+        let n3 = read_bounded_helper_line(&mut reader, &mut buf, 128)
+            .await
+            .expect("EOF should return Ok(0)");
+        assert_eq!(n3, 0);
+
+        // Exact boundary fits; oversized newline-free stream fails with InvalidData without unbounded allocation.
+        let exact = b"abcd\n";
+        let mut exact_reader = BufReader::new(&exact[..]);
+        buf.clear();
+        assert_eq!(
+            read_bounded_helper_line(&mut exact_reader, &mut buf, 5)
+                .await
+                .expect("exact limit should succeed"),
+            5
+        );
+
+        let oversized_no_newline = vec![b'x'; 512];
+        let mut oversized_reader = BufReader::with_capacity(16, &oversized_no_newline[..]);
+        buf.clear();
+        let err = read_bounded_helper_line(&mut oversized_reader, &mut buf, 64)
+            .await
+            .expect_err("oversized newline-free frame must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            buf.len() <= 64,
+            "bounded reader allocated past cap: {} bytes",
+            buf.len()
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).expect("write helper test script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod helper test script");
+    }
+
+    #[cfg(unix)]
+    fn assert_pid_reaped(pid: i32) {
+        assert!(
+            !process_is_alive(pid),
+            "helper child {pid} must not be alive"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let proc_stat = format!("/proc/{pid}/stat");
+            assert!(
+                !Path::new(&proc_stat).exists(),
+                "helper child {pid} must be reaped (no zombie at {proc_stat})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_connection_kills_and_reaps_timed_out_and_rejected_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: Helper stalls during initial HELLO handshake and times out.
+        let pid_file = dir.path().join("hello-timeout.pid");
+        let stall_script = dir.path().join("stall-hello.sh");
+        write_executable_script(
+            &stall_script,
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+
+        let helper =
+            HelperEngine::new(&stall_script, "token").with_timeout(Duration::from_millis(200));
+        let err = helper
+            .probe()
+            .await
+            .expect_err("stalled hello must time out");
+        assert_eq!(err.code, "computer_helper_timeout");
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("stalled helper should have recorded its pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert_pid_reaped(pid);
+
+        // Case 2: Helper replies to HELLO with unauthorized error and lingers if not killed/reaped.
+        let reject_pid_file = dir.path().join("hello-reject.pid");
+        let reject_script = dir.path().join("reject-hello.sh");
+        write_executable_script(
+            &reject_script,
+            &format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nIFS= read -r _line\nprintf '%s\\n' '{{\"id\":0,\"ok\":false,\"error\":{{\"code\":\"computer_helper_unauthorized\",\"message\":\"bad token\"}}}}'\nexec sleep 30\n",
+                reject_pid_file.display()
+            ),
+        );
+
+        let rejected =
+            HelperEngine::new(&reject_script, "token").with_timeout(Duration::from_millis(500));
+        let err = rejected
+            .probe()
+            .await
+            .expect_err("unauthorized hello must fail");
+        assert_eq!(err.code, "computer_helper_unauthorized");
+
+        let reject_pid: i32 = std::fs::read_to_string(&reject_pid_file)
+            .expect("rejected helper should have recorded its pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        assert_pid_reaped(reject_pid);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_kills_and_reaps_timed_out_helper_children_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids_file = dir.path().join("call-timeout.pids");
+        let script = dir.path().join("stall-call.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\necho $$ >> \"{}\"\nIFS= read -r _hello\nprintf '%s\\n' '{{\"id\":0,\"ok\":true,\"result\":{{\"state\":\"ready\"}}}}'\nIFS= read -r _req\nexec sleep 30\n",
+                pids_file.display()
+            ),
+        );
+
+        let helper = HelperEngine::new(&script, "token").with_timeout(Duration::from_millis(200));
+        let err = helper
+            .probe()
+            .await
+            .expect_err("stalled call must time out after bounded restart");
+        assert_eq!(err.code, "computer_helper_timeout");
+
+        let pids: Vec<i32> = std::fs::read_to_string(&pids_file)
+            .expect("helper invocations should have recorded pids")
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| line.trim().parse::<i32>().expect("valid pid"))
+            .collect();
+        assert_eq!(
+            pids.len(),
+            HELPER_RESTART_ATTEMPTS + 1,
+            "expected initial attempt plus configured restarts"
+        );
+        for pid in pids {
+            assert_pid_reaped(pid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_virtual_desktop_dir_prefers_private_user_roots_and_bounds_socket_path() {
+        use std::ffi::OsString;
+
+        let euid = unsafe { libc::geteuid() };
+
+        // 1. VIBEX_HOME wins when concise.
+        let dir = resolve_default_virtual_desktop_dir_from(
+            4242,
+            Some(OsString::from("/var/lib/vb")),
+            Some(OsString::from("/home/u")),
+            Some(OsString::from("/home/u/tmp")),
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(dir, PathBuf::from("/var/lib/vb/tmp/vdesk"));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
+
+        // 2. HOME/.vibex/tmp/vdesk is preferred when VIBEX_HOME is unset or relative.
+        let dir = resolve_default_virtual_desktop_dir_from(
+            4242,
+            Some(OsString::from("relative/home")),
+            Some(OsString::from("/home/u")),
+            Some(OsString::from("/home/u/tmp")),
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(dir, PathBuf::from("/home/u/.vibex/tmp/vdesk"));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
+
+        // 3. Falls back to <TMPDIR>/vibex-vdesk-<uid> when VIBEX_HOME & HOME are absent or too long.
+        let too_long = format!("/home/{}", "x".repeat(80));
+        let dir = resolve_default_virtual_desktop_dir_from(
+            4242,
+            Some(OsString::from(&too_long)),
+            Some(OsString::from(&too_long)),
+            Some(OsString::from("/var/tmp")),
+            PathBuf::from("/tmp"),
+        );
+        assert_eq!(dir, PathBuf::from(format!("/var/tmp/vibex-vdesk-{euid}")));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
+
+        // 4. Falls back to <fallback_temp>/vibex-vdesk-<uid> (never world-shared vibex-virtual-desktop).
+        let dir =
+            resolve_default_virtual_desktop_dir_from(4242, None, None, None, PathBuf::from("/tmp"));
+        assert_eq!(dir, PathBuf::from(format!("/tmp/vibex-vdesk-{euid}")));
+        assert!(
+            dir.join("cua-vdesk-4242.sock")
+                .as_os_str()
+                .as_encoded_bytes()
+                .len()
+                < 100
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_drains_oversized_postauth_frame_and_continues_serving() {
+        assert_eq!(MAX_PREAUTH_HELPER_FRAME_BYTES, 64 * 1024);
+        assert_eq!(MAX_HELPER_FRAME_BYTES, 4 * 1024 * 1024);
+
+        let (client, server) = tokio::io::duplex(4096);
+        let (server_read, server_write) = tokio::io::split(server);
+        let engine = Arc::new(FixtureEngine::default());
+        let token = vibex_core::computer_helper_token("cap_test");
+        let task = tokio::spawn(run_helper_with_engine_and_frame_limits(
+            engine,
+            token.clone(),
+            None,
+            None,
+            server_read,
+            server_write,
+            256,
+            512,
+        ));
+        let (client_read, mut client_write) = tokio::io::split(client);
+        let mut reader = TokioBufReader::new(client_read).lines();
+
+        let hello = json!({ "id": 1, "method": "hello", "params": { "token": token } });
+        client_write
+            .write_all(format!("{hello}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = reader.next_line().await.unwrap().unwrap();
+        assert!(serde_json::from_str::<HelperReply>(&line).unwrap().ok);
+
+        // Send an oversized post-auth frame (2048 bytes > 512 cap) followed by a valid frame.
+        let mut oversized = vec![b'x'; 2048];
+        oversized.push(b'\n');
+        client_write.write_all(&oversized).await.unwrap();
+        client_write
+            .write_all(b"{\"id\":2,\"method\":\"list_apps\"}\n")
+            .await
+            .unwrap();
+
+        let err_line = reader.next_line().await.unwrap().unwrap();
+        let err_reply: HelperReply = serde_json::from_str(&err_line).unwrap();
+        assert!(!err_reply.ok);
+        assert_eq!(err_reply.id, 0);
+        let err = err_reply.error.as_ref().unwrap();
+        assert_eq!(err.code, "computer_helper_frame_invalid");
+        assert!(err.message.contains("512 bytes"));
+
+        let ok_line = reader.next_line().await.unwrap().unwrap();
+        let ok_reply: HelperReply = serde_json::from_str(&ok_line).unwrap();
+        assert!(ok_reply.ok);
+        assert_eq!(ok_reply.id, 2);
+        let apps: Vec<ComputerApplication> =
+            serde_json::from_value(ok_reply.result.unwrap()).unwrap();
+        assert!(!apps.is_empty());
+
+        drop(reader);
+        drop(client_write);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn helper_rejects_oversized_preauth_frames_on_newline_and_eof_without_oom() {
+        for terminate_with_newline in [true, false] {
+            let (client, server) = tokio::io::duplex(8192);
+            let (server_read, server_write) = tokio::io::split(server);
+            let engine = Arc::new(FixtureEngine::default());
+            let token = vibex_core::computer_helper_token("cap_preauth");
+            let task = tokio::spawn(run_helper_with_engine(
+                engine,
+                token,
+                None,
+                None,
+                server_read,
+                server_write,
+            ));
+            let (client_read, mut client_write) = tokio::io::split(client);
+            let mut reader = TokioBufReader::new(client_read).lines();
+
+            // Write 96 KiB (> 64 KiB pre-auth cap) in chunks on a separate task so duplex
+            // backpressure drains concurrently with the helper reading and discarding.
+            let writer = tokio::spawn(async move {
+                let chunk = vec![b'a'; 4096];
+                for _ in 0..24 {
+                    client_write.write_all(&chunk).await.unwrap();
+                }
+                if terminate_with_newline {
+                    client_write.write_all(b"\n").await.unwrap();
+                }
+                client_write.shutdown().await.unwrap();
+            });
+
+            let reply_line = reader.next_line().await.unwrap().unwrap();
+            let reply: HelperReply = serde_json::from_str(&reply_line).unwrap();
+            assert!(!reply.ok);
+            assert_eq!(reply.id, 0);
+            let err = reply.error.as_ref().unwrap();
+            assert_eq!(err.code, "computer_helper_frame_invalid");
+            assert!(
+                err.message
+                    .contains(&format!("{MAX_PREAUTH_HELPER_FRAME_BYTES} bytes"))
+            );
+
+            writer.await.unwrap();
+            assert!(
+                reader.next_line().await.unwrap().is_none(),
+                "unauthenticated oversized frame must close the helper stream"
+            );
+            task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_helper_frame_reader_is_cancellation_safe_across_select_ticks() {
+        let (mut writer, reader_io) = tokio::io::duplex(256);
+        let mut frame_reader = BoundedHelperFrameReader::with_capacity(8, reader_io);
+
+        let feeder = tokio::spawn(async move {
+            // Split a valid frame across 3 delayed chunks so select! timer ticks cancel mid-frame.
+            writer.write_all(b"{\"id\":1,").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(b"\"method\":").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(b"\"probe\"}\n").await.unwrap();
+
+            // Now send an oversized frame (> 32 bytes) in chunks followed immediately by a valid frame.
+            writer.write_all(&[b'z'; 20]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(&[b'z'; 30]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            writer.write_all(b"zzz\n{\"id\":2}\n").await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        let mut ticks_seen = 0usize;
+        let mut frames = Vec::new();
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    ticks_seen += 1;
+                }
+                res = frame_reader.next_frame(32) => {
+                    let frame = res.expect("frame read should succeed");
+                    if frame == HelperFrameRead::Eof {
+                        break;
+                    }
+                    frames.push(frame);
+                }
+            }
+        }
+
+        feeder.await.unwrap();
+        assert!(
+            ticks_seen > 0,
+            "expected select! timer ticks to interrupt frame reads"
+        );
+        assert_eq!(
+            frames,
+            vec![
+                HelperFrameRead::Line("{\"id\":1,\"method\":\"probe\"}".to_string()),
+                HelperFrameRead::Oversized { max_bytes: 32 },
+                HelperFrameRead::Line("{\"id\":2}".to_string()),
+            ]
         );
     }
 }

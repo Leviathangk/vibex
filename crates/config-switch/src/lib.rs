@@ -89,7 +89,9 @@ mod native_import;
 mod native_surface;
 pub mod plugin;
 pub mod plugin_authoring;
+pub mod plugin_bytecode_cache;
 mod plugin_market;
+pub mod plugin_mcp_pool;
 pub mod plugin_publish;
 pub mod program_resolution;
 mod provider_projection;
@@ -100,9 +102,15 @@ pub use plugin::{
 pub use plugin_authoring::{
     BUILTIN_PLUGIN_DEV_SKILL_ID, BUILTIN_PLUGIN_DEV_SKILL_MARKDOWN, ExposedPluginAgentTool,
     PluginPublishDraftPreview, PluginScaffoldRequest, PluginScaffoldResult, PluginStarterTemplate,
-    canonical_plugin_tool_name, validate_agent_tool_arguments,
+    VIBEX_PLUGIN_API_DTS, canonical_plugin_tool_name, is_mutating_plugin_authoring_tool,
+    is_plugin_authoring_tool, plugin_authoring_tool_definitions, validate_agent_tool_arguments,
 };
+pub use plugin_bytecode_cache::{CompiledPluginBytecode, PluginBytecodeCache};
 pub use plugin_market::{PluginAdvisoryPollResult, PluginAutoUpdatePollResult};
+pub use plugin_mcp_pool::{
+    PluginMcpSessionPool, StdioSandboxBackend, build_hardened_stdio_command,
+    detect_stdio_sandbox_backend,
+};
 pub use plugin_publish::{
     DEFAULT_GITHUB_OAUTH_CLIENT_ID, DeterministicPluginArchive, PLUGIN_PUBLISHER_SECRET_KEY,
     build_deterministic_vbxpkg,
@@ -197,15 +205,19 @@ impl ProviderConfigService {
         agent_id: &AgentId,
         progress: AgentManagedInstallProgress,
     ) {
-        if let Ok(mut guard) = self.managed_install_progress.lock() {
-            guard.insert(agent_id.clone(), progress);
-        }
+        let mut guard = self
+            .managed_install_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(agent_id.clone(), progress);
     }
 
     pub fn clear_managed_install_progress(&self, agent_id: &AgentId) {
-        if let Ok(mut guard) = self.managed_install_progress.lock() {
-            guard.remove(agent_id);
-        }
+        let mut guard = self
+            .managed_install_progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(agent_id);
     }
 
     pub fn managed_install_progress(
@@ -214,15 +226,16 @@ impl ProviderConfigService {
     ) -> Option<AgentManagedInstallProgress> {
         self.managed_install_progress
             .lock()
-            .ok()
-            .and_then(|guard| guard.get(agent_id).cloned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(agent_id)
+            .cloned()
     }
 
     fn all_managed_install_progress(&self) -> BTreeMap<AgentId, AgentManagedInstallProgress> {
         self.managed_install_progress
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn with_profile_change_listener(
@@ -1672,7 +1685,8 @@ impl ProviderConfigService {
         };
         let mut builder = reqwest::blocking::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(20));
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(provider_endpoint_probe_redirect_policy());
         match reqwest::Proxy::all(proxy_url) {
             Ok(proxy) => builder = builder.proxy(proxy),
             Err(_) => {
@@ -1710,9 +1724,11 @@ impl ProviderConfigService {
         ];
         match result {
             Ok(response) => {
+                let status_code = response.status().as_u16();
+                drop(response);
                 diagnostics.push(vibex_core::ProviderBindingMetadata {
                     key: "httpStatus".to_string(),
-                    value: response.status().as_u16().to_string(),
+                    value: status_code.to_string(),
                 });
                 Ok(vibex_core::ModelProviderTestResult {
                     model_provider_profile_id: profile.id,
@@ -1770,46 +1786,61 @@ impl ProviderConfigService {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        let mut probes = Vec::new();
-        for endpoint in &profile.endpoints {
-            let started = std::time::Instant::now();
-            let mut builder = reqwest::blocking::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(8))
-                .timeout(std::time::Duration::from_secs(12));
-            if let Some(proxy) = proxy {
-                if let Ok(proxy) = reqwest::Proxy::all(proxy) {
-                    builder = builder.proxy(proxy);
-                } else {
+        if profile.endpoints.is_empty() {
+            return Ok(vibex_core::ModelProviderEndpointProbeResponse { probes: Vec::new() });
+        }
+        let client_or_failure: Result<reqwest::blocking::Client, (Option<i64>, String)> =
+            match proxy {
+                Some(proxy_url) => match reqwest::Proxy::all(proxy_url) {
+                    Ok(parsed_proxy) => reqwest::blocking::Client::builder()
+                        .connect_timeout(Duration::from_secs(8))
+                        .timeout(Duration::from_secs(12))
+                        .redirect(provider_endpoint_probe_redirect_policy())
+                        .proxy(parsed_proxy)
+                        .build()
+                        .map_err(|error| (Some(0), error.to_string())),
+                    Err(_) => Err((None, "the per-Key proxy URL is not usable".to_string())),
+                },
+                None => shared_endpoint_probe_http_client()
+                    .map_err(|error| (Some(0), error.to_string())),
+            };
+        let mut probes = Vec::with_capacity(profile.endpoints.len());
+        match client_or_failure {
+            Ok(client) => {
+                for endpoint in &profile.endpoints {
+                    let started = Instant::now();
+                    let result = client.get(&endpoint.url).send();
+                    let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+                    let (status, message) = match result {
+                        Ok(response) => {
+                            let code = response.status().as_u16();
+                            drop(response);
+                            (AgentModelProviderTestStatus::Pass, format!("HTTP {code}"))
+                        }
+                        Err(error) => (AgentModelProviderTestStatus::Fail, error.to_string()),
+                    };
+                    probes.push(vibex_core::ModelProviderEndpointProbe {
+                        endpoint_id: endpoint.id.clone(),
+                        url: endpoint.url.clone(),
+                        kind: endpoint.kind,
+                        status,
+                        latency_ms: Some(latency_ms),
+                        message,
+                    });
+                }
+            }
+            Err((latency_ms, message)) => {
+                for endpoint in &profile.endpoints {
                     probes.push(vibex_core::ModelProviderEndpointProbe {
                         endpoint_id: endpoint.id.clone(),
                         url: endpoint.url.clone(),
                         kind: endpoint.kind,
                         status: AgentModelProviderTestStatus::Fail,
-                        latency_ms: None,
-                        message: "the per-Key proxy URL is not usable".to_string(),
+                        latency_ms,
+                        message: message.clone(),
                     });
-                    continue;
                 }
             }
-            let result = builder
-                .build()
-                .and_then(|client| client.get(&endpoint.url).send());
-            let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
-            let (status, message) = match result {
-                Ok(response) => (
-                    AgentModelProviderTestStatus::Pass,
-                    format!("HTTP {}", response.status().as_u16()),
-                ),
-                Err(error) => (AgentModelProviderTestStatus::Fail, error.to_string()),
-            };
-            probes.push(vibex_core::ModelProviderEndpointProbe {
-                endpoint_id: endpoint.id.clone(),
-                url: endpoint.url.clone(),
-                kind: endpoint.kind,
-                status,
-                latency_ms: Some(latency_ms),
-                message,
-            });
         }
         probes.sort_by_key(|probe| {
             (
@@ -4232,6 +4263,27 @@ impl ProviderConfigService {
     }
 }
 
+const MAX_MCP_DISCOVERY_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_bounded_mcp_config_utf8(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return None;
+    }
+    let capacity = usize::try_from(metadata.len().min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn discover_mcp_sources_for_agent(
     agent: &AgentSnapshotEntry,
     existing: &[McpServer],
@@ -4240,7 +4292,8 @@ fn discover_mcp_sources_for_agent(
     let mut diagnostics = Vec::new();
     for path in mcp_existing_config_paths_for_agent(agent) {
         let source_path = path.to_string_lossy().to_string();
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Some(content) = read_bounded_mcp_config_utf8(&path, MAX_MCP_DISCOVERY_CONFIG_BYTES)
+        else {
             diagnostics.push(diagnostic("mcpSourceUnreadable", source_path));
             continue;
         };
@@ -5965,6 +6018,7 @@ fn trusted_version_probe_binary_names(agent_id: &str) -> Option<&'static [&'stat
 }
 
 const CLI_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CLI_VERSION_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 const AGENT_VERSION_CACHE_TTL_MS: i64 = 5 * 60 * 1_000;
 
 fn agent_version_cache_is_fresh(discovery: &AgentDiscoveryRecord, now_ms: i64) -> bool {
@@ -5974,44 +6028,126 @@ fn agent_version_cache_is_fresh(discovery: &AgentDiscoveryRecord, now_ms: i64) -
         && now_ms.saturating_sub(discovery.discovered_at_ms) < AGENT_VERSION_CACHE_TTL_MS
 }
 
-fn probe_cli_version(binary_path: &Path) -> Result<String, &'static str> {
+fn build_cli_version_probe_command(binary_path: &Path) -> Command {
     let mut command = Command::new(binary_path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-
-        command.creation_flags(0x0800_0000);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    let sanitized_by_appdir = cfg!(target_os = "linux")
+        && env::var_os("APPDIR")
+            .map(PathBuf::from)
+            .is_some_and(|dir| dir.is_absolute());
+    if !sanitized_by_appdir && env::var_os("APPIMAGE").is_some() {
+        for key in ["APPDIR", "APPIMAGE", "OWD", "LD_LIBRARY_PATH"] {
+            command.env_remove(key);
+        }
     }
-    let mut child = command
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
+    command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn drain_bounded_probe_pipe<R: std::io::Read>(mut pipe: R, max_bytes: usize) -> Vec<u8> {
+    use std::io::Read as _;
+
+    let mut captured = Vec::new();
+    let _ = pipe
+        .by_ref()
+        .take(max_bytes as u64)
+        .read_to_end(&mut captured);
+    if captured.len() < max_bytes {
+        return captured;
+    }
+    if parse_cli_version(&captured).is_some() {
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        return captured;
+    }
+    // Keep a bounded rolling tail (<= max_bytes) while draining any remaining
+    // bytes so a CLI wrapper that emits >64 KiB of banner noise before printing
+    // its version neither deadlocks on a full pipe nor triggers EPIPE.
+    let keep_tail = max_bytes / 2;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let to_read = chunk.len().min(max_bytes.max(1));
+        match pipe.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(read) => {
+                if captured.len().saturating_add(read) > max_bytes {
+                    if parse_cli_version(&captured).is_some() {
+                        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+                        break;
+                    }
+                    let target_len = keep_tail.min(max_bytes.saturating_sub(read));
+                    let drop_len = captured.len().saturating_sub(target_len);
+                    captured.drain(..drop_len);
+                }
+                captured.extend_from_slice(&chunk[..read]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+fn spawn_bounded_probe_pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|pipe| {
+        std::thread::spawn(move || {
+            drain_bounded_probe_pipe(pipe, MAX_CLI_VERSION_PROBE_OUTPUT_BYTES)
+        })
+    })
+}
+
+fn join_probe_pipe_reader(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default()
+}
+
+fn probe_cli_version(binary_path: &Path) -> Result<String, &'static str> {
+    use command_group::CommandGroup as _;
+
+    let mut command = build_cli_version_probe_command(binary_path);
+    let mut group = command.group();
+    #[cfg(windows)]
+    {
+        group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+    }
+    let mut child = group
         .spawn()
         .map_err(|_| "agent_version_probe_spawn_failed")?;
+    let stdout_reader = spawn_bounded_probe_pipe_reader(child.inner().stdout.take());
+    let stderr_reader = spawn_bounded_probe_pipe_reader(child.inner().stderr.take());
     let deadline = Instant::now() + CLI_VERSION_PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = child
-                    .wait_with_output()
-                    .map_err(|_| "agent_version_probe_read_failed")?;
-                if !output.status.success() {
+            Ok(Some(status)) => {
+                let stdout = join_probe_pipe_reader(stdout_reader);
+                let stderr = join_probe_pipe_reader(stderr_reader);
+                if !status.success() {
                     return Err("agent_version_probe_exit_failed");
                 }
-                return parse_cli_version(&output.stdout)
-                    .or_else(|| parse_cli_version(&output.stderr))
+                return parse_cli_version(&stdout)
+                    .or_else(|| parse_cli_version(&stderr))
                     .ok_or("agent_version_probe_output_invalid");
             }
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = join_probe_pipe_reader(stdout_reader);
+                let _ = join_probe_pipe_reader(stderr_reader);
                 return Err("agent_version_probe_timeout");
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = join_probe_pipe_reader(stdout_reader);
+                let _ = join_probe_pipe_reader(stderr_reader);
                 return Err("agent_version_probe_wait_failed");
             }
         }
@@ -8512,6 +8648,48 @@ fn fetch_anthropic_profile_models(
     )
 }
 
+const MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROVIDER_PROBE_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+fn read_bounded_provider_text(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    use std::io::Read as _;
+
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "response body length {len} exceeds {max_bytes} byte limit"
+        ));
+    }
+    let initial_cap = response
+        .content_length()
+        .map(|len| (len as usize).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    response
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("response body exceeds {max_bytes} byte limit"));
+    }
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+fn read_bounded_provider_error_body(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+) -> String {
+    use std::io::Read as _;
+
+    let mut buf = Vec::new();
+    let _ = response.take(max_bytes as u64).read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 fn fetch_models_from_endpoints<F>(
     client: &reqwest::blocking::Client,
     endpoints: &[String],
@@ -8528,14 +8706,16 @@ where
         match response {
             Ok(response) if response.status().is_success() => {
                 let status = response.status().as_u16();
-                let body = response.text().map_err(|error| {
-                    VibexError::capability(
-                        "agent_model_provider_model_fetch_body_failed",
-                        "failed to read provider model list response",
-                    )
-                    .with_diagnostic("endpoint", diagnostic_url(endpoint))
-                    .with_diagnostic("error", error.to_string())
-                })?;
+                let body =
+                    read_bounded_provider_text(response, MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES)
+                        .map_err(|error| {
+                            VibexError::capability(
+                                "agent_model_provider_model_fetch_body_failed",
+                                "failed to read provider model list response",
+                            )
+                            .with_diagnostic("endpoint", diagnostic_url(endpoint))
+                            .with_diagnostic("error", error)
+                        })?;
                 let models = parse_provider_model_ids(&body)?;
                 if models.is_empty() {
                     return Err(VibexError::capability(
@@ -8556,7 +8736,8 @@ where
             }
             Ok(response) => {
                 let status = response.status().as_u16();
-                let body = response.text().unwrap_or_default();
+                let body =
+                    read_bounded_provider_error_body(response, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
                 let error = VibexError::capability(
                     "agent_model_provider_model_fetch_http_failed",
                     format!("Provider model list request failed with HTTP {status}"),
@@ -8651,9 +8832,148 @@ fn profile_uses_full_api_url(profile: &ProviderProfile) -> bool {
     provider_option_value(&profile.provider_options, "apiRequestFullUrl").as_deref() == Some("true")
 }
 
+const MAX_PROVIDER_PROBE_REDIRECT_HOPS: usize = 5;
+
+fn is_same_http_origin(origin: &reqwest::Url, target: &reqwest::Url) -> bool {
+    if !matches!(origin.scheme(), "http" | "https") || origin.scheme() != target.scheme() {
+        return false;
+    }
+    let same_host = match (origin.host_str(), target.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    same_host && origin.port_or_known_default() == target.port_or_known_default()
+}
+
+fn is_non_public_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        || octets[0] == 0
+        || octets[0] >= 240
+}
+
+fn is_non_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || ip.is_unicast_link_local()
+        || (segments[0] & 0xffc0) == 0xfe80
+        || ip.to_ipv4_mapped().is_some_and(is_non_public_ipv4)
+}
+
+fn is_local_or_private_probe_host(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_non_public_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_non_public_ipv6(ip),
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host.is_empty()
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host.ends_with(".home.arpa")
+                || !host.contains('.')
+        }
+        None => true,
+    }
+}
+
+fn provider_secret_probe_redirect_allowed(
+    previous: &[reqwest::Url],
+    target: &reqwest::Url,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_PROVIDER_PROBE_REDIRECT_HOPS {
+        return Err("too many provider probe redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("refused non-HTTP(S) provider probe redirect");
+    }
+    let Some(origin) = previous.first() else {
+        return Err("refused provider probe redirect without origin");
+    };
+    if is_same_http_origin(origin, target) {
+        Ok(())
+    } else {
+        Err("refused cross-origin provider probe redirect")
+    }
+}
+
+fn provider_secret_probe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match provider_secret_probe_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn provider_endpoint_probe_redirect_allowed(
+    previous: &[reqwest::Url],
+    target: &reqwest::Url,
+) -> Result<(), &'static str> {
+    if previous.len() > MAX_PROVIDER_PROBE_REDIRECT_HOPS {
+        return Err("too many provider endpoint probe redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("refused non-HTTP(S) provider endpoint probe redirect");
+    }
+    let Some(origin) = previous.first() else {
+        return Err("refused provider endpoint probe redirect without origin");
+    };
+    if previous.iter().any(|url| url.scheme() == "https") && target.scheme() != "https" {
+        return Err("refused HTTPS-to-HTTP downgrade provider endpoint probe redirect");
+    }
+    if is_same_http_origin(origin, target) {
+        return Ok(());
+    }
+    if is_local_or_private_probe_host(target) {
+        return Err("refused cross-origin provider endpoint probe redirect to local/private host");
+    }
+    Ok(())
+}
+
+fn provider_endpoint_probe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match provider_endpoint_probe_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn shared_endpoint_probe_http_client() -> Result<reqwest::blocking::Client, reqwest::Error> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(12))
+        .redirect(provider_endpoint_probe_redirect_policy())
+        .build()?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
 fn provider_probe_http_client() -> VibexResult<reqwest::blocking::Client> {
-    reqwest::blocking::Client::builder()
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
+        .redirect(provider_secret_probe_redirect_policy())
         .user_agent("Vibex/0.1 provider-probe")
         .build()
         .map_err(|error| {
@@ -8662,7 +8982,8 @@ fn provider_probe_http_client() -> VibexResult<reqwest::blocking::Client> {
                 "failed to build provider API probe client",
             )
             .with_diagnostic("error", error.to_string())
-        })
+        })?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 fn provider_api_endpoint_candidates(
@@ -8806,7 +9127,8 @@ where
             }
             Ok(response) => {
                 let status = response.status().as_u16();
-                let body = response.text().unwrap_or_default();
+                let body =
+                    read_bounded_provider_error_body(response, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
                 last_failure = provider_api_probe_http_failure(endpoint, status, body, latency_ms);
                 if !matches!(status, 404 | 405) {
                     return Ok(last_failure);
@@ -8852,7 +9174,8 @@ where
             }
             Ok(response) => {
                 let status = response.status().as_u16();
-                let body = response.text().unwrap_or_default();
+                let body =
+                    read_bounded_provider_error_body(response, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
                 last_failure = provider_api_probe_http_failure(endpoint, status, body, latency_ms);
                 if !matches!(status, 404 | 405) {
                     return Ok(last_failure);
@@ -16534,5 +16857,1063 @@ mod shared_provider_probe_tests {
             .find(|agent| agent.id == omp)
             .expect("omp should still appear after clearing progress");
         assert!(entry.managed_install.progress.is_none());
+    }
+
+    #[test]
+    fn managed_install_progress_recovers_from_poisoned_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let omp = AgentId::parse("omp").unwrap();
+
+        let poison_target = Arc::clone(&service.managed_install_progress);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional managed_install_progress poison");
+        })
+        .join();
+        assert!(service.managed_install_progress.is_poisoned());
+
+        let started_at_ms = unix_timestamp_ms();
+        let progress = AgentManagedInstallProgress {
+            stage: vibex_core::AgentManagedInstallStage::DownloadingPackage,
+            activity: Some(vibex_core::AgentManagedInstallActivity::DownloadingPackage),
+            percent: Some(50),
+            downloaded_bytes: Some(10),
+            total_bytes: Some(20),
+            started_at_ms,
+            updated_at_ms: started_at_ms,
+        };
+        service.set_managed_install_progress(&omp, progress.clone());
+        assert_eq!(
+            service.managed_install_progress(&omp),
+            Some(progress.clone())
+        );
+        assert_eq!(
+            service.all_managed_install_progress().get(&omp),
+            Some(&progress)
+        );
+        service.clear_managed_install_progress(&omp);
+        assert!(service.managed_install_progress(&omp).is_none());
+        assert!(service.all_managed_install_progress().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let path = dir.join(name);
+        fs::write(&path, body).expect("write test script");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod test script");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cli_version_drains_large_output_without_pipe_deadlock() {
+        let dir = tempdir().unwrap();
+        let trailing_version_script = write_executable_script(
+            dir.path(),
+            "large-banner-then-version.sh",
+            "#!/bin/sh\n\
+             line='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n\
+             i=0\n\
+             while [ \"$i\" -lt 1400 ]; do\n\
+               printf '%s\\n' \"$line\"\n\
+               printf '%s\\n' \"$line\" >&2\n\
+               i=$((i + 1))\n\
+             done\n\
+             printf 'fake-cli 1.2.3\\n'\n",
+        );
+
+        let started = Instant::now();
+        let version =
+            probe_cli_version(&trailing_version_script).expect("large banner probe should succeed");
+        assert_eq!(version, "1.2.3");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "probe must not block on full stdout/stderr pipe buffers"
+        );
+
+        let leading_version_script = write_executable_script(
+            dir.path(),
+            "version-then-large-noise.sh",
+            "#!/bin/sh\n\
+             printf 'fake-cli 4.5.6\\n'\n\
+             line='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'\n\
+             i=0\n\
+             while [ \"$i\" -lt 1400 ]; do\n\
+               printf '%s\\n' \"$line\"\n\
+               i=$((i + 1))\n\
+             done\n",
+        );
+
+        let started = Instant::now();
+        let version = probe_cli_version(&leading_version_script)
+            .expect("leading version followed by large output should succeed");
+        assert_eq!(version, "4.5.6");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_cli_version_kills_and_reaps_process_group_on_timeout() {
+        let dir = tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = write_executable_script(
+            dir.path(),
+            "hang-with-grandchild.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 sleep 30 &\n\
+                 printf '%s' \"$!\" > '{pid}.tmp' && mv '{pid}.tmp' '{pid}'\n\
+                 wait\n",
+                pid = pid_file.display()
+            ),
+        );
+
+        let started = Instant::now();
+        let err = probe_cli_version(&script).expect_err("hanging CLI probe must time out");
+        assert_eq!(err, "agent_version_probe_timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "timeout probe must return promptly after killing the process group"
+        );
+
+        let grandchild_pid = fs::read_to_string(&pid_file)
+            .expect("grandchild pid should be recorded before timeout")
+            .trim()
+            .to_string();
+        assert!(!grandchild_pid.is_empty());
+
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        let mut grandchild_dead = false;
+        while Instant::now() < reap_deadline {
+            let status = Command::new("kill")
+                .args(["-0", &grandchild_pid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run kill -0");
+            if !status.success() {
+                grandchild_dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            grandchild_dead,
+            "background sleep grandchild {grandchild_pid} survived process-group timeout kill"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by probe_cli_version AppImage sanitization tests"]
+    fn probe_cli_version_appimage_sanitization_helper() {
+        let Some(mode) = env::var_os("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_TEST") else {
+            return;
+        };
+        let script = PathBuf::from(
+            env::var_os("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT")
+                .expect("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT"),
+        );
+        let command = build_cli_version_probe_command(&script);
+        let envs = command.get_envs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("APPIMAGE")),
+            Some(&None),
+            "APPIMAGE must be removed"
+        );
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("APPDIR")),
+            Some(&None),
+            "APPDIR must be removed"
+        );
+        if mode == "with-appdir" {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(std::ffi::OsStr::new("/usr/lib"))),
+                "mount-local LD_LIBRARY_PATH must be stripped while preserving host paths"
+            );
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("PYTHONHOME")),
+                Some(&None),
+                "mount-local PYTHONHOME must be removed"
+            );
+            assert_eq!(
+                probe_cli_version(&script).expect("probe with appdir"),
+                "2.3.4"
+            );
+        } else if mode == "appimage-only" {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("LD_LIBRARY_PATH")),
+                Some(&None),
+                "LD_LIBRARY_PATH must be removed when APPIMAGE is set without APPDIR"
+            );
+            assert_eq!(
+                probe_cli_version(&script).expect("probe appimage-only"),
+                "3.4.5"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_cli_version_sanitizes_appimage_environment() {
+        let dir = tempdir().unwrap();
+        let with_appdir_script = write_executable_script(
+            dir.path(),
+            "check-appimage-with-appdir.sh",
+            "#!/bin/sh\n\
+             if [ -n \"${APPIMAGE:-}\" ] || [ -n \"${APPDIR:-}\" ]; then\n\
+               echo 'leaked APPIMAGE/APPDIR' >&2\n\
+               exit 1\n\
+             fi\n\
+             case \"${LD_LIBRARY_PATH:-}\" in\n\
+               */opt/vibex-test-mount*) echo 'leaked mount LD_LIBRARY_PATH' >&2; exit 1 ;;\n\
+             esac\n\
+             if [ -n \"${PYTHONHOME:-}\" ]; then\n\
+               echo 'leaked PYTHONHOME' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf 'fake-cli 2.3.4\\n'\n",
+        );
+        let output = Command::new(env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "shared_provider_probe_tests::probe_cli_version_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_TEST", "with-appdir")
+            .env(
+                "VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT",
+                &with_appdir_script,
+            )
+            .env("APPDIR", "/opt/vibex-test-mount")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib:/usr/lib")
+            .env("PYTHONHOME", "/opt/vibex-test-mount/usr")
+            .output()
+            .expect("run with-appdir sanitization helper");
+        assert!(
+            output.status.success(),
+            "with-appdir helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let appimage_only_script = write_executable_script(
+            dir.path(),
+            "check-appimage-only.sh",
+            "#!/bin/sh\n\
+             if [ -n \"${APPIMAGE:-}\" ] || [ -n \"${APPDIR:-}\" ] || [ -n \"${LD_LIBRARY_PATH:-}\" ]; then\n\
+               echo 'leaked AppImage vars' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf 'fake-cli 3.4.5\\n'\n",
+        );
+        let output = Command::new(env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "shared_provider_probe_tests::probe_cli_version_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_TEST", "appimage-only")
+            .env(
+                "VIBEX_CONFIG_SWITCH_APPIMAGE_PROBE_SCRIPT",
+                &appimage_only_script,
+            )
+            .env_remove("APPDIR")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib")
+            .output()
+            .expect("run appimage-only sanitization helper");
+        assert!(
+            output.status.success(),
+            "appimage-only helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn fetch_models_from_endpoints_rejects_oversized_2xx_response_bodies() {
+        // 1. Upfront Content-Length rejection (> 16 MiB)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let oversized_len = MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES + 1;
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {oversized_len}\r\nconnection: close\r\n\r\n"
+            );
+            let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+        });
+
+        let client = provider_probe_http_client().expect("pooled provider probe client");
+        let err =
+            fetch_models_from_endpoints(&client, &[format!("http://{address}/models")], |r| r)
+                .expect_err("2xx response advertising >16 MiB must be rejected");
+        assert_eq!(err.code, "agent_model_provider_model_fetch_body_failed");
+        let _ = server.join();
+
+        // 2. Streaming body without Content-Length exceeding max_bytes
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut req = [0u8; 2048];
+            let _ = stream.read(&mut req);
+            let header =
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n";
+            let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..((MAX_PROVIDER_MODEL_LIST_RESPONSE_BYTES / chunk.len()) + 2) {
+                if std::io::Write::write_all(&mut stream, &chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let err =
+            fetch_models_from_endpoints(&client, &[format!("http://{address}/models")], |r| r)
+                .expect_err(
+                    "streaming 2xx response >16 MiB without Content-Length must be rejected",
+                );
+        assert_eq!(err.code, "agent_model_provider_model_fetch_body_failed");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn provider_probe_bounds_non_2xx_diagnostic_error_bodies() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let large_body = format!(
+                "{}{}",
+                "E".repeat(MAX_PROVIDER_PROBE_ERROR_BODY_BYTES),
+                "TAIL"
+            );
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let header = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    large_body.len()
+                );
+                let _ = std::io::Write::write_all(&mut stream, header.as_bytes());
+                let _ = std::io::Write::write_all(&mut stream, large_body.as_bytes());
+            }
+        });
+
+        let client = provider_probe_http_client().expect("pooled provider probe client");
+        let endpoint = format!("http://{address}/v1/models");
+
+        // Direct bounded helper truncates strictly at 64 KiB.
+        let resp = client.get(&endpoint).send().expect("500 response");
+        let bounded = read_bounded_provider_error_body(resp, MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
+        assert_eq!(bounded.len(), MAX_PROVIDER_PROBE_ERROR_BODY_BYTES);
+        assert!(!bounded.contains("TAIL"));
+
+        let fetch_err =
+            fetch_models_from_endpoints(&client, std::slice::from_ref(&endpoint), |r| r)
+                .expect_err("500 must fail model fetch");
+        assert_eq!(
+            fetch_err.code,
+            "agent_model_provider_model_fetch_http_failed"
+        );
+
+        let get_outcome =
+            probe_get_json(&client, std::slice::from_ref(&endpoint), |r| r, "ok", "ok")
+                .expect("probe_get_json returns outcome");
+        assert!(!get_outcome.passed);
+        assert_eq!(get_outcome.code, "agent_model_provider_api_request_failed");
+
+        let post_outcome = probe_post_json(
+            &client,
+            &[endpoint],
+            serde_json::json!({"ping": true}),
+            |r| r,
+            "ok",
+            "ok",
+        )
+        .expect("probe_post_json returns outcome");
+        assert!(!post_outcome.passed);
+        assert_eq!(post_outcome.code, "agent_model_provider_api_request_failed");
+        let _ = server.join();
+    }
+
+    #[test]
+    fn probe_model_provider_endpoints_reuses_client_and_preserves_invalid_proxy_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let resp = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+                let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let created = service
+            .create_model_provider_profile(vibex_core::ModelProviderProfileCreateRequest {
+                display_name: "Multi-endpoint".to_string(),
+                vendor_hint: None,
+                endpoints: vec![
+                    vibex_core::ModelProviderEndpoint {
+                        id: "ep1".to_string(),
+                        kind: vibex_core::ModelProviderEndpointKind::Api,
+                        url: format!("http://{address}/one"),
+                        wire_protocol_id: None,
+                    },
+                    vibex_core::ModelProviderEndpoint {
+                        id: "ep2".to_string(),
+                        kind: vibex_core::ModelProviderEndpointKind::Api,
+                        url: format!("http://{address}/two"),
+                        wire_protocol_id: None,
+                    },
+                ],
+                proxy_policy: vibex_core::ModelProviderProxyPolicy::InheritSystem,
+                credentials: Vec::new(),
+                configured_models: Vec::new(),
+                default_model_id: None,
+                headers: Vec::new(),
+                status: vibex_core::ModelProviderProfileStatus::Enabled,
+                metadata: Default::default(),
+            })
+            .unwrap();
+        let with_cred = service
+            .add_model_provider_credential(vibex_core::AddModelProviderCredentialRequest {
+                model_provider_profile_id: created.id.clone(),
+                display_name: None,
+                value: "sk-test".to_string(),
+            })
+            .unwrap();
+        let credential_id = with_cred.credentials[0].id.clone();
+
+        // Valid no-proxy probe hits both endpoints using the pooled client.
+        let ok_resp = service
+            .probe_model_provider_endpoints(vibex_core::ModelProviderEndpointProbeRequest {
+                model_provider_profile_id: created.id.clone(),
+                credential_id: credential_id.clone(),
+            })
+            .expect("probe endpoints without proxy");
+        assert_eq!(ok_resp.probes.len(), 2);
+        assert!(
+            ok_resp
+                .probes
+                .iter()
+                .all(|probe| probe.status == AgentModelProviderTestStatus::Pass
+                    && probe.message == "HTTP 200"
+                    && probe.latency_ms.is_some())
+        );
+        let _ = server.join();
+
+        // Invalid per-Key proxy URL fails every endpoint with latency_ms: None and exact message.
+        let mut updated = service
+            .list_model_provider_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == created.id)
+            .unwrap();
+        let expected_revision = updated.revision;
+        updated.credentials[0].proxy_url = Some("://not-a-valid-proxy".to_string());
+        service
+            .update_model_provider_profile(vibex_core::ModelProviderProfileUpdateRequest {
+                profile: updated,
+                expected_revision,
+            })
+            .unwrap();
+
+        let bad_proxy_resp = service
+            .probe_model_provider_endpoints(vibex_core::ModelProviderEndpointProbeRequest {
+                model_provider_profile_id: created.id,
+                credential_id,
+            })
+            .expect("probe endpoints with invalid proxy");
+        assert_eq!(bad_proxy_resp.probes.len(), 2);
+        assert!(bad_proxy_resp.probes.iter().all(|probe| {
+            probe.status == AgentModelProviderTestStatus::Fail
+                && probe.latency_ms.is_none()
+                && probe.message == "the per-Key proxy URL is not usable"
+        }));
+    }
+
+    #[test]
+    fn discover_mcp_sources_skips_oversized_and_directories_while_allowing_dotfile_symlinks() {
+        let dir = tempdir().unwrap();
+
+        // Direct bounded reader behavior: rejects directories and >4 MiB files, allows valid symlinks.
+        let sub_dir = dir.path().join("as-dir");
+        fs::create_dir(&sub_dir).unwrap();
+        assert_eq!(
+            read_bounded_mcp_config_utf8(&sub_dir, MAX_MCP_DISCOVERY_CONFIG_BYTES),
+            None
+        );
+
+        let oversized_path = dir.path().join("oversized.toml");
+        let oversized_file = fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len((MAX_MCP_DISCOVERY_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized_file);
+        assert_eq!(
+            read_bounded_mcp_config_utf8(&oversized_path, MAX_MCP_DISCOVERY_CONFIG_BYTES),
+            None
+        );
+
+        let valid_target = dir.path().join("real-config.toml");
+        let native_config = r#"
+[mcp_servers.symlinked]
+command = "mcp-symlinked"
+args = ["--ok"]
+"#;
+        fs::write(&valid_target, native_config).unwrap();
+        assert_eq!(
+            read_bounded_mcp_config_utf8(&valid_target, MAX_MCP_DISCOVERY_CONFIG_BYTES).as_deref(),
+            Some(native_config)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dotfile_link = dir.path().join("linked-config.toml");
+            symlink(&valid_target, &dotfile_link).unwrap();
+            assert_eq!(
+                read_bounded_mcp_config_utf8(&dotfile_link, MAX_MCP_DISCOVERY_CONFIG_BYTES)
+                    .as_deref(),
+                Some(native_config)
+            );
+        }
+
+        // End-to-end discover_mcp_sources_for_agent with an oversized config.toml records
+        // mcpSourceUnreadable and yields no discovery for that oversized path.
+        let codex_oversized_home = dir.path().join("codex-oversized");
+        fs::create_dir_all(&codex_oversized_home).unwrap();
+        let huge_codex_cfg = codex_oversized_home.join("config.toml");
+        let huge_f = fs::File::create(&huge_codex_cfg).unwrap();
+        huge_f
+            .set_len((MAX_MCP_DISCOVERY_CONFIG_BYTES as u64) + 1)
+            .unwrap();
+        drop(huge_f);
+
+        let service = ProviderConfigService::new(dir.path().join("vibex.db"));
+        let codex_agent = AgentId::parse("codex").unwrap();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: codex_agent.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: Some(serde_json::json!({ "mcpConfigDir": codex_oversized_home })),
+                program_preference: None,
+            })
+            .unwrap();
+
+        let response = service
+            .discover_mcp_sources(McpServerDiscoverRequest {
+                source_agent_id: Some(codex_agent.clone()),
+            })
+            .unwrap();
+        let huge_path_str = huge_codex_cfg.to_string_lossy().to_string();
+        assert!(
+            response
+                .discoveries
+                .iter()
+                .all(|d| d.source_path != huge_path_str),
+            "oversized MCP config must not produce discoveries"
+        );
+        assert!(
+            response
+                .diagnostics
+                .iter()
+                .any(|diag| diag.key == "mcpSourceUnreadable" && diag.value == huge_path_str),
+            "oversized MCP config should report mcpSourceUnreadable, got: {:?}",
+            response.diagnostics
+        );
+
+        // End-to-end with a directory at config.toml skips cleanly without panicking.
+        let codex_dir_home = dir.path().join("codex-dir");
+        fs::create_dir_all(codex_dir_home.join("config.toml")).unwrap();
+        service
+            .update_agent_config(AgentUpdateConfigRequest {
+                agent_id: codex_agent.clone(),
+                added: Some(true),
+                enabled: Some(true),
+                label_override: None,
+                description_override: None,
+                order_index: None,
+                command: None,
+                env: None,
+                params: Some(serde_json::json!({ "mcpConfigDir": codex_dir_home })),
+                program_preference: None,
+            })
+            .unwrap();
+        let dir_response = service
+            .discover_mcp_sources(McpServerDiscoverRequest {
+                source_agent_id: Some(codex_agent),
+            })
+            .unwrap();
+        let dir_cfg_str = codex_dir_home
+            .join("config.toml")
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            dir_response
+                .discoveries
+                .iter()
+                .all(|d| d.source_path != dir_cfg_str)
+        );
+    }
+
+    #[test]
+    fn provider_probe_http_client_redirect_policy_blocks_cross_origin_scheme_and_hop_limit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Pure policy assertions for secret-bearing provider probes.
+        let origin_https = reqwest::Url::parse("https://API.Example.com:443/v1/models").unwrap();
+        let same_https = reqwest::Url::parse("https://api.example.com/v2/models").unwrap();
+        assert!(
+            provider_secret_probe_redirect_allowed(
+                std::slice::from_ref(&origin_https),
+                &same_https
+            )
+            .is_ok()
+        );
+        // 5 hops allowed, 6th refused.
+        let five_hops = vec![origin_https.clone(); 5];
+        assert!(provider_secret_probe_redirect_allowed(&five_hops, &same_https).is_ok());
+        let six_hops = vec![origin_https.clone(); 6];
+        assert!(provider_secret_probe_redirect_allowed(&six_hops, &same_https).is_err());
+
+        for disallowed in [
+            "http://api.example.com/v1/models",
+            "https://api.example.com:8443/v1/models",
+            "https://evil.example.com/v1/models",
+            "ftp://api.example.com/v1/models",
+            "file:///etc/passwd",
+        ] {
+            let target = reqwest::Url::parse(disallowed).unwrap();
+            assert!(
+                provider_secret_probe_redirect_allowed(
+                    std::slice::from_ref(&origin_https),
+                    &target
+                )
+                .is_err(),
+                "secret probe policy must refuse redirect to {disallowed}"
+            );
+        }
+
+        // Foreign server that must receive 0 hits on cross-origin redirect.
+        let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        foreign_listener.set_nonblocking(true).unwrap();
+        let foreign_addr = foreign_listener.local_addr().unwrap();
+        let foreign_hits = Arc::new(AtomicUsize::new(0));
+        let stop_foreign = Arc::new(AtomicBool::new(false));
+        let foreign_hits_task = Arc::clone(&foreign_hits);
+        let stop_foreign_task = Arc::clone(&stop_foreign);
+        let foreign_thread = std::thread::spawn(move || {
+            while !stop_foreign_task.load(Ordering::Acquire) {
+                match foreign_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        foreign_hits_task.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Origin server serving same-origin redirect, cross-origin redirect, scheme-change redirect,
+        // 5-hop chain (succeeds), and 6-hop chain (fails).
+        let origin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin_listener.set_nonblocking(true).unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let stop_origin = Arc::new(AtomicBool::new(false));
+        let stop_origin_task = Arc::clone(&stop_origin);
+        let origin_thread = std::thread::spawn(move || {
+            while !stop_origin_task.load(Ordering::Acquire) {
+                match origin_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let response = if path == "/a" {
+                            "HTTP/1.1 302 Found\r\nlocation: /b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if path == "/b" {
+                            let body = r#"{"data":[{"id":"gpt-5"}]}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else if path == "/cross-origin" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nlocation: http://{foreign_addr}/steal\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                        } else if path == "/scheme-change" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nlocation: https://{origin_addr}/b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                        } else if let Some(hop_str) = path.strip_prefix("/hop/") {
+                            let hop: usize = hop_str.parse().unwrap_or(0);
+                            if hop < 6 {
+                                format!(
+                                    "HTTP/1.1 302 Found\r\nlocation: /hop/{}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    hop + 1
+                                )
+                            } else {
+                                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()
+                            }
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = provider_probe_http_client().expect("pooled provider probe client");
+
+        // 1. Same-origin redirect succeeds.
+        let same_origin_resp = client
+            .get(format!("http://{origin_addr}/a"))
+            .header("x-api-key", "sk-secret")
+            .send()
+            .expect("same-origin redirect should succeed");
+        assert_eq!(same_origin_resp.status(), reqwest::StatusCode::OK);
+
+        // 2. Cross-origin redirect is refused and never hits the foreign server.
+        let cross_err = client
+            .get(format!("http://{origin_addr}/cross-origin"))
+            .header("x-api-key", "sk-secret")
+            .header("x-goog-api-key", "goog-secret")
+            .header("authorization", "Bearer secret-token")
+            .send()
+            .expect_err("cross-origin redirect must be refused");
+        assert!(
+            cross_err.is_redirect(),
+            "expected redirect error, got: {cross_err}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            foreign_hits.load(Ordering::SeqCst),
+            0,
+            "foreign redirect target must receive 0 hits"
+        );
+
+        // 3. Scheme-changing redirect is refused.
+        let scheme_err = client
+            .get(format!("http://{origin_addr}/scheme-change"))
+            .header("x-api-key", "sk-secret")
+            .send()
+            .expect_err("scheme-changing redirect must be refused");
+        assert!(
+            scheme_err.is_redirect(),
+            "expected redirect error for scheme change, got: {scheme_err}"
+        );
+
+        // 4. Exactly 5 hops (/hop/1 -> /hop/6) succeeds, while 6 hops (/hop/0 -> /hop/6) is refused.
+        let five_hop_resp = client
+            .get(format!("http://{origin_addr}/hop/1"))
+            .send()
+            .expect("5 same-origin redirect hops should succeed");
+        assert_eq!(five_hop_resp.status(), reqwest::StatusCode::OK);
+
+        let six_hop_err = client
+            .get(format!("http://{origin_addr}/hop/0"))
+            .send()
+            .expect_err(">5 redirect hops must be refused");
+        assert!(
+            six_hop_err.is_redirect(),
+            "expected redirect error for >5 hops, got: {six_hop_err}"
+        );
+
+        stop_origin.store(true, Ordering::Release);
+        stop_foreign.store(true, Ordering::Release);
+        let _ = origin_thread.join();
+        let _ = foreign_thread.join();
+    }
+
+    #[test]
+    fn provider_endpoint_probe_redirect_policy_blocks_ssrf_downgrades_and_excess_hops() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Pure policy assertions.
+        let local_origin = reqwest::Url::parse("http://127.0.0.1:11434/a").unwrap();
+        let local_same = reqwest::Url::parse("http://127.0.0.1:11434/b").unwrap();
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &local_same
+            )
+            .is_ok()
+        );
+
+        let public_https = reqwest::Url::parse("https://api.example.com/v1").unwrap();
+        let public_https_other = reqwest::Url::parse("https://api-v2.example.com/v1").unwrap();
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&public_https),
+                &public_https_other
+            )
+            .is_ok()
+        );
+
+        // HTTPS -> HTTP downgrade refused (same-origin and cross-origin).
+        for downgraded in [
+            "http://api.example.com/v1",
+            "http://api-v2.example.com/v1",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let target = reqwest::Url::parse(downgraded).unwrap();
+            assert!(
+                provider_endpoint_probe_redirect_allowed(
+                    std::slice::from_ref(&public_https),
+                    &target
+                )
+                .is_err(),
+                "HTTPS->HTTP downgrade must be refused: {downgraded}"
+            );
+        }
+
+        // Cross-origin local/private/SSRF hosts refused from both public and local origins.
+        for ssrf_target in [
+            "https://127.0.0.1/admin",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/cgnat",
+            "https://198.18.0.1/bench",
+            "https://0.0.0.1/zero",
+            "https://224.0.0.1/multicast",
+            "https://240.0.0.1/reserved",
+            "https://255.255.255.255/broadcast",
+            "https://[::1]/loopback",
+            "https://[::]/unspecified",
+            "https://[fc00::1]/ula",
+            "https://[fe80::1]/link-local",
+            "https://[ff02::1]/multicast",
+            "https://[::ffff:169.254.169.254]/mapped-link-local",
+            "https://[::ffff:127.0.0.1]/mapped-loopback",
+            "https://localhost/admin",
+            "https://api.localhost/admin",
+            "https://host.local/v1",
+            "https://metadata.google.internal/computeMetadata",
+            "https://router.home.arpa/",
+            "https://intranet/v1",
+        ] {
+            let target = reqwest::Url::parse(ssrf_target).unwrap();
+            assert!(
+                provider_endpoint_probe_redirect_allowed(
+                    std::slice::from_ref(&public_https),
+                    &target
+                )
+                .is_err(),
+                "public->local/private redirect must be refused: {ssrf_target}"
+            );
+        }
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &reqwest::Url::parse("http://127.0.0.1:9999/other").unwrap()
+            )
+            .is_err(),
+            "cross-origin local->other-local-port redirect must be refused"
+        );
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &reqwest::Url::parse("http://169.254.169.254/latest/meta-data").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&local_origin),
+                &reqwest::Url::parse("http://host.local/v1").unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            provider_endpoint_probe_redirect_allowed(
+                std::slice::from_ref(&public_https),
+                &reqwest::Url::parse("file:///etc/passwd").unwrap()
+            )
+            .is_err()
+        );
+
+        // Hop limit: 5 allowed, 6 refused.
+        let five = vec![public_https.clone(); 5];
+        assert!(provider_endpoint_probe_redirect_allowed(&five, &public_https_other).is_ok());
+        let six = vec![public_https.clone(); 6];
+        assert!(provider_endpoint_probe_redirect_allowed(&six, &public_https_other).is_err());
+
+        // Live test with shared_endpoint_probe_http_client().
+        let foreign_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        foreign_listener.set_nonblocking(true).unwrap();
+        let foreign_addr = foreign_listener.local_addr().unwrap();
+        let foreign_hits = Arc::new(AtomicUsize::new(0));
+        let stop_foreign = Arc::new(AtomicBool::new(false));
+        let foreign_hits_task = Arc::clone(&foreign_hits);
+        let stop_foreign_task = Arc::clone(&stop_foreign);
+        let foreign_thread = std::thread::spawn(move || {
+            while !stop_foreign_task.load(Ordering::Acquire) {
+                match foreign_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        foreign_hits_task.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = std::io::Write::write_all(
+                            &mut stream,
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let origin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        origin_listener.set_nonblocking(true).unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        let stop_origin = Arc::new(AtomicBool::new(false));
+        let stop_origin_task = Arc::clone(&stop_origin);
+        let origin_thread = std::thread::spawn(move || {
+            while !stop_origin_task.load(Ordering::Acquire) {
+                match origin_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 2048];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let response = if path == "/a" {
+                            "HTTP/1.1 302 Found\r\nlocation: /b\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if path == "/b" {
+                            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                                .to_string()
+                        } else if path == "/to-local-other" {
+                            format!(
+                                "HTTP/1.1 302 Found\r\nlocation: http://{foreign_addr}/secret\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                            )
+                        } else if path == "/to-imds" {
+                            "HTTP/1.1 302 Found\r\nlocation: http://169.254.169.254/latest/meta-data\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if path == "/to-mdns" {
+                            "HTTP/1.1 302 Found\r\nlocation: http://host.local/v1\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        } else if let Some(hop_str) = path.strip_prefix("/hop/") {
+                            let hop: usize = hop_str.parse().unwrap_or(0);
+                            if hop < 6 {
+                                format!(
+                                    "HTTP/1.1 302 Found\r\nlocation: /hop/{}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                                    hop + 1
+                                )
+                            } else {
+                                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_string()
+                            }
+                        } else {
+                            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                        };
+                        let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client =
+            shared_endpoint_probe_http_client().expect("shared endpoint probe HTTP client");
+
+        // Same-origin local redirect works.
+        let ok = client
+            .get(format!("http://{origin_addr}/a"))
+            .send()
+            .expect("same-origin local redirect should succeed");
+        assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+        // Cross-origin local/private redirects fail before connecting.
+        for path in ["/to-local-other", "/to-imds", "/to-mdns"] {
+            let err = client
+                .get(format!("http://{origin_addr}{path}"))
+                .send()
+                .expect_err(&format!("redirect at {path} must be refused"));
+            assert!(
+                err.is_redirect(),
+                "expected redirect error for {path}, got: {err}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            foreign_hits.load(Ordering::SeqCst),
+            0,
+            "cross-origin local target must receive 0 hits"
+        );
+
+        // >5 hops refused.
+        let too_many = client
+            .get(format!("http://{origin_addr}/hop/0"))
+            .send()
+            .expect_err(">5 redirect hops must be refused");
+        assert!(too_many.is_redirect());
+
+        stop_origin.store(true, Ordering::Release);
+        stop_foreign.store(true, Ordering::Release);
+        let _ = origin_thread.join();
+        let _ = foreign_thread.join();
     }
 }

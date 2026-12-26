@@ -2,18 +2,24 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildRpmPackage } from "./build-rpm.mjs";
 import { compressDebPackage } from "./compress-deb.mjs";
@@ -51,6 +57,83 @@ const MACOS_ICON_INPUTS = [
 
 function fail(message) {
   throw new Error(message);
+}
+
+const HASH_CHUNK_BYTES = 1024 * 1024;
+let atomicWriteCounter = 0;
+
+function nextSiblingTempPath(targetPath) {
+  const seq = atomicWriteCounter++;
+  return join(
+    dirname(targetPath),
+    `.${basename(targetPath)}.tmp.${process.pid}.${Date.now()}.${seq}`
+  );
+}
+
+export function writeFileAtomically(targetPath, content, options = {}) {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const writeOptions =
+    typeof content === "string"
+      ? { encoding: "utf8", ...options, flag: "wx" }
+      : { ...options, flag: "wx" };
+  let tempPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const candidate = nextSiblingTempPath(targetPath);
+    try {
+      writeFileSync(candidate, content, writeOptions);
+      tempPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tempPath) {
+    fail(`could not allocate unique temporary file for ${targetPath}`);
+  }
+  try {
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
+}
+
+export function copyFileToUniqueTemp(sourcePath, destinationPath) {
+  mkdirSync(dirname(destinationPath), { recursive: true });
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const candidate = nextSiblingTempPath(destinationPath);
+    try {
+      copyFileSync(sourcePath, candidate, fsConstants.COPYFILE_EXCL);
+      return candidate;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  fail(`could not allocate unique staging file for ${destinationPath}`);
+}
+
+export function readElfMagic(filePath) {
+  const header = Buffer.alloc(4);
+  const fd = openSync(filePath, "r");
+  try {
+    let offset = 0;
+    while (offset < header.length) {
+      const bytesRead = readSync(fd, header, offset, header.length - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return header.subarray(0, offset);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function parseArguments() {
@@ -197,7 +280,7 @@ function writePlatformConfig(platform, arch, channel, triple, cross, packageDire
     "desktop",
     `.Packager.release-${process.pid}-${channel}-${platform}-${arch}.toml`
   );
-  writeFileSync(output, config);
+  writeFileAtomically(output, config);
   return output;
 }
 
@@ -284,8 +367,51 @@ function normalizedArtifacts(platform, arch, version, packageDirectory) {
   ];
 }
 
-function digest(path) {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+export function digest(filePath) {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(HASH_CHUNK_BYTES);
+  const fd = openSync(filePath, "r");
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, buffer, 0, buffer.length, null)) > 0) {
+      hash.update(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+
+const MAX_APPRUN_BYTES = 33554432;
+
+function hasValidElfMagic(header) {
+  return (
+    header.length >= 4 &&
+    header[0] === 0x7f &&
+    header[1] === 0x45 &&
+    header[2] === 0x4c &&
+    header[3] === 0x46
+  );
+}
+
+function inspectCachedAppRun(filePath) {
+  let stats;
+  try {
+    stats = lstatSync(filePath);
+  } catch (error) {
+    if (error && typeof error === "object" && error.code === "ENOENT") {
+      return { exists: false, valid: false };
+    }
+    throw error;
+  }
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    return { exists: true, valid: false };
+  }
+  try {
+    return { exists: true, valid: hasValidElfMagic(readElfMagic(filePath)) };
+  } catch {
+    return { exists: true, valid: false };
+  }
 }
 
 // cargo-packager 0.11.8 downloads AppRun into `<cache-dir>/.cargo-packager/AppImage/`
@@ -293,36 +419,60 @@ function digest(path) {
 // mode 0744, which newer continuous appimagetool builds reject because group/other
 // execute bits are missing (requires >= 0755). Pre-staging the binary with mode 0755
 // causes cargo-packager to skip its download+chmod step and preserve 0755 in AppDir.
-function ensureLinuxAppRun(arch) {
+export function ensureLinuxAppRun(arch, options = {}) {
   const xdgCache = process.env.XDG_CACHE_HOME;
-  const cacheRoot =
+  const defaultCacheRoot =
     xdgCache && xdgCache.startsWith("/") ? xdgCache : join(homedir(), ".cache");
+  const cacheRoot = options.cacheRoot ?? defaultCacheRoot;
+  const runCommand = options.runCommand ?? run;
   const toolsDir = join(cacheRoot, ".cargo-packager", "AppImage");
   const appRunPath = join(toolsDir, `AppRun-${arch}`);
   mkdirSync(toolsDir, { recursive: true });
-  if (!existsSync(appRunPath)) {
-    const url = `https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}`;
-    const tempPath = `${appRunPath}.${process.pid}.tmp`;
-    try {
-      run("curl", ["-fsSL", "--retry", "3", "--retry-delay", "2", "-o", tempPath, url]);
-      const header = readFileSync(tempPath);
-      if (
-        header.length < 4 ||
-        header[0] !== 0x7f ||
-        header[1] !== 0x45 ||
-        header[2] !== 0x4c ||
-        header[3] !== 0x46
-      ) {
-        fail(`downloaded AppRun-${arch} is not a valid ELF executable`);
-      }
-      chmodSync(tempPath, 0o755);
-      renameSync(tempPath, appRunPath);
-    } catch (error) {
-      rmSync(tempPath, { force: true });
-      throw error;
-    }
+
+  const cached = inspectCachedAppRun(appRunPath);
+  if (cached.valid) {
+    chmodSync(appRunPath, 0o755);
+    return appRunPath;
   }
-  chmodSync(appRunPath, 0o755);
+  if (cached.exists) {
+    rmSync(appRunPath, { force: true, recursive: true });
+  }
+
+  const downloadUrl =
+    options.url ??
+    `https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${arch}`;
+  const tempPath = nextSiblingTempPath(appRunPath);
+  try {
+    runCommand("curl", [
+      "-fsSL",
+      "--proto",
+      "=https",
+      "--tlsv1.2",
+      "--max-filesize",
+      String(MAX_APPRUN_BYTES),
+      "--connect-timeout",
+      "15",
+      "--max-time",
+      "120",
+      "--retry",
+      "3",
+      "--retry-delay",
+      "2",
+      "-o",
+      tempPath,
+      downloadUrl
+    ]);
+    const downloaded = inspectCachedAppRun(tempPath);
+    if (!downloaded.valid) {
+      fail(`downloaded AppRun-${arch} is not a valid ELF executable`);
+    }
+    chmodSync(tempPath, 0o755);
+    renameSync(tempPath, appRunPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true, recursive: true });
+    throw error;
+  }
+  return appRunPath;
 }
 
 function main() {
@@ -433,27 +583,40 @@ function main() {
 
   const artifacts = normalizedArtifacts(platform, arch, version, packageDirectory).map((artifact) => {
     const destination = join(artifactDirectory, artifact.name);
-    const bytes = readFileSync(artifact.source);
-    writeFileSync(destination, bytes);
-    const sha256 = digest(destination);
-    writeFileSync(`${destination}.sha256`, `${sha256}  ${artifact.name}\n`);
+    const tempDest = copyFileToUniqueTemp(artifact.source, destination);
+    let sha256;
+    let size;
+    try {
+      size = statSync(tempDest).size;
+      if (size <= 0) {
+        fail(`staged artifact is empty: ${artifact.name}`);
+      }
+      sha256 = digest(tempDest);
+      renameSync(tempDest, destination);
+    } catch (error) {
+      rmSync(tempDest, { force: true });
+      throw error;
+    }
+    writeFileAtomically(`${destination}.sha256`, `${sha256}  ${artifact.name}\n`);
     return {
       ...artifact,
       source: repositoryPath(destination),
-      size: statSync(destination).size,
+      size,
       sha256
     };
   });
-  writeFileSync(
+  writeFileAtomically(
     join(artifactDirectory, "release-assets.json"),
     `${JSON.stringify({ schemaVersion: "vibex-release-assets.v1", platform, arch, channel, version, artifacts }, null, 2)}\n`
   );
   console.log(`Desktop ${platform}-${arch} artifacts written to ${repositoryPath(artifactDirectory)}`);
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  try {
+    main();
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

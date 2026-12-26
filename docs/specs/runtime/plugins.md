@@ -31,7 +31,7 @@ The Vibex Plugin System enables users and developers to author, install, configu
 2. **Three-layer composable plugin model under one manifest.**
    - Every plugin uses one canonical manifest (`vibex-plugin.json`, `schemaVersion: "vibex-plugin.v1"`) and may combine any subset of three capability layers:
      - **Layer 1 — Declarative Resource & Theme Bundle**: Skills, Prompts, Hooks, MCP server descriptors, commands/menus/keybindings, and hot-reloadable Theme definitions (`vibex-theme-file.v1` and extensions). Zero custom script execution; 100% portable across Desktop, Mobile, TUI, and headless server.
-     - **Layer 2 — Native Interactive UI Runtime (`nsh(js)`)**: Sandboxed TSX/Solid bundles compiled to QuickJS bytecode and rendered natively through `nsh-platform-gpui` (`features = ["js"]`) on Desktop and `nsh` native views on Mobile. Runs on an isolated engine thread and interacts with Vibex exclusively through a capability-gated `HostChannel` bridged to `BackendFacade`.
+     - **Layer 2 — Native Interactive UI Runtime (`nsh(js)`)**: Sandboxed TSX/Solid bundles distributed as UTF-8 ESM JS source (`ui/bundle.js`) importing Vibex's host-injected `@vibex/api` and `@vibex/ui` virtual module shims, locally AOT-compiled and cached into engine-matched QuickJS bytecode per host (`BYTECODE_VERSION`), and rendered natively through `nsh-platform-gpui` (`features = ["js"]`) on Desktop and `nsh` native views on Mobile. Runs on an isolated engine thread and interacts with Vibex exclusively through a capability-gated `HostChannel` bridged to `BackendFacade`.
      - **Layer 3 — Out-of-Process & Headless Backend Extensions**: Standard MCP servers (`stdio` / Streamable HTTP) and MCP Apps (`UiSurfaceMode::McpApp`, proxied via `McpAppBridgeService`) for heavy computation, persistent background watchers, database drivers, and tools directly callable by external CLI Agents. Future headless runtime hooks (e.g., Model Gateway filters) may optionally introduce Wasm Component Model / WIT inside `DesktopRuntime` without affecting the UI layer.
 3. **Single embedded JavaScript UI engine invariant.**
    - `vibex-desktop` MUST embed at most one JavaScript UI engine: `nsh-platform-gpui` with its `js` feature (`nsh-engine/js-core`, `nsh-js`, `nsh-package`, `oxc_sourcemap`). Do not link a second QuickJS or script UI runtime alongside `nsh`.
@@ -80,7 +80,7 @@ crates/core (src/plugin.rs, src/ids.rs, src/error.rs)
 ### 3.1 Package Formats
 
 1. **Development folder**: An unpacked local directory containing `vibex-plugin.json` at its root, mounted directly in `LocalDev` mode with file-watching hot reload.
-2. **Distributable archive (`.vbxpkg`)**: A deterministic ZIP archive containing `vibex-plugin.json`, optional compiled `nsh` bytecode (`ui/bundle.nshc` + optional `ui/bundle.js.map`), declarative assets (`themes/*.json`, `skills/*/SKILL.md`, `prompts/*.md`, `assets/*`), optional `README.md`, and a manifest digest file (`CHECKSUMS.sha256`).
+2. **Distributable archive (`.vbxpkg`)**: A deterministic ZIP archive containing `vibex-plugin.json`, optional UTF-8 ESM JS UI bundle (`ui/bundle.js` + optional `ui/bundle.js.map` — raw `.nshc` QuickJS bytecode is strictly forbidden in packages for security and cross-version portability; the host compiles and caches engine-matched bytecode locally), declarative assets (`themes/*.json`, `skills/*/SKILL.md`, `prompts/*.md`, `assets/*`), optional `README.md`, and a manifest digest file (`CHECKSUMS.sha256`).
 3. **Signed package envelope**: Marketplace distributions pair `.vbxpkg` with an Ed25519 signature over `CHECKSUMS.sha256` + canonical manifest metadata (verified via `nsh_package` / `ed25519-dalek` against Vibex's trust store and revocation list).
 
 ### 3.2 Package Hard Ceilings
@@ -101,12 +101,12 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
 ```json
 {
   "schemaVersion": "vibex-plugin.v1",
+  "apiVersion": "1",
   "id": "acme.api-workbench",
   "slug": "api-workbench",
   "name": "API Workbench",
   "version": "1.4.2",
   "minVibexVersion": "0.2.0",
-  "nshRuntimeVersion": "0.11.0",
   "publisher": "acme",
   "license": "MIT",
   "description": "Native HTTP, WebSocket, and GraphQL inspector with workspace env sync.",
@@ -124,7 +124,7 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
         "id": "inspector",
         "title": "API Workbench",
         "slot": "right_rail",
-        "entry": "ui/bundle.nshc",
+        "entry": "ui/bundle.js",
         "icon": "assets/panel.svg",
         "supportsCompactMobile": true
       }
@@ -133,7 +133,7 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
       {
         "id": "openapi-viewer",
         "title": "OpenAPI Preview",
-        "entry": "ui/bundle.nshc",
+        "entry": "ui/bundle.js",
         "filePatterns": ["*.openapi.yaml", "*.openapi.json"],
         "priority": "option"
       }
@@ -171,9 +171,40 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
         "transport": "stdio",
         "command": "npx",
         "args": ["-y", "@acme/api-workbench-mcp@1.4.2"],
+        "stdioSandbox": "auto",
         "exposeToAgentsByDefault": true
       }
     ],
+    "oauth": {
+      "providerName": "Acme Cloud",
+      "grantFlow": "authorization_code",
+      "redirectMode": "custom_scheme",
+      "authorizeUrl": "https://auth.example.invalid/oauth/authorize",
+      "tokenUrl": "https://auth.example.invalid/oauth/token",
+      "scopes": ["read", "write"],
+      "pkce": true
+    },
+    "webhooks": [
+      {
+        "id": "events",
+        "description": "Acme Events",
+        "authKind": "hmac_sha256",
+        "secretSetting": "webhook_secret",
+        "signatureHeader": "x-acme-signature-256",
+        "deliveryIdHeader": "x-acme-delivery",
+        "handlerTool": "handle_event"
+      }
+    ],
+    "schedules": [
+      {
+        "id": "sync",
+        "description": "Sync Workspace",
+        "intervalSecs": 300,
+        "toolName": "sync_now",
+        "enabledByDefault": false
+      }
+    ],
+    "imChannels": [],
     "skills": ["skills/api-debug/SKILL.md"],
     "prompts": ["prompts/generate-tests.md"],
     "hooks": [],
@@ -211,7 +242,9 @@ Enforced identically by local `plugin_check`, runtime installer, and marketplace
     "network": {
       "http": [
         { "host": "*.example.invalid", "methods": ["GET", "POST"], "pathPrefixes": ["/v1/"] }
-      ]
+      ],
+      "privateHosts": ["jira.internal:8443", "${setting:enterprise_host}"],
+      "allowInsecureHttp": false
     },
     "storage": true,
     "notifications": true,
@@ -258,9 +291,11 @@ pub enum PluginCategory {
     Theme,
     McpBundle,
     BotExtension,
+    Connector,
     Development,
     Data,
     Productivity,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,7 +407,21 @@ Each mounted plugin view instance runs inside an `nsh_platform_gpui::AppView` ba
 | `max_op_values` | `32,768` per commit batch | Prevents commit queue memory spikes |
 | `max_canvas_ops` | `16,384` per canvas frame | Prevents GPU draw-list exhaustion |
 
-### 5.2 Capability Intersection & Policy Enforcement
+#### 5.1.1 Crash-Loop Boot Sentinel & Automatic Safe Mode (`apps/desktop/src/plugin_host/boot_sentinel.rs`)
+
+Before desktop plugin themes, visual effects, or UI slots load on startup, `begin_boot_watch` atomically increments `<vibex_home>/plugins/boot-sentinel.json`. Once the workbench window runs stably for 5 seconds, `mark_boot_stable` removes the file.
+- If **2 consecutive startups** terminate abnormally before clearing the sentinel, the next startup automatically activates Safe Mode (`--safe-mode` equivalent), skipping all third-party plugin themes, visuals, `nsh(js)` slots, and dev watchers so users are never locked out of Vibex.
+- Config Center (`Plugins`) displays a Safe Mode recovery banner allowing the user to disable or uninstall suspect plugins and click **Exit Safe Mode & reload** (`ManagementCommand::ExitPluginSafeMode`) without restarting.
+
+#### 5.1.2 Per-Plugin HostChannel Rate & Concurrency Ceilings (`apps/desktop/src/plugin_host/router.rs`)
+
+To prevent misbehaving scripts from flooding notifications, exhausting file descriptors, or stalling the host backend, `PluginRpcRateLimiter` enforces per-plugin ceilings:
+- `vibex.ui.toast`: token bucket (burst `3`, refill `1` every `2s`).
+- `vibex.http.request`: max `4` concurrent in-flight requests and `60` requests/min.
+- `vibex.storage.kv.set`: max `10` writes/sec.
+- Total concurrent async `HostChannel` RPCs: max `16` per mounted plugin context.
+
+### 5.2 Capability Intersection, Upgrade Compatibility & Policy Enforcement
 
 Effective permissions for every plugin call are the strict intersection:
 
@@ -381,36 +430,48 @@ EffectiveGrant = ManifestCapabilities ∩ UserApprovedGrants ∩ HostPolicyCeili
 ```
 
 - Everything not explicitly declared in `vibex-plugin.json` is denied closed.
-- Network access (`fetch`, `WebSocket`, `net.connect`) is governed by `nsh_core::access::Capabilities` (explicit host patterns, HTTP method/pathPrefix rules, exact `host:port` for raw sockets; private/loopback/link-local addresses denied unless explicitly approved for local development).
-- Every `nsh/host` RPC method name is validated against the plugin's `capabilities` prefix allowlist before reaching `BackendFacade`.
+- **Startup Compatibility Reconciliation (`reconcile_installed_compatibility`)**: on runtime startup (and lazy initialization), `PluginConfigService` re-checks every installed plugin against `CURRENT_VIBEX_VERSION` (`minVibexVersion`), `PLUGIN_API_VERSION` (`apiVersion`, default `"1"`), and optional `nshRuntimeVersion` (bare SemVer such as `"0.11.0"` acts as a minimum feature floor `current >= required` so JS source plugins survive routine `nsh` upgrades without false breakage; explicit upper-bounded SemVer ranges such as `">=0.11.0, <0.12.0"` remain strictly enforced). Incompatible `Enabled` plugins transition non-destructively to `PluginLifecycleState::Incompatible` (disabling Layer 1 projections and evicting pooled MCP workers while preserving settings, permissions, and Keychain secrets), and recover automatically if host compatibility is restored.
+- **Host Virtual Module Shims & Local AOT Bytecode Cache**: every mounted UI or headless plugin bundle receives host-injected `@vibex/api` and `@vibex/ui` virtual ES module chunks (`Bundle::with_chunks`), insulating published plugins from upstream `nsh` module reorganizations and allowing dual-purpose UI + connector bundles to run on headless `vibex-server`. Verified UTF-8 `ui/bundle.js` bundles are AOT-compiled on the host via `nsh_js::compile_chunk_bytecode` into `<vibex_home>/cache/plugin-bytecode/<engine_tag>/<key>.vbxbc`, authenticated with constant-time HMAC-SHA256 using a host-private `0600` `.cache-key` bound to `(nsh_engine::BYTECODE_VERSION, profile_tag, shim_version, shims, entry_source)`. When Vibex upgrades `nsh`, stale engine cache directories are pruned automatically and bundles recompile transparently from `ui/bundle.js`, falling back cleanly to `Bundle::source` on any cache or compile failure.
+- **Enterprise / Private Network Proxy**: `capabilities.network.privateHosts` permits explicitly user-approved enterprise/LAN targets (exact host, `host:port`, `*.corp.local`, IPv4 CIDR `10.0.0.0/8`, or `${setting:<key>}`). Wildcard `*` is rejected, plain `http://` requires explicit `allowInsecureHttp: true` approval, and cloud instance metadata endpoints (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`, `metadata.google.internal`) are unconditionally blocked even if listed.
+- Every `nsh/host` RPC method name is validated against the plugin's `capabilities` prefix allowlist before reaching `BackendFacade`, and `plugin_check` performs static JS/TS analysis warning on undeclared `host.call(...)` invocations.
 
-### 5.3 `@vibex/api` HostChannel Contract
+### 5.3 `@vibex/api` v1 Frozen HostChannel Contract (`crates/core/src/plugin_api_v1.rs`)
 
-All calls follow typed JSON-RPC over `nsh_engine::HostChannel` (`await host.call(method, params)` / `host.on(event, handler)`), forwarded by the desktop `PluginHost` through `BackendFacade` so local and remote runtimes behave identically:
+All calls follow typed JSON-RPC over `nsh_engine::HostChannel` (`await host.call(method, params)` / `host.on(event, handler)`), projected through frozen versioned `*V1` DTO structs in `crates/core/src/plugin_api_v1.rs` (enforced by golden serialization tests) rather than leaking internal domain structs directly:
 
 | Namespace | Methods / Events | Required Capability | Approval / Rate Gate |
 | --- | --- | --- | --- |
-| `vibex.workspace.*` | `listWorkspaces`, `activeWorkspace`, `listFiles`, `readFile`, `writeFile`, `openFileAt(path, line, col)`, event `workspace.changed` | `workspace.read` / `workspace.write` | Scoped strictly to active workspace root; `writeFile` enforces path confinement and optional confirmation |
-| `vibex.git.*` | `status`, `diff`, `branches`, `log`, `stage`, `commit`, `forge.summary` | `git.read` / `git.write` / `forge.read` | Mutating Git/Forge calls traverse `PermissionRequest` approval & write ledger |
-| `vibex.agent.*` & `vibex.bot.*` | `activeSession`, `subscribeTimeline`, `sendMessage`, `postCard`, `usageSnapshot`, `helperAi.complete`, `tools.register` | `agent.read` / `agent.send` / `agent.helper_ai` / `agent.tools` | `helperAi.complete` routes through Vibex's existing [Helper AI](helper-ai.md) service (zero raw API keys exposed); `sendMessage` rate-limited and attributed to plugin |
-| `vibex.ui.*` | `toast`, `confirm`, `openSlot`, `closeSlot`, `openWindow`, `setStatusBadge`, `registerCommand` | `ui.notify` / `ui.windows` / `ui.commands` | Bounded window count (`windows.maxCount`); never alters core chrome outside declared slots |
-| `vibex.theme.*` | `current`, `onChange`, `applyPreview`, `clearPreview`, `registerRuntimeVariant` | `theme.read` / `theme.provide` / `theme.control` | Contrast validation + 2 Hz throttle |
-| `vibex.storage.*` & `vibex.secrets.*` | `kv.get/set/delete/list`, `secrets.has/requestSet`, `http.fetchWithSecret` | `storage` / `secrets` | Strictly namespaced by `plugin_id`; raw secret values never cross into JS unless explicitly permitted by schema |
-| `vibex.mcp.*` | `callOwnTool`, `listOwnTools`, `status` | Declared `contributes.mcpServers` | Bound to plugin's own managed MCP server(s) by default |
+| `vibex.app.*` | `capabilities` (`PluginApiCapabilitiesV1`), `locale`, `settings` | Zero-privilege (`vibex.app.*`) | `capabilities` reports `apiVersion`, `nshRuntimeVersion`, `surface` (`desktop`/`server`/`mobile`/`tui`), supported slots, granted capabilities, and feature flags for progressive enhancement |
+| `vibex.workspace.*` | `listWorkspaces`, `activeWorkspace`, `listFiles`, `readFile`, `writeFile`, `openFileAt(path, line, col)`, event `workspace.changed` | `workspace.read` / `workspace.write` | Scoped strictly to active workspace root; `writeFile` enforces path confinement and atomic writes; projected via `PluginApiWorkspaceV1` / `FileEntryV1` / `FileReadV1` / `FileWriteV1` |
+| `vibex.git.*` | `status` (`PluginApiGitStatusV1`), `diff`, `branches`, `log`, `stage`, `commit`, `forge.summary` | `git.read` / `git.write` / `forge.read` | Mutating Git/Forge calls traverse `PermissionRequest` approval & write ledger |
+| `vibex.agent.*` & `vibex.bot.*` | `activeSession` (`PluginApiSessionV1`), `subscribeTimeline`, `sendMessage`, `postCard`, `usageSnapshot`, `helperAi.complete`, `tools.respond` | `agent.read` / `agent.send` / `agent.helper_ai` / `agent.tools` | `helperAi.complete` routes through Vibex's existing [Helper AI](helper-ai.md) service (zero raw API keys exposed); `sendMessage` rate-limited and attributed to plugin |
+| `vibex.ui.*` | `toast`, `confirm`, `openSlot`, `closeSlot`, `openWindow`, `setStatusBadge`, `registerCommand` | `ui.notify` / `ui.windows` / `ui.commands` | Bounded window count (`windows.maxCount`); toast rate-limited; never alters core chrome outside declared slots |
+| `vibex.theme.*` | `current` (`PluginApiThemeV1`), `onChange`, `applyPreview`, `clearPreview`, `registerRuntimeVariant` | `theme.read` / `theme.provide` / `theme.control` | Contrast validation + 2 Hz throttle |
+| `vibex.storage.*`, `vibex.secrets.*` & `vibex.http.*` | `kv.get/set/delete/list`, `secrets.has/requestSet`, `http.request` (`PluginApiHttpResponseV1`) | `storage` / `secrets` / `network.*` | Strictly namespaced by `plugin_id`; host proxy injects `${secret:...}` and auto-refreshed `${oauth:access_token}` in Rust and scrubs secrets from errors |
+| `vibex.auth.*` | `status` (`PluginApiOAuthStatusV1`), `connect`, `disconnect` | Declared `contributes.oauth` | Supports `authorization_code` (ephemeral loopback, fixed loopback `redirectPorts`, or `vibex://oauth/callback/<slug>` custom scheme registered across Linux/macOS/Windows), `client_credentials`, and RFC 8628 `device_code` |
+| `vibex.mcp.*` | `callOwnTool`, `listOwnTools`, `status` | Declared `contributes.mcpServers` | Bound to plugin's own managed MCP server(s); backed by pooled, sandboxed `stdio` workers or host-signed HTTP/SSE proxy |
 
-### 5.4 Plugin MCP Tool Bridging & `hide_from_agents`
+### 5.4 Plugin MCP Tool Bridging, Secret-Free Proxy & Hardened Stdio Pool
 
 When a plugin declares either `contributes.mcpServers` or lightweight `contributes.agentTools`:
-1. `DesktopRuntime` registers a managed MCP entry tagged `source = plugin:<plugin_id>` in the Agent resource library ([mcp-and-skills.md](mcp-and-skills.md)), reusing the plugin's verified icon and Agent enablement matrix (`mcp_server_agent_matrix`).
-2. Lightweight `agentTools` are served over Vibex's internal loopback MCP bridge (`/mcp/vibex/plugins/<slug>`) with tool names prefixed `<slug>_<tool>` (capped at 64 ASCII chars), argument JSON Schema validation, and per-call timeouts.
-3. Users may toggle `expose_to_agents = false` ("Hide tools from Agents") on any installed plugin: this withdraws its tools from all Agent sessions while keeping the plugin's UI panels, themes, and settings active, and remembers previously enabled Agent matrix rows if re-enabled later.
-4. Disabling or uninstalling the plugin immediately unregisters its MCP entries and terminates managed plugin MCP subprocesses.
+1. **Secret-Free Layer 1 Projection & Default Agent Matrix**: `DesktopRuntime` syncs plugin MCP entries tagged `plugin:<plugin_id>` / `plugin-mcp:<plugin_id>:<server_id>` into SQLite `mcp_servers`. Literal `${secret:...}` and `${oauth:...}` templates are **never expanded into plaintext in SQLite**; startup reconciliation also scrubs any legacy pre-upgrade plaintext rows back to literal templates while preserving user-customized `agent_matrix` overrides. Newly installed MCP servers with `exposeToAgentsByDefault: true` automatically populate enabled `agent_matrix` rows for MCP-capable Agents.
+2. **Loopback HTTP/SSE MCP Authentication Proxy (`crates/desktop-runtime/src/plugin_mcp_proxy.rs`)**: `DesktopRuntime` spawns an authority-owned loopback proxy (`http://127.0.0.1:<ephemeral>/mcp/plugin/<plugin_id>/<server_id>`) guarded by a per-runtime random bearer token checked in constant time. `AgentManager` rewrites plugin HTTP/SSE MCP server URLs to this loopback endpoint so Agent CLIs never receive raw Keychain secrets or stale OAuth tokens. On every request, the proxy resolves fresh Keychain secrets / auto-refreshes OAuth access tokens in host memory, forwards with redirects disabled, supports chunked request bodies, and relays `text/event-stream` SSE responses incrementally via HTTP/1.1 chunked streaming without buffering.
+3. **Hardened Persistent `stdio` MCP Session Pool (`crates/config-switch/src/plugin_mcp_pool.rs`)**: `vibex.mcp.callOwnTool` reuses initialized `stdio` MCP children per `(home_dir, plugin_id, server_id, config_fingerprint)` with 5-minute idle TTL eviction, crash backoff, and immediate teardown on disable/uninstall/config rotation. Every child launches with `env_clear()` (forwarding only a minimal non-credential host allowlist + explicitly declared `env`) and optional OS sandboxing (`stdioSandbox`: `auto` | `required` | `env_scrub_only`) via macOS `/usr/bin/sandbox-exec` (Seatbelt denying `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `Keychains`, and `vibex.db`) or Linux `bwrap` (mounting system dirs plus resolved user toolchain paths such as nvm/fnm/volta/cargo/pyenv/nix read-only while hiding `$HOME` root, sensitive dot-dirs, and `vibex.db`, falling back to `env_scrub_only` under `Auto` if unprivileged user namespaces are unavailable).
+4. **Lightweight `agentTools` & `hide_from_agents`**: `agentTools` are served over Vibex's internal tool bridge with names `<slug>_<tool>` (capped at 64 ASCII chars). Toggling `expose_to_agents = false` withdraws tools from Agents while keeping UI panels and settings active. Disabling or uninstalling immediately tears down pooled MCP processes and unregisters Layer 1 entries.
 
 ### 5.5 Outbound URL Phishing Guard
 
 Any external link declared in a plugin manifest (`homepage`, `repository`, `settingsSchema.helpUrl`, `keysUrl`) or opened via `openUrl`:
 - MUST use `https://` (or explicitly granted scheme), carry a valid host, and contain **no** embedded `username:password@` userinfo segment.
 - Before invoking the OS URL opener, the host presents a confirmation prompt showing the parsed host (converting IDNs to ASCII punycode alongside display form) and full URL so plugins cannot spoof trusted domains.
+
+### 5.6 Event-Driven Connector Runtime (`webhooks`, `schedules`, `hooks`, `imChannels`)
+
+Owned by `crates/desktop-runtime/src/plugin_connectors.rs` and `crates/im-channel/src/plugin_bridge.rs` so connectors work identically across Desktop and headless `vibex-server`:
+1. **Inbound Webhooks (`contributes.webhooks`)**: Mounted at `POST /webhooks/plugins/{slug}/{hook_id}` on `apps/server` (`--webhook-bind`). Enforces a `2 MiB` body cap, constant-time `HMAC-SHA256` / `Bearer` / `StaticHeader` signature verification against Keychain-held `secretSetting`, bounded delivery-ID idempotency deduplication, strips auth headers before forwarding a frozen `PluginApiWebhookEventV1` payload to `handlerTool`.
+2. **Scheduled Polling (`contributes.schedules`)**: Ticked from `DesktopRuntime`'s `ScheduledTaskRunner` loop with a `60s` floor, honoring per-schedule enablement (`__schedule_enabled.<schedule_id>` setting overriding `enabledByDefault`), exponential failure backoff (capped at 15 min), and frozen `PluginApiScheduleTickV1` payloads.
+3. **Authority-Side Lifecycle Hooks (`contributes.hooks`)**: `DesktopRuntime` dispatches declarative JSON hook rules on `agent.turn.completed` (via `AgentManager` notifications), `workspace.file.saved` (via `FileHandle::write`), and `git.committed` (via `GitHandle::commit`), invoking matched `toolName` handlers asynchronously.
+4. **Plugin-Driven IM Channels (`contributes.imChannels` & `ImChannelKind::Plugin`)**: Connector plugins implement arbitrary chat platforms (Slack, Discord, WeCom, DingTalk) without modifying core `ImChannelKind`. `PluginImAdapter` delegates outbound `send_text` / `send_markdown` / `edit_text` / `answer_callback` / `probe` / `create_thread` calls through `RuntimePluginImTransport` to the plugin's declared `outboundTool` / `probeTool`, while normalized `"imInboundEvents"` returned by the plugin's verified webhook or scheduled poller route directly into `ImChannelService::ingest_plugin_inbound`.
 
 ---
 
@@ -430,22 +491,25 @@ Designed to operate at **zero dedicated server and object-storage cost** while d
      vibex-ai/vibex-plugins
      ├── registry/                      # Official & PR-submitted plugin entry pointers (<slug>.json)
      ├── advisories.v1.json             # Security advisory kill-switch manifest (maintained in-repo)
+     ├── blocklist.v1.json              # Official marketplace blocklist (plugins, publishers, repositories)
      ├── scripts/build-catalog.mjs      # Deterministic indexer, validator & Ed25519 signer
      ├── .github/workflows/
      │   ├── verify-pr.yml              # Runs identical plugin_check validation on every PR
      │   └── publish-catalog.yml        # Runs every 30 min & on main merge → pushes `dist` branch
      └── (branch: dist)
-         ├── catalog.v1.json            # Compact signed catalog index (metadata, digests, stars, downloads)
+         ├── catalog.v1.json            # Compact signed catalog index (metadata, digests, stars, downloads, optional inline blocklist)
          ├── catalog.v1.json.sig        # Ed25519 signature generated using GitHub Actions Secrets
          ├── advisories.v1.json         # Published advisory feed
-         └── advisories.v1.json.sig     # Ed25519 signature over advisories.v1.json
+         ├── advisories.v1.json.sig     # Ed25519 signature over advisories.v1.json
+         ├── blocklist.v1.json          # Published official marketplace blocklist feed
+         └── blocklist.v1.json.sig      # Ed25519 signature over blocklist.v1.json
      ```
 2. **Automated Catalog Indexing & Popularity Signals (Zero Telemetry Server)**:
    - Every 30 minutes (and immediately upon PR merge), `publish-catalog.yml` aggregates:
      - Curated / PR-submitted entries under `registry/`;
      - Public GitHub repositories tagged with topic `vibex-plugin` (`archived:false fork:false`, queried via stars/created-date slices to stay below GitHub Search's 1,000-result ceiling).
-   - For each candidate release tag (`v<semver>` or `<slug>@<semver>`), CI validates `vibex-plugin.json`, verifies that the GitHub Release attaches `<slug>-<version>.vbxpkg` and `CHECKSUMS.sha256` within hard ceilings (§3.2), records SHA-256 digests, excludes advisory-flagged releases, and harvests **GitHub Stars** and **aggregate GitHub Release Asset download counts** for sorting without requiring any Vibex analytics server.
-   - CI signs `catalog.v1.json` and `advisories.v1.json` using the Ed25519 private key stored in `vibex-ai/vibex-plugins` GitHub Actions Secrets; Vibex binaries embed the corresponding Ed25519 public key and refuse unsigned or tampered catalog payloads.
+   - For each candidate release tag (`v<semver>` or `<slug>@<semver>`), CI validates `vibex-plugin.json`, verifies that the GitHub Release attaches `<slug>-<version>.vbxpkg` and `CHECKSUMS.sha256` within hard ceilings (§3.2), records SHA-256 digests, excludes advisory-flagged releases and anything matching `blocklist.v1.json` (by plugin ID, publisher/GitHub owner, or repository), and harvests **GitHub Stars** and **aggregate GitHub Release Asset download counts** for sorting without requiring any Vibex analytics server.
+   - CI signs `catalog.v1.json`, `advisories.v1.json`, and `blocklist.v1.json` using the Ed25519 private key stored in `vibex-ai/vibex-plugins` GitHub Actions Secrets; Vibex binaries embed the corresponding Ed25519 public key and refuse unsigned or tampered feeds.
 3. **Resilient Multi-Endpoint Static Fetch**:
    - `DesktopRuntime` queries static endpoints in priority order (never calling GitHub Search API from end-user desktops):
      1. Cloudflare Pages / official CDN (`https://plugins.vibex.ai/v1/catalog.v1.json`, optional custom domain backed by `dist`);
@@ -470,19 +534,28 @@ Designed to operate at **zero dedicated server and object-storage cost** while d
 
 - Drop-in backend replacement behind the **identical** `catalog.v1.json` / `.vbxpkg` / `PluginBackend` wire contract if Vibex later introduces non-GitHub publisher accounts, in-app ratings/abuse reports, server-side dynamic malware scanning, or dedicated object storage (e.g., Cloudflare R2). Clients and plugin packages require zero format migration.
 
-### 6.2 Security Advisory Kill-Switch
+### 6.2 Security Advisory Kill-Switch & Official Marketplace Blocklist
 
-To protect users against compromised or malicious releases:
+To protect users against compromised releases and malicious actors while keeping full official governance over public marketplace discovery:
 
 1. **Advisory sources**: `DesktopRuntime` fetches the Ed25519-signed `advisories.v1.json` feed from `vibex-ai/vibex-plugins` (`dist` branch across CDN / jsDelivr / GitHub Raw mirrors) plus configured upstream vulnerability advisories using bounded timeouts and concurrent fallback (head-start failover if primary stalls > 3 s). Updating `advisories.v1.json` on `main` triggers immediate CI signing and publication to all clients with zero server maintenance.
-2. **Pre-install & periodic enforcement**:
+2. **Pre-install & periodic advisory enforcement**:
    - Every install, upgrade, and version switch checks `(plugin_id, version, sha256)` against active advisories before unpacking. A flagged version is **refused across every install path** (marketplace, pasted URL, direct archive).
    - Periodic background checks evaluate already-installed plugins; any match immediately transitions the plugin to `PluginLifecycleState::DisabledByAdvisory`, unmounts its UI views, revokes its MCP tools, and displays the advisory ID, severity, and plain-text reason in Config Center.
+3. **Official Marketplace Blocklist (`blocklist.v1.json` + optional inline `catalog.v1.json.blocklist`)**:
+   - Schema: `schemaVersion: "vibex-plugin-blocklist.v1"` (`PluginBlocklistDocument`) supporting three rule dimensions (each accepting either a full structured rule `{ ..., reason, action, blockedAtMs, referenceUrl }` or a shorthand string):
+     - `blockedPlugins`: exact plugin ID (`<publisher>.<slug>`) or publisher wildcard (`<publisher>.*`);
+     - `blockedPublishers`: publisher handle / GitHub username (normalized case-insensitively with optional `@` stripped). Anti-spoofing checks match against `entry.publisher`, `manifest.publisher`, the `<publisher>` prefix of `pluginId`, **and** any GitHub owner parsed from `repositoryUrl`, `manifest.repository`, `readmeUrl`, or release `downloadUrl` (so a banned GitHub user cannot bypass moderation by forging an innocent `publisher` name in `vibex-plugin.json`);
+     - `blockedRepositories`: exact `owner/repo` (or GitHub/raw/jsDelivr URL normalized to `owner/repo`) for blocking a single compromised repository.
+   - **Enforcement modes (`PluginBlockAction`)**:
+     - `hide_from_market` (default): hides matching plugins and all public plugins from blocked publishers across `Discover` search, detail view, icon proxy, theme live try-on, update candidates, and auto-updates; refuses marketplace installs, remote URL / uploaded archive installs, updates, version switches, and `Public` publishing (`permission/plugin_blocked_by_blocklist`).
+     - `quarantine`: applies everything in `hide_from_market`, plus immediately quarantines any already-installed matching plugin into `PluginLifecycleState::DisabledByAdvisory` (`last_error_code = "plugin_blocked_by_blocklist"`), evicts pooled MCP workers, disables Layer 1 projections, and blocks local folder attachment / private publishing.
+   - **Signature integrity & anti-downgrade caching**: `DesktopRuntime` fetches `blocklist.v1.json` + `blocklist.v1.json.sig` concurrently with `catalog.v1.json`, verifies the Ed25519 signature against `OFFICIAL_PLUGIN_CATALOG_PUBLIC_KEY_B64`, unions it with any inline `catalog.v1.json.blocklist`, and retains the last verified on-disk `blocklist.v1.json` cache if mirrors are temporarily unreachable.
 
 ### 6.3 Update Governance, Permission Delta Diff & Version Pinning
 
 1. **Compatibility & withdrawal filtering**:
-   - Update resolution selects the highest strictly newer SemVer version (`target > installed`) that satisfies `minVibexVersion <= current_vibex_version`, matches `nshRuntimeVersion` compatibility, and is **not** marked `withdrawn` or flagged by an advisory.
+   - Update resolution selects the highest strictly newer SemVer version (`target > installed`) that satisfies `minVibexVersion <= current_vibex_version`, `apiVersion`, and optional `nshRuntimeVersion` compatibility, and is **not** marked `withdrawn` or flagged by an advisory.
    - The marketplace latest version is retained separately in UI projections so users see when a newer release exists that requires upgrading Vibex first.
 2. **Per-plugin `AutoUpdatePolicy`**:
    - `Default`: automatically updates `Official` / `Verified` marketplace releases **only if the permission delta is empty**; `Community` and `GitRepository` plugins always wait for manual user action.
@@ -506,7 +579,7 @@ Vibex exposes a dedicated set of runtime-governed authoring tools to Agents insi
 | Runtime Tool | Side Effect | Permission / Approval Policy |
 | --- | --- | --- |
 | `plugin_scaffold` | Creates starter folder (`native-ui`, `theme`, or `mcp-bundle` template) inside workspace or plugin dev root | Standard workspace file write approval |
-| `plugin_check` | Read-only validation executing the exact ruleset used by marketplace ingestion (manifest schema, SemVer, file/byte ceilings, symlink/traversal checks, icon validation, theme 4.5:1 contrast check, TSX compile & `nsh` bytecode check, permission inventory extraction) | Auto-allowed (read-only, zero network) |
+| `plugin_check` | Read-only validation executing the exact ruleset used by marketplace ingestion (manifest schema, SemVer, file/byte ceilings, symlink/traversal checks, icon validation, theme 4.5:1 contrast check, static JS bundle & `.nshc` prohibition check, permission inventory extraction) | Auto-allowed (read-only, zero network) |
 | `plugin_preview_load` | Mounts/reloads local dev directory into sandboxed preview slots and registers hot theme preview | Requires user approval on first load and whenever `manifest_permissions_hash` or content digest changes after approval |
 | `plugin_publish` | Prepares a publish draft (`slug`, `version`, `visibility`, `releaseNotes`, `checkedFiles`, `addsSummary`, `fileDiff`) and opens a **blocking native Publish Confirmation Card** | Auto-opens confirmation UI; actual upload runs **only** after explicit user click, using `DesktopRuntime`-held credentials |
 | `plugin_mine` | Lists the signed-in user's published plugins, versions, visibility, and audit findings | Auto-allowed (read-only) |
@@ -665,8 +738,26 @@ pub trait PluginBackend: Send + Sync {
     async fn set_published_visibility(&self, req: MutationRequest<PluginVisibilityRequest>) -> VibexResult<PublishedPluginSummary>;
     async fn withdraw_published_version(&self, req: MutationRequest<PluginWithdrawVersionRequest>) -> VibexResult<()>;
 
-    // Remote client UI bundle hydration (verified by SHA-256)
+    // Remote client UI bundle hydration (verified by SHA-256) & theme sync
     async fn fetch_plugin_ui_bundle(&self, req: PluginUiBundleRequest) -> VibexResult<PluginUiBundleBytes>;
+    async fn list_enabled_plugin_themes(&self) -> VibexResult<Vec<PluginEnabledThemePayload>>;
+
+    // Plugin-level OAuth 2.0 (authorization_code, client_credentials, RFC 8628 device_code)
+    async fn get_plugin_oauth_status(&self, plugin_id: PluginId) -> VibexResult<PluginOAuthStatus>;
+    async fn prepare_plugin_oauth_connect(&self, plugin_id: PluginId) -> VibexResult<PluginOAuthConnectParams>;
+    async fn exchange_plugin_oauth_code(&self, req: MutationRequest<PluginOAuthCodeExchangeRequest>) -> VibexResult<PluginOAuthStatus>;
+    async fn connect_plugin_oauth_client_credentials(&self, req: MutationRequest<PluginId>) -> VibexResult<PluginOAuthStatus>;
+    async fn start_plugin_oauth_device_flow(&self, plugin_id: PluginId) -> VibexResult<PluginOAuthDeviceAuthStart>;
+    async fn poll_plugin_oauth_device_flow(&self, device_code_id: String) -> VibexResult<PluginPublisherDeviceAuthStatus>;
+    async fn clear_plugin_oauth_tokens(&self, req: MutationRequest<PluginId>) -> VibexResult<()>;
+
+    // Authority-hosted secret-injected HTTP proxy, KV storage & pooled own-MCP calls
+    async fn proxy_plugin_http_request(&self, req: PluginProxyHttpRequest) -> VibexResult<PluginProxyHttpResponse>;
+    async fn plugin_kv_get(&self, req: PluginKvGetRequest) -> VibexResult<Value>;
+    async fn plugin_kv_set(&self, req: MutationRequest<PluginKvSetRequest>) -> VibexResult<()>;
+    async fn plugin_kv_delete(&self, req: MutationRequest<PluginKvDeleteRequest>) -> VibexResult<bool>;
+    async fn plugin_kv_list(&self, req: PluginKvListRequest) -> VibexResult<PluginKvListResponse>;
+    async fn call_plugin_own_mcp_tool(&self, req: PluginCallOwnMcpToolRequest) -> VibexResult<Value>;
 }
 ```
 
@@ -674,7 +765,7 @@ pub trait PluginBackend: Send + Sync {
 
 - `search_plugin_market` and `list_installed_plugins` return compact header summaries only (`limit <= 50`, opaque `next_cursor`, never embedding full README bodies, icon bytes, or file diffs).
 - Full README Markdown, version history, and update diffs are fetched lazily via `get_plugin_market_detail` / `inspect_plugin_install`.
-- `fetch_plugin_ui_bundle` returns a content-addressed `.nshc` bundle verified against `active_content_sha256` and cached locally on remote Desktop/Mobile clients.
+- `fetch_plugin_ui_bundle` returns a content-addressed UTF-8 JS bundle (`ui/bundle.js`) verified against `active_content_sha256`; the host compiles and caches engine-matched QuickJS bytecode locally per `BYTECODE_VERSION`.
 
 ---
 
@@ -690,6 +781,7 @@ pub trait PluginBackend: Send + Sync {
 | Publish requested without signed-in publisher GitHub account | `provider/plugin_publisher_auth_required` | Prompt GitHub OAuth Device Flow dialog before upload |
 | GitHub OAuth Device Flow challenge expired or denied | `provider/plugin_publisher_device_expired` | Clear pending challenge and offer one-click retry |
 | Package matches active security advisory | `permission/plugin_blocked_by_advisory` | Refuse install across all paths; auto-disable if already installed |
+| Plugin, publisher, or repository matches official marketplace blocklist | `permission/plugin_blocked_by_blocklist` | Hide from Discover/Detail/Icon/Preview/Updates; refuse installs & public publishing; auto-quarantine if `action == quarantine` |
 | Upgrade introduces new capabilities without user consent | `permission/plugin_permission_escalation_required` | Block silent auto-update; return `PluginUpdateDelta` for interactive review |
 | Plugin requests undeclared `HostChannel` RPC or host | `permission/plugin_capability_denied` | Deny closed; log redacted diagnostic to plugin Diagnostics stream |
 | QuickJS hits `memory_bytes` / `call_budget` / `max_nodes` | `process/plugin_resource_limit_exceeded` | Terminate offending plugin VM only; host workbench keeps 120fps stability |

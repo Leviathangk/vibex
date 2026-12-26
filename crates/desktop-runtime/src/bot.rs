@@ -98,6 +98,7 @@ const BOT_STANDBY_MAX_GLOBAL_SLOTS: usize = 1;
 const BOT_WATCH_PR_INITIAL_POLL_MS: i64 = 60_000;
 const BOT_WATCH_PR_AUTOFIX_BACKOFF_MS: i64 = 180_000;
 const BOT_WATCH_PR_DEDUP_BACKOFF_MS: i64 = 60_000;
+const MAX_BOT_META_JSON_BYTES: usize = 4 * 1024 * 1024;
 const BOT_WATCH_PR_DEFAULT_WINDOW_MS: i64 = 2 * 60 * 60 * 1000;
 const BOT_WATCH_PR_ESCALATED_CORRELATION_PREFIX: &str = "bot_watch_pr_escalated:";
 const BOT_NEEDS_YOU_DETAIL_MAX_CHARS: usize = 512;
@@ -114,6 +115,23 @@ const BOT_DIRECT_TOPIC_KICKOFF_SOURCE_KIND: &str = "direct_topic_kickoff";
 const BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID: &str = "bot:direct_topic_kickoff";
 const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CODE: &str = "bot_direct_topic_kickoff_failed";
 const BOT_DIRECT_TOPIC_KICKOFF_FAILED_CORRELATION_ID: &str = "bot_direct_topic_kickoff_failed";
+
+/// Policy IDs that are exclusively dispatched under `BotInputAuthority::OwnerRoutine`.
+///
+/// Mixed-trust sources (such as `bot:github_steward_event`, `bot:peer_bot_handoff`,
+/// and `bot:remote_bot_room`) and strictly `InfoOnly` wakes (such as
+/// `bot:worker_wake` and `bot:peer_message`) are intentionally excluded so the
+/// timeline provenance fallback remains fail-closed.
+fn is_owner_routine_policy_id(policy_id: &str) -> bool {
+    policy_id == "scheduled_task"
+        || policy_id.starts_with("bot:routine")
+        || policy_id == BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID
+        || policy_id == BOT_FIRST_LOOK_GREETING_POLICY_ID
+        || matches!(
+            policy_id,
+            "bot:check_back" | "bot:quota_resume" | "bot:watch_pr_autofix" | "bot:watch_pr"
+        )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FailedCiIdentity {
@@ -398,9 +416,8 @@ impl BotHandle {
     }
 
     pub fn attach_forge(&self, forge: crate::ForgeHandle) {
-        if let Ok(mut guard) = self.service.forge.lock() {
-            *guard = Some(forge);
-        }
+        let mut guard = self.service.forge.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(forge);
     }
 
     pub fn attach_peer_pool(&self, peer_pool: crate::PeerPoolHandle) {
@@ -419,9 +436,12 @@ impl BotHandle {
                 }
             }),
         });
-        if let Ok(mut guard) = self.service.peer_pool.lock() {
-            *guard = Some(peer_pool);
-        }
+        let mut guard = self
+            .service
+            .peer_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(peer_pool);
     }
 
     pub fn list_peer_instances(&self) -> VibexResult<Vec<vibex_core::PeerInstanceSummary>> {
@@ -1509,6 +1529,41 @@ impl BotHandle {
         Ok(outcome)
     }
 
+    pub fn list_bot_workspace_files(
+        &self,
+        bot_id: &BotId,
+        relative_dir: Option<&str>,
+    ) -> VibexResult<Vec<vibex_core::BotWorkspaceFileEntry>> {
+        self.service.list_bot_workspace_files(bot_id, relative_dir)
+    }
+
+    pub fn read_bot_workspace_file(
+        &self,
+        bot_id: &BotId,
+        relative_path: &str,
+        max_bytes: Option<usize>,
+    ) -> VibexResult<String> {
+        self.service
+            .read_bot_workspace_file(bot_id, relative_path, max_bytes)
+    }
+
+    pub fn read_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+    ) -> VibexResult<vibex_core::BotDocReadResponse> {
+        self.service.read_bot_doc(bot_id, doc)
+    }
+
+    pub fn write_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+        content: &str,
+    ) -> VibexResult<vibex_core::BotDocWriteResponse> {
+        self.service.write_bot_doc(bot_id, doc, content)
+    }
+
     pub(crate) fn delete_bot_routine_for_bot(
         &self,
         bot_id: &BotId,
@@ -2047,7 +2102,12 @@ impl BotHandle {
             | RemoteBotAction::PromotePeerCollaborationToRoom { .. }
             | RemoteBotAction::ListBotRoomSharedItems { .. }
             | RemoteBotAction::UpsertBotRoomSharedItem(..)
-            | RemoteBotAction::DeleteBotRoomSharedItem { .. }) => {
+            | RemoteBotAction::DeleteBotRoomSharedItem { .. }
+            | RemoteBotAction::ListBotWorkspaceFiles { .. }
+            | RemoteBotAction::ReadBotWorkspaceFile { .. }
+            | RemoteBotAction::ReadBotDoc { .. }
+            | RemoteBotAction::WriteBotDoc { .. }
+            | RemoteBotAction::RunBotRoutineNow { .. }) => {
                 Box::pin(self.execute_remote_action_part_4(action, sender_label)).await
             }
             RemoteBotAction::LiveCoPilotProbeCapabilities
@@ -2643,6 +2703,35 @@ impl BotHandle {
             RemoteBotAction::DeleteBotRoomSharedItem { room_id, item_id } => encode(
                 serde_json::to_value(self.delete_bot_room_shared_item(&room_id, &item_id)?),
             ),
+            RemoteBotAction::ListBotWorkspaceFiles {
+                bot_id,
+                relative_dir,
+            } => encode(serde_json::to_value(
+                self.list_bot_workspace_files(&bot_id, relative_dir.as_deref())?,
+            )),
+            RemoteBotAction::ReadBotWorkspaceFile {
+                bot_id,
+                relative_path,
+                max_bytes,
+            } => encode(serde_json::to_value(self.read_bot_workspace_file(
+                &bot_id,
+                &relative_path,
+                max_bytes,
+            )?)),
+            RemoteBotAction::ReadBotDoc { bot_id, target } => {
+                encode(serde_json::to_value(self.read_bot_doc(&bot_id, &target)?))
+            }
+            RemoteBotAction::WriteBotDoc {
+                bot_id,
+                target,
+                content,
+            } => encode(serde_json::to_value(
+                self.write_bot_doc(&bot_id, &target, &content)?,
+            )),
+            RemoteBotAction::RunBotRoutineNow { bot_id, task_id } => {
+                self.run_bot_routine_now(&bot_id, &task_id).await?;
+                encode(serde_json::to_value(true))
+            }
             _ => unreachable!("execute_remote_action routed an unexpected variant"),
         }
     }
@@ -2672,6 +2761,195 @@ impl vibex_remote::RemoteBotService for BotHandle {
     }
 }
 
+static BOT_PRIVATE_FILE_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn validate_bot_doc_slug(raw: &str) -> VibexResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.starts_with('.')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(VibexError::validation(
+            "bot_doc_slug_invalid",
+            "bot topic document slug is invalid",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_confined_bot_path(
+    canonical_root: &std::path::Path,
+    relative: &str,
+) -> VibexResult<PathBuf> {
+    let trimmed = relative.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(canonical_root.to_path_buf());
+    }
+    let rel_path = std::path::Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err(VibexError::validation(
+            "bot_workspace_path_invalid",
+            "bot workspace path must be relative",
+        ));
+    }
+    let mut current = canonical_root.to_path_buf();
+    for component in rel_path.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                let part_str = part.to_string_lossy();
+                if part_str == ".git" {
+                    return Err(VibexError::validation(
+                        "bot_workspace_path_forbidden",
+                        "accessing .git inside bot workspace is not allowed",
+                    ));
+                }
+                current.push(part);
+                if let Ok(meta) = std::fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(VibexError::validation(
+                        "bot_workspace_symlink_rejected",
+                        "symbolic links inside bot workspace are not allowed",
+                    ));
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(VibexError::validation(
+                    "bot_workspace_path_traversal",
+                    "bot workspace path escapes the bot home directory",
+                ));
+            }
+        }
+    }
+    if current.exists() {
+        let canonical = std::fs::canonicalize(&current).map_err(|err| {
+            VibexError::storage(
+                "bot_workspace_path_resolve_failed",
+                "failed to resolve path",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+        if !canonical.starts_with(canonical_root) {
+            return Err(VibexError::validation(
+                "bot_workspace_path_traversal",
+                "bot workspace path escapes the bot home directory",
+            ));
+        }
+        return Ok(canonical);
+    }
+    Ok(current)
+}
+
+fn write_private_file_atomic(path: &std::path::Path, bytes: &[u8]) -> VibexResult<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            VibexError::validation("bot_doc_path_invalid", "target file path has no file name")
+        })?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            VibexError::storage("bot_doc_dir_failed", "failed to create parent directory")
+                .with_diagnostic("error", err.to_string())
+        })?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(VibexError::validation(
+            "bot_doc_symlink_rejected",
+            "refusing to overwrite a symbolic link",
+        ));
+    }
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = BOT_PRIVATE_FILE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = std::ffi::OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(VibexError::storage(
+                    "bot_doc_write_failed",
+                    "failed to open temporary file for write",
+                )
+                .with_diagnostic("error", error.to_string()));
+            }
+        }
+    }
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(VibexError::storage(
+            "bot_doc_write_failed",
+            "failed to allocate unique temporary file",
+        ));
+    };
+    let write_res = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(
+            VibexError::storage("bot_doc_write_failed", "failed to write file")
+                .with_diagnostic("error", err.to_string()),
+        );
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            let _ = std::fs::remove_file(path);
+            if let Err(err2) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(
+                    VibexError::storage("bot_doc_write_failed", "failed to publish file")
+                        .with_diagnostic("error", err2.to_string()),
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(
+                VibexError::storage("bot_doc_write_failed", "failed to publish file")
+                    .with_diagnostic("error", err.to_string()),
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 struct QueuedWorkerWake {
@@ -2691,7 +2969,32 @@ struct ActiveBotTurnContext {
     productive_tool_calls: usize,
 }
 
+struct ActiveTurnCleanup<'a> {
+    map: &'a Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>>,
+    notify: &'a Notify,
+    session_id: VibexSessionId,
+    turn_token: u64,
+}
+
+impl Drop for ActiveTurnCleanup<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(stack) = guard.get_mut(&self.session_id) {
+                if let Some(pos) = stack.iter().rposition(|(tok, _)| *tok == self.turn_token) {
+                    stack.remove(pos);
+                }
+                if stack.is_empty() {
+                    guard.remove(&self.session_id);
+                }
+            }
+        }
+        self.notify.notify_one();
+    }
+}
+
 const PEER_DISPATCH_DEDUP_WINDOW_MS: i64 = 120_000;
+const MAX_RECENT_PEER_DISPATCHES: usize = 1_024;
 const ROOM_HANDOFF_WAIT_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -3415,11 +3718,14 @@ impl BotService {
     }
 
     fn forge_handle(&self) -> Option<crate::ForgeHandle> {
-        self.forge.lock().ok().and_then(|g| g.clone())
+        self.forge.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn peer_pool(&self) -> Option<crate::PeerPoolHandle> {
-        self.peer_pool.lock().ok().and_then(|g| g.clone())
+        self.peer_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn list_peer_instances(&self) -> VibexResult<Vec<vibex_core::PeerInstanceSummary>> {
@@ -3495,8 +3801,46 @@ impl BotService {
 
     fn upsert_peer_instance(
         &self,
-        request: vibex_core::UpsertPeerInstanceRequest,
+        mut request: vibex_core::UpsertPeerInstanceRequest,
     ) -> VibexResult<vibex_core::PeerInstanceRecord> {
+        // When a remote client sends headless peer connection secrets inside
+        // `endpoint_json`, extract the full credential into a 0o600 file under
+        // `<vibex_home>/peers/<credential_ref>.json` and scrub secrets from
+        // the SQLite `endpoint_json` column before saving.
+        let cred_ref = request.credential_ref.trim().to_string();
+        if !cred_ref.is_empty()
+            && !cred_ref.contains('/')
+            && !cred_ref.contains('\\')
+            && !cred_ref.contains("..")
+            && request
+                .endpoint_json
+                .get("auth")
+                .and_then(|v| v.get("authToken"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|tok| !tok.trim().is_empty())
+        {
+            let peers_dir = self.home_fs.vibex_home().join("peers");
+            std::fs::create_dir_all(&peers_dir).map_err(|err| {
+                VibexError::storage(
+                    "peer_credential_dir_failed",
+                    "failed to create peers directory",
+                )
+                .with_diagnostic("error", err.to_string())
+            })?;
+            let cred_path = peers_dir.join(format!("{cred_ref}.json"));
+            let encoded = serde_json::to_vec_pretty(&request.endpoint_json).map_err(|err| {
+                VibexError::storage(
+                    "peer_credential_encode_failed",
+                    "failed to encode peer credential",
+                )
+                .with_diagnostic("error", err.to_string())
+            })?;
+            write_private_file_atomic(&cred_path, &encoded)?;
+            if let Some(obj) = request.endpoint_json.as_object_mut() {
+                obj.remove("auth");
+                obj.remove("identityPrivateKey");
+            }
+        }
         let conn = self.open()?;
         let record = vibex_db::PeerInstanceRepository::upsert(&conn, &request)?;
         if let Some(pool) = self.peer_pool() {
@@ -3615,6 +3959,22 @@ impl BotService {
                     && vibex_db::PeerInstanceRepository::remove(&conn, &norm_id)?);
             (existing, canceled_out, canceled_in, revoked_ids, removed)
         };
+
+        if let Some(peer) = existing_peer.as_ref() {
+            let cred_ref = peer.credential_ref.trim();
+            if !cred_ref.is_empty()
+                && !cred_ref.contains('/')
+                && !cred_ref.contains('\\')
+                && !cred_ref.contains("..")
+            {
+                let _ = std::fs::remove_file(
+                    self.home_fs
+                        .vibex_home()
+                        .join("peers")
+                        .join(format!("{cred_ref}.json")),
+                );
+            }
+        }
 
         let mut affected_bots: HashSet<BotId> = HashSet::new();
         for del in &canceled_outbound {
@@ -4533,7 +4893,7 @@ impl BotService {
         });
         let snapshot = tracker.snapshot();
         {
-            let mut map = self.first_look.lock().expect("first_look lock poisoned");
+            let mut map = self.first_look.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(bot.id.clone(), tracker);
         }
 
@@ -4972,42 +5332,79 @@ impl BotService {
                 );
             }
             self.memory.remove_bot_lock(bot_id);
-            if let Ok(mut map) = self.first_look.lock() {
+            {
+                let mut map = self.first_look.lock().unwrap_or_else(|e| e.into_inner());
                 map.remove(bot_id);
             }
-            if let Ok(mut map) = self.pending_paused_wakes.lock() {
+            {
+                let mut map = self
+                    .pending_paused_wakes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.remove(bot_id);
             }
-            if let Ok(mut map) = self.deferred_busy_wakes.lock() {
+            {
+                let mut map = self
+                    .deferred_busy_wakes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.retain(|(bid, _), _| bid != bot_id);
             }
-            if let Ok(mut map) = self.bot_dispatch_gates.lock() {
+            {
+                let mut map = self
+                    .bot_dispatch_gates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.remove(bot_id);
             }
-            if let Ok(mut map) = self.session_dispatch_gates.lock() {
+            {
+                let mut map = self
+                    .session_dispatch_gates
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.retain(|(bid, _), _| bid != bot_id);
             }
-            if let Ok(mut map) = self.last_turn_seen_ms.lock() {
+            {
+                let mut map = self
+                    .last_turn_seen_ms
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     map.remove(sid);
                 }
             }
-            if let Ok(mut set) = self.explicit_forget_sessions.lock() {
+            {
+                let mut set = self
+                    .explicit_forget_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     set.remove(sid);
                 }
             }
-            if let Ok(mut map) = self.stall_trackers.lock() {
+            {
+                let mut map = self
+                    .stall_trackers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     map.remove(sid);
                 }
             }
-            if let Ok(mut map) = self.active_turn_contexts.lock() {
+            {
+                let mut map = self
+                    .active_turn_contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 for sid in &linked_session_ids {
                     map.remove(sid);
                 }
             }
-            if let Ok(mut map) = self.recent_peer_dispatches.lock() {
+            {
+                let mut map = self
+                    .recent_peer_dispatches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 map.retain(|key, _| &key.from_bot_id != bot_id && &key.to_bot_id != bot_id);
             }
             self.emit(BotEvent::BotDeleted {
@@ -5279,8 +5676,10 @@ impl BotService {
     fn current_standby_memory_pressure(
         &self,
     ) -> vibex_agent_acp::memory_pressure::MemoryPressureLevel {
-        if let Ok(guard) = self.standby_pressure_override.lock()
-            && let Some(level) = *guard
+        if let Some(level) = *self
+            .standby_pressure_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
         {
             return level;
         }
@@ -5400,8 +5799,8 @@ impl BotService {
         if let Some(override_dir) = self
             .standby_home_dir_override
             .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
         {
             return Some(override_dir);
         }
@@ -5410,9 +5809,10 @@ impl BotService {
 
     #[cfg(test)]
     fn set_standby_home_dir_override(&self, dir: Option<PathBuf>) {
-        if let Ok(mut guard) = self.standby_home_dir_override.lock() {
-            *guard = dir;
-        }
+        *self
+            .standby_home_dir_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = dir;
     }
 
     fn lookup_session_native_id(&self, session_id: &VibexSessionId) -> Option<String> {
@@ -5471,11 +5871,13 @@ impl BotService {
             let _ = ledger.unregister(&native_id);
             return None;
         }
-        if let Ok(mut pool) = self.standby_pool.lock()
-            && let Some(entry) = pool.get_mut(bot_id)
-            && entry.session_id == *session_id
         {
-            entry.registered_native_session_id = Some(native_id.clone());
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = pool.get_mut(bot_id)
+                && entry.session_id == *session_id
+            {
+                entry.registered_native_session_id = Some(native_id.clone());
+            }
         }
         Some(native_id)
     }
@@ -5663,13 +6065,15 @@ impl BotService {
         recorded_native_id: Option<&str>,
     ) {
         let mut fallback_agent_id: Option<String> = None;
-        if let Ok(mut pool) = self.standby_pool.lock()
-            && pool
+        {
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if pool
                 .get(bot_id)
                 .is_some_and(|entry| entry.session_id == *session_id)
-            && let Some(removed) = pool.remove(bot_id)
-        {
-            fallback_agent_id = Some(removed.agent_id);
+                && let Some(removed) = pool.remove(bot_id)
+            {
+                fallback_agent_id = Some(removed.agent_id);
+            }
         }
         let (live_native_id, session_agent_id, removed_standby_link, still_claimed_visible) = {
             let Ok(conn) = self.open() else {
@@ -5883,10 +6287,11 @@ impl BotService {
             if entry.fingerprint == fingerprint
                 && self.is_standby_session_healthy(&entry.session_id)
             {
-                if let Ok(mut pool) = self.standby_pool.lock()
-                    && let Some(slot) = pool.get_mut(&bot.id)
                 {
-                    slot.last_touched_ms = now_ms;
+                    let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = pool.get_mut(&bot.id) {
+                        slot.last_touched_ms = now_ms;
+                    }
                 }
                 if entry.registered_native_session_id.is_none() {
                     let _ = self.register_standby_prepared_ledger(
@@ -6044,10 +6449,11 @@ impl BotService {
 
     async fn invalidate_standby_for_bot_locked(&self, bot_id: &BotId) {
         let mut victims: Vec<(VibexSessionId, Option<String>)> = Vec::new();
-        if let Ok(mut pool) = self.standby_pool.lock()
-            && let Some(entry) = pool.remove(bot_id)
         {
-            victims.push((entry.session_id, entry.registered_native_session_id));
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = pool.remove(bot_id) {
+                victims.push((entry.session_id, entry.registered_native_session_id));
+            }
         }
         if let Ok(conn) = self.open()
             && let Ok(links) = BotSessionRepository::list_standby_for_bot(&conn, bot_id)
@@ -6078,7 +6484,8 @@ impl BotService {
 
     async fn evict_all_standby_locked(&self) {
         let mut victims: Vec<(BotId, VibexSessionId, Option<String>)> = Vec::new();
-        if let Ok(mut pool) = self.standby_pool.lock() {
+        {
+            let mut pool = self.standby_pool.lock().unwrap_or_else(|e| e.into_inner());
             for (bid, entry) in pool.drain() {
                 victims.push((bid, entry.session_id, entry.registered_native_session_id));
             }
@@ -6599,8 +7006,9 @@ impl BotService {
         let has_active_bot_turn = self
             .active_turn_contexts
             .lock()
-            .ok()
-            .is_some_and(|map| map.get(session_id).is_some_and(|stack| !stack.is_empty()));
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|stack| !stack.is_empty());
         let has_in_flight_turn = self.manager.session_turn_in_flight(session_id);
         let has_pending_submission =
             MessageSubmissionRepository::has_non_terminal_for_session(conn, session_id)?;
@@ -6918,10 +7326,11 @@ impl BotService {
     }
 
     fn live_active_turn_authority(&self, session_id: &VibexSessionId) -> Option<BotInputAuthority> {
-        self.active_turn_contexts.lock().ok().and_then(|map| {
-            map.get(session_id)
-                .and_then(|stack| stack.last().map(|(_, ctx)| ctx.authority))
-        })
+        self.active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .and_then(|stack| stack.last().map(|(_, ctx)| ctx.authority))
     }
 
     fn format_owner_steer_provider_text(
@@ -6991,18 +7400,23 @@ impl BotService {
             .await?;
 
         if result.outcome == SteerMessageOutcome::Injected {
-            if let Ok(mut map) = self.active_turn_contexts.lock()
-                && let Some((_, ctx)) = map.get_mut(&session_id).and_then(|stack| stack.last_mut())
-                && ctx.authority == BotInputAuthority::Owner
-                && !raw_steer_text.trim().is_empty()
             {
-                match ctx.user_turn_text.as_mut() {
-                    Some(existing) if !existing.is_empty() => {
-                        existing.push_str("\n\n");
-                        existing.push_str(&raw_steer_text);
-                    }
-                    _ => {
-                        ctx.user_turn_text = Some(raw_steer_text);
+                let mut map = self
+                    .active_turn_contexts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some((_, ctx)) = map.get_mut(&session_id).and_then(|stack| stack.last_mut())
+                    && ctx.authority == BotInputAuthority::Owner
+                    && !raw_steer_text.trim().is_empty()
+                {
+                    match ctx.user_turn_text.as_mut() {
+                        Some(existing) if !existing.is_empty() => {
+                            existing.push_str("\n\n");
+                            existing.push_str(&raw_steer_text);
+                        }
+                        _ => {
+                            ctx.user_turn_text = Some(raw_steer_text);
+                        }
                     }
                 }
             }
@@ -7244,7 +7658,7 @@ impl BotService {
             let mut map = self
                 .last_turn_seen_ms
                 .lock()
-                .expect("last_turn_seen_ms lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             map.insert(target_session_id.clone(), now).unwrap_or(0)
         };
         let memory_deltas = if last_seen > 0 {
@@ -7324,37 +7738,16 @@ impl BotService {
             let mut set = self
                 .explicit_forget_sessions
                 .lock()
-                .expect("explicit_forget_sessions lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             set.remove(&target_session_id);
         }
 
         let turn_token = self.next_turn_token.fetch_add(1, Ordering::Relaxed);
-        struct ActiveTurnCleanup<'a> {
-            map: &'a Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>>,
-            notify: &'a Notify,
-            session_id: VibexSessionId,
-            turn_token: u64,
-        }
-        impl Drop for ActiveTurnCleanup<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut guard) = self.map.lock()
-                    && let Some(stack) = guard.get_mut(&self.session_id)
-                {
-                    if let Some(pos) = stack.iter().rposition(|(tok, _)| *tok == self.turn_token) {
-                        stack.remove(pos);
-                    }
-                    if stack.is_empty() {
-                        guard.remove(&self.session_id);
-                    }
-                }
-                self.notify.notify_one();
-            }
-        }
         {
             let mut contexts = self
                 .active_turn_contexts
                 .lock()
-                .expect("active_turn_contexts lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             contexts
                 .entry(target_session_id.clone())
                 .or_default()
@@ -7447,7 +7840,11 @@ impl BotService {
             }
         };
 
-        let turn_ctx_snapshot = self.active_turn_contexts.lock().ok().and_then(|mut map| {
+        let turn_ctx_snapshot = {
+            let mut map = self
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let removed = map.get_mut(&target_session_id).and_then(|stack| {
                 let pos = stack.iter().rposition(|(tok, _)| *tok == turn_token)?;
                 Some(stack.remove(pos).1)
@@ -7459,14 +7856,14 @@ impl BotService {
                 map.remove(&target_session_id);
             }
             removed
-        });
+        };
         self.turn_finished_notify.notify_one();
 
         let explicit_forget = {
             let mut set = self
                 .explicit_forget_sessions
                 .lock()
-                .expect("explicit_forget_sessions lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             set.remove(&target_session_id)
         };
         if let Ok(restored) =
@@ -7527,15 +7924,18 @@ impl BotService {
             if let Ok(conn) = self.open() {
                 let _ = BotRepository::mark_first_look_completed(&conn, &bot.id);
             }
-            if let Ok(mut map) = self.first_look.lock()
-                && let Some(tracker) = map.get_mut(&bot.id)
-            {
-                tracker.record_outcome(VerifiedCheckOutcome {
-                    key: "first_reply".to_string(),
-                    succeeded: true,
-                    detail: Some("Completed first orientation turn".to_string()),
-                });
-                let snapshot = tracker.snapshot();
+            let snapshot = {
+                let mut map = self.first_look.lock().unwrap_or_else(|e| e.into_inner());
+                map.get_mut(&bot.id).map(|tracker| {
+                    tracker.record_outcome(VerifiedCheckOutcome {
+                        key: "first_reply".to_string(),
+                        succeeded: true,
+                        detail: Some("Completed first orientation turn".to_string()),
+                    });
+                    tracker.snapshot()
+                })
+            };
+            if let Some(snapshot) = snapshot {
                 self.emit(BotEvent::FirstLookUpdated { snapshot });
             }
         }
@@ -7796,8 +8196,9 @@ impl BotService {
         } else {
             self.first_look
                 .lock()
-                .ok()
-                .and_then(|map| map.get(&bot.id).map(FirstLookTracker::snapshot))
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&bot.id)
+                .map(FirstLookTracker::snapshot)
         };
 
         let dismissed_offers = self
@@ -8241,10 +8642,11 @@ impl BotService {
         query: &str,
     ) -> VibexResult<Option<BotMemoryJournalEntry>> {
         let bot = self.get_bot(bot_id)?;
-        if let Some(sid) = session_id
-            && let Ok(mut set) = self.explicit_forget_sessions.lock()
-        {
-            set.insert(sid.clone());
+        if let Some(sid) = session_id {
+            self.explicit_forget_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(sid.clone());
         }
         let entry = self
             .memory
@@ -8296,6 +8698,262 @@ impl BotService {
         }
         self.emit(BotEvent::BotUpdated { bot: bot.clone() });
         Ok(bot)
+    }
+
+    fn list_bot_workspace_files(
+        &self,
+        bot_id: &BotId,
+        relative_dir: Option<&str>,
+    ) -> VibexResult<Vec<vibex_core::BotWorkspaceFileEntry>> {
+        let bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let root = paths.home_dir;
+        if !root.exists() {
+            return Ok(Vec::new());
+        }
+        let canonical_root = std::fs::canonicalize(&root).map_err(|err| {
+            VibexError::storage("bot_home_resolve_failed", "failed to resolve bot workspace")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let target_dir = resolve_confined_bot_path(&canonical_root, relative_dir.unwrap_or(""))?;
+        let meta = std::fs::symlink_metadata(&target_dir).map_err(|err| {
+            VibexError::validation(
+                "bot_workspace_dir_missing",
+                "bot workspace directory not found",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(VibexError::validation(
+                "bot_workspace_not_directory",
+                "target path is not a workspace directory",
+            ));
+        }
+        let read_dir = std::fs::read_dir(&target_dir).map_err(|err| {
+            VibexError::storage("bot_workspace_read_failed", "failed to read bot workspace")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let mut entries = Vec::new();
+        for entry in read_dir.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == ".git" || name.starts_with('.') {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            let is_dir = entry_meta.is_dir();
+            let size_bytes = if is_dir { 0 } else { entry_meta.len() };
+            let relative_path = entry_path
+                .strip_prefix(&canonical_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            entries.push(vibex_core::BotWorkspaceFileEntry {
+                name,
+                path: entry_path.to_string_lossy().to_string(),
+                relative_path,
+                is_dir,
+                size_bytes,
+            });
+            if entries.len() >= 512 {
+                break;
+            }
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(entries)
+    }
+
+    fn read_bot_workspace_file(
+        &self,
+        bot_id: &BotId,
+        relative_path: &str,
+        max_bytes: Option<usize>,
+    ) -> VibexResult<String> {
+        const DEFAULT_MAX_BYTES: usize = 512 * 1024;
+        const HARD_MAX_BYTES: usize = 1024 * 1024;
+        let limit = max_bytes.unwrap_or(DEFAULT_MAX_BYTES).min(HARD_MAX_BYTES);
+        let bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let canonical_root = std::fs::canonicalize(&paths.home_dir).map_err(|err| {
+            VibexError::storage("bot_home_resolve_failed", "failed to resolve bot workspace")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        let trimmed = relative_path.trim();
+        let rel = if let Some(stripped) = std::path::Path::new(trimmed)
+            .strip_prefix(&paths.home_dir)
+            .ok()
+            .or_else(|| {
+                std::path::Path::new(trimmed)
+                    .strip_prefix(&canonical_root)
+                    .ok()
+            }) {
+            stripped.to_string_lossy().to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let target = resolve_confined_bot_path(&canonical_root, &rel)?;
+        let meta = std::fs::symlink_metadata(&target).map_err(|err| {
+            VibexError::validation("bot_workspace_file_missing", "bot workspace file not found")
+                .with_diagnostic("error", err.to_string())
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(VibexError::validation(
+                "bot_workspace_file_invalid",
+                "target path is not a regular workspace file",
+            ));
+        }
+        crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(&target, limit).map_err(
+            |err| {
+                VibexError::storage(
+                    "bot_workspace_file_read_failed",
+                    "failed to read workspace file",
+                )
+                .with_diagnostic("error", err.to_string())
+            },
+        )
+    }
+
+    fn read_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+    ) -> VibexResult<vibex_core::BotDocReadResponse> {
+        const MAX_DOC_BYTES: usize = 512 * 1024;
+        let bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        match doc {
+            vibex_core::BotDocKind::Soul => {
+                if paths.soul_path.is_file() {
+                    let content = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+                        &paths.soul_path,
+                        MAX_DOC_BYTES,
+                    )
+                    .unwrap_or_else(|_| bot.soul.clone());
+                    Ok(vibex_core::BotDocReadResponse {
+                        content,
+                        exists: true,
+                    })
+                } else {
+                    Ok(vibex_core::BotDocReadResponse {
+                        content: bot.soul,
+                        exists: true,
+                    })
+                }
+            }
+            vibex_core::BotDocKind::GlobalMemory => {
+                if !paths.memory_md_path.exists() {
+                    return Ok(vibex_core::BotDocReadResponse {
+                        content: String::new(),
+                        exists: false,
+                    });
+                }
+                let content = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+                    &paths.memory_md_path,
+                    MAX_DOC_BYTES,
+                )
+                .map_err(|err| {
+                    VibexError::storage("bot_doc_read_failed", "failed to read MEMORY.md")
+                        .with_diagnostic("error", err.to_string())
+                })?;
+                Ok(vibex_core::BotDocReadResponse {
+                    content,
+                    exists: true,
+                })
+            }
+            vibex_core::BotDocKind::Topic { slug } => {
+                let safe_slug = validate_bot_doc_slug(slug)?;
+                let candidates = [
+                    paths.memory_topics_dir.join(format!("{safe_slug}.md")),
+                    paths.memory_dir.join(format!("{safe_slug}.md")),
+                ];
+                for candidate in candidates {
+                    if candidate.exists() {
+                        let content =
+                            crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+                                &candidate,
+                                MAX_DOC_BYTES,
+                            )
+                            .map_err(|err| {
+                                VibexError::storage(
+                                    "bot_doc_read_failed",
+                                    "failed to read bot topic document",
+                                )
+                                .with_diagnostic("error", err.to_string())
+                            })?;
+                        return Ok(vibex_core::BotDocReadResponse {
+                            content,
+                            exists: true,
+                        });
+                    }
+                }
+                Ok(vibex_core::BotDocReadResponse {
+                    content: String::new(),
+                    exists: false,
+                })
+            }
+        }
+    }
+
+    fn write_bot_doc(
+        &self,
+        bot_id: &BotId,
+        doc: &vibex_core::BotDocKind,
+        raw_content: &str,
+    ) -> VibexResult<vibex_core::BotDocWriteResponse> {
+        let mut bot = self.get_bot(bot_id)?;
+        let paths = self.home_fs.paths_for_slug(&bot.slug);
+        let redacted = vibex_bot::redaction::redact_secrets(raw_content);
+        let normalized = redacted.sanitized.replace('\r', "");
+        let redacted_count = redacted.redaction_count;
+        match doc {
+            vibex_core::BotDocKind::Soul => {
+                let sha = self.home_fs.sync_soul_mirror(&paths, &normalized)?;
+                bot.soul = normalized.clone();
+                bot.soul_sha256 = sha;
+                bot.updated_at_ms = unix_timestamp_ms();
+                let conn = self.open()?;
+                BotRepository::update(&conn, &bot)?;
+                self.emit(BotEvent::BotUpdated { bot });
+            }
+            vibex_core::BotDocKind::GlobalMemory => {
+                write_private_file_atomic(&paths.memory_md_path, normalized.as_bytes())?;
+                self.emit(BotEvent::MemoryChanged {
+                    bot_id: bot.id,
+                    journal_id: None,
+                });
+            }
+            vibex_core::BotDocKind::Topic { slug } => {
+                let safe_slug = validate_bot_doc_slug(slug)?;
+                let legacy_path = paths.memory_dir.join(format!("{safe_slug}.md"));
+                let target_path = if legacy_path.exists()
+                    && !paths
+                        .memory_topics_dir
+                        .join(format!("{safe_slug}.md"))
+                        .exists()
+                {
+                    legacy_path
+                } else {
+                    paths.memory_topics_dir.join(format!("{safe_slug}.md"))
+                };
+                write_private_file_atomic(&target_path, normalized.as_bytes())?;
+                self.emit(BotEvent::MemoryChanged {
+                    bot_id: bot.id,
+                    journal_id: None,
+                });
+            }
+        }
+        Ok(vibex_core::BotDocWriteResponse {
+            content: normalized,
+            redacted_count,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9879,10 +10537,12 @@ impl BotService {
     }
 
     fn is_bot_session_busy(&self, session_id: &VibexSessionId) -> bool {
-        if let Ok(contexts) = self.active_turn_contexts.lock()
-            && contexts
-                .get(session_id)
-                .is_some_and(|stack| !stack.is_empty())
+        if self
+            .active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|stack| !stack.is_empty())
         {
             return true;
         }
@@ -9901,13 +10561,15 @@ impl BotService {
         parent_session_id: &VibexSessionId,
         wakes: impl IntoIterator<Item = QueuedWorkerWake>,
     ) {
-        if let Ok(mut map) = self.deferred_busy_wakes.lock() {
-            let entry = map
-                .entry((bot_id.clone(), parent_session_id.clone()))
-                .or_default();
-            for wake in wakes {
-                entry.insert(wake.delegation_id.clone(), wake);
-            }
+        let mut map = self
+            .deferred_busy_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry((bot_id.clone(), parent_session_id.clone()))
+            .or_default();
+        for wake in wakes {
+            entry.insert(wake.delegation_id.clone(), wake);
         }
     }
 
@@ -9915,9 +10577,10 @@ impl BotService {
         &self,
     ) -> Vec<((BotId, VibexSessionId), Vec<QueuedWorkerWake>)> {
         let bucket_keys: Vec<(BotId, VibexSessionId)> = {
-            let Ok(map) = self.deferred_busy_wakes.lock() else {
-                return Vec::new();
-            };
+            let map = self
+                .deferred_busy_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             map.keys().cloned().collect()
         };
         if bucket_keys.is_empty() {
@@ -9931,13 +10594,15 @@ impl BotService {
             return Vec::new();
         }
         let mut out = Vec::with_capacity(ready_buckets.len());
-        if let Ok(mut map) = self.deferred_busy_wakes.lock() {
-            for key in ready_buckets {
-                if let Some(wakes) = map.remove(&key) {
-                    let list: Vec<QueuedWorkerWake> = wakes.into_values().collect();
-                    if !list.is_empty() {
-                        out.push((key, list));
-                    }
+        let mut map = self
+            .deferred_busy_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for key in ready_buckets {
+            if let Some(wakes) = map.remove(&key) {
+                let list: Vec<QueuedWorkerWake> = wakes.into_values().collect();
+                if !list.is_empty() {
+                    out.push((key, list));
                 }
             }
         }
@@ -10026,17 +10691,19 @@ impl BotService {
             return;
         }
         if bot.paused {
-            if let Ok(mut map) = self.pending_paused_wakes.lock() {
-                let entry = map.entry(bot_id.clone()).or_default();
-                for wake in wakes {
-                    if let Some(existing) = entry
-                        .iter_mut()
-                        .find(|existing| existing.delegation_id == wake.delegation_id)
-                    {
-                        *existing = wake;
-                    } else {
-                        entry.push(wake);
-                    }
+            let mut map = self
+                .pending_paused_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = map.entry(bot_id.clone()).or_default();
+            for wake in wakes {
+                if let Some(existing) = entry
+                    .iter_mut()
+                    .find(|existing| existing.delegation_id == wake.delegation_id)
+                {
+                    *existing = wake;
+                } else {
+                    entry.push(wake);
                 }
             }
             return;
@@ -10878,15 +11545,19 @@ impl BotService {
 
     fn load_suggestions_for_slug(&self, slug: &str) -> VibexResult<Vec<BotUpNextSuggestion>> {
         let path = self.suggestions_file_path(slug);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = std::fs::read_to_string(&path).map_err(|err| {
-            VibexError::storage(
-                "bot_suggestions_read_failed",
-                format!("failed to read bot suggestions: {err}"),
-            )
-        })?;
+        let raw = match crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+            &path,
+            MAX_BOT_META_JSON_BYTES,
+        ) {
+            Ok(raw) => raw,
+            Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "bot_suggestions_read_failed",
+                    format!("failed to read bot suggestions: {err}"),
+                ));
+            }
+        };
         serde_json::from_str(&raw).map_err(|err| {
             VibexError::storage(
                 "bot_suggestions_decode_failed",
@@ -10901,16 +11572,13 @@ impl BotService {
         suggestions: &[BotUpNextSuggestion],
     ) -> VibexResult<()> {
         let path = self.suggestions_file_path(slug);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let payload = serde_json::to_string_pretty(suggestions).map_err(|err| {
             VibexError::storage(
                 "bot_suggestions_encode_failed",
                 format!("failed to encode bot suggestions: {err}"),
             )
         })?;
-        std::fs::write(&path, payload).map_err(|err| {
+        write_bot_private_file_atomic(&path, payload.as_bytes()).map_err(|err| {
             VibexError::storage(
                 "bot_suggestions_write_failed",
                 format!("failed to write bot suggestions: {err}"),
@@ -11128,15 +11796,20 @@ impl BotService {
 
     fn load_offers_for_slug(&self, slug: &str) -> VibexResult<Vec<BotOfferCard>> {
         let path = self.offers_file_path(slug);
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = std::fs::read_to_string(&path).map_err(|err| {
-            VibexError::storage(
-                "bot_offers_read_failed",
-                format!("failed to read bot offers: {err}"),
-            )
-        })?;
+        let (raw, mtime_ms) =
+            match crate::bounded_fs::read_regular_file_to_string_with_mtime_nofollow_bounded(
+                &path,
+                MAX_BOT_META_JSON_BYTES,
+            ) {
+                Ok(result) => result,
+                Err(crate::bounded_fs::BoundedReadError::NotFound(_)) => return Ok(Vec::new()),
+                Err(err) => {
+                    return Err(VibexError::storage(
+                        "bot_offers_read_failed",
+                        format!("failed to read bot offers: {err}"),
+                    ));
+                }
+            };
         let mut offers: Vec<BotOfferCard> = serde_json::from_str(&raw).map_err(|err| {
             VibexError::storage(
                 "bot_offers_decode_failed",
@@ -11144,11 +11817,7 @@ impl BotService {
             )
         })?;
         if offers.iter().any(|card| card.created_at_ms <= 0)
-            && let Some(mtime_ms) = std::fs::metadata(&path)
-                .ok()
-                .and_then(|meta| meta.modified().ok())
-                .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|dur| dur.as_millis() as i64)
+            && let Some(mtime_ms) = mtime_ms
             && mtime_ms > 0
         {
             for card in &mut offers {
@@ -11162,16 +11831,13 @@ impl BotService {
 
     fn write_offers_for_slug(&self, slug: &str, offers: &[BotOfferCard]) -> VibexResult<()> {
         let path = self.offers_file_path(slug);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let payload = serde_json::to_string_pretty(offers).map_err(|err| {
             VibexError::storage(
                 "bot_offers_encode_failed",
                 format!("failed to encode bot offers: {err}"),
             )
         })?;
-        std::fs::write(&path, payload).map_err(|err| {
+        write_bot_private_file_atomic(&path, payload.as_bytes()).map_err(|err| {
             VibexError::storage(
                 "bot_offers_write_failed",
                 format!("failed to write bot offers: {err}"),
@@ -11350,10 +12016,14 @@ impl BotService {
         &self,
         session_id: &VibexSessionId,
     ) -> Option<(BotInputAuthority, Option<String>)> {
-        if let Ok(map) = self.active_turn_contexts.lock()
-            && let Some((_, ctx)) = map.get(session_id).and_then(|stack| stack.last())
         {
-            return Some((ctx.authority, ctx.user_turn_text.clone()));
+            let map = self
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((_, ctx)) = map.get(session_id).and_then(|stack| stack.last()) {
+                return Some((ctx.authority, ctx.user_turn_text.clone()));
+            }
         }
         let conn = self.open().ok()?;
         let msg = TimelineRepository::latest_user_message(&conn, session_id).ok()??;
@@ -11362,9 +12032,7 @@ impl BotService {
                 BotInputAuthority::Owner
             }
             MessageProvenance::SystemContinuation { policy_id, .. }
-                if policy_id == "scheduled_task"
-                    || policy_id.starts_with("bot:routine")
-                    || policy_id == BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID =>
+                if is_owner_routine_policy_id(policy_id) =>
             {
                 BotInputAuthority::OwnerRoutine
             }
@@ -11377,10 +12045,14 @@ impl BotService {
     }
 
     fn mark_noop_turn(&self, session_id: &VibexSessionId, reason: &str) -> VibexResult<()> {
-        if let Ok(mut map) = self.active_turn_contexts.lock()
-            && let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut())
         {
-            ctx.noop_marked = true;
+            let mut map = self
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut()) {
+                ctx.noop_marked = true;
+            }
         }
         let mut conn = self.open()?;
         let bot_id =
@@ -11410,17 +12082,20 @@ impl BotService {
     }
 
     fn record_productive_tool_call(&self, session_id: &VibexSessionId) {
-        if let Ok(mut map) = self.active_turn_contexts.lock()
-            && let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut())
-        {
+        let mut map = self
+            .active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ctx)) = map.get_mut(session_id).and_then(|stack| stack.last_mut()) {
             ctx.productive_tool_calls = ctx.productive_tool_calls.saturating_add(1);
         }
     }
 
     fn reset_stall_tracker(&self, session_id: &VibexSessionId) {
-        if let Ok(mut trackers) = self.stall_trackers.lock() {
-            trackers.remove(session_id);
-        }
+        self.stall_trackers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 
     fn extract_session_btw_messages(
@@ -11619,9 +12294,17 @@ impl BotService {
             .await?;
 
         let paths = self.home_fs.paths_for_slug(&bot.slug);
-        let _ = std::fs::create_dir_all(&paths.memory_topics_dir);
+        std::fs::create_dir_all(&paths.memory_topics_dir).map_err(|err| {
+            VibexError::storage(
+                "bot_bundle_memory_dir_failed",
+                format!(
+                    "failed to create bot memory topics directory {}: {err}",
+                    paths.memory_topics_dir.display()
+                ),
+            )
+        })?;
         if let Some(global_memory) = imported.global_memory {
-            let _ = std::fs::write(&paths.memory_md_path, global_memory.as_bytes());
+            atomic_write_bot_file(&paths.memory_md_path, global_memory.as_bytes())?;
         }
         for (topic_name, content) in imported.topic_memories {
             let safe_name = topic_name.trim_end_matches(".md");
@@ -11632,7 +12315,7 @@ impl BotService {
                 && !is_reserved_memory_topic(safe_name)
             {
                 let target = paths.topic_memory_path(safe_name);
-                let _ = std::fs::write(target, content.as_bytes());
+                atomic_write_bot_file(&target, content.as_bytes())?;
             }
         }
         Ok(bot)
@@ -12549,6 +13232,18 @@ impl BotService {
         map.retain(|_, entry| {
             now_ms.saturating_sub(entry.dispatched_at_ms) < PEER_DISPATCH_DEDUP_WINDOW_MS
         });
+        if !map.contains_key(&key) {
+            while map.len() >= MAX_RECENT_PEER_DISPATCHES {
+                let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.dispatched_at_ms)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest_key);
+            }
+        }
         map.insert(
             key,
             RecentPeerDispatch {
@@ -13117,9 +13812,10 @@ impl BotService {
         if trace_id.trim().is_empty() && idempotency_key.trim().is_empty() {
             return;
         }
-        let Ok(mut map) = self.peer_collab_statuses.lock() else {
-            return;
-        };
+        let mut map = self
+            .peer_collab_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let now_ms = unix_timestamp_ms();
         map.insert(
             (
@@ -13201,9 +13897,10 @@ impl BotService {
         }
 
         // 2. Fall back to in-memory cache, strictly enforcing origin tenant ownership.
-        let Ok(map) = self.peer_collab_statuses.lock() else {
-            return vibex_core::PeerCollaborationStatusResponse::default();
-        };
+        let map = self
+            .peer_collab_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let origin_matches = |entry: &PeerCollaborationStatusEntry| -> bool {
             match (
                 verified_origin.as_deref(),
@@ -16224,7 +16921,7 @@ impl BotService {
             let rate_check = self
                 .peer_rate_limiter
                 .lock()
-                .expect("peer_rate_limiter lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .check_and_record(&origin_instance_id, &target_bot.id, now_ms);
             if let Err(limit_err) = rate_check {
                 self.record_peer_link_audit(
@@ -17481,7 +18178,7 @@ impl BotService {
             let mut trackers = self
                 .stall_trackers
                 .lock()
-                .expect("stall_trackers lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             trackers
                 .entry(session_id.clone())
                 .or_default()
@@ -17502,7 +18199,7 @@ impl BotService {
             let mut trackers = self
                 .stall_trackers
                 .lock()
-                .expect("stall_trackers lock poisoned");
+                .unwrap_or_else(|e| e.into_inner());
             trackers
                 .entry(session_id.clone())
                 .or_default()
@@ -17858,15 +18555,18 @@ impl BotService {
                         defer_typing_indicator,
                     )
                     .await
-                    && let Ok(mut guard) = unreachable_clone.lock()
                 {
-                    guard.push(target_ref);
+                    unreachable_clone
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(target_ref);
                 }
             }
         });
         futures_util::future::join_all(dispatch_futures).await;
 
-        if let Ok(mut guard) = unreachable.lock() {
+        {
+            let mut guard = unreachable.lock().unwrap_or_else(|e| e.into_inner());
             outcome.unreachable_members = std::mem::take(&mut *guard);
         }
 
@@ -20678,6 +21378,110 @@ fn apply_inherited_direct_topic_runtime_defaults(
     }
 
     target
+}
+
+static BOT_PRIVATE_FILE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_private_bot_temp(
+    path: &std::path::Path,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = BOT_PRIVATE_FILE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary bot file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_bot_file_replacing(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_bot_private_file_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bot file path must include a file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_unique_private_bot_temp(path, &file_name)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_bot_file_replacing(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn atomic_write_bot_file(path: &std::path::Path, bytes: &[u8]) -> VibexResult<()> {
+    write_bot_private_file_atomic(path, bytes).map_err(|err| {
+        VibexError::storage(
+            "bot_bundle_memory_write_failed",
+            format!("failed to write {} atomically: {err}", path.display()),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -33952,5 +34756,1176 @@ mod tests {
             "claimed colleague handoff must launch locally under Owner authority (captured: {:?})",
             captured_prompts.lock().unwrap().clone()
         );
+    }
+
+    #[tokio::test]
+    async fn active_turn_context_fallback_preserves_owner_routine_and_keeps_info_only() {
+        let MockDeliveryBotFixture {
+            _home,
+            bots,
+            home_sid,
+            _message_submission,
+            ..
+        } = setup_mock_delivery_bot_fixture().await;
+
+        assert!(
+            bots.service
+                .active_turn_contexts
+                .lock()
+                .unwrap()
+                .get(&home_sid)
+                .is_none_or(Vec::is_empty),
+            "test must exercise the timeline provenance fallback with empty active_turn_contexts"
+        );
+
+        let owner_routine_policies = [
+            "bot:check_back",
+            "bot:quota_resume",
+            "bot:watch_pr_autofix",
+            "bot:watch_pr",
+            BOT_FIRST_LOOK_GREETING_POLICY_ID,
+            BOT_DIRECT_TOPIC_KICKOFF_POLICY_ID,
+            "bot:routine",
+            "bot:routine:nightly",
+            "scheduled_task",
+        ];
+        for policy_id in owner_routine_policies {
+            {
+                let mut conn = bots.service.open().expect("open db");
+                TimelineRepository::append(
+                    &mut conn,
+                    &home_sid,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: format!("Routine trigger for {policy_id}"),
+                        attachments: Vec::new(),
+                        delivery: UserMessageDelivery::Prompt,
+                        provenance: MessageProvenance::SystemContinuation {
+                            policy_id: policy_id.to_string(),
+                            trigger_event_id: format!("evt-{policy_id}"),
+                        },
+                        mentions: Vec::new(),
+                    }),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )
+                .expect("append owner routine timeline item");
+            }
+            assert_eq!(
+                bots.active_turn_context(&home_sid).map(|(auth, _)| auth),
+                Some(BotInputAuthority::OwnerRoutine),
+                "timeline fallback must preserve OwnerRoutine for policy_id `{policy_id}`"
+            );
+        }
+
+        let info_only_policies = [
+            "bot:worker_wake",
+            "bot:peer_message",
+            "bot:peer_bot_consult",
+            "bot:peer_bot_handoff",
+            "bot:remote_bot_room",
+            "bot:remote_worker_wake",
+            "bot:github_steward_event",
+        ];
+        for policy_id in info_only_policies {
+            {
+                let mut conn = bots.service.open().expect("open db");
+                TimelineRepository::append(
+                    &mut conn,
+                    &home_sid,
+                    TimelineSource::User,
+                    TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                        text: format!("Info-only trigger for {policy_id}"),
+                        attachments: Vec::new(),
+                        delivery: UserMessageDelivery::Prompt,
+                        provenance: MessageProvenance::SystemContinuation {
+                            policy_id: policy_id.to_string(),
+                            trigger_event_id: format!("evt-{policy_id}"),
+                        },
+                        mentions: Vec::new(),
+                    }),
+                    None,
+                    None,
+                    TimelineRedactionState::None,
+                )
+                .expect("append info-only timeline item");
+            }
+            assert_eq!(
+                bots.active_turn_context(&home_sid).map(|(auth, _)| auth),
+                Some(BotInputAuthority::InfoOnly),
+                "timeline fallback must keep InfoOnly strict for policy_id `{policy_id}`"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_write_bot_file_writes_atomically_and_propagates_io_errors() {
+        let tmp = test_tempdir();
+        let target = tmp.path().join("memory").join("topics").join("ci.md");
+
+        atomic_write_bot_file(&target, b"# CI\nFirst version\n").expect("initial atomic write");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read initial"),
+            "# CI\nFirst version\n"
+        );
+
+        atomic_write_bot_file(&target, b"# CI\nSecond version\n").expect("replace atomically");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read replaced"),
+            "# CI\nSecond version\n"
+        );
+
+        // No temporary staging files left behind in the parent directory.
+        let parent_entries: Vec<String> = std::fs::read_dir(target.parent().unwrap())
+            .expect("read parent")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(parent_entries, vec!["ci.md".to_string()]);
+
+        // Attempting to overwrite an existing directory propagates a storage error and cleans up tmp.
+        let blocking_dir = tmp.path().join("memory").join("MEMORY.md");
+        std::fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        std::fs::write(blocking_dir.join("sentinel"), b"keep").expect("populate blocking dir");
+        let err = atomic_write_bot_file(&blocking_dir, b"# Memory\n")
+            .expect_err("must propagate rename IO error");
+        assert_eq!(err.code, "bot_bundle_memory_write_failed");
+        let stray_tmps: Vec<String> = std::fs::read_dir(blocking_dir.parent().unwrap())
+            .expect("read memory dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            stray_tmps.is_empty(),
+            "failed atomic write must clean up temp files, found: {stray_tmps:?}"
+        );
+    }
+
+    fn bot_tmp_entries(dir: &std::path::Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("read bot dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_bot_private_file_atomic_enforces_0600_symlink_safety_and_cleanup() {
+        let tmp = test_tempdir();
+        let target = tmp.path().join("memory").join("SOUL.md");
+
+        // Verify temp file is created with 0600 immediately on Unix.
+        std::fs::create_dir_all(target.parent().unwrap()).expect("create parent");
+        let (probe_tmp, probe_file) =
+            create_unique_private_bot_temp(&target, "SOUL.md").expect("create probe temp");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = probe_file
+                .metadata()
+                .expect("probe temp metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bot temp file must be created with 0600 mode");
+        }
+        drop(probe_file);
+        std::fs::remove_file(&probe_tmp).expect("remove probe temp");
+
+        write_bot_private_file_atomic(&target, b"# Soul\nv1\n").expect("write initial soul");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read soul"),
+            "# Soul\nv1\n"
+        );
+        assert!(
+            bot_tmp_entries(target.parent().unwrap()).is_empty(),
+            "successful write must leave no .tmp. files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&target)
+                .expect("soul metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "written bot file must be 0600");
+        }
+
+        // Symlink non-traversal for both colliding temp names and destination symlink.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = tmp.path().join("sentinel.txt");
+            std::fs::write(&sentinel, b"sentinel-secret").expect("write sentinel");
+
+            let symlink_dir = tmp.path().join("symlink-case");
+            std::fs::create_dir_all(&symlink_dir).expect("create symlink dir");
+            let dest_link = symlink_dir.join("MEMORY.md");
+            symlink(&sentinel, &dest_link).expect("create destination symlink");
+
+            let pid = std::process::id();
+            let base_seq = BOT_PRIVATE_FILE_TEMP_SEQ.load(Ordering::Relaxed);
+            for seq in base_seq..base_seq + 8 {
+                let colliding_tmp = symlink_dir.join(format!(".MEMORY.md.tmp.{pid}.{seq}"));
+                symlink(&sentinel, &colliding_tmp).expect("seed colliding temp symlink");
+            }
+
+            write_bot_private_file_atomic(&dest_link, b"# Memory\nupdated\n")
+                .expect("write must skip temp symlinks and replace destination symlink");
+            assert_eq!(
+                std::fs::read(&sentinel).expect("read sentinel"),
+                b"sentinel-secret",
+                "symlink target must never be overwritten"
+            );
+            let meta = std::fs::symlink_metadata(&dest_link).expect("dest symlink metadata");
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // Rename onto an existing directory must fail and clean up sibling .tmp. file.
+        let blocked_dir = tmp.path().join("blocked.md");
+        std::fs::create_dir_all(&blocked_dir).expect("create blocking dir");
+        let err = write_bot_private_file_atomic(&blocked_dir, b"blocked")
+            .expect_err("rename over directory must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            bot_tmp_entries(tmp.path()).is_empty(),
+            "failed rename must clean up sibling .tmp. files"
+        );
+
+        let invalid = write_bot_private_file_atomic(std::path::Path::new(""), b"x")
+            .expect_err("empty path must be rejected");
+        assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by write_bot_private_file_atomic_supports_bare_relative_filename"]
+    fn write_bot_private_file_atomic_bare_relative_helper() {
+        if std::env::var_os("VIBEX_BOT_PRIVATE_FILE_BARE_RELATIVE_TEST").is_none() {
+            return;
+        }
+        let path = std::path::Path::new("MEMORY.md");
+        assert_eq!(path.parent(), Some(std::path::Path::new("")));
+        atomic_write_bot_file(path, b"# Bare relative\n")
+            .expect("bare relative atomic_write_bot_file must succeed");
+    }
+
+    #[test]
+    fn write_bot_private_file_atomic_supports_bare_relative_filename() {
+        let temp_dir = test_tempdir();
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(temp_dir.path())
+            .args([
+                "--exact",
+                "bot::tests::write_bot_private_file_atomic_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_BOT_PRIVATE_FILE_BARE_RELATIVE_TEST", "1")
+            .output()
+            .expect("run bare relative helper");
+        assert!(
+            output.status.success(),
+            "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = temp_dir.path().join("MEMORY.md");
+        assert_eq!(
+            std::fs::read_to_string(&written).expect("read bare relative file"),
+            "# Bare relative\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&written)
+                .expect("bare relative metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            bot_tmp_entries(temp_dir.path()).is_empty(),
+            "bare relative write must leave no sibling .tmp. files"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_suggestions_and_offers_for_slug_persist_atomically_0600_and_clean_up() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let slug = "atomic-0600-bot";
+        let now = unix_timestamp_ms();
+        let bot_id = BotId::new();
+
+        let suggestions = vec![BotUpNextSuggestion {
+            id: "sug-atomic-1".to_string(),
+            bot_id: bot_id.clone(),
+            title: "Tighten bot persistence".to_string(),
+            detail: "Verify 0600 mode and atomic replacement".to_string(),
+            project_id: None,
+            orphan_workspace_id: None,
+            status: BotSuggestionStatus::Listed,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }];
+        let offers = vec![BotOfferCard {
+            offer_id: "offer-atomic-1".to_string(),
+            kind: "project_access".to_string(),
+            title: "Review workspace".to_string(),
+            description: "Inspect repository files.".to_string(),
+            action_label: "Allow".to_string(),
+            payload: serde_json::json!({ "scope": "read" }),
+            accepted: false,
+            dismissed: false,
+            created_at_ms: now,
+            session_id: None,
+        }];
+
+        bots.service
+            .write_suggestions_for_slug(slug, &suggestions)
+            .expect("write suggestions");
+        bots.service
+            .write_offers_for_slug(slug, &offers)
+            .expect("write offers");
+
+        let suggestions_path = bots.service.suggestions_file_path(slug);
+        let offers_path = bots.service.offers_file_path(slug);
+        let meta_dir = suggestions_path.parent().expect("meta dir");
+
+        assert_eq!(
+            bots.service
+                .load_suggestions_for_slug(slug)
+                .expect("load suggestions")
+                .len(),
+            1
+        );
+        assert_eq!(
+            bots.service
+                .load_offers_for_slug(slug)
+                .expect("load offers")
+                .len(),
+            1
+        );
+        assert!(
+            bot_tmp_entries(meta_dir).is_empty(),
+            "writes must leave no .tmp. files in meta_dir"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let sug_mode = std::fs::metadata(&suggestions_path)
+                .expect("suggestions metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            let off_mode = std::fs::metadata(&offers_path)
+                .expect("offers metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sug_mode, 0o600, "suggestions.json must be 0600");
+            assert_eq!(off_mode, 0o600, "offers.json must be 0600");
+        }
+
+        // Symlink non-traversal on suggestions.json and offers.json.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = home.path().join("bot-sentinel.txt");
+            std::fs::write(&sentinel, b"sentinel-untouched").expect("write sentinel");
+
+            std::fs::remove_file(&suggestions_path).expect("remove suggestions");
+            std::fs::remove_file(&offers_path).expect("remove offers");
+            symlink(&sentinel, &suggestions_path).expect("symlink suggestions");
+            symlink(&sentinel, &offers_path).expect("symlink offers");
+
+            bots.service
+                .write_suggestions_for_slug(slug, &suggestions)
+                .expect("atomic replace symlinked suggestions");
+            bots.service
+                .write_offers_for_slug(slug, &offers)
+                .expect("atomic replace symlinked offers");
+
+            assert_eq!(
+                std::fs::read(&sentinel).expect("read sentinel"),
+                b"sentinel-untouched"
+            );
+            for path in [&suggestions_path, &offers_path] {
+                let meta = std::fs::symlink_metadata(path).expect("symlink metadata");
+                assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            }
+        }
+
+        // Failure cleanup when target is replaced by a blocking directory.
+        std::fs::remove_file(&suggestions_path).expect("remove suggestions");
+        std::fs::create_dir_all(&suggestions_path).expect("create blocking suggestions dir");
+        let sug_err = bots
+            .service
+            .write_suggestions_for_slug(slug, &suggestions)
+            .expect_err("blocking suggestions dir must fail");
+        assert_eq!(sug_err.code, "bot_suggestions_write_failed");
+
+        std::fs::remove_file(&offers_path).expect("remove offers");
+        std::fs::create_dir_all(&offers_path).expect("create blocking offers dir");
+        let off_err = bots
+            .service
+            .write_offers_for_slug(slug, &offers)
+            .expect_err("blocking offers dir must fail");
+        assert_eq!(off_err.code, "bot_offers_write_failed");
+
+        assert!(
+            bot_tmp_entries(meta_dir).is_empty(),
+            "failed suggestion/offer writes must clean up sibling .tmp. files"
+        );
+
+        // Parent directory creation failure must surface as write error rather than be ignored.
+        let blocked_slug = "blocked-parent-bot";
+        let blocked_meta_dir = bots
+            .service
+            .suggestions_file_path(blocked_slug)
+            .parent()
+            .expect("blocked meta dir")
+            .to_path_buf();
+        std::fs::create_dir_all(blocked_meta_dir.parent().unwrap()).expect("create bot root");
+        std::fs::write(&blocked_meta_dir, b"not-a-directory").expect("block meta dir with file");
+
+        let mkdir_sug_err = bots
+            .service
+            .write_suggestions_for_slug(blocked_slug, &suggestions)
+            .expect_err("blocked parent dir must fail suggestions write");
+        assert_eq!(mkdir_sug_err.code, "bot_suggestions_write_failed");
+
+        let mkdir_off_err = bots
+            .service
+            .write_offers_for_slug(blocked_slug, &offers)
+            .expect_err("blocked parent dir must fail offers write");
+        assert_eq!(mkdir_off_err.code, "bot_offers_write_failed");
+    }
+
+    #[tokio::test]
+    async fn active_turn_cleanup_drop_and_bot_runtime_service_recover_from_poisoned_mutexes() {
+        // 1. Direct ActiveTurnCleanup::drop poison recovery: never strands a dead turn token.
+        let active_map: Mutex<HashMap<VibexSessionId, Vec<(u64, ActiveBotTurnContext)>>> =
+            Mutex::new(HashMap::new());
+        let notify = Notify::new();
+        let sid = VibexSessionId::new();
+        {
+            let mut guard = active_map.lock().unwrap();
+            guard.insert(
+                sid.clone(),
+                vec![
+                    (
+                        1,
+                        ActiveBotTurnContext {
+                            authority: BotInputAuthority::Owner,
+                            user_turn_text: Some("first".to_string()),
+                            noop_marked: false,
+                            productive_tool_calls: 0,
+                        },
+                    ),
+                    (
+                        2,
+                        ActiveBotTurnContext {
+                            authority: BotInputAuthority::Owner,
+                            user_turn_text: Some("second".to_string()),
+                            noop_marked: false,
+                            productive_tool_calls: 0,
+                        },
+                    ),
+                ],
+            );
+        }
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = active_map.lock().unwrap();
+            panic!("poison active_turn_contexts during unwind");
+        }));
+        assert!(active_map.is_poisoned());
+
+        {
+            let _cleanup1 = ActiveTurnCleanup {
+                map: &active_map,
+                notify: &notify,
+                session_id: sid.clone(),
+                turn_token: 1,
+            };
+        }
+        {
+            let guard = active_map.lock().unwrap_or_else(|e| e.into_inner());
+            let stack = guard.get(&sid).expect("token 2 should remain");
+            assert_eq!(stack.len(), 1);
+            assert_eq!(stack[0].0, 2);
+        }
+        {
+            let _cleanup2 = ActiveTurnCleanup {
+                map: &active_map,
+                notify: &notify,
+                session_id: sid.clone(),
+                turn_token: 2,
+            };
+        }
+        assert!(
+            active_map
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&sid)
+                .is_none(),
+            "dropping final ActiveTurnCleanup must remove empty session entry even when poisoned"
+        );
+
+        // 2. BotRuntimeService mutexes recover across creation, turn tracking, wakes, standby,
+        // peer collaboration, and delete_bot cleanup.
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let service = &bots.service;
+
+        let had_forge = service.forge_handle().is_some();
+        let had_peer_pool = service.peer_pool().is_some();
+        assert!(had_forge, "DesktopRuntime should attach a forge handle");
+
+        let poison_mutex = |f: &dyn Fn()| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        };
+        poison_mutex(&|| {
+            let _g = service.first_look.lock().unwrap();
+            panic!("poison first_look");
+        });
+        poison_mutex(&|| {
+            let _g = service.active_turn_contexts.lock().unwrap();
+            panic!("poison active_turn_contexts");
+        });
+        poison_mutex(&|| {
+            let _g = service.explicit_forget_sessions.lock().unwrap();
+            panic!("poison explicit_forget_sessions");
+        });
+        poison_mutex(&|| {
+            let _g = service.last_turn_seen_ms.lock().unwrap();
+            panic!("poison last_turn_seen_ms");
+        });
+        poison_mutex(&|| {
+            let _g = service.stall_trackers.lock().unwrap();
+            panic!("poison stall_trackers");
+        });
+        poison_mutex(&|| {
+            let _g = service.deferred_busy_wakes.lock().unwrap();
+            panic!("poison deferred_busy_wakes");
+        });
+        poison_mutex(&|| {
+            let _g = service.pending_paused_wakes.lock().unwrap();
+            panic!("poison pending_paused_wakes");
+        });
+        poison_mutex(&|| {
+            let _g = service.bot_dispatch_gates.lock().unwrap();
+            panic!("poison bot_dispatch_gates");
+        });
+        poison_mutex(&|| {
+            let _g = service.session_dispatch_gates.lock().unwrap();
+            panic!("poison session_dispatch_gates");
+        });
+        poison_mutex(&|| {
+            let _g = service.recent_peer_dispatches.lock().unwrap();
+            panic!("poison recent_peer_dispatches");
+        });
+        poison_mutex(&|| {
+            let _g = service.peer_collab_statuses.lock().unwrap();
+            panic!("poison peer_collab_statuses");
+        });
+        poison_mutex(&|| {
+            let _g = service.peer_rate_limiter.lock().unwrap();
+            panic!("poison peer_rate_limiter");
+        });
+        poison_mutex(&|| {
+            let _g = service.standby_pool.lock().unwrap();
+            panic!("poison standby_pool");
+        });
+        poison_mutex(&|| {
+            let _g = service.standby_pressure_override.lock().unwrap();
+            panic!("poison standby_pressure_override");
+        });
+        poison_mutex(&|| {
+            let _g = service.standby_home_dir_override.lock().unwrap();
+            panic!("poison standby_home_dir_override");
+        });
+        poison_mutex(&|| {
+            let _g = service.forge.lock().unwrap();
+            panic!("poison forge");
+        });
+        poison_mutex(&|| {
+            let _g = service.peer_pool.lock().unwrap();
+            panic!("poison peer_pool");
+        });
+
+        let bot = bots
+            .create_bot(CreateBotRequest {
+                name: "Poison Recovery Bot".to_string(),
+                description: Some("Verifies poisoned mutex recovery".to_string()),
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: None,
+                default_runtime: None,
+                autonomy_preset: Some(BotAutonomyPreset::StandardEngineering),
+                execution_policy: Some(BotExecutionPolicy::DelegateCodeWork),
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create_bot must recover from poisoned first_look mutex");
+        let status = service
+            .get_bot_status(&bot.id)
+            .expect("get_bot_status must recover from poisoned first_look mutex");
+        assert!(status.first_look.is_some());
+
+        let turn_sid = bot
+            .home_session_id
+            .clone()
+            .unwrap_or_else(VibexSessionId::new);
+        {
+            let mut map = service
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(
+                turn_sid.clone(),
+                vec![(
+                    42,
+                    ActiveBotTurnContext {
+                        authority: BotInputAuthority::Owner,
+                        user_turn_text: Some("hello".to_string()),
+                        noop_marked: false,
+                        productive_tool_calls: 0,
+                    },
+                )],
+            );
+        }
+        assert!(service.is_bot_session_busy(&turn_sid));
+        assert_eq!(
+            service.live_active_turn_authority(&turn_sid),
+            Some(BotInputAuthority::Owner)
+        );
+        assert_eq!(
+            service.active_turn_context(&turn_sid),
+            Some((BotInputAuthority::Owner, Some("hello".to_string())))
+        );
+        service.record_productive_tool_call(&turn_sid);
+        assert_eq!(
+            service
+                .active_turn_contexts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&turn_sid)
+                .and_then(|s| s.last())
+                .map(|(_, c)| c.productive_tool_calls),
+            Some(1)
+        );
+
+        let wake = QueuedWorkerWake {
+            bot_id: bot.id.clone(),
+            parent_session_id: turn_sid.clone(),
+            delegation_id: AgentDelegationId::new(),
+            worker_title: "worker".to_string(),
+            worker_state: AgentSessionState::Idle,
+            evidence: "done".to_string(),
+        };
+        service.park_deferred_busy_wakes(&bot.id, &turn_sid, [wake]);
+        assert!(
+            service.take_ready_deferred_busy_wakes().is_empty(),
+            "busy session should keep deferred wakes parked"
+        );
+        service
+            .active_turn_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&turn_sid);
+        let ready = service.take_ready_deferred_busy_wakes();
+        assert_eq!(ready.len(), 1);
+
+        assert!(service.record_stall_continuation(&turn_sid, 0).is_none());
+        service.reset_stall_tracker(&turn_sid);
+        assert!(
+            !service
+                .stall_trackers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&turn_sid)
+        );
+
+        service.set_standby_home_dir_override(Some(home.path().to_path_buf()));
+        assert_eq!(service.standby_home_dir(), Some(home.path().to_path_buf()));
+        assert_eq!(
+            service.current_standby_memory_pressure(),
+            vibex_agent_acp::memory_pressure::MemoryPressureLevel::Plenty
+        );
+        assert_eq!(service.forge_handle().is_some(), had_forge);
+        assert_eq!(service.peer_pool().is_some(), had_peer_pool);
+
+        service.record_peer_collaboration_status(
+            Some("peer-origin"),
+            "trace-poison",
+            "idemp-poison",
+            vibex_core::BotRemoteDelegationStatus::Running,
+            Some("in progress".to_string()),
+            None,
+        );
+        let collab_status = service.get_peer_collaboration_status_for_sender(
+            "trace-poison",
+            "idemp-poison",
+            "peer-origin · remote",
+        );
+        assert!(collab_status.found);
+
+        // Populate state tied to the bot before delete_bot cleanup.
+        service
+            .explicit_forget_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(turn_sid.clone());
+        service
+            .last_turn_seen_ms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(turn_sid.clone(), 12345);
+        service
+            .pending_paused_wakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bot.id.clone(), Vec::new());
+        let dedup_key = PeerDispatchDedupKey {
+            origin_instance_id: None,
+            from_bot_id: bot.id.clone(),
+            to_bot_id: BotId::new(),
+            kind: BotPeerMessageKind::Status,
+            idempotency_key: Some("k1".to_string()),
+            normalized_title: "t".to_string(),
+            normalized_message: "m".to_string(),
+        };
+        service.record_recent_peer_dispatch(dedup_key.clone(), unix_timestamp_ms(), None, None);
+
+        assert!(
+            bots.delete_bot(&bot.id)
+                .await
+                .expect("delete_bot must succeed across poisoned mutexes")
+        );
+        assert!(
+            !service
+                .first_look
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&bot.id)
+        );
+        assert!(
+            !service
+                .pending_paused_wakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&bot.id)
+        );
+        assert!(
+            !service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&dedup_key)
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_peer_dispatches_prunes_expired_and_caps_at_1024_evicting_oldest() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let service = &runtime.bots().service;
+        let from_bot = BotId::new();
+        let to_bot = BotId::new();
+        let base_ms: i64 = 1_000_000;
+
+        let make_key = |idx: usize| PeerDispatchDedupKey {
+            origin_instance_id: Some("peer-1".to_string()),
+            from_bot_id: from_bot.clone(),
+            to_bot_id: to_bot.clone(),
+            kind: BotPeerMessageKind::Status,
+            idempotency_key: Some(format!("idemp-{idx:05}")),
+            normalized_title: "title".to_string(),
+            normalized_message: format!("msg-{idx}"),
+        };
+
+        let total = MAX_RECENT_PEER_DISPATCHES + 32;
+        for idx in 0..total {
+            service.record_recent_peer_dispatch(make_key(idx), base_ms + idx as i64, None, None);
+            let len = service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            assert!(
+                len <= MAX_RECENT_PEER_DISPATCHES,
+                "recent_peer_dispatches exceeded cap: {len}"
+            );
+        }
+
+        let last_ms = base_ms + total as i64;
+        assert_eq!(
+            service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            MAX_RECENT_PEER_DISPATCHES
+        );
+        // Oldest 32 entries must have been evicted; newest must survive.
+        assert!(
+            service
+                .check_recent_peer_dispatch(&make_key(0), last_ms)
+                .is_none()
+        );
+        assert!(
+            service
+                .check_recent_peer_dispatch(&make_key(31), last_ms)
+                .is_none()
+        );
+        assert!(
+            service
+                .check_recent_peer_dispatch(&make_key(total - 1), last_ms)
+                .is_some()
+        );
+
+        // Advancing beyond the dedup window opportunistically prunes all expired entries.
+        assert!(
+            service
+                .check_recent_peer_dispatch(
+                    &make_key(total - 1),
+                    last_ms + PEER_DISPATCH_DEDUP_WINDOW_MS + 1,
+                )
+                .is_none()
+        );
+        assert!(
+            service
+                .recent_peer_dispatches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn load_suggestions_and_offers_for_slug_enforce_bounded_nofollow_regular_files() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+        let slug = "bounded-meta-bot";
+        let now = unix_timestamp_ms();
+        let bot_id = BotId::new();
+
+        // 1. Missing suggestions.json and offers.json return empty Vec.
+        assert!(
+            bots.service
+                .load_suggestions_for_slug(slug)
+                .expect("missing suggestions returns empty")
+                .is_empty()
+        );
+        assert!(
+            bots.service
+                .load_offers_for_slug(slug)
+                .expect("missing offers returns empty")
+                .is_empty()
+        );
+
+        let suggestions_path = bots.service.suggestions_file_path(slug);
+        let offers_path = bots.service.offers_file_path(slug);
+        let meta_dir = suggestions_path.parent().expect("meta dir");
+        std::fs::create_dir_all(meta_dir).expect("create meta dir");
+
+        // 2. Valid regular files load cleanly, and offers with created_at_ms <= 0
+        //    backfill from the already-opened file handle's mtime.
+        let suggestions = vec![BotUpNextSuggestion {
+            id: "sug-bounded-1".to_string(),
+            bot_id: bot_id.clone(),
+            title: "Check bounded reader".to_string(),
+            detail: "Verify single-open bounded JSON reads".to_string(),
+            project_id: None,
+            orphan_workspace_id: None,
+            status: BotSuggestionStatus::Listed,
+            created_at_ms: now,
+            updated_at_ms: now,
+        }];
+        let offers = vec![
+            BotOfferCard {
+                offer_id: "offer-backfill".to_string(),
+                kind: "project_access".to_string(),
+                title: "Backfill timestamp".to_string(),
+                description: "Needs mtime backfill.".to_string(),
+                action_label: "Allow".to_string(),
+                payload: serde_json::json!({}),
+                accepted: false,
+                dismissed: false,
+                created_at_ms: 0,
+                session_id: None,
+            },
+            BotOfferCard {
+                offer_id: "offer-explicit".to_string(),
+                kind: "project_access".to_string(),
+                title: "Keep explicit timestamp".to_string(),
+                description: "Should keep existing timestamp.".to_string(),
+                action_label: "Allow".to_string(),
+                payload: serde_json::json!({}),
+                accepted: false,
+                dismissed: false,
+                created_at_ms: 1_700_000_000_000,
+                session_id: None,
+            },
+        ];
+        bots.service
+            .write_suggestions_for_slug(slug, &suggestions)
+            .expect("write suggestions");
+        bots.service
+            .write_offers_for_slug(slug, &offers)
+            .expect("write offers");
+
+        let loaded_suggestions = bots
+            .service
+            .load_suggestions_for_slug(slug)
+            .expect("load valid suggestions");
+        assert_eq!(loaded_suggestions.len(), 1);
+        assert_eq!(loaded_suggestions[0].id, "sug-bounded-1");
+
+        let loaded_offers = bots
+            .service
+            .load_offers_for_slug(slug)
+            .expect("load valid offers");
+        assert_eq!(loaded_offers.len(), 2);
+        assert!(
+            loaded_offers[0].created_at_ms > 0,
+            "created_at_ms == 0 must be backfilled from open handle mtime"
+        );
+        assert_eq!(loaded_offers[1].created_at_ms, 1_700_000_000_000);
+
+        // 3. Oversized files (> 4 MiB) are rejected.
+        let oversize_sug = std::fs::File::create(&suggestions_path).expect("create oversize sug");
+        oversize_sug
+            .set_len((MAX_BOT_META_JSON_BYTES + 1) as u64)
+            .expect("set oversize sug len");
+        drop(oversize_sug);
+        let sug_over_err = bots
+            .service
+            .load_suggestions_for_slug(slug)
+            .expect_err("oversized suggestions must fail");
+        assert_eq!(sug_over_err.code, "bot_suggestions_read_failed");
+
+        let oversize_off = std::fs::File::create(&offers_path).expect("create oversize off");
+        oversize_off
+            .set_len((MAX_BOT_META_JSON_BYTES + 1) as u64)
+            .expect("set oversize off len");
+        drop(oversize_off);
+        let off_over_err = bots
+            .service
+            .load_offers_for_slug(slug)
+            .expect_err("oversized offers must fail");
+        assert_eq!(off_over_err.code, "bot_offers_read_failed");
+
+        // 4. Directories are rejected.
+        std::fs::remove_file(&suggestions_path).expect("remove oversize sug");
+        std::fs::create_dir_all(&suggestions_path).expect("create sug dir");
+        let sug_dir_err = bots
+            .service
+            .load_suggestions_for_slug(slug)
+            .expect_err("directory at suggestions.json must fail");
+        assert_eq!(sug_dir_err.code, "bot_suggestions_read_failed");
+        std::fs::remove_dir_all(&suggestions_path).expect("remove sug dir");
+
+        std::fs::remove_file(&offers_path).expect("remove oversize off");
+        std::fs::create_dir_all(&offers_path).expect("create off dir");
+        let off_dir_err = bots
+            .service
+            .load_offers_for_slug(slug)
+            .expect_err("directory at offers.json must fail");
+        assert_eq!(off_dir_err.code, "bot_offers_read_failed");
+        std::fs::remove_dir_all(&offers_path).expect("remove off dir");
+
+        // 5. On Unix, symlinks (valid or dangling) and FIFOs are rejected without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let external_json = home.path().join("external-empty-array.json");
+            std::fs::write(&external_json, "[]").expect("write external json");
+
+            symlink(&external_json, &suggestions_path).expect("symlink suggestions");
+            let sug_link_err = bots
+                .service
+                .load_suggestions_for_slug(slug)
+                .expect_err("symlinked suggestions.json must fail");
+            assert_eq!(sug_link_err.code, "bot_suggestions_read_failed");
+            std::fs::remove_file(&suggestions_path).expect("remove sug symlink");
+
+            symlink(&external_json, &offers_path).expect("symlink offers");
+            let off_link_err = bots
+                .service
+                .load_offers_for_slug(slug)
+                .expect_err("symlinked offers.json must fail");
+            assert_eq!(off_link_err.code, "bot_offers_read_failed");
+            std::fs::remove_file(&offers_path).expect("remove off symlink");
+
+            let missing_target = home.path().join("does-not-exist.json");
+            symlink(&missing_target, &suggestions_path).expect("dangling sug symlink");
+            let sug_dangling_err = bots
+                .service
+                .load_suggestions_for_slug(slug)
+                .expect_err("dangling symlinked suggestions.json must fail");
+            assert_eq!(sug_dangling_err.code, "bot_suggestions_read_failed");
+            std::fs::remove_file(&suggestions_path).expect("remove dangling sug symlink");
+
+            symlink(&missing_target, &offers_path).expect("dangling off symlink");
+            let off_dangling_err = bots
+                .service
+                .load_offers_for_slug(slug)
+                .expect_err("dangling symlinked offers.json must fail");
+            assert_eq!(off_dangling_err.code, "bot_offers_read_failed");
+            std::fs::remove_file(&offers_path).expect("remove dangling off symlink");
+
+            let c_sug = CString::new(suggestions_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_sug.as_ptr(), 0o600) }, 0);
+            let sug_fifo_err = bots
+                .service
+                .load_suggestions_for_slug(slug)
+                .expect_err("FIFO suggestions.json must fail without blocking");
+            assert_eq!(sug_fifo_err.code, "bot_suggestions_read_failed");
+            std::fs::remove_file(&suggestions_path).expect("remove sug fifo");
+
+            let c_off = CString::new(offers_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_off.as_ptr(), 0o600) }, 0);
+            let off_fifo_err = bots
+                .service
+                .load_offers_for_slug(slug)
+                .expect_err("FIFO offers.json must fail without blocking");
+            assert_eq!(off_fifo_err.code, "bot_offers_read_failed");
+            std::fs::remove_file(&offers_path).expect("remove off fifo");
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_workspace_and_doc_rpcs_enforce_confinement_redaction_and_soul_sync() {
+        let home = test_tempdir();
+        let runtime = DesktopRuntime::start(DesktopRuntimeConfig::isolated_test(home.path()))
+            .await
+            .expect("start isolated runtime");
+        let bots = runtime.bots();
+
+        let created = bots
+            .create_bot(CreateBotRequest {
+                name: "Docs & Files Bot".to_string(),
+                description: None,
+                template_id: Some(BotTemplateId::EngineeringPartner),
+                avatar: None,
+                reply_style: None,
+                soul: Some("Initial soul".to_string()),
+                default_runtime: None,
+                autonomy_preset: None,
+                execution_policy: None,
+                allowed_project_ids: Vec::new(),
+                skill_project_ids: Vec::new(),
+                memory_config: None,
+                look_around: None,
+            })
+            .await
+            .expect("create bot");
+
+        let bot_home = home.path().join("bots").join(&created.slug).join("home");
+        std::fs::create_dir_all(bot_home.join("notes")).expect("create notes dir");
+        std::fs::write(bot_home.join("notes/plan.md"), "# Plan\nShip parity\n")
+            .expect("write plan.md");
+
+        let root_entries = bots
+            .list_bot_workspace_files(&created.id, None)
+            .expect("list root files");
+        assert!(root_entries.iter().any(|e| e.name == "notes" && e.is_dir));
+
+        let notes_entries = bots
+            .list_bot_workspace_files(&created.id, Some("notes"))
+            .expect("list notes subdir");
+        assert!(
+            notes_entries
+                .iter()
+                .any(|e| e.relative_path == "notes/plan.md" && !e.is_dir)
+        );
+
+        let file_content = bots
+            .read_bot_workspace_file(&created.id, "notes/plan.md", None)
+            .expect("read plan.md");
+        assert!(file_content.contains("Ship parity"));
+
+        // Path traversal must be rejected.
+        let escape_err = bots
+            .read_bot_workspace_file(&created.id, "../outside.txt", None)
+            .expect_err("path traversal must fail");
+        assert_eq!(escape_err.code, "bot_workspace_path_traversal");
+
+        #[cfg(unix)]
+        {
+            let outside = home.path().join("outside-secret.txt");
+            std::fs::write(&outside, "secret-outside").expect("write outside");
+            std::os::unix::fs::symlink(&outside, bot_home.join("notes/escape.txt"))
+                .expect("create symlink");
+            let sym_err = bots
+                .read_bot_workspace_file(&created.id, "notes/escape.txt", None)
+                .expect_err("symlink escape must fail");
+            assert_eq!(sym_err.code, "bot_workspace_symlink_rejected");
+        }
+
+        // Write MEMORY.md with a secret-like token and verify redaction + readback.
+        let write_mem = bots
+            .write_bot_doc(
+                &created.id,
+                &vibex_core::BotDocKind::GlobalMemory,
+                "Remember key sk-1234567890abcdefghijklmnop1234567890",
+            )
+            .expect("write memory doc");
+        assert!(write_mem.redacted_count >= 1);
+        let read_mem = bots
+            .read_bot_doc(&created.id, &vibex_core::BotDocKind::GlobalMemory)
+            .expect("read memory doc");
+        assert!(read_mem.exists);
+        assert!(
+            !read_mem
+                .content
+                .contains("sk-1234567890abcdefghijklmnop1234567890")
+        );
+
+        // Write Soul doc and verify DB mirror syncs.
+        bots.write_bot_doc(
+            &created.id,
+            &vibex_core::BotDocKind::Soul,
+            "Updated calm engineering soul",
+        )
+        .expect("write soul doc");
+        let reloaded = bots.get_bot(&created.id).expect("reload bot");
+        assert_eq!(reloaded.soul, "Updated calm engineering soul");
+
+        let _ = runtime.shutdown().await;
     }
 }

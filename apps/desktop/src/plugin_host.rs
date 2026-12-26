@@ -6,6 +6,7 @@
 //! `docs/specs/surfaces/plugins.md` §4.
 
 pub mod agent_tools;
+pub mod boot_sentinel;
 pub mod diagnostics;
 pub mod http_proxy;
 pub mod oauth;
@@ -26,6 +27,10 @@ use vibex_backend::BackendFacade;
 use vibex_core::{InstalledPlugin, PluginId, PluginSlotKind, PluginSourceKind};
 
 pub use agent_tools::{PendingAgentToolCalls, PluginAgentToolBridge, load_plugin_hooks};
+pub use boot_sentinel::{
+    BootSentinelOutcome, begin_boot_watch, clear_auto_safe_mode_flag, mark_boot_stable,
+    was_auto_safe_mode_triggered,
+};
 pub use diagnostics::{
     PluginDiagnosticEntry, PluginDiagnosticLevel, PluginDiagnosticsRegistry,
     PluginDiagnosticsSnapshot, PluginRuntimeMetrics,
@@ -221,6 +226,7 @@ mod tests {
         let id = PluginId::parse(plugin_id).expect("valid plugin id");
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: Some("1".to_owned()),
             id: id.clone(),
             slug: id.slug().to_owned(),
             name: "Host KV Test".to_owned(),
@@ -237,6 +243,8 @@ mod tests {
             category: PluginCategory::NativeUi,
             tags: Vec::new(),
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: None,
             repository: None,
             contributes: PluginContributes::default(),

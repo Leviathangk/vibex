@@ -14,6 +14,7 @@ mod auth_catalog;
 mod bot;
 pub mod bot_live;
 mod bot_live_agent;
+mod bounded_fs;
 mod browser;
 mod catalog;
 pub mod composer;
@@ -43,6 +44,8 @@ pub mod network_proxy;
 mod operator;
 pub mod peer_pool;
 mod phone;
+pub mod plugin_connectors;
+pub mod plugin_mcp_proxy;
 mod rc_import;
 mod relay;
 mod relay_pacer;
@@ -50,7 +53,7 @@ mod remote_connectivity;
 mod session_terminal;
 pub mod shell_env;
 mod sidebar_organization;
-mod storage;
+pub mod storage;
 mod terminal_observation;
 mod timeline_display_settings;
 pub mod ui_sandbox;
@@ -59,11 +62,11 @@ mod vibex_use;
 mod workbench;
 mod worktree;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -133,6 +136,8 @@ pub use peer_pool::{
     NoopPeerRuntimePool, PeerBotEventSubscription, PeerEventSubscription, PeerFuture,
     PeerLiveEvent, PeerPoolHandle, PeerPumpCallbacks, PeerRuntimeClient, PeerRuntimePool,
 };
+pub use vibex_computer::{ComputerSessionKey, service::ComputerRuntimeSettings};
+pub use vibex_remote::InboundPhoneFrame;
 
 pub use agent_install::{AgentInstallService, AgentNodeRuntimeOptions, AgentUvRuntimeOptions};
 pub use agent_limit_notices::AgentLimitNoticeTracker;
@@ -181,6 +186,125 @@ const TIMELINE_COMPACTION_MIN_PACING_DELAY: std::time::Duration =
 const TIMELINE_COMPACTION_ACTIVE_PACING_DELAY: std::time::Duration =
     std::time::Duration::from_millis(250);
 const TIMELINE_COMPACTION_MAX_PACING_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+const MODEL_CATALOG_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const MODEL_CATALOG_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const MAX_MODEL_CATALOG_REDIRECTS: usize = 5;
+
+static MODEL_CATALOG_HTTP_CLIENT_CACHE: std::sync::OnceLock<Mutex<Option<(u64, reqwest::Client)>>> =
+    std::sync::OnceLock::new();
+
+fn is_local_or_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || a == 0
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_or_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_local_or_private_ipv4(v4);
+    }
+    let first = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (first & 0xfe00) == 0xfc00
+        || (first & 0xffc0) == 0xfe80
+}
+
+fn is_local_or_private_host(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let host = domain.trim_end_matches('.').to_ascii_lowercase();
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host == "internal"
+                || host.ends_with(".internal")
+                || matches!(host.as_str(), "metadata.goog" | "instance-data")
+        }
+        Some(url::Host::Ipv4(ip)) => is_local_or_private_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => is_local_or_private_ipv6(ip),
+        None => false,
+    }
+}
+
+fn model_catalog_redirect_allowed(
+    previous: &[url::Url],
+    target: &url::Url,
+) -> Result<(), &'static str> {
+    // `previous` includes the initial request URL, so `previous.len()` equals
+    // the 1-based redirect hop count (1..=MAX_MODEL_CATALOG_REDIRECTS are allowed).
+    if previous.len() > MAX_MODEL_CATALOG_REDIRECTS {
+        return Err("too many model catalogue redirects");
+    }
+    if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+        return Err("unsupported model catalogue redirect scheme");
+    }
+    if previous.is_empty() {
+        return Err("missing model catalogue redirect origin");
+    }
+    if previous.iter().any(|url| url.scheme() == "https") && target.scheme() == "http" {
+        return Err("HTTPS-to-HTTP model catalogue redirect blocked");
+    }
+    if previous.iter().any(|url| !is_local_or_private_host(url)) && is_local_or_private_host(target)
+    {
+        return Err("cross-network model catalogue redirect to local or private host blocked");
+    }
+    Ok(())
+}
+
+fn model_catalog_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match model_catalog_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+fn model_catalog_http_client() -> VibexResult<reqwest::Client> {
+    let current_revision = crate::network_proxy::revision();
+    let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_revision, client)) = guard.as_ref()
+            && *cached_revision == current_revision
+        {
+            return Ok(client.clone());
+        }
+    }
+
+    let builder =
+        crate::network_proxy::async_client_builder().unwrap_or_else(|_| reqwest::Client::builder());
+    let client = builder
+        .connect_timeout(MODEL_CATALOG_CONNECT_TIMEOUT)
+        .timeout(MODEL_CATALOG_REQUEST_TIMEOUT)
+        .redirect(model_catalog_redirect_policy())
+        .build()
+        .map_err(|error| {
+            VibexError::capability(
+                "model_catalog_client_failed",
+                "failed to build the catalogue request",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+
+    if crate::network_proxy::revision() == current_revision {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((current_revision, client.clone()));
+    }
+    Ok(client)
+}
 pub use management::{
     BackupProgress, ExternalOpenUrl, ManagementMutationGuard, ProviderManagementFacade,
     validate_external_open_url,
@@ -221,7 +345,7 @@ pub use sidebar_organization::{
     SidebarOrganizationRequest, materialize_data_image_attachments,
     materialize_sidebar_mutation_data_image_attachments,
 };
-pub use storage::{StorageCleanupKind, StorageCleanupReport};
+pub use storage::{StorageCleanupKind, StorageCleanupReport, StorageUsage};
 pub use timeline_display_settings::TimelineDisplaySettingsBridge;
 pub use usage::AgentUsageService;
 pub use vibex_use::{
@@ -1281,10 +1405,50 @@ impl WorkspaceHandle {
 }
 
 #[derive(Clone)]
+pub(crate) struct PluginLifecycleHookDispatcher {
+    home_dir: PathBuf,
+    db_path: PathBuf,
+    vibex_use: Arc<VibexUseService>,
+}
+
+impl PluginLifecycleHookDispatcher {
+    pub(crate) fn new(
+        home_dir: PathBuf,
+        db_path: PathBuf,
+        vibex_use: Arc<VibexUseService>,
+    ) -> Self {
+        Self {
+            home_dir,
+            db_path,
+            vibex_use,
+        }
+    }
+
+    pub(crate) fn dispatch_background(&self, event_name: &'static str, payload: serde_json::Value) {
+        if self.vibex_use.plugin_tool_runtime().is_none() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let home_dir = self.home_dir.clone();
+        let db_path = self.db_path.clone();
+        let vibex_use = Arc::clone(&self.vibex_use);
+        handle.spawn(async move {
+            let _ = plugin_connectors::dispatch_runtime_plugin_hooks(
+                &home_dir, &db_path, &vibex_use, event_name, payload,
+            )
+            .await;
+        });
+    }
+}
+
+#[derive(Clone)]
 pub struct FileHandle {
     db_path: PathBuf,
     mention_cache: Arc<workbench::MentionFileIndexCache>,
     pub(crate) collaborator_cache: Arc<composer::CollaboratorCache>,
+    pub(crate) plugin_hooks: Option<PluginLifecycleHookDispatcher>,
 }
 
 impl FileHandle {
@@ -1293,7 +1457,13 @@ impl FileHandle {
             db_path,
             mention_cache: Arc::new(workbench::MentionFileIndexCache::default()),
             collaborator_cache: Arc::new(composer::CollaboratorCache::default()),
+            plugin_hooks: None,
         }
+    }
+
+    pub(crate) fn with_plugin_hooks(mut self, dispatcher: PluginLifecycleHookDispatcher) -> Self {
+        self.plugin_hooks = Some(dispatcher);
+        self
     }
 
     pub fn database_path(&self) -> &Path {
@@ -1306,9 +1476,15 @@ pub struct GitHandle {
     db_path: PathBuf,
     mutation_claims: Arc<Mutex<std::collections::BTreeSet<String>>>,
     worktrees: Arc<WorktreeCoordinator>,
+    pub(crate) plugin_hooks: Option<PluginLifecycleHookDispatcher>,
 }
 
 impl GitHandle {
+    pub(crate) fn with_plugin_hooks(mut self, dispatcher: PluginLifecycleHookDispatcher) -> Self {
+        self.plugin_hooks = Some(dispatcher);
+        self
+    }
+
     pub fn database_path(&self) -> &Path {
         &self.db_path
     }
@@ -1838,18 +2014,25 @@ fn projection_workspace_key(scope: &vibex_core::ProviderProfileDefaultScope) -> 
 ///
 /// The dispatcher is built before the runtime that owns the management handles,
 /// so the handle slot is filled once the runtime exists.
+pub type ManagementHandleCell = Arc<std::sync::OnceLock<ManagementHandle>>;
+pub type DesktopRuntimeWeakCell = Arc<std::sync::OnceLock<Weak<DesktopRuntime>>>;
+
 pub struct ManagementSnapshotSource {
-    management: Arc<std::sync::OnceLock<ManagementHandle>>,
+    management: ManagementHandleCell,
+    runtime: DesktopRuntimeWeakCell,
 }
 
 impl ManagementSnapshotSource {
-    pub fn new() -> (Self, Arc<std::sync::OnceLock<ManagementHandle>>) {
+    pub fn new() -> (Self, ManagementHandleCell, DesktopRuntimeWeakCell) {
         let cell = Arc::new(std::sync::OnceLock::new());
+        let runtime_cell = Arc::new(std::sync::OnceLock::new());
         (
             Self {
                 management: cell.clone(),
+                runtime: runtime_cell.clone(),
             },
             cell,
+            runtime_cell,
         )
     }
 }
@@ -2376,6 +2559,821 @@ impl vibex_remote::RemoteManagementSnapshotSource for ManagementSnapshotSource {
         })?;
         management.operator().list_audit(&request)
     }
+
+    async fn delete_model_provider_profile(
+        &self,
+        profile_id: vibex_core::ModelProviderProfileId,
+    ) -> VibexResult<bool> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .providers()
+            .management()
+            .delete_model_provider_profile(&profile_id)?;
+        management.refresh_gateway_catalog()?;
+        Ok(true)
+    }
+
+    async fn model_gateway_inflight(&self) -> VibexResult<Vec<vibex_core::GatewayInflight>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        Ok(management.model_gateway().inflight_requests())
+    }
+
+    async fn list_model_routes(&self) -> VibexResult<Vec<vibex_core::ModelRoute>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.providers().service().list_model_routes()
+    }
+
+    async fn list_all_agent_model_route_bindings(
+        &self,
+    ) -> VibexResult<Vec<vibex_core::AgentModelRouteBinding>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .providers()
+            .service()
+            .list_all_agent_model_route_bindings()
+    }
+
+    async fn create_model_route(
+        &self,
+        route: vibex_core::ModelRoute,
+    ) -> VibexResult<vibex_core::ModelRoute> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let created = management.providers().service().create_model_route(route)?;
+        management.refresh_gateway_catalog()?;
+        Ok(created)
+    }
+
+    async fn update_model_route(
+        &self,
+        request: vibex_core::ModelRouteUpdateRequest,
+    ) -> VibexResult<vibex_core::ModelRoute> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let updated = management
+            .providers()
+            .service()
+            .update_model_route(request.route, request.expected_revision)?;
+        management.refresh_gateway_catalog()?;
+        Ok(updated)
+    }
+
+    async fn delete_model_route(
+        &self,
+        request: vibex_core::ModelRouteDeleteRequest,
+    ) -> VibexResult<bool> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let deleted = management
+            .providers()
+            .service()
+            .delete_model_route(&request.model_route_id)?;
+        management.refresh_gateway_catalog()?;
+        Ok(deleted)
+    }
+
+    async fn bind_agent_model_route(
+        &self,
+        request: vibex_core::AgentModelRouteBindRequest,
+    ) -> VibexResult<vibex_core::AgentModelRouteBinding> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let binding = management.providers().service().bind_model_route(
+            &request.agent_id,
+            &request.model_route_id,
+            request.make_default,
+        )?;
+        management.refresh_gateway_catalog()?;
+        Ok(binding)
+    }
+
+    async fn unbind_agent_model_route(
+        &self,
+        request: vibex_core::AgentModelRouteUnbindRequest,
+    ) -> VibexResult<bool> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let removed = management
+            .providers()
+            .service()
+            .unbind_model_route(&request.agent_id, &request.model_route_id)?;
+        management.refresh_gateway_catalog()?;
+        Ok(removed)
+    }
+
+    async fn set_agent_default_model_route(
+        &self,
+        request: vibex_core::AgentModelRouteDefaultRequest,
+    ) -> VibexResult<()> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .providers()
+            .service()
+            .set_agent_default_model_route(&request.agent_id, &request.model_route_id)
+    }
+
+    async fn model_catalog_status(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        Ok(management.model_catalog_status())
+    }
+
+    async fn refresh_model_catalog(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.refresh_model_catalog().await
+    }
+
+    async fn test_model_provider_proxy(
+        &self,
+        request: vibex_core::ModelProviderProxyTestRequest,
+    ) -> VibexResult<vibex_core::ModelProviderTestResult> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let service = management.providers().management();
+        tokio::task::spawn_blocking(move || service.test_model_provider_proxy(request))
+            .await
+            .map_err(|error| {
+                VibexError::process(
+                    "provider_probe_task_failed",
+                    format!("the provider proxy probe task did not complete: {error}"),
+                )
+            })?
+    }
+
+    async fn probe_model_provider_endpoints(
+        &self,
+        request: vibex_core::ModelProviderEndpointProbeRequest,
+    ) -> VibexResult<vibex_core::ModelProviderEndpointProbeResponse> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let service = management.providers().management();
+        tokio::task::spawn_blocking(move || service.probe_model_provider_endpoints(request))
+            .await
+            .map_err(|error| {
+                VibexError::process(
+                    "provider_probe_task_failed",
+                    format!("the provider endpoint probe task did not complete: {error}"),
+                )
+            })?
+    }
+
+    async fn get_agent_model_provider_profile_detail(
+        &self,
+        request: vibex_core::AgentModelProviderProfileDetailRequest,
+    ) -> VibexResult<vibex_core::ProviderProfile> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .providers()
+            .management()
+            .get_profile(&request.provider_profile_id)?
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "provider_profile_not_found",
+                    "the provider profile was not found",
+                )
+            })
+    }
+
+    async fn helper_complete(
+        &self,
+        request: vibex_core::HelperCompletionRequest,
+    ) -> VibexResult<vibex_core::HelperCompletion> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let gateway = management.model_gateway();
+        let providers = management.providers().service();
+        helper_ai::complete(&gateway, &providers, request).await
+    }
+
+    async fn relay_status(&self) -> VibexResult<vibex_core::RelayStatusSummary> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let status = management.relay().get_status().await;
+        let state = match status.state {
+            RelayClientConnectionState::Disabled => vibex_core::RelayConnectionState::Disabled,
+            RelayClientConnectionState::Disconnected => {
+                vibex_core::RelayConnectionState::Disconnected
+            }
+            RelayClientConnectionState::Connecting => vibex_core::RelayConnectionState::Connecting,
+            RelayClientConnectionState::Connected => vibex_core::RelayConnectionState::Connected,
+            RelayClientConnectionState::Retrying => vibex_core::RelayConnectionState::Retrying,
+            RelayClientConnectionState::Degraded => vibex_core::RelayConnectionState::Degraded,
+            RelayClientConnectionState::Error => vibex_core::RelayConnectionState::Error,
+        };
+        Ok(vibex_core::RelayStatusSummary {
+            state,
+            room_id: status.room_id,
+            pc_peer_id: status.pc_peer_id,
+            pc_public_key: status.pc_public_key,
+            reconnect_attempt: status.reconnect_attempt,
+            next_retry_at_ms: status.next_retry_at_ms,
+            last_error: status.last_error,
+        })
+    }
+
+    async fn list_im_channels(&self) -> VibexResult<Vec<vibex_core::ImChannelSummary>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().list_channels().await
+    }
+
+    async fn create_im_channel(
+        &self,
+        draft: vibex_core::ImChannelDraft,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().create_channel(draft).await
+    }
+
+    async fn set_im_channel_enabled(
+        &self,
+        request: vibex_core::ImChannelEnabledRequest,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .im_channels()
+            .set_channel_enabled(&request.channel_id, request.enabled)
+            .await
+    }
+
+    async fn set_im_channel_bot_token(
+        &self,
+        request: vibex_core::ImChannelSecretUpdateRequest,
+    ) -> VibexResult<()> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .im_channels()
+            .set_bot_token(&request.channel_id, &request.bot_token)
+            .await
+    }
+
+    async fn set_im_channel_app_secret(
+        &self,
+        request: vibex_core::ImChannelAppSecretUpdateRequest,
+    ) -> VibexResult<()> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .im_channels()
+            .set_app_secret(&request.channel_id, &request.app_secret)
+            .await
+    }
+
+    async fn delete_im_channel(&self, channel_id: vibex_core::ImChannelId) -> VibexResult<()> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().delete_channel(&channel_id).await
+    }
+
+    async fn set_im_channel_default_session(
+        &self,
+        request: vibex_core::ImChannelDefaultSessionUpdate,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .im_channels()
+            .set_default_session(&request.channel_id, request.default_session)
+            .await
+    }
+
+    async fn set_im_channel_event_filter(
+        &self,
+        request: vibex_core::ImChannelEventFilterUpdate,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .im_channels()
+            .set_event_filter(&request.channel_id, request.event_filter)
+            .await
+    }
+
+    async fn set_im_channel_locale(
+        &self,
+        request: vibex_core::ImChannelLocaleUpdate,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .im_channels()
+            .set_channel_locale(&request.channel_id, request.locale)
+            .await
+    }
+
+    async fn test_im_channel(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<vibex_core::ImChannelTestReport> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().test_channel(&channel_id).await
+    }
+
+    async fn create_im_pairing_code(
+        &self,
+        request: vibex_core::ImPairingRequest,
+    ) -> VibexResult<vibex_core::ImPairingCodeInfo> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().create_pairing_code(request).await
+    }
+
+    async fn list_im_principals(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<Vec<vibex_core::ImPrincipalSummary>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().list_principals(&channel_id).await
+    }
+
+    async fn revoke_im_principal(
+        &self,
+        principal_id: vibex_core::ImPrincipalId,
+    ) -> VibexResult<()> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .im_channels()
+            .revoke_principal(&principal_id)
+            .await
+    }
+
+    async fn list_im_bindings(
+        &self,
+        channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<Vec<vibex_core::ImBindingSummary>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().list_bindings(&channel_id).await
+    }
+
+    async fn revoke_im_binding(&self, binding_id: vibex_core::ImBindingId) -> VibexResult<()> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.im_channels().revoke_binding(&binding_id).await
+    }
+
+    async fn list_compute_workers(
+        &self,
+        refresh_statuses: bool,
+    ) -> VibexResult<Vec<vibex_core::ComputeWorkerSummary>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let compute = management.compute();
+        if refresh_statuses {
+            compute.refresh_worker_statuses().await
+        } else {
+            tokio::task::spawn_blocking(move || compute.list_workers())
+                .await
+                .map_err(|_| {
+                    VibexError::storage(
+                        "compute_workers_task_failed",
+                        "listing compute workers was interrupted",
+                    )
+                })?
+        }
+    }
+
+    async fn list_compute_jobs(
+        &self,
+        limit: usize,
+    ) -> VibexResult<Vec<vibex_core::ComputeJobSummary>> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.compute().list_jobs(limit.clamp(1, 200)).await
+    }
+
+    async fn set_compute_worker_enabled(
+        &self,
+        device_id: String,
+        enabled: bool,
+    ) -> VibexResult<()> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let compute = management.compute();
+        tokio::task::spawn_blocking(move || compute.set_worker_enabled(&device_id, enabled))
+            .await
+            .map_err(|_| {
+                VibexError::storage(
+                    "compute_worker_toggle_interrupted",
+                    "updating the compute worker was interrupted",
+                )
+            })?
+    }
+
+    async fn cancel_compute_job(
+        &self,
+        job_id: String,
+        reason: String,
+    ) -> VibexResult<vibex_core::ComputeJobSummary> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management
+            .compute()
+            .cancel(&job_id, &reason, std::time::Duration::from_secs(65))
+            .await
+    }
+
+    async fn create_compute_worker_pairing_code(
+        &self,
+        ttl_ms: Option<u32>,
+    ) -> VibexResult<vibex_core::ComputeWorkerPairingCodeResponse> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let remote = management.remote();
+        let pairing =
+            tokio::task::spawn_blocking(move || remote.create_compute_worker_pairing_code(ttl_ms))
+                .await
+                .map_err(|_| {
+                    VibexError::storage(
+                        "compute_pairing_interrupted",
+                        "minting the compute worker pairing code was interrupted",
+                    )
+                })??;
+        let snapshot = management.remote_connectivity().snapshot().await;
+        let pair_command_origin = [
+            RemoteConnectivityMethod::TailscaleServe,
+            RemoteConnectivityMethod::Direct,
+        ]
+        .into_iter()
+        .filter_map(|method| snapshot.method(method))
+        .find(|method| method.state == RemoteMethodState::Online)
+        .and_then(|method| method.origin.clone());
+        Ok(vibex_core::ComputeWorkerPairingCodeResponse {
+            pairing,
+            pair_command_origin,
+        })
+    }
+
+    async fn storage_usage(&self) -> VibexResult<vibex_core::StorageUsage> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let home_dir = management.home_dir().to_path_buf();
+        tokio::task::spawn_blocking(move || storage::storage_usage(&home_dir))
+            .await
+            .map_err(|_| {
+                VibexError::storage(
+                    "desktop_storage_usage_interrupted",
+                    "runtime storage inspection was interrupted",
+                )
+            })?
+    }
+
+    async fn clear_storage(
+        &self,
+        kind: vibex_core::StorageCleanupKind,
+    ) -> VibexResult<vibex_core::StorageCleanupReport> {
+        let runtime = self.runtime.get().and_then(Weak::upgrade).ok_or_else(|| {
+            VibexError::process(
+                "desktop_runtime_unavailable",
+                "the runtime is no longer active",
+            )
+        })?;
+        runtime.clear_storage(kind).await
+    }
+
+    async fn get_network_proxy(&self) -> VibexResult<vibex_core::RuntimeNetworkProxyConfig> {
+        let _ = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        Ok(network_proxy::to_wire(&network_proxy::current_settings()))
+    }
+
+    async fn set_network_proxy(
+        &self,
+        config: vibex_core::RuntimeNetworkProxyConfig,
+    ) -> VibexResult<vibex_core::RuntimeNetworkProxyConfig> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let home_dir = management.home_dir().to_path_buf();
+        let settings = network_proxy::from_wire(&config);
+        let applied = tokio::task::spawn_blocking(move || {
+            network_proxy::configure_persisted(&home_dir, &settings)
+        })
+        .await
+        .map_err(|_| {
+            VibexError::storage(
+                "network_proxy_interrupted",
+                "updating runtime network proxy was interrupted",
+            )
+        })?
+        .map_err(|message| VibexError::validation("network_proxy_invalid", message))?;
+        Ok(network_proxy::to_wire(&applied))
+    }
+
+    async fn test_network_proxy(
+        &self,
+        config: vibex_core::RuntimeNetworkProxyConfig,
+    ) -> VibexResult<vibex_core::RuntimeNetworkProxyTestResult> {
+        let _ = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let settings = network_proxy::from_wire(&config);
+        let elapsed = network_proxy::test_connection(&settings)
+            .await
+            .map_err(|message| VibexError::provider("network_proxy_test_failed", message))?;
+        let latency_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        Ok(vibex_core::RuntimeNetworkProxyTestResult { latency_ms })
+    }
+
+    async fn agent_update_snapshot(&self) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        Ok(management.agent_updates().snapshot())
+    }
+
+    async fn agent_update_settings(&self) -> VibexResult<vibex_core::AgentUpdateSettings> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        Ok(management.agent_updates().settings())
+    }
+
+    async fn set_agent_update_settings(
+        &self,
+        settings: vibex_core::AgentUpdateSettings,
+    ) -> VibexResult<vibex_core::AgentUpdateSettings> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let monitor = management.agent_updates();
+        monitor.set_settings(settings);
+        Ok(monitor.settings())
+    }
+
+    async fn check_all_agent_updates(
+        &self,
+        reason: vibex_core::AgentUpdateCheckReason,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.agent_updates().check_all(reason).await
+    }
+
+    async fn update_all_agents(&self) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.agent_updates().update_all().await
+    }
+
+    async fn update_agent(
+        &self,
+        agent_id: vibex_core::AgentId,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.agent_updates().update_agent(agent_id).await
+    }
+
+    async fn rollback_agent(
+        &self,
+        agent_id: vibex_core::AgentId,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        management.agent_updates().rollback_agent(agent_id).await
+    }
+
+    async fn skip_agent_version(
+        &self,
+        agent_id: vibex_core::AgentId,
+        version: String,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        Ok(management.agent_updates().skip_version(&agent_id, version))
+    }
+
+    async fn cancel_pending_agent_update(
+        &self,
+        agent_id: vibex_core::AgentId,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        Ok(management.agent_updates().cancel_pending(&agent_id))
+    }
+
+    async fn dismiss_completed_agent_updates(
+        &self,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        let management = self.management.get().ok_or_else(|| {
+            VibexError::process(
+                "desktop_management_handle_unavailable",
+                "the runtime management handle is not installed yet",
+            )
+        })?;
+        let monitor = management.agent_updates();
+        monitor.dismiss_completed();
+        Ok(monitor.snapshot())
+    }
 }
 
 /// Serves diagnostic export and database backup to the gateway.
@@ -2571,6 +3569,834 @@ impl vibex_remote::RemotePairingRouteSource for PairingRouteSource {
             return Ok(Vec::new());
         };
         Ok(connectivity.pairing_publications().await)
+    }
+
+    async fn remote_connectivity_snapshot(
+        &self,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        Ok(connectivity.snapshot().await)
+    }
+
+    async fn enable_remote_connectivity_method(
+        &self,
+        request: vibex_core::RemoteConnectivityEnableRequest,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        match request.method {
+            vibex_core::RemoteConnectivityMethod::TailscaleServe => {
+                connectivity.enable_tailscale(request.https_port).await
+            }
+            vibex_core::RemoteConnectivityMethod::Direct => {
+                let origin = request.origin.ok_or_else(|| {
+                    VibexError::validation(
+                        "remote_direct_origin_missing",
+                        "Direct HTTPS requires an origin URL",
+                    )
+                })?;
+                connectivity.enable_direct(origin).await
+            }
+            vibex_core::RemoteConnectivityMethod::SelfHostedRelay => {
+                let origin = request
+                    .origin
+                    .unwrap_or_else(|| vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string());
+                connectivity.enable_relay(origin).await
+            }
+        }
+    }
+
+    async fn disable_remote_connectivity_method(
+        &self,
+        method: vibex_core::RemoteConnectivityMethod,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        connectivity.disable_method(method).await
+    }
+
+    async fn repair_remote_connectivity_method(
+        &self,
+        method: vibex_core::RemoteConnectivityMethod,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        connectivity.repair_method(method).await
+    }
+
+    async fn disable_all_remote_connectivity(
+        &self,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        connectivity.disable_all().await
+    }
+
+    async fn set_local_clients_enabled(
+        &self,
+        enabled: bool,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        connectivity.set_local_clients_enabled(enabled).await
+    }
+
+    async fn probe_relay_info(
+        &self,
+        origin: String,
+    ) -> VibexResult<vibex_core::RelayPublicationInfo> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        connectivity.probe_relay_info(&origin).await
+    }
+
+    async fn record_claimed_pairing_entry(
+        &self,
+        request: vibex_core::RemoteConnectivityClaimedEntryRequest,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        let connectivity = self.connectivity.get().ok_or_else(|| {
+            VibexError::capability(
+                "remote_connectivity_unavailable",
+                "remote connectivity controller is not initialized on this runtime",
+            )
+        })?;
+        connectivity
+            .record_claimed_pairing_entry(&request.offer_id, request.method)
+            .await
+    }
+}
+
+fn browser_input_from_payload(
+    payload: &vibex_core::BrowserInputPayload,
+) -> vibex_browser::BrowserInput {
+    use vibex_browser::BrowserInput;
+    use vibex_core::BrowserInputPayload;
+    match payload {
+        BrowserInputPayload::MouseMove { x, y, buttons } => BrowserInput::MouseMove {
+            x: *x,
+            y: *y,
+            buttons: *buttons,
+        },
+        BrowserInputPayload::MouseDown {
+            x,
+            y,
+            button,
+            click_count,
+            modifiers,
+        } => BrowserInput::MouseDown {
+            x: *x,
+            y: *y,
+            button: button.clone(),
+            click_count: *click_count,
+            modifiers: *modifiers,
+        },
+        BrowserInputPayload::MouseUp {
+            x,
+            y,
+            button,
+            click_count,
+            modifiers,
+        } => BrowserInput::MouseUp {
+            x: *x,
+            y: *y,
+            button: button.clone(),
+            click_count: *click_count,
+            modifiers: *modifiers,
+        },
+        BrowserInputPayload::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+        } => BrowserInput::Wheel {
+            x: *x,
+            y: *y,
+            delta_x: *delta_x,
+            delta_y: *delta_y,
+        },
+        BrowserInputPayload::Key {
+            event_type,
+            key,
+            code,
+            text,
+            modifiers,
+            windows_key_code,
+        } => BrowserInput::Key {
+            event_type: event_type.clone(),
+            key: key.clone(),
+            code: code.clone(),
+            text: text.clone(),
+            modifiers: *modifiers,
+            windows_key_code: *windows_key_code,
+        },
+        BrowserInputPayload::InsertText { text } => BrowserInput::InsertText { text: text.clone() },
+    }
+}
+
+fn map_computer_driver_state(
+    state: crate::computer::DriverState,
+) -> vibex_core::ComputerDriverState {
+    match state {
+        crate::computer::DriverState::Unknown => vibex_core::ComputerDriverState::Unknown,
+        crate::computer::DriverState::Installed {
+            path,
+            version,
+            responsive,
+        } => vibex_core::ComputerDriverState::Installed {
+            path: path.to_string_lossy().to_string(),
+            version,
+            responsive,
+        },
+        crate::computer::DriverState::Missing => vibex_core::ComputerDriverState::Missing,
+        crate::computer::DriverState::Installing => vibex_core::ComputerDriverState::Installing,
+        crate::computer::DriverState::InstallFailed { detail } => {
+            vibex_core::ComputerDriverState::InstallFailed { detail }
+        }
+    }
+}
+
+fn encode_remote_rpc_value<T: serde::Serialize>(value: T) -> VibexResult<serde_json::Value> {
+    serde_json::to_value(value).map_err(|_| {
+        VibexError::validation(
+            "remote_rpc_payload_encode_failed",
+            "failed to encode remote RPC response payload",
+        )
+    })
+}
+
+/// Authority-backed embedded-browser RPC + binary screencast frame source.
+pub struct BrowserSource {
+    browser: Arc<std::sync::OnceLock<Arc<BrowserRuntime>>>,
+}
+
+impl BrowserSource {
+    pub fn new() -> (Self, Arc<std::sync::OnceLock<Arc<BrowserRuntime>>>) {
+        let cell = Arc::new(std::sync::OnceLock::new());
+        (
+            Self {
+                browser: cell.clone(),
+            },
+            cell,
+        )
+    }
+
+    fn runtime(&self) -> VibexResult<Arc<BrowserRuntime>> {
+        self.browser.get().cloned().ok_or_else(|| {
+            VibexError::capability(
+                "remote_browser_unavailable",
+                "embedded browser runtime is not initialized on this service",
+            )
+        })
+    }
+}
+
+#[async_trait]
+impl vibex_remote::RemoteBrowserSource for BrowserSource {
+    async fn execute(
+        &self,
+        action: vibex_core::RemoteBrowserAction,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteBrowserAction;
+        let runtime = self.runtime()?;
+        let service = runtime.service().clone();
+        match action {
+            RemoteBrowserAction::Availability => {
+                encode_remote_rpc_value(service.availability().await)
+            }
+            RemoteBrowserAction::ListSessions => encode_remote_rpc_value(service.sessions().await),
+            RemoteBrowserAction::SessionSnapshot { session_id } => {
+                encode_remote_rpc_value(service.session_snapshot(&session_id).await?)
+            }
+            RemoteBrowserAction::Ledger { session_id } => {
+                encode_remote_rpc_value(service.ledger(&session_id).await)
+            }
+            RemoteBrowserAction::ActiveAgentControlSessions => {
+                encode_remote_rpc_value(service.active_agent_control_sessions().await)
+            }
+            RemoteBrowserAction::EnsureSession { request } => {
+                let key = match (&request.agent_session_id, &request.workspace_id) {
+                    (Some(agent_session_id), _) => {
+                        vibex_browser::BrowserSessionKey::Agent(agent_session_id.clone())
+                    }
+                    (None, Some(workspace_id)) => {
+                        vibex_browser::BrowserSessionKey::Workspace(workspace_id.clone())
+                    }
+                    (None, None) => vibex_browser::BrowserSessionKey::Anonymous,
+                };
+                encode_remote_rpc_value(service.ensure_session(key, request.workspace_id).await?)
+            }
+            RemoteBrowserAction::CreateTab { request } => {
+                let tab_id = service
+                    .create_tab(
+                        &request.session_id,
+                        request.url.as_deref(),
+                        vibex_core::BrowserTabOwner::User,
+                    )
+                    .await?;
+                let snapshot = service.session_snapshot(&request.session_id).await?;
+                let tab = snapshot
+                    .session
+                    .tabs
+                    .into_iter()
+                    .find(|tab| tab.tab_id == tab_id)
+                    .ok_or_else(|| {
+                        VibexError::process(
+                            "browser_tab_missing",
+                            "the browser tab vanished immediately after it was created",
+                        )
+                    })?;
+                encode_remote_rpc_value(tab)
+            }
+            RemoteBrowserAction::CloseTab { tab_id } => {
+                service.close_tab(&tab_id).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::SelectTab { request } => {
+                service
+                    .select_tab(&request.session_id, &request.tab_id)
+                    .await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::Navigate { tab_id, url } => {
+                service.navigate(&tab_id, &url).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::Reload {
+                tab_id,
+                ignore_cache,
+            } => {
+                service.reload(&tab_id, ignore_cache).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::GoBack { tab_id } => {
+                service.go_back(&tab_id).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::GoForward { tab_id } => {
+                service.go_forward(&tab_id).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::SetViewport { request } => {
+                service
+                    .set_viewport(
+                        &request.tab_id,
+                        request.width,
+                        request.height,
+                        request.device_scale_factor,
+                    )
+                    .await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::SendInput { request } => {
+                let input = browser_input_from_payload(&request.input);
+                service.dispatch_input(&request.tab_id, input).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::ResolveDialog { request } => {
+                service
+                    .handle_dialog(
+                        &request.tab_id,
+                        request.accept,
+                        request.prompt_text.as_deref(),
+                    )
+                    .await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::StopScreencast { tab_id } => {
+                service.stop_screencast(&tab_id).await;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::Favicon { tab_id } => {
+                encode_remote_rpc_value(service.favicon(&tab_id).await?)
+            }
+            RemoteBrowserAction::SelectionText { tab_id } => {
+                encode_remote_rpc_value(service.selection_text(&tab_id).await?)
+            }
+            RemoteBrowserAction::SelectMenuAt { tab_id, x, y } => {
+                encode_remote_rpc_value(service.select_menu_at(&tab_id, x, y).await?)
+            }
+            RemoteBrowserAction::ChooseSelectOption {
+                tab_id,
+                index,
+                value,
+            } => {
+                service.choose_select_option(&tab_id, index, &value).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::ElementSourceAt { tab_id, x, y } => {
+                encode_remote_rpc_value(service.element_source_at(&tab_id, x, y).await?)
+            }
+            RemoteBrowserAction::HighlightSource { tab_id, path, line } => {
+                encode_remote_rpc_value(service.highlight_source(&tab_id, &path, line).await?)
+            }
+            RemoteBrowserAction::FindInPage {
+                tab_id,
+                query,
+                forward,
+            } => encode_remote_rpc_value(service.find_in_page(&tab_id, &query, forward).await?),
+            RemoteBrowserAction::ClearFindInPage { tab_id } => {
+                service.clear_find_in_page(&tab_id).await;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::CursorAt { tab_id, x, y } => {
+                encode_remote_rpc_value(service.cursor_at(&tab_id, x, y).await?)
+            }
+            RemoteBrowserAction::SetDownloadsEnabled { enabled } => {
+                service.set_downloads_enabled(enabled).await;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteBrowserAction::BrowserProfileSources => {
+                encode_remote_rpc_value(runtime.browser_profile_sources().await?)
+            }
+            RemoteBrowserAction::ImportBrowserLoginState { request } => {
+                encode_remote_rpc_value(runtime.import_browser_login_state(request).await?)
+            }
+            RemoteBrowserAction::ClearBrowserData => {
+                encode_remote_rpc_value(runtime.clear_browser_data().await?)
+            }
+            RemoteBrowserAction::ResumeAgentOperations { session_id } => {
+                service.resume_agent_operations(&session_id).await;
+                Ok(serde_json::Value::Null)
+            }
+        }
+    }
+
+    async fn subscribe_frames(
+        &self,
+        tab_id: vibex_core::BrowserTabId,
+        quality: vibex_core::BrowserCaptureQuality,
+    ) -> VibexResult<tokio::sync::mpsc::Receiver<(vibex_core::BrowserFrame, u64)>> {
+        let runtime = self.runtime()?;
+        let mut sub = runtime.service().subscribe_frames(&tab_id, quality).await?;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    maybe = sub.next() => {
+                        let Some(frame) = maybe else {
+                            break;
+                        };
+                        let dropped = sub.dropped_frames();
+                        if tx.send((frame, dropped)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+struct RemotePhoneViewerGuard {
+    viewers: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    phone: Arc<PhoneRuntime>,
+    device_id: String,
+}
+
+impl Drop for RemotePhoneViewerGuard {
+    fn drop(&mut self) {
+        let should_stop = {
+            let mut guard = self
+                .viewers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(count) = guard.get_mut(&self.device_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    guard.remove(&self.device_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_stop && let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let phone = Arc::clone(&self.phone);
+            let device_id = self.device_id.clone();
+            handle.spawn(async move {
+                let _ = phone.stream_stop(&device_id).await;
+            });
+        }
+    }
+}
+
+pub type PhoneSourceCell = Arc<std::sync::OnceLock<(Arc<PhoneRuntime>, Weak<DesktopRuntime>)>>;
+
+/// Authority-backed phone-control RPC + live downlink screen frame source.
+pub struct PhoneSource {
+    phone: PhoneSourceCell,
+    remote_stream_viewers: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl PhoneSource {
+    pub fn new() -> (Self, PhoneSourceCell) {
+        let cell = Arc::new(std::sync::OnceLock::new());
+        (
+            Self {
+                phone: cell.clone(),
+                remote_stream_viewers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            },
+            cell,
+        )
+    }
+
+    fn parts(&self) -> VibexResult<(Arc<PhoneRuntime>, Option<Arc<DesktopRuntime>>)> {
+        let (phone, runtime_weak) = self.phone.get().ok_or_else(|| {
+            VibexError::capability(
+                "phone_control_unavailable",
+                "phone control runtime is not initialized on this service",
+            )
+        })?;
+        Ok((Arc::clone(phone), runtime_weak.upgrade()))
+    }
+}
+
+#[async_trait]
+impl vibex_remote::RemotePhoneSource for PhoneSource {
+    async fn execute(
+        &self,
+        action: vibex_core::RemotePhoneAction,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemotePhoneAction;
+        let (phone, runtime_opt) = self.parts()?;
+        match action {
+            RemotePhoneAction::ListDevices => encode_remote_rpc_value(phone.device_summaries()),
+            RemotePhoneAction::SetDeviceAllowed { device_id, allowed } => {
+                phone.set_device_allowed(&device_id, allowed)?;
+                Ok(serde_json::Value::Null)
+            }
+            RemotePhoneAction::ListActiveLeases => encode_remote_rpc_value(phone.active_leases()),
+            RemotePhoneAction::DeviceStatus { device_id } => {
+                encode_remote_rpc_value(phone.device_status(&device_id).await?)
+            }
+            RemotePhoneAction::UserAct {
+                device_id,
+                action_kind,
+                params,
+            } => {
+                let _ = phone.user_act(&device_id, action_kind, params).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemotePhoneAction::HandoffDevice {
+                device_id,
+                direction,
+                reason,
+            } => {
+                encode_remote_rpc_value(phone.handoff_device(&device_id, direction, &reason).await?)
+            }
+            RemotePhoneAction::ReleaseDevice {
+                device_id,
+                close_display,
+            } => {
+                phone.release_device(&device_id, close_display).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemotePhoneAction::StopDeviceControl { device_id } => {
+                phone.stop_device_control(&device_id).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemotePhoneAction::StreamStart { device_id, request } => {
+                encode_remote_rpc_value(phone.stream_start(&device_id, request).await?)
+            }
+            RemotePhoneAction::StreamStop { device_id } => {
+                encode_remote_rpc_value(phone.stream_stop(&device_id).await?)
+            }
+            RemotePhoneAction::SetRelayLivePreview { allowed } => {
+                if let Some(rt) = runtime_opt {
+                    rt.set_relay_live_preview(allowed);
+                }
+                Ok(serde_json::Value::Null)
+            }
+            RemotePhoneAction::RelayServerAllowsLivePreview => {
+                let allowed = runtime_opt
+                    .map(|rt| rt.relay_server_allows_live_preview())
+                    .unwrap_or(true);
+                encode_remote_rpc_value(allowed)
+            }
+        }
+    }
+
+    async fn subscribe_frames(
+        &self,
+        device_id: String,
+    ) -> VibexResult<tokio::sync::mpsc::Receiver<vibex_core::PhoneLiveFrame>> {
+        let (phone, _) = self.parts()?;
+        {
+            let mut guard = self
+                .remote_stream_viewers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard.entry(device_id.clone()).or_insert(0) += 1;
+        }
+        let guard = RemotePhoneViewerGuard {
+            viewers: Arc::clone(&self.remote_stream_viewers),
+            phone: Arc::clone(&phone),
+            device_id: device_id.clone(),
+        };
+        let mut inbound = phone.subscribe_frames();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tokio::spawn(async move {
+            let _viewer_guard = guard;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    received = inbound.recv() => {
+                        match received {
+                            Ok(frame) if frame.device_id.as_str() == device_id => {
+                                let live = vibex_core::PhoneLiveFrame {
+                                    device_id: device_id.clone(),
+                                    stream_id: frame.stream_id,
+                                    sequence: frame.sequence,
+                                    mime_type: "image/jpeg".to_string(),
+                                    bytes: frame.jpeg,
+                                    received_at_ms: frame.received_at_ms,
+                                };
+                                if tx.send(live).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+/// Authority-backed computer-use RPC + binary desktop frame source.
+pub struct ComputerSource {
+    computer: Arc<std::sync::OnceLock<Arc<ComputerRuntime>>>,
+}
+
+impl ComputerSource {
+    pub fn new() -> (Self, Arc<std::sync::OnceLock<Arc<ComputerRuntime>>>) {
+        let cell = Arc::new(std::sync::OnceLock::new());
+        (
+            Self {
+                computer: cell.clone(),
+            },
+            cell,
+        )
+    }
+
+    fn runtime(&self) -> VibexResult<Arc<ComputerRuntime>> {
+        self.computer.get().cloned().ok_or_else(|| {
+            VibexError::capability(
+                "computer_use_unavailable",
+                "computer use runtime is not initialized on this service",
+            )
+        })
+    }
+}
+
+#[async_trait]
+impl vibex_remote::RemoteComputerSource for ComputerSource {
+    async fn execute(
+        &self,
+        action: vibex_core::RemoteComputerAction,
+    ) -> VibexResult<serde_json::Value> {
+        use vibex_core::RemoteComputerAction;
+        let runtime = self.runtime()?;
+        match action {
+            RemoteComputerAction::Availability => {
+                encode_remote_rpc_value(runtime.availability().await)
+            }
+            RemoteComputerAction::DriverState => {
+                encode_remote_rpc_value(map_computer_driver_state(runtime.driver_state().await))
+            }
+            RemoteComputerAction::DetectDriver => {
+                encode_remote_rpc_value(map_computer_driver_state(runtime.detect_driver().await))
+            }
+            RemoteComputerAction::CheckDriverUpdate => {
+                let latest = runtime
+                    .check_driver_update(true)
+                    .await
+                    .and_then(|info| info.latest_version);
+                encode_remote_rpc_value(latest)
+            }
+            RemoteComputerAction::DriverRollbackTarget => {
+                encode_remote_rpc_value(runtime.driver_rollback_target().await)
+            }
+            RemoteComputerAction::InstallDriver => {
+                encode_remote_rpc_value(map_computer_driver_state(runtime.install_driver().await))
+            }
+            RemoteComputerAction::UpgradeDriver => {
+                encode_remote_rpc_value(map_computer_driver_state(runtime.upgrade_driver().await))
+            }
+            RemoteComputerAction::RollbackDriver => {
+                encode_remote_rpc_value(map_computer_driver_state(runtime.rollback_driver().await))
+            }
+            RemoteComputerAction::ApplySettings { settings } => {
+                let converted = vibex_computer::service::ComputerRuntimeSettings {
+                    enabled: settings.enabled,
+                    approval_policy: settings.approval_policy,
+                    allow_self_target: settings.allow_self_target,
+                    call_timeout_ms: settings.call_timeout_ms,
+                    wayland_opt_in: settings.wayland_opt_in,
+                    virtual_desktop: settings.virtual_desktop,
+                };
+                runtime.apply_settings(converted, settings.enabled).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::ActiveSession => {
+                let session_id = runtime
+                    .service()
+                    .ensure_session(
+                        vibex_computer::ComputerSessionKey::Panel,
+                        None,
+                        vibex_core::ComputerToolTier::Visual,
+                    )
+                    .await
+                    .ok();
+                let session = match session_id {
+                    Some(id) => runtime.service().session(&id).await,
+                    None => None,
+                };
+                encode_remote_rpc_value(session)
+            }
+            RemoteComputerAction::SessionForAgent { agent_session_id } => {
+                encode_remote_rpc_value(runtime.session_for_agent(&agent_session_id).await)
+            }
+            RemoteComputerAction::LatestAgentSession => {
+                encode_remote_rpc_value(runtime.latest_agent_session().await)
+            }
+            RemoteComputerAction::ActiveAgentControlSessions => {
+                encode_remote_rpc_value(runtime.service().active_agent_control_sessions().await)
+            }
+            RemoteComputerAction::SessionSnapshot { session_id } => {
+                encode_remote_rpc_value(runtime.service().session(&session_id).await)
+            }
+            RemoteComputerAction::Ledger { session_id } => {
+                encode_remote_rpc_value(runtime.service().ledger(&session_id).await)
+            }
+            RemoteComputerAction::Stop { reason } => {
+                runtime.stop(&reason).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::Pause { session_id, reason } => {
+                runtime.pause(&session_id, &reason).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::Resume { session_id } => {
+                runtime.resume(&session_id).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::Heartbeat => {
+                runtime.note_heartbeat();
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::UserClick {
+                x,
+                y,
+                button,
+                click_count,
+            } => {
+                runtime.user_click(None, x, y, &button, click_count).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::UserScroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                runtime.user_scroll(None, x, y, delta_x, delta_y).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::UserTypeText { text } => {
+                runtime.user_type_text(None, text).await?;
+                Ok(serde_json::Value::Null)
+            }
+            RemoteComputerAction::UserPressKey { key, modifiers } => {
+                runtime.user_press_key(None, key, modifiers).await?;
+                Ok(serde_json::Value::Null)
+            }
+        }
+    }
+
+    async fn subscribe_frames(
+        &self,
+        session_id: Option<vibex_core::ComputerSessionId>,
+    ) -> VibexResult<tokio::sync::mpsc::Receiver<vibex_core::ComputerFrame>> {
+        let runtime = self.runtime()?;
+        let mut frames = match session_id {
+            Some(id) => runtime.subscribe_session_frames(&id).await,
+            None => {
+                let (_, rx) = runtime
+                    .subscribe_frames(None, vibex_core::ComputerToolTier::Visual)
+                    .await
+                    .ok_or_else(|| {
+                        VibexError::capability(
+                            "computer_use_unavailable",
+                            "computer use frame stream could not be started",
+                        )
+                    })?;
+                rx
+            }
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        tokio::spawn(async move {
+            let initial = frames.borrow_and_update().clone();
+            if let Some(initial) = initial
+                && tx.send(initial).await.is_err()
+            {
+                return;
+            }
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    changed = frames.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let next_frame = frames.borrow_and_update().clone();
+                        if let Some(frame) = next_frame
+                            && tx.send(frame).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(rx)
     }
 }
 
@@ -3045,11 +4871,13 @@ pub struct RemoteHandle {
 #[derive(Clone)]
 pub struct ManagementHandle {
     home_dir: PathBuf,
+    agent_updates: Arc<AgentUpdateMonitor>,
     providers: ProviderHandle,
     model_gateway: Arc<ModelGatewayService>,
     model_catalog: Arc<CatalogCache>,
     im_channels: Arc<vibex_im_channel::ImChannelService>,
     operator: Arc<OperatorRuntimeController>,
+    compute: Arc<ComputeRuntime>,
     scheduled: ScheduledHandle,
     automation: AutomationHandle,
     diagnostics: DiagnosticsHandle,
@@ -3059,9 +4887,38 @@ pub struct ManagementHandle {
 }
 
 impl ManagementHandle {
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    pub fn agent_updates(&self) -> Arc<AgentUpdateMonitor> {
+        Arc::clone(&self.agent_updates)
+    }
+
     /// The local model gateway service.
     pub fn model_gateway(&self) -> Arc<ModelGatewayService> {
         Arc::clone(&self.model_gateway)
+    }
+
+    pub fn compute(&self) -> Arc<ComputeRuntime> {
+        Arc::clone(&self.compute)
+    }
+
+    pub fn refresh_gateway_catalog(&self) -> VibexResult<()> {
+        let provider = self.providers.service();
+        self.model_gateway.invalidate_snapshot();
+        match self.model_gateway.base_url() {
+            Some(base_url) => {
+                let catalog: Vec<String> = provider
+                    .gateway_model_catalog()?
+                    .into_iter()
+                    .map(|model| model.display_id())
+                    .collect();
+                provider.refresh_gateway_profiles(&base_url, &catalog)
+            }
+            None => provider.deactivate_gateway_profiles(),
+        }
+        .map(|_| ())
     }
 
     /// The advisory model catalogue.
@@ -3085,17 +4942,7 @@ impl ManagementHandle {
     /// refresh uses. A failure is reported to the caller that asked; the
     /// editor's suggestions stay on the previous document.
     pub async fn refresh_model_catalog(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|error| {
-                VibexError::capability(
-                    "model_catalog_client_failed",
-                    "failed to build the catalogue request",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
+        let client = model_catalog_http_client()?;
         self.model_catalog
             .refresh(&client, vibex_core::unix_timestamp_ms())
             .await
@@ -3441,6 +5288,7 @@ pub struct DesktopRuntime {
     timeline_display_settings: Arc<TimelineDisplaySettingsBridge>,
     composer_drafts: Arc<ComposerDraftsBridge>,
     mcp_app_bridge: Arc<McpAppBridgeService>,
+    plugin_mcp_proxy: Mutex<Option<plugin_mcp_proxy::PluginMcpProxyHandle>>,
     polling: DesktopPollingPolicy,
     events: broadcast::Sender<DesktopEvent>,
     plugin_governance_events: broadcast::Sender<PluginGovernancePollEvent>,
@@ -3557,15 +5405,18 @@ impl DesktopRuntime {
         // install on a remote host take the same route a local one does.
         match network_proxy::initialize_from_environment() {
             Ok(Some(_)) => {}
-            Ok(None) => {}
+            Ok(None) => match network_proxy::initialize_from_persisted(&config.home_dir) {
+                Ok(_) => {}
+                Err(error) => eprintln!("vibex-network-proxy: ignored persisted route: {error}"),
+            },
             Err(error) => eprintln!("vibex-network-proxy: ignored forwarded route: {error}"),
         }
         if !config.is_isolated_test() {
             shell_env::ensure_host_shell_search_paths_captured_async(false);
+            vibex_config_switch::secrets::configure_provider_secret_store(
+                provider_secret_store_config(&config),
+            );
         }
-        vibex_config_switch::secrets::configure_provider_secret_store(
-            provider_secret_store_config(&config),
-        );
         let home_lock = startup_stage("runtime_home_prepare", || {
             std::fs::create_dir_all(&config.home_dir).map_err(|error| {
                 VibexError::storage(
@@ -3727,6 +5578,7 @@ impl DesktopRuntime {
             db_path: db_path.clone(),
             mutation_claims: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
             worktrees: Arc::new(WorktreeCoordinator::new(db_path.clone())),
+            plugin_hooks: None,
         };
         let providers = ProviderHandle {
             service: provider_config_service.clone(),
@@ -3746,9 +5598,13 @@ impl DesktopRuntime {
                 .with_worktree_lifecycle_source(Arc::new(git.clone())),
         );
         let management_snapshot_cell;
+        let management_runtime_cell;
         let recovery_cell;
         let lan_pairing_cell;
         let pairing_route_cell;
+        let browser_source_cell;
+        let phone_source_cell;
+        let computer_source_cell;
         let sidebar_organization = SidebarOrganizationBridge::with_paths(
             config.home_dir.join(DESKTOP_UI_STATE_FILE),
             db_path.clone(),
@@ -3772,6 +5628,7 @@ impl DesktopRuntime {
             sidebar_organization.clone(),
             1,
         );
+        vibex_use.set_home_dir(config.home_dir.clone());
         manager.install_vibex_use_host(
             &(vibex_use.clone() as Arc<dyn vibex_core::VibexUseToolHost>),
         )?;
@@ -3789,11 +5646,17 @@ impl DesktopRuntime {
         let peer_pool = PeerPoolHandle::new(db_path.clone());
         bots.attach_forge(forge.clone());
         bots.attach_peer_pool(peer_pool.clone());
+        let plugin_hook_dispatcher = PluginLifecycleHookDispatcher::new(
+            config.home_dir.clone(),
+            db_path.clone(),
+            Arc::clone(&vibex_use),
+        );
+        let git = git.with_plugin_hooks(plugin_hook_dispatcher.clone());
         vibex_use.attach_git(git.clone());
         vibex_use.attach_bots(bots.clone());
         vibex_use.attach_forge(forge.clone());
         vibex_use.attach_peer_pool(peer_pool.clone());
-        let files = FileHandle::new(db_path.clone());
+        let files = FileHandle::new(db_path.clone()).with_plugin_hooks(plugin_hook_dispatcher);
         let mcp_app_bridge = Arc::new(McpAppBridgeService::new(manager.clone()));
         let agent_update_monitor_cell =
             Arc::new(std::sync::OnceLock::<std::sync::Weak<AgentUpdateMonitor>>::new());
@@ -3838,8 +5701,9 @@ impl DesktopRuntime {
                 update_monitor: agent_update_monitor_cell.clone(),
             })))
             .with_management_snapshot_source({
-                let (source, cell) = ManagementSnapshotSource::new();
+                let (source, cell, runtime_cell) = ManagementSnapshotSource::new();
                 management_snapshot_cell = cell;
+                management_runtime_cell = runtime_cell;
                 Arc::new(source)
             })
             .with_composer_command_source(Arc::new(ComposerCommandSource::new(
@@ -3871,6 +5735,21 @@ impl DesktopRuntime {
             .with_pairing_route_source({
                 let (source, cell) = PairingRouteSource::new();
                 pairing_route_cell = cell;
+                Arc::new(source)
+            })
+            .with_browser_source({
+                let (source, cell) = BrowserSource::new();
+                browser_source_cell = cell;
+                Arc::new(source)
+            })
+            .with_phone_source({
+                let (source, cell) = PhoneSource::new();
+                phone_source_cell = cell;
+                Arc::new(source)
+            })
+            .with_computer_source({
+                let (source, cell) = ComputerSource::new();
+                computer_source_cell = cell;
                 Arc::new(source)
             })
             .with_automation_source(Arc::new(AutomationSource::new(AutomationHandle {
@@ -4147,6 +6026,7 @@ impl DesktopRuntime {
             timeline_display_settings,
             composer_drafts,
             mcp_app_bridge,
+            plugin_mcp_proxy: Mutex::new(None),
             polling: DesktopPollingPolicy::default(),
             browser: browser.clone(),
             computer: computer.clone(),
@@ -4385,16 +6265,24 @@ impl DesktopRuntime {
         // state that the editor already renders as "nothing to show".
         {
             let catalog = Arc::clone(&runtime.model_catalog);
-            let client = reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .unwrap_or_default();
             let tasks = Arc::clone(&runtime);
             tokio::spawn(async move {
                 let now = vibex_core::unix_timestamp_ms();
                 if catalog.load(now).is_fresh() {
                     return;
                 }
+                let client = match model_catalog_http_client() {
+                    Ok(client) => client,
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "vibex_model_catalog",
+                            error_code = %error.code,
+                            %error,
+                            "the model catalogue HTTP client could not be initialized; suggestions stay unavailable"
+                        );
+                        return;
+                    }
+                };
                 if let Err(error) = catalog.refresh(&client, now).await {
                     tracing::debug!(
                         target: "vibex_model_catalog",
@@ -4464,9 +6352,16 @@ impl DesktopRuntime {
                 .push(task);
         }
         let _ = management_snapshot_cell.set(runtime.management());
+        let _ = management_runtime_cell.set(Arc::downgrade(&runtime));
         let _ = recovery_cell.set(runtime.management());
         let _ = lan_pairing_cell.set(runtime.remote_connectivity());
         let _ = pairing_route_cell.set(runtime.remote_connectivity());
+        let _ = browser_source_cell.set(Arc::clone(&runtime.browser));
+        let _ = phone_source_cell.set((Arc::clone(&runtime.phone), Arc::downgrade(&runtime)));
+        let _ = computer_source_cell.set(Arc::clone(&runtime.computer));
+        startup_stage("phone_lease_consumer_start", || {
+            runtime.spawn_phone_lease_consumer()
+        })?;
         startup_stage("timeline_compaction_spawn", || {
             runtime.spawn_timeline_compaction()
         })?;
@@ -4475,6 +6370,12 @@ impl DesktopRuntime {
         })?;
         startup_stage("provider_config_consumer_start", || {
             runtime.spawn_provider_config_consumer(provider_change_receiver)
+        })?;
+        startup_stage("compute_change_consumer_start", || {
+            runtime.spawn_compute_change_consumer()
+        })?;
+        startup_stage("agent_update_consumer_start", || {
+            runtime.spawn_agent_update_consumer()
         })?;
         startup_stage("agent_auth_context_consumer_start", || {
             runtime.spawn_agent_auth_context_consumer()
@@ -4509,8 +6410,80 @@ impl DesktopRuntime {
         startup_stage("agent_quota_refresh_spawn", || {
             runtime.spawn_agent_quota_refresh_loop()
         })?;
+        startup_stage("builtin_plugin_dev_skill", || {
+            let svc = vibex_config_switch::PluginConfigService::new(
+                &runtime.config.home_dir,
+                runtime.providers.service().database_path(),
+            );
+            if let Err(error) = svc.ensure_builtin_plugin_dev_skill() {
+                tracing::warn!(
+                    target: "vibex_plugins",
+                    code = %error.code,
+                    message = %error.message,
+                    "failed to seed built-in vibex-plugin-dev skill"
+                );
+            }
+            match svc.reconcile_installed_compatibility() {
+                Ok(report)
+                    if !report.marked_incompatible.is_empty()
+                        || !report.recovered_compatible.is_empty() =>
+                {
+                    tracing::info!(
+                        target: "vibex_plugins",
+                        checked = report.checked_count,
+                        marked_incompatible = report.marked_incompatible.len(),
+                        recovered_compatible = report.recovered_compatible.len(),
+                        "reconciled installed plugin compatibility on startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        target: "vibex_plugins",
+                        code = %error.code,
+                        message = %error.message,
+                        "startup plugin compatibility reconciliation failed"
+                    );
+                }
+            }
+            runtime.im_channels.attach_plugin_transport(
+                plugin_connectors::RuntimePluginImTransport::new(
+                    runtime.config.home_dir.clone(),
+                    runtime.providers.service().database_path().to_path_buf(),
+                    Arc::clone(&runtime.vibex_use),
+                ),
+            );
+            Ok(())
+        })?;
+        match plugin_mcp_proxy::spawn_plugin_mcp_auth_proxy(
+            runtime.config.home_dir.clone(),
+            runtime.providers.service().database_path().to_path_buf(),
+        )
+        .await
+        {
+            Ok(handle) => {
+                runtime
+                    .agent
+                    .manager()
+                    .set_plugin_mcp_proxy(handle.config());
+                if let Ok(mut guard) = runtime.plugin_mcp_proxy.lock() {
+                    *guard = Some(handle);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "vibex_plugins",
+                    code = %error.code,
+                    message = %error.message,
+                    "failed to start plugin MCP loopback auth proxy"
+                );
+            }
+        }
         startup_stage("plugin_governance_refresh_spawn", || {
             runtime.spawn_plugin_governance_loop()
+        })?;
+        startup_stage("plugin_lifecycle_hooks_spawn", || {
+            runtime.spawn_plugin_lifecycle_hook_listener()
         })?;
         startup_stage("native_config_watch_spawn", || {
             runtime.spawn_native_config_watch()
@@ -5078,6 +7051,10 @@ impl DesktopRuntime {
         let manager = Arc::downgrade(&self.agent.manager);
         let bots = self.bots.clone();
         let forge = self.forge.clone();
+        let plugin_home_dir = self.config.home_dir.clone();
+        let plugin_db_path = self.providers.service().database_path().to_path_buf();
+        let plugin_vibex_use = Arc::clone(&self.vibex_use);
+        let plugin_im_channels = Arc::clone(&self.im_channels);
         tasks.push(tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
@@ -5086,6 +7063,8 @@ impl DesktopRuntime {
                 std::collections::HashMap::new();
             let mut triage_backoff_until_ms: i64 = 0;
             let mut steward_backoff_until_ms: i64 = 0;
+            let mut plugin_schedule_state =
+                plugin_connectors::PluginScheduleRuntimeState::default();
             loop {
                 interval.tick().await;
                 let Some(manager) = manager.upgrade() else {
@@ -5184,6 +7163,85 @@ impl DesktopRuntime {
                             );
                         }
                     }
+                }
+
+                // Event-driven connector polling schedules (`contributes.schedules`, P2-1).
+                if let Some(tool_runtime) = plugin_vibex_use.plugin_tool_runtime() {
+                    match plugin_connectors::poll_plugin_schedules_once(
+                        &plugin_home_dir,
+                        &plugin_db_path,
+                        &tool_runtime,
+                        Some(&plugin_im_channels),
+                        &mut plugin_schedule_state,
+                        now_ms,
+                    )
+                    .await
+                    {
+                        Ok(report) if report.dispatched > 0 => {
+                            tracing::debug!(
+                                target: "vibex_plugins",
+                                evaluated = report.evaluated,
+                                dispatched = report.dispatched,
+                                succeeded = report.succeeded,
+                                failed = report.failed,
+                                "plugin connector schedule tick completed"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::debug!(
+                                target: "vibex_plugins",
+                                error_code = %error.code,
+                                "plugin connector schedule tick failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    /// Subscribes to authority-side Agent notifications and dispatches
+    /// matching `contributes.hooks` rules (e.g. `agent.turn.completed`) for
+    /// enabled plugins across both Desktop and headless `vibex-server` (P2-2).
+    fn spawn_plugin_lifecycle_hook_listener(&self) -> VibexResult<()> {
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let mut rx = self.agent.manager().subscribe_notifications();
+        let home_dir = self.config.home_dir.clone();
+        let db_path = self.providers.service().database_path().to_path_buf();
+        let vibex_use = Arc::clone(&self.vibex_use);
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(intent) => {
+                        if matches!(
+                            intent.kind,
+                            vibex_core::AgentNotificationKind::TurnCompleted
+                        ) {
+                            let payload = serde_json::json!({
+                                "sessionId": intent.session_id.as_str(),
+                                "notificationId": intent.notification_id,
+                                "sourceEventId": intent.source_event_id.as_str(),
+                                "createdAtMs": intent.created_at_ms,
+                            });
+                            let _ = plugin_connectors::dispatch_runtime_plugin_hooks(
+                                &home_dir,
+                                &db_path,
+                                &vibex_use,
+                                "agent.turn.completed",
+                                payload,
+                            )
+                            .await;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }));
@@ -6132,6 +8190,57 @@ impl DesktopRuntime {
         Ok(())
     }
 
+    fn spawn_compute_change_consumer(&self) -> VibexResult<()> {
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let mut changes = self.compute.subscribe();
+        let gateway = self.remote.gateway.clone();
+        tasks.push(tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let _ = gateway.publish_device_invalidation();
+            }
+        }));
+        Ok(())
+    }
+
+    fn spawn_agent_update_consumer(&self) -> VibexResult<()> {
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let mut updates = self.agent_updates.subscribe();
+        let gateway = self.remote.gateway.clone();
+        tasks.push(tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                let _ = gateway.publish_provider_invalidation();
+            }
+        }));
+        Ok(())
+    }
+
+    fn spawn_phone_lease_consumer(&self) -> VibexResult<()> {
+        let mut tasks = self.tasks.lock().map_err(|_| {
+            VibexError::process(
+                "desktop_runtime_task_lock_failed",
+                "desktop runtime task ownership is unavailable",
+            )
+        })?;
+        let mut leases = self.phone.subscribe_leases();
+        let gateway = self.remote.gateway.clone();
+        tasks.push(tokio::spawn(async move {
+            while leases.changed().await.is_ok() {
+                let _ = gateway.publish_device_invalidation();
+            }
+        }));
+        Ok(())
+    }
+
     fn spawn_provider_config_consumer(
         &self,
         mut receiver: mpsc::UnboundedReceiver<ProviderProfileMutationEvent>,
@@ -6534,6 +8643,40 @@ impl DesktopRuntime {
         Arc::clone(&self.browser)
     }
 
+    /// Verifies and dispatches an inbound plugin webhook delivery
+    /// (`POST /webhooks/plugins/<slug>/<hook_id>`, P2-1).
+    pub async fn ingest_plugin_webhook(
+        &self,
+        req: vibex_core::PluginWebhookIngestRequest,
+    ) -> VibexResult<vibex_core::PluginWebhookIngestResponse> {
+        plugin_connectors::ingest_plugin_webhook(
+            &self.config.home_dir,
+            self.providers.service().database_path(),
+            &self.vibex_use,
+            Some(&self.im_channels),
+            req,
+        )
+        .await
+    }
+
+    /// Evaluates authority-side declarative plugin hooks for a runtime
+    /// lifecycle event (`agent.turn.completed`, `workspace.file.saved`,
+    /// `git.committed`, etc., P2-2).
+    pub async fn dispatch_plugin_lifecycle_hook(
+        &self,
+        event_name: &str,
+        payload: serde_json::Value,
+    ) -> usize {
+        plugin_connectors::dispatch_runtime_plugin_hooks(
+            &self.config.home_dir,
+            self.providers.service().database_path(),
+            &self.vibex_use,
+            event_name,
+            payload,
+        )
+        .await
+    }
+
     /// Host-side MCP Apps (SEP-1865) bridge proxy service.
     pub fn mcp_app_bridge(&self) -> Arc<McpAppBridgeService> {
         Arc::clone(&self.mcp_app_bridge)
@@ -6607,17 +8750,7 @@ impl DesktopRuntime {
     /// refresh uses. A failure is reported to the caller that asked; the
     /// editor's suggestions stay on the previous document.
     pub async fn refresh_model_catalog(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|error| {
-                VibexError::capability(
-                    "model_catalog_client_failed",
-                    "failed to build the catalogue request",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
+        let client = model_catalog_http_client()?;
         self.model_catalog
             .refresh(&client, vibex_core::unix_timestamp_ms())
             .await
@@ -7260,11 +9393,13 @@ impl DesktopRuntime {
     pub fn management(&self) -> ManagementHandle {
         ManagementHandle {
             home_dir: self.config.home_dir.clone(),
+            agent_updates: Arc::clone(&self.agent_updates),
             providers: self.providers.clone(),
             model_gateway: Arc::clone(&self.model_gateway),
             model_catalog: Arc::clone(&self.model_catalog),
             im_channels: Arc::clone(&self.im_channels),
             operator: Arc::clone(&self.operator),
+            compute: Arc::clone(&self.compute),
             scheduled: self.scheduled.clone(),
             automation: self.automation.clone(),
             diagnostics: self.diagnostics.clone(),
@@ -7272,6 +9407,11 @@ impl DesktopRuntime {
             remote: self.remote.clone(),
             relay: self.relay.clone(),
         }
+    }
+
+    pub fn storage_usage(&self) -> VibexResult<StorageUsage> {
+        self.ensure_accepting_actions()?;
+        storage::storage_usage(&self.config.home_dir)
     }
 
     pub async fn clear_storage(
@@ -7310,6 +9450,14 @@ impl DesktopRuntime {
         self.peer_pool.shutdown();
         self.operator.stop().await;
         self.im_channels.stop().await;
+        let plugin_mcp_proxy = self
+            .plugin_mcp_proxy
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(proxy) = plugin_mcp_proxy {
+            proxy.shutdown().await;
+        }
         if let Err(error) = self.relay.stop().await {
             record_shutdown_error(&mut first_error, error);
         }
@@ -9070,5 +11218,307 @@ mod tests {
                 .exists()
         );
         assert!(root.join("unrelated-backup").exists());
+    }
+
+    #[test]
+    fn model_catalog_redirect_policy_blocks_downgrades_ssrf_and_excess_hops() {
+        let public_https = url::Url::parse("https://models.dev/api.json").unwrap();
+        let public_cdn = url::Url::parse("https://cdn.models.dev/api.json").unwrap();
+        let public_http = url::Url::parse("http://models.dev/api.json").unwrap();
+        let local_a = url::Url::parse("http://127.0.0.1:18080/a.json").unwrap();
+        let local_b = url::Url::parse("http://127.0.0.1:18080/b.json").unwrap();
+
+        assert!(
+            model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &public_cdn)
+                .is_ok()
+        );
+        assert!(model_catalog_redirect_allowed(std::slice::from_ref(&local_a), &local_b).is_ok());
+
+        let five_hops = vec![
+            public_https.clone(),
+            public_cdn.clone(),
+            public_https.clone(),
+            public_cdn.clone(),
+            public_https.clone(),
+        ];
+        assert!(model_catalog_redirect_allowed(&five_hops, &public_cdn).is_ok());
+        let mut six_hops = five_hops;
+        six_hops.push(public_cdn.clone());
+        assert!(model_catalog_redirect_allowed(&six_hops, &public_https).is_err());
+
+        // HTTPS -> HTTP downgrade and non-HTTP(S) schemes are blocked.
+        assert!(
+            model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &public_http)
+                .is_err()
+        );
+        let file_url = url::Url::parse("file:///etc/passwd").unwrap();
+        assert!(
+            model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &file_url).is_err()
+        );
+
+        // Public -> local/private/link-local/CGNAT/unspecified/broadcast/multicast/metadata blocked.
+        let prohibited_targets = [
+            "http://127.0.0.1:8080/secret",
+            "https://127.0.0.1:8443/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:127.0.0.1]/secret",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://100.64.0.1/cgnat",
+            "https://0.0.0.0/unspecified",
+            "https://255.255.255.255/broadcast",
+            "https://224.0.0.1/multicast",
+            "https://[::1]/loopback",
+            "https://[::]/unspecified",
+            "https://[fc00::1]/ula",
+            "https://[fe80::1]/link-local",
+            "https://[ff02::1]/multicast",
+            "https://localhost/secret",
+            "https://api.localhost/secret",
+            "https://printer.local/secret",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://instance-data/latest/meta-data/",
+        ];
+        for raw in prohibited_targets {
+            let target = url::Url::parse(raw).unwrap();
+            assert!(
+                model_catalog_redirect_allowed(std::slice::from_ref(&public_https), &target)
+                    .is_err(),
+                "public HTTPS -> {raw} must be blocked"
+            );
+            assert!(
+                model_catalog_redirect_allowed(std::slice::from_ref(&public_http), &target)
+                    .is_err(),
+                "public HTTP -> {raw} must be blocked"
+            );
+        }
+
+        // Local -> public -> local bounce is blocked.
+        assert!(
+            model_catalog_redirect_allowed(&[local_a.clone(), public_https.clone()], &local_b)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_http_client_pools_recovers_from_poison_and_hardens_redirects() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        // 1. Pools across identical `network_proxy::revision()` calls and reuses keep-alive TCP.
+        let current_rev = crate::network_proxy::revision();
+        let first_client = model_catalog_http_client().expect("init pooled catalog client");
+        {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+                .get()
+                .expect("catalog cache initialized");
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(guard.as_ref().map(|(rev, _)| *rev), Some(current_rev));
+        }
+
+        let keepalive_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let keepalive_addr = keepalive_listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let keepalive_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = keepalive_listener.accept().await {
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                for _ in 0..2 {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let reply =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n{}";
+                    if socket.write_all(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let keepalive_url = format!("http://{keepalive_addr}/api.json");
+        assert_eq!(
+            first_client
+                .get(&keepalive_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "{}"
+        );
+        let second_client = model_catalog_http_client().expect("reuse pooled catalog client");
+        assert_eq!(
+            second_client
+                .get(&keepalive_url)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "{}"
+        );
+        keepalive_server.await.unwrap();
+        if crate::network_proxy::revision() == current_rev {
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                1,
+                "pooled model_catalog_http_client must reuse TCP keep-alive across identical revisions"
+            );
+        }
+
+        // 2. Stale revision refreshes to current revision.
+        {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+                .get()
+                .expect("catalog cache initialized");
+            let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some((current_rev.wrapping_sub(1), first_client.clone()));
+        }
+        let refreshed_rev = crate::network_proxy::revision();
+        let _ = model_catalog_http_client().expect("refresh stale catalog client");
+        {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+                .get()
+                .expect("catalog cache initialized");
+            let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(guard.as_ref().map(|(rev, _)| *rev), Some(refreshed_rev));
+        }
+
+        // 3. Recovers cleanly from a poisoned cache mutex.
+        let _ = std::thread::spawn(|| {
+            let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+            let _guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+            panic!("intentional model catalog cache poison");
+        })
+        .join();
+        let cache = MODEL_CATALOG_HTTP_CLIENT_CACHE
+            .get()
+            .expect("catalog cache initialized");
+        assert!(cache.is_poisoned());
+        let recovered_client = model_catalog_http_client()
+            .expect("model_catalog_http_client must recover from poison");
+
+        // 4. Local -> local redirect succeeds, while >5 hops fails.
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = local_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/old" {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{local_addr}/new\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if path == "/new" {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                        .to_string()
+                } else if let Some(step) = path
+                    .strip_prefix("/loop/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{local_addr}/loop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        step + 1
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let body = recovered_client
+            .get(format!("http://{local_addr}/old"))
+            .send()
+            .await
+            .expect("local -> local redirect must succeed")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "{}");
+
+        let loop_err = recovered_client
+            .get(format!("http://{local_addr}/loop/0"))
+            .send()
+            .await
+            .expect_err(">5 catalog redirects must be blocked");
+        assert!(
+            loop_err.is_redirect(),
+            "expected redirect error, got {loop_err}"
+        );
+        local_server.abort();
+
+        // 5. Public -> loopback SSRF redirect is blocked before connecting to loopback target.
+        let victim_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let victim_addr = victim_listener.local_addr().unwrap();
+        let victim_hits = Arc::new(AtomicUsize::new(0));
+        let victim_hits_server = Arc::clone(&victim_hits);
+        let victim_server = tokio::spawn(async move {
+            while victim_listener.accept().await.is_ok() {
+                victim_hits_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let attacker_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_addr = attacker_listener.local_addr().unwrap();
+        let attacker_server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = attacker_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{victim_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let public_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("models.dev", attacker_addr)
+            .redirect(model_catalog_redirect_policy())
+            .build()
+            .unwrap();
+        let ssrf_err = public_client
+            .get(format!(
+                "http://models.dev:{}/api.json",
+                attacker_addr.port()
+            ))
+            .send()
+            .await
+            .expect_err("public -> loopback catalog redirect must be blocked");
+        assert!(
+            ssrf_err.is_redirect(),
+            "expected redirect error, got {ssrf_err}"
+        );
+        assert_eq!(
+            victim_hits.load(Ordering::SeqCst),
+            0,
+            "blocked SSRF redirect must never connect to loopback target"
+        );
+
+        attacker_server.abort();
+        victim_server.abort();
     }
 }

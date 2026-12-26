@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
@@ -15,7 +16,9 @@ use vibex_db::{
 pub const BACKUP_MANIFEST_SCHEMA_VERSION: &str = "vibex_backup.v1";
 pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 pub const DATABASE_ARTIFACT_PATH: &str = "data/vibex.db";
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(15);
+static BACKUP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +178,19 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
     let conn = open_source_database_for_backup(&request.source_db_path)?;
     let source_schema_version = read_initialized_source_schema_version(&conn)?;
 
+    fs::create_dir_all(&request.backup_dir).map_err(|err| {
+        VibexError::storage(
+            "backup_directory_create_failed",
+            "failed to create backup directory",
+        )
+        .with_diagnostic("error", err.to_string())
+    })?;
+    restrict_unix_permissions(
+        &request.backup_dir,
+        0o700,
+        "backup_directory_permissions_failed",
+        "failed to restrict backup directory permissions",
+    )?;
     fs::create_dir_all(&data_dir).map_err(|err| {
         VibexError::storage(
             "backup_directory_create_failed",
@@ -182,6 +198,12 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
         )
         .with_diagnostic("error", err.to_string())
     })?;
+    restrict_unix_permissions(
+        &data_dir,
+        0o700,
+        "backup_directory_permissions_failed",
+        "failed to restrict backup data directory permissions",
+    )?;
 
     checkpoint_source_wal_if_active(&conn)?;
     let vacuum_sql = format!(
@@ -193,6 +215,12 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
         "failed to copy SQLite database into backup artifact",
     ))?;
     drop(conn);
+    restrict_unix_permissions(
+        &database_artifact_path,
+        0o600,
+        "backup_database_permissions_failed",
+        "failed to restrict backup database artifact permissions",
+    )?;
 
     let copied_schema_version = read_database_schema_version(&database_artifact_path)?;
     if copied_schema_version != source_schema_version {
@@ -231,32 +259,36 @@ pub fn create_backup(request: BackupCreateRequest) -> VibexResult<BackupCreateRe
 }
 
 pub fn inspect_backup(backup_dir: &Path) -> VibexResult<BackupInspection> {
+    ensure_non_symlink_backup_dir(backup_dir)?;
+
     let manifest = read_manifest(&backup_dir.join(MANIFEST_FILE_NAME))?;
     validate_manifest(&manifest)?;
 
     let database_artifact = database_artifact(&manifest)?;
-    let database_artifact_path = backup_dir.join(&database_artifact.path);
-    if !database_artifact_path.exists() {
-        return Err(VibexError::validation(
-            "backup_database_artifact_missing",
-            "backup database artifact is missing",
-        ));
-    }
+    let (database_artifact_path, mut artifact_file, artifact_meta) =
+        open_backup_database_artifact(backup_dir, &database_artifact.path)?;
 
-    let actual_size = file_size(&database_artifact_path)?;
-    if actual_size != database_artifact.size_bytes {
+    if artifact_meta.len() != database_artifact.size_bytes {
         return Err(VibexError::validation(
             "backup_database_artifact_size_mismatch",
             "backup database artifact size does not match manifest",
         ));
     }
-    let actual_sha256 = sha256_file(&database_artifact_path)?;
+    let (hashed_bytes, actual_sha256) =
+        sha256_bounded_reader(&mut artifact_file, database_artifact.size_bytes)?;
+    if hashed_bytes != database_artifact.size_bytes {
+        return Err(VibexError::validation(
+            "backup_database_artifact_size_mismatch",
+            "backup database artifact size does not match manifest",
+        ));
+    }
     if actual_sha256 != database_artifact.sha256 {
         return Err(VibexError::validation(
             "backup_database_artifact_checksum_mismatch",
             "backup database artifact checksum does not match manifest",
         ));
     }
+    drop(artifact_file);
 
     let database_schema_version = read_database_schema_version(&database_artifact_path)?;
     if database_schema_version != manifest.source_database_schema_version {
@@ -318,8 +350,28 @@ pub fn restore_backup(request: BackupRestoreRequest) -> VibexResult<BackupRestor
         ));
     }
 
-    if let Some(parent) = request.target_db_path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
+    let database_artifact = database_artifact(&inspection.manifest)?;
+    let (_, src_file, src_meta) =
+        open_backup_database_artifact(&request.backup_dir, &database_artifact.path)?;
+    if src_meta.len() != database_artifact.size_bytes {
+        return Err(VibexError::validation(
+            "backup_database_artifact_size_mismatch",
+            "backup database artifact size does not match manifest",
+        ));
+    }
+
+    if let Some(parent) = request.target_db_path.parent()
+        && !parent.as_os_str().is_empty()
+        && parent != Path::new(".")
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|err| {
             VibexError::storage(
                 "backup_restore_target_directory_failed",
                 "failed to create restore target directory",
@@ -328,31 +380,139 @@ pub fn restore_backup(request: BackupRestoreRequest) -> VibexResult<BackupRestor
         })?;
     }
 
-    fs::copy(&inspection.database_artifact_path, &request.target_db_path).map_err(|err| {
-        VibexError::storage(
-            "backup_restore_copy_failed",
-            "failed to copy backup database artifact to restore target",
-        )
-        .with_diagnostic("error", err.to_string())
+    let mut dest_options = OpenOptions::new();
+    dest_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        dest_options.mode(0o600);
+    }
+    let mut dest_file = dest_options.open(&request.target_db_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists {
+            VibexError::conflict(
+                "backup_restore_target_exists",
+                "restore target database already exists",
+            )
+            .with_recovery_hint(
+                "Choose an empty disposable target path or move the existing database first.",
+            )
+        } else {
+            VibexError::storage(
+                "backup_restore_copy_failed",
+                "failed to create restore target database file",
+            )
+            .with_diagnostic("error", err.to_string())
+        }
     })?;
 
-    let mut conn = open_database(&request.target_db_path)?;
-    let status = if inspection.migration_compatibility == MigrationCompatibility::MigrationRequired
-    {
-        apply_migrations(&mut conn)?;
-        BackupRestoreStatus::RestoredMigrated
-    } else {
-        BackupRestoreStatus::Restored
-    };
-    let restored_schema_version = current_schema_version(&conn)?;
-    if restored_schema_version != CURRENT_SCHEMA_VERSION {
-        return Err(VibexError::storage(
-            "backup_restore_schema_verification_failed",
-            "restored database schema did not reach the current expected version",
-        )
-        .with_diagnostic("restoredSchemaVersion", restored_schema_version.to_string())
-        .with_diagnostic("currentSchemaVersion", CURRENT_SCHEMA_VERSION.to_string()));
+    let copy_and_sync = (|| -> VibexResult<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            dest_file
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    VibexError::storage(
+                        "backup_restore_permissions_failed",
+                        "failed to restrict restored database file permissions",
+                    )
+                    .with_diagnostic("error", err.to_string())
+                })?;
+        }
+
+        let expected_size = database_artifact.size_bytes;
+        let mut bounded_src = src_file.take(expected_size.saturating_add(1));
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 16 * 1024];
+        let mut copied: u64 = 0;
+        loop {
+            let read = bounded_src.read(&mut buffer).map_err(|err| {
+                VibexError::storage(
+                    "backup_restore_copy_failed",
+                    "failed to read backup database artifact during restore",
+                )
+                .with_diagnostic("error", err.to_string())
+            })?;
+            if read == 0 {
+                break;
+            }
+            copied = copied.saturating_add(read as u64);
+            if copied > expected_size {
+                return Err(VibexError::validation(
+                    "backup_database_artifact_size_mismatch",
+                    "backup database artifact exceeded manifest size during restore",
+                ));
+            }
+            hasher.update(&buffer[..read]);
+            dest_file.write_all(&buffer[..read]).map_err(|err| {
+                VibexError::storage(
+                    "backup_restore_copy_failed",
+                    "failed to write backup database artifact to restore target",
+                )
+                .with_diagnostic("error", err.to_string())
+            })?;
+        }
+        if copied != expected_size {
+            return Err(VibexError::validation(
+                "backup_database_artifact_size_mismatch",
+                "backup database artifact size changed during restore",
+            ));
+        }
+        let copied_sha256: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if copied_sha256 != database_artifact.sha256 {
+            return Err(VibexError::validation(
+                "backup_database_artifact_checksum_mismatch",
+                "backup database artifact checksum changed during restore",
+            ));
+        }
+        dest_file.sync_all().map_err(|err| {
+            VibexError::storage(
+                "backup_restore_copy_failed",
+                "failed to flush restored database artifact to disk",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+        Ok(())
+    })();
+
+    drop(dest_file);
+    if let Err(err) = copy_and_sync {
+        let _ = remove_database_family(&request.target_db_path);
+        return Err(err);
     }
+
+    let verify_result = (|| -> VibexResult<(BackupRestoreStatus, i64)> {
+        let mut conn = open_database(&request.target_db_path)?;
+        let status =
+            if inspection.migration_compatibility == MigrationCompatibility::MigrationRequired {
+                apply_migrations(&mut conn)?;
+                BackupRestoreStatus::RestoredMigrated
+            } else {
+                BackupRestoreStatus::Restored
+            };
+        let restored_schema_version = current_schema_version(&conn)?;
+        if restored_schema_version != CURRENT_SCHEMA_VERSION {
+            return Err(VibexError::storage(
+                "backup_restore_schema_verification_failed",
+                "restored database schema did not reach the current expected version",
+            )
+            .with_diagnostic("restoredSchemaVersion", restored_schema_version.to_string())
+            .with_diagnostic("currentSchemaVersion", CURRENT_SCHEMA_VERSION.to_string()));
+        }
+        Ok((status, restored_schema_version))
+    })();
+
+    let (status, restored_schema_version) = match verify_result {
+        Ok(result) => result,
+        Err(err) => {
+            let _ = remove_database_family(&request.target_db_path);
+            return Err(err);
+        }
+    };
 
     Ok(BackupRestoreResult {
         target_db_path: request.target_db_path,
@@ -545,11 +705,146 @@ fn validate_artifact_path(value: &str) -> VibexResult<()> {
     Ok(())
 }
 
+fn open_regular_file_no_symlink(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open symlink or non-regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to open non-regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            ));
+        }
+    }
+    Ok((file, fstat))
+}
+
+fn ensure_non_symlink_backup_dir(backup_dir: &Path) -> VibexResult<()> {
+    let meta = fs::symlink_metadata(backup_dir).map_err(|err| {
+        VibexError::validation(
+            "backup_directory_invalid",
+            "backup directory does not exist or cannot be inspected",
+        )
+        .with_diagnostic("error", err.to_string())
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(VibexError::validation(
+            "backup_directory_unsafe",
+            "backup directory must be a regular directory and not a symlink",
+        ));
+    }
+    Ok(())
+}
+
+fn open_backup_database_artifact(
+    backup_dir: &Path,
+    relative_path: &str,
+) -> VibexResult<(PathBuf, File, fs::Metadata)> {
+    ensure_non_symlink_backup_dir(backup_dir)?;
+    validate_artifact_path(relative_path)?;
+
+    let components: Vec<_> = Path::new(relative_path).components().collect();
+    if components.is_empty() {
+        return Err(VibexError::validation(
+            "backup_artifact_path_unsafe",
+            "backup artifact path must not be empty",
+        ));
+    }
+
+    let mut cursor = backup_dir.to_path_buf();
+    for component in &components[..components.len().saturating_sub(1)] {
+        cursor.push(component);
+        let meta = fs::symlink_metadata(&cursor).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                VibexError::validation(
+                    "backup_database_artifact_missing",
+                    "backup database artifact is missing",
+                )
+            } else {
+                VibexError::validation(
+                    "backup_database_artifact_unsafe",
+                    "failed to inspect backup artifact directory component",
+                )
+                .with_diagnostic("error", err.to_string())
+            }
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(VibexError::validation(
+                "backup_database_artifact_unsafe",
+                "backup artifact directory component must not be a symlink",
+            ));
+        }
+    }
+
+    cursor.push(components[components.len() - 1]);
+    let (file, fstat) = open_regular_file_no_symlink(&cursor).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            VibexError::validation(
+                "backup_database_artifact_missing",
+                "backup database artifact is missing",
+            )
+        } else {
+            VibexError::validation(
+                "backup_database_artifact_unsafe",
+                "backup database artifact must be a regular file and not a symlink",
+            )
+            .with_diagnostic("error", err.to_string())
+        }
+    })?;
+    Ok((cursor, file, fstat))
+}
+
 fn read_manifest(path: &Path) -> VibexResult<BackupManifest> {
-    let raw = fs::read_to_string(path).map_err(|err| {
+    let (file, fstat) = open_regular_file_no_symlink(path).map_err(|err| {
         VibexError::validation(
             "backup_manifest_read_failed",
             "failed to read backup manifest",
+        )
+        .with_diagnostic("error", err.to_string())
+    })?;
+    if fstat.len() > MAX_MANIFEST_BYTES {
+        return Err(VibexError::validation(
+            "backup_manifest_read_failed",
+            "backup manifest exceeds maximum allowed size",
+        )
+        .with_diagnostic("maxBytes", MAX_MANIFEST_BYTES.to_string()));
+    }
+    let mut bytes = Vec::with_capacity((fstat.len() as usize).min(64 * 1024));
+    file.take(MAX_MANIFEST_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            VibexError::validation(
+                "backup_manifest_read_failed",
+                "failed to read backup manifest",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(VibexError::validation(
+            "backup_manifest_read_failed",
+            "backup manifest exceeds maximum allowed size",
+        )
+        .with_diagnostic("maxBytes", MAX_MANIFEST_BYTES.to_string()));
+    }
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        VibexError::validation(
+            "backup_manifest_read_failed",
+            "backup manifest is not valid UTF-8",
         )
         .with_diagnostic("error", err.to_string())
     })?;
@@ -570,13 +865,108 @@ fn write_manifest(path: &Path, manifest: &BackupManifest) -> VibexResult<()> {
         )
         .with_diagnostic("error", err.to_string())
     })?;
-    fs::write(path, json).map_err(|err| {
+    let (tmp_path, mut file) = create_unique_private_temp(path).map_err(|err| {
         VibexError::storage(
+            "backup_manifest_write_failed",
+            "failed to create temporary backup manifest",
+        )
+        .with_diagnostic("error", err.to_string())
+    })?;
+    let write_result = file
+        .write_all(json.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VibexError::storage(
             "backup_manifest_write_failed",
             "failed to write backup manifest",
         )
-        .with_diagnostic("error", err.to_string())
-    })
+        .with_diagnostic("error", err.to_string()));
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(VibexError::storage(
+            "backup_manifest_write_failed",
+            "failed to publish backup manifest",
+        )
+        .with_diagnostic("error", err.to_string()));
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
+fn create_unique_private_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "backup manifest path must include a file name",
+            )
+        })?;
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = BACKUP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(err);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary backup manifest file",
+    ))
+}
+
+#[cfg(unix)]
+fn restrict_unix_permissions(
+    path: &Path,
+    mode: u32,
+    code: &'static str,
+    message: &'static str,
+) -> VibexResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|err| VibexError::storage(code, message).with_diagnostic("error", err.to_string()))
+}
+
+#[cfg(not(unix))]
+fn restrict_unix_permissions(
+    _path: &Path,
+    _mode: u32,
+    _code: &'static str,
+    _message: &'static str,
+) -> VibexResult<()> {
+    Ok(())
 }
 
 fn open_source_database_for_backup(path: &Path) -> VibexResult<Connection> {
@@ -644,6 +1034,13 @@ fn checkpoint_source_wal_if_active(conn: &Connection) -> VibexResult<()> {
 }
 
 fn read_database_schema_version(path: &Path) -> VibexResult<i64> {
+    let _ = open_regular_file_no_symlink(path).map_err(|err| {
+        VibexError::validation(
+            "backup_database_artifact_unsafe",
+            "backup database artifact must be a regular file and not a symlink",
+        )
+        .with_diagnostic("error", err.to_string())
+    })?;
     let conn =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|err| {
             VibexError::storage(
@@ -669,8 +1066,8 @@ fn read_foundation_marker(path: &Path) -> VibexResult<String> {
 }
 
 fn file_size(path: &Path) -> VibexResult<u64> {
-    fs::metadata(path)
-        .map(|metadata| metadata.len())
+    open_regular_file_no_symlink(path)
+        .map(|(_, metadata)| metadata.len())
         .map_err(|err| {
             VibexError::storage(
                 "backup_artifact_metadata_failed",
@@ -680,8 +1077,35 @@ fn file_size(path: &Path) -> VibexResult<u64> {
         })
 }
 
+fn sha256_bounded_reader(reader: &mut File, max_bytes: u64) -> VibexResult<(u64, String)> {
+    let mut bounded = reader.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let read = bounded.read(&mut buffer).map_err(|err| {
+            VibexError::storage(
+                "backup_artifact_hash_failed",
+                "failed to read artifact for hashing",
+            )
+            .with_diagnostic("error", err.to_string())
+        })?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read as u64);
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((total, digest))
+}
+
 fn sha256_file(path: &Path) -> VibexResult<String> {
-    let mut file = fs::File::open(path).map_err(|err| {
+    let (mut file, _) = open_regular_file_no_symlink(path).map_err(|err| {
         VibexError::storage(
             "backup_artifact_hash_failed",
             "failed to open artifact for hashing",
@@ -711,22 +1135,31 @@ fn sha256_file(path: &Path) -> VibexResult<String> {
 }
 
 fn database_family_exists(path: &Path) -> bool {
-    path.exists() || wal_path(path).exists() || shm_path(path).exists()
+    [path.to_path_buf(), wal_path(path), shm_path(path)]
+        .iter()
+        .any(|member| fs::symlink_metadata(member).is_ok())
 }
 
 fn remove_database_family(path: &Path) -> VibexResult<()> {
+    let mut first_error = None;
     for member in [path.to_path_buf(), wal_path(path), shm_path(path)] {
-        if member.exists() {
-            fs::remove_file(&member).map_err(|err| {
+        if let Err(err) = fs::remove_file(&member)
+            && err.kind() != std::io::ErrorKind::NotFound
+            && first_error.is_none()
+        {
+            first_error = Some(
                 VibexError::storage(
                     "backup_smoke_database_cleanup_failed",
                     "failed to remove disposable smoke database file",
                 )
-                .with_diagnostic("error", err.to_string())
-            })?;
+                .with_diagnostic("error", err.to_string()),
+            );
         }
     }
-    Ok(())
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn remove_dir_if_exists(path: &Path) -> VibexResult<()> {
@@ -1435,5 +1868,329 @@ mod tests {
 
     fn test_root(name: &str) -> TestRoot {
         TestRoot::new(name)
+    }
+
+    #[test]
+    fn create_backup_restricts_unix_permissions_and_leaves_no_temp_files() {
+        let root = test_root("unix-permissions");
+        let source = root.join("source.db");
+        let backup_dir = root.join("backup");
+        run_smoke(&source).unwrap();
+
+        // Pre-create backup_dir with permissive permissions to verify create_backup tightens it.
+        fs::create_dir_all(&backup_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&backup_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let created = create_backup(BackupCreateRequest {
+            source_db_path: source,
+            backup_dir: backup_dir.clone(),
+        })
+        .unwrap();
+        let data_dir = backup_dir.join("data");
+        let manifest_path = backup_dir.join(MANIFEST_FILE_NAME);
+        assert!(data_dir.is_dir());
+        assert!(created.database_artifact_path.is_file());
+        assert!(manifest_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                fs::metadata(&created.database_artifact_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let has_tmp_files = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_files,
+            "create_backup must leave zero .tmp. files behind"
+        );
+    }
+
+    #[test]
+    fn write_manifest_writes_atomically_with_private_permissions_and_cleans_up_on_error() {
+        let root = test_root("atomic-manifest");
+        let created = seeded_backup(&root);
+        let manifest_dir = root.join("atomic-dir");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        let manifest_path = manifest_dir.join(MANIFEST_FILE_NAME);
+
+        // Initial atomic write.
+        write_manifest(&manifest_path, &created.manifest).unwrap();
+        assert_eq!(read_manifest(&manifest_path).unwrap(), created.manifest);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        // Atomic overwrite of existing manifest.
+        let mut updated = created.manifest.clone();
+        updated.notes.push("updated-atomically".to_string());
+        write_manifest(&manifest_path, &updated).unwrap();
+        assert_eq!(read_manifest(&manifest_path).unwrap(), updated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let has_tmp_after_success = fs::read_dir(&manifest_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_success,
+            "successful write_manifest must leave zero .tmp. files behind"
+        );
+
+        // Rename failure (target path is an existing directory) must clean up its sibling temp file.
+        let dir_target = manifest_dir.join("existing-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        let err = write_manifest(&dir_target, &updated).unwrap_err();
+        assert_eq!(err.code, "backup_manifest_write_failed");
+
+        let has_tmp_after_error = fs::read_dir(&manifest_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_error,
+            "failed write_manifest must clean up its unique .tmp. file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_backup_rejects_symlinks_in_dir_manifest_intermediate_and_artifact() {
+        use std::os::unix::fs::symlink;
+
+        let root = test_root("inspect-symlinks");
+        let created = seeded_backup(&root);
+        let real_backup = created.backup_dir;
+
+        // 1. Symlinked backup_dir itself is rejected.
+        let linked_backup = root.join("backup-link");
+        symlink(&real_backup, &linked_backup).unwrap();
+        let err = inspect_backup(&linked_backup).unwrap_err();
+        assert_eq!(err.code, "backup_directory_unsafe");
+
+        // 2. Symlinked manifest.json is rejected.
+        let manifest_symlink_dir = root.join("backup-manifest-link");
+        fs::create_dir_all(manifest_symlink_dir.join("data")).unwrap();
+        fs::copy(
+            &created.database_artifact_path,
+            manifest_symlink_dir.join(DATABASE_ARTIFACT_PATH),
+        )
+        .unwrap();
+        symlink(
+            real_backup.join(MANIFEST_FILE_NAME),
+            manifest_symlink_dir.join(MANIFEST_FILE_NAME),
+        )
+        .unwrap();
+        let err = inspect_backup(&manifest_symlink_dir).unwrap_err();
+        assert_eq!(err.code, "backup_manifest_read_failed");
+
+        // 3. Symlinked intermediate `data` directory is rejected.
+        let data_symlink_dir = root.join("backup-data-dir-link");
+        fs::create_dir_all(&data_symlink_dir).unwrap();
+        fs::copy(
+            real_backup.join(MANIFEST_FILE_NAME),
+            data_symlink_dir.join(MANIFEST_FILE_NAME),
+        )
+        .unwrap();
+        symlink(real_backup.join("data"), data_symlink_dir.join("data")).unwrap();
+        let err = inspect_backup(&data_symlink_dir).unwrap_err();
+        assert_eq!(err.code, "backup_database_artifact_unsafe");
+
+        // 4. Symlinked database artifact file is rejected.
+        let artifact_symlink_dir = root.join("backup-artifact-link");
+        fs::create_dir_all(artifact_symlink_dir.join("data")).unwrap();
+        fs::copy(
+            real_backup.join(MANIFEST_FILE_NAME),
+            artifact_symlink_dir.join(MANIFEST_FILE_NAME),
+        )
+        .unwrap();
+        symlink(
+            &created.database_artifact_path,
+            artifact_symlink_dir.join(DATABASE_ARTIFACT_PATH),
+        )
+        .unwrap();
+        let err = inspect_backup(&artifact_symlink_dir).unwrap_err();
+        assert_eq!(err.code, "backup_database_artifact_unsafe");
+    }
+
+    #[test]
+    fn inspect_backup_rejects_oversized_manifest() {
+        let root = test_root("oversized-manifest");
+        let backup_dir = root.join("backup");
+        fs::create_dir_all(&backup_dir).unwrap();
+        let manifest_path = backup_dir.join(MANIFEST_FILE_NAME);
+        {
+            let f = File::create(&manifest_path).unwrap();
+            f.set_len(MAX_MANIFEST_BYTES + 1).unwrap();
+        }
+        let err = inspect_backup(&backup_dir).unwrap_err();
+        assert_eq!(err.code, "backup_manifest_read_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_backup_creates_private_parent_and_0600_target_without_tightening_ancestors() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = test_root("restore-perms");
+        let created = seeded_backup(&root);
+
+        let ancestor = root.join("existing-ancestor");
+        fs::create_dir_all(&ancestor).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let created_parent = ancestor.join("fresh-nested");
+        let target = created_parent.join("restored.db");
+        restore_backup(BackupRestoreRequest {
+            backup_dir: created.backup_dir.clone(),
+            target_db_path: target.clone(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            fs::metadata(&ancestor).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "pre-existing ancestor directory permissions must not be tightened"
+        );
+        assert_eq!(
+            fs::metadata(&created_parent).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "newly created restore parent directory must be 0700"
+        );
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "restored database file must be 0600"
+        );
+
+        // Restoring onto a dangling symlink must be rejected as existing target.
+        let dangling_target = created_parent.join("dangling.db");
+        symlink(
+            created_parent.join("nonexistent-victim.db"),
+            &dangling_target,
+        )
+        .unwrap();
+        let err = restore_backup(BackupRestoreRequest {
+            backup_dir: created.backup_dir,
+            target_db_path: dangling_target,
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "backup_restore_target_exists");
+        assert!(!created_parent.join("nonexistent-victim.db").exists());
+    }
+
+    #[test]
+    fn restore_backup_cleans_up_database_family_on_post_copy_verification_failure() {
+        // Case 1: migration fails after open_database enables WAL (producing -wal/-shm).
+        let root_mig = test_root("restore-rollback-migration");
+        let created_mig = seeded_backup(&root_mig);
+        let artifact_mig = created_mig.database_artifact_path.clone();
+        let older_schema = rewind_schema_version_by_one(&artifact_mig);
+        {
+            let conn = DbConnection::open(&artifact_mig).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER fail_restore_migration BEFORE INSERT ON schema_migrations \
+                 BEGIN SELECT RAISE(ABORT, 'simulated restore migration failure'); END;",
+            )
+            .unwrap();
+        }
+        let mut manifest_mig = created_mig.manifest;
+        manifest_mig.source_database_schema_version = older_schema;
+        manifest_mig.expected_database_schema_version = CURRENT_SCHEMA_VERSION;
+        manifest_mig.migration_compatibility = MigrationCompatibility::MigrationRequired;
+        manifest_mig.artifacts[0].size_bytes = file_size(&artifact_mig).unwrap();
+        manifest_mig.artifacts[0].sha256 = sha256_file(&artifact_mig).unwrap();
+        write_manifest(
+            &created_mig.backup_dir.join(MANIFEST_FILE_NAME),
+            &manifest_mig,
+        )
+        .unwrap();
+
+        let target_mig = root_mig.join("failed-migration.db");
+        let err = restore_backup(BackupRestoreRequest {
+            backup_dir: created_mig.backup_dir,
+            target_db_path: target_mig.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "migration_record_failed");
+        assert!(
+            !database_family_exists(&target_mig),
+            "target db and any -wal/-shm files must be removed after migration failure"
+        );
+
+        // Case 2: schema verification fails after migration completes without reaching CURRENT_SCHEMA_VERSION.
+        let root_schema = test_root("restore-rollback-schema");
+        let created_schema = seeded_backup(&root_schema);
+        let artifact_schema = created_schema.database_artifact_path.clone();
+        let older_schema_2 = rewind_schema_version_by_one(&artifact_schema);
+        {
+            let conn = DbConnection::open(&artifact_schema).unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER drop_current_version AFTER INSERT ON schema_migrations \
+                 WHEN NEW.version = {CURRENT_SCHEMA_VERSION} \
+                 BEGIN DELETE FROM schema_migrations WHERE version = NEW.version; END;"
+            ))
+            .unwrap();
+        }
+        let mut manifest_schema = created_schema.manifest;
+        manifest_schema.source_database_schema_version = older_schema_2;
+        manifest_schema.expected_database_schema_version = CURRENT_SCHEMA_VERSION;
+        manifest_schema.migration_compatibility = MigrationCompatibility::MigrationRequired;
+        manifest_schema.artifacts[0].size_bytes = file_size(&artifact_schema).unwrap();
+        manifest_schema.artifacts[0].sha256 = sha256_file(&artifact_schema).unwrap();
+        write_manifest(
+            &created_schema.backup_dir.join(MANIFEST_FILE_NAME),
+            &manifest_schema,
+        )
+        .unwrap();
+
+        let target_schema = root_schema.join("failed-schema.db");
+        let err = restore_backup(BackupRestoreRequest {
+            backup_dir: created_schema.backup_dir,
+            target_db_path: target_schema.clone(),
+        })
+        .unwrap_err();
+        assert_eq!(err.code, "backup_restore_schema_verification_failed");
+        assert!(
+            !database_family_exists(&target_schema),
+            "target db and any -wal/-shm files must be removed after schema verification failure"
+        );
     }
 }

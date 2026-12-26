@@ -9,7 +9,7 @@
 pub(super) mod bot_stage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use base64::Engine as _;
@@ -58,6 +58,59 @@ use super::{
     USER_MESSAGE_EDGE_REACTION_HANG, VibexWorkbench, composer_queue_surface_background,
     inline_tokens, sidebar_icon, timeline_live_event_is_well_formed,
 };
+
+const MAX_BOT_BUNDLE_IMPORT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Opens a user-selected Bot bundle file once (allowing symlinks to regular
+/// files, while avoiding blocking on FIFOs via `O_NONBLOCK`), verifies it is a
+/// regular file, and caps reads at [`MAX_BOT_BUNDLE_IMPORT_BYTES`] (64 MiB).
+fn read_bot_bundle_import_file(path: &Path) -> Result<Vec<u8>, String> {
+    read_bot_bundle_import_file_with_limit(path, MAX_BOT_BUNDLE_IMPORT_BYTES)
+}
+
+fn read_bot_bundle_import_file_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = options.open(path).map_err(|err| err.to_string())?;
+    let meta = file.metadata().map_err(|err| err.to_string())?;
+    if !meta.is_file() {
+        return Err("Bot bundle must be a regular file.".to_string());
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "Bot bundle exceeds the maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+
+    let initial_cap = (meta.len() as usize).min(max_bytes).min(256 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "Bot bundle exceeds the maximum allowed size ({max_bytes} bytes)."
+        ));
+    }
+    Ok(bytes)
+}
 
 fn bot_locale() -> BotSpaceLocale {
     BotSpaceLocale::from_shared(crate::locale::shared_locale())
@@ -4413,10 +4466,7 @@ impl VibexWorkbench {
                     match bytes {
                         Ok(raw) => {
                             let dest = default_bundle_export_path(&exported.file_name);
-                            if let Some(parent) = dest.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            match std::fs::write(&dest, raw) {
+                            match write_exported_bot_bundle_atomic(&dest, &raw) {
                                 Ok(()) => {
                                     this.bot_shell.export_notice = Some(bot_text_filled(
                                         "Exported to {path} ({count} secret(s) scrubbed).",
@@ -5724,49 +5774,13 @@ impl VibexWorkbench {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        let local_runtime = self
-            .remote_client
-            .is_none()
-            .then(|| self.runtime.clone())
-            .flatten();
         let bid = bot_id.clone();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            if let Some(runtime) = local_runtime {
-                runtime
-                    .bots()
-                    .run_bot_routine_now(&bot_id, &task_id)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.message)
-            } else {
-                // Remote fallback: mark task due immediately for the remote scheduler tick.
-                let now_ms = vibex_core::unix_timestamp_ms();
-                backend
-                    .management()
-                    .update_scheduled_task(vibex_backend::MutationRequest::new(
-                        vibex_core::ScheduledTaskUpdateRequest {
-                            id: task_id,
-                            title: None,
-                            prompt: None,
-                            project_id: None,
-                            clear_project_id: false,
-                            workspace_id: None,
-                            clear_workspace_id: false,
-                            workspace_root: None,
-                            workspace_mode: None,
-                            provider_kind: None,
-                            provider_profile_id: None,
-                            clear_provider_profile_id: false,
-                            schedule: None,
-                            safety: None,
-                            next_run_at_ms: Some(now_ms),
-                            clear_next_run_at_ms: false,
-                        },
-                    ))
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.message)
-            }
+            backend
+                .bot()
+                .run_bot_routine_now(bot_id, task_id)
+                .await
+                .map_err(|e| e.message)
         });
         self.bot_shell.routine_task = Some(cx.spawn(async move |this, cx| {
             let result = runner.await;
@@ -6002,7 +6016,7 @@ impl VibexWorkbench {
             else {
                 return Ok::<Option<BotRecord>, String>(None);
             };
-            let bytes = std::fs::read(file.path()).map_err(|err| err.to_string())?;
+            let bytes = read_bot_bundle_import_file(file.path())?;
             let archive_base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             backend
                 .bot()
@@ -7524,6 +7538,100 @@ fn default_bundle_export_path(file_name: &str) -> PathBuf {
     PathBuf::from(file_name)
 }
 
+static BOT_BUNDLE_EXPORT_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn rename_bot_bundle_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_exported_bot_bundle_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
+    let Some(file_name) = dest.file_name().filter(|name| !name.is_empty()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "export destination must include a file name",
+        ));
+    };
+    if let Some(parent) = dest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = BOT_BUNDLE_EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = dest.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temp file for bot bundle export",
+        ));
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_bot_bundle_replacing(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
 fn merge_saved_agent_defaults_for_topic(
     desired: &SessionRuntimeSelection,
     saved_by_agent: &BTreeMap<AgentId, SessionRuntimeSelection>,
@@ -8868,5 +8976,130 @@ mod tests {
             activate_body.contains("self.ui_state.bot_sidebar.switch_authority(authority);"),
             "activate_sidebar_authority must switch bot_sidebar authority alongside sidebar"
         );
+    }
+
+    #[test]
+    fn write_exported_bot_bundle_atomic_enforces_0600_overwrites_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("exports").join("nova.tar.gz");
+
+        write_exported_bot_bundle_atomic(&dest, b"bundle-v1").expect("initial atomic export");
+        assert_eq!(std::fs::read(&dest).expect("read v1"), b"bundle-v1");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dest)
+                .expect("metadata v1")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            // Widen existing file mode before overwrite to confirm atomic replace restores 0600.
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+        }
+
+        write_exported_bot_bundle_atomic(&dest, b"bundle-v2-longer")
+            .expect("atomic overwrite export");
+        assert_eq!(std::fs::read(&dest).expect("read v2"), b"bundle-v2-longer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&dest)
+                .expect("metadata v2")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let export_dir = dest.parent().expect("export parent");
+        let entries: Vec<String> = std::fs::read_dir(export_dir)
+            .expect("read export dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["nova.tar.gz".to_string()]);
+
+        // Replace destination with a non-empty directory so rename fails and verify temp cleanup.
+        std::fs::remove_file(&dest).expect("remove dest file");
+        std::fs::create_dir_all(&dest).expect("create blocking dir");
+        std::fs::write(dest.join("blocker"), b"busy").expect("write blocker");
+
+        assert!(
+            write_exported_bot_bundle_atomic(&dest, b"bundle-v3").is_err(),
+            "rename onto non-empty directory must fail"
+        );
+        let remaining: Vec<String> = std::fs::read_dir(export_dir)
+            .expect("read export dir after failure")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["nova.tar.gz".to_string()],
+            "failed bundle export must remove its sibling temp file"
+        );
+    }
+
+    #[test]
+    fn read_bot_bundle_import_file_bounds_size_allows_symlinks_and_rejects_non_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let valid = dir.path().join("nova.vibex-bot");
+        std::fs::write(&valid, b"PK\x03\x04bundle-bytes").expect("write bundle");
+        assert_eq!(
+            read_bot_bundle_import_file(&valid).expect("valid bundle"),
+            b"PK\x03\x04bundle-bytes"
+        );
+
+        // User-picked symlinks to regular files are allowed.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("downloads-link.vibex-bot");
+            std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
+            assert_eq!(
+                read_bot_bundle_import_file(&link).expect("symlink to regular bundle"),
+                b"PK\x03\x04bundle-bytes"
+            );
+        }
+
+        // Oversized (> 64 MiB) bundle is rejected.
+        let oversized = dir.path().join("oversized.vibex-bot");
+        let file = std::fs::File::create(&oversized).expect("create oversized");
+        file.set_len((MAX_BOT_BUNDLE_IMPORT_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(file);
+        let err = read_bot_bundle_import_file(&oversized).expect_err("oversized bundle must fail");
+        assert!(err.contains("maximum allowed size"));
+
+        // Exact limit succeeds, limit - 1 fails.
+        assert!(
+            read_bot_bundle_import_file_with_limit(&valid, b"PK\x03\x04bundle-bytes".len()).is_ok()
+        );
+        assert!(
+            read_bot_bundle_import_file_with_limit(&valid, b"PK\x03\x04bundle-bytes".len() - 1)
+                .is_err()
+        );
+
+        // Directory is rejected.
+        let subdir = dir.path().join("folder.vibex-bot");
+        std::fs::create_dir(&subdir).expect("create dir");
+        assert!(read_bot_bundle_import_file(&subdir).is_err());
+
+        // FIFO fails immediately without blocking.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("bundle.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                read_bot_bundle_import_file(&fifo).is_err(),
+                "FIFO must fail immediately without blocking"
+            );
+        }
     }
 }

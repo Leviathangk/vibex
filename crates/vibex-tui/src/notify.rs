@@ -111,7 +111,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vibex_backend::BackendEvent;
@@ -439,7 +440,10 @@ impl NotifyPreferences {
         let Some(path) = path else {
             return Self::default();
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw) = crate::user_home::read_private_regular_utf8_bounded(
+            path,
+            crate::user_home::TUI_PREFS_MAX_BYTES,
+        ) else {
             return Self::default();
         };
         serde_json::from_str(&raw).unwrap_or_default()
@@ -451,14 +455,8 @@ impl NotifyPreferences {
         let Some(path) = path else {
             return;
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
         if let Ok(body) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, body);
+            let _ = crate::user_home::write_private_atomic(path, body.as_bytes());
         }
     }
 
@@ -534,9 +532,13 @@ impl SystemDelivery {
         match self {
             Self::NotifySend => {
                 let mut command = Command::new("notify-send");
+                vibex_core::process_environment::sanitize_inherited_appimage_environment(
+                    &mut command,
+                );
                 command
                     .arg("--app-name=Vibex")
                     .arg("--icon=utilities-terminal")
+                    .arg("--")
                     .arg(title)
                     .arg(body);
                 command
@@ -546,6 +548,9 @@ impl SystemDelivery {
                 // `quote` is what keeps a body from ending the string literal
                 // and running a statement of its own.
                 let mut command = Command::new("osascript");
+                vibex_core::process_environment::sanitize_inherited_appimage_environment(
+                    &mut command,
+                );
                 command.arg("-e").arg(format!(
                     "display notification {} with title {}",
                     quote(body),
@@ -590,12 +595,48 @@ pub fn system_delivery() -> Option<SystemDelivery> {
     SystemDelivery::detect()
 }
 
+/// Maximum time the background reaper waits for a desktop notification helper
+/// (`notify-send` / `osascript`) before killing and reaping it.
+const SYSTEM_DELIVERY_REAP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Polling interval used while waiting for a desktop notification helper to exit.
+const SYSTEM_DELIVERY_REAP_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Waits for `child` to exit within `timeout`; if it stays wedged past the
+/// deadline, kills and reaps it so neither the helper process nor the reaper
+/// thread leaks.
+///
+/// Returns `true` when the child exited before `timeout`, or `false` if it was
+/// terminated on timeout.
+fn reap_child_bounded(mut child: Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(SYSTEM_DELIVERY_REAP_POLL_INTERVAL));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
 /// Hand one notification to the host's popup, without waiting for it.
 ///
 /// The child is reaped on a thread of its own: a notification outlives the turn
 /// that raised it, and a process left unreaped per notification would be a
-/// zombie per notification. Every failure is silent — a desktop that is not
-/// running is not news worth interrupting the reader over.
+/// zombie per notification. Waiting is bounded so a wedged desktop notification
+/// daemon cannot leak helper processes or reaper threads. Every failure is
+/// silent — a desktop that is not running is not news worth interrupting the
+/// reader over.
 pub fn deliver_system(notification: &SystemNotification) {
     let Some(delivery) = SystemDelivery::detect() else {
         return;
@@ -605,9 +646,9 @@ pub fn deliver_system(notification: &SystemNotification) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Ok(mut child) = command.spawn() {
+    if let Ok(child) = command.spawn() {
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let _ = reap_child_bounded(child, SYSTEM_DELIVERY_REAP_TIMEOUT);
         });
     }
 }
@@ -644,16 +685,21 @@ fn is_executable(path: &Path) -> bool {
 ///
 /// AppleScript has no escape for a newline inside a literal, so a multi-line
 /// body is built as one literal per line joined with `linefeed` — the language's
-/// own name for the character — which is how a bubble gets its second line. The
-/// two characters that could end a literal, the quote and the backslash, are
-/// escaped; everything else has already been sanitized by the caller.
+/// own name for the character — which is how a bubble gets its second line.
+/// Both `\r\n` and bare `\r` are normalized into `linefeed` so a carriage return
+/// can never terminate an AppleScript string literal, remaining control
+/// characters are stripped, and quotes and backslashes are escaped.
 fn quote(value: &str) -> String {
-    value
+    let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+    normalized
         .split('\n')
         .map(|line| {
             let mut quoted = String::with_capacity(line.len() + 2);
             quoted.push('"');
             for character in line.chars() {
+                if character.is_control() {
+                    continue;
+                }
                 if matches!(character, '"' | '\\') {
                     quoted.push('\\');
                 }
@@ -1665,6 +1711,71 @@ mod tests {
     }
 
     #[test]
+    fn notify_send_places_option_terminator_before_dash_prefixed_title_and_body() {
+        let command = SystemDelivery::NotifySend.command("-u", "--version");
+        assert_eq!(command.get_program(), "notify-send");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--app-name=Vibex".to_string(),
+                "--icon=utilities-terminal".to_string(),
+                "--".to_string(),
+                "-u".to_string(),
+                "--version".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn osascript_quote_normalizes_cr_and_crlf_and_strips_control_chars() {
+        assert_eq!(
+            quote("first\r\nsecond\rthird"),
+            "\"first\" & linefeed & \"second\" & linefeed & \"third\""
+        );
+        assert_eq!(quote("hello\x00\x07\x1b\t\x7fworld"), "\"helloworld\"");
+
+        let command = SystemDelivery::OsaScript.command(
+            "Vibex\r\"injected\"\x07",
+            "line1\r\nline2\rdo shell script \"id\"\x00\x1b",
+        );
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], "-e");
+        assert_eq!(
+            args[1],
+            "display notification \"line1\" & linefeed & \"line2\" & linefeed & \
+             \"do shell script \\\"id\\\"\" with title \"Vibex\" & linefeed & \"\\\"injected\\\"\""
+        );
+        assert!(!args[1].contains('\r'));
+        assert!(!args[1].contains('\n'));
+        assert!(!args[1].chars().any(char::is_control));
+    }
+
+    #[test]
+    fn system_delivery_commands_sanitize_inherited_appimage_environment() {
+        let source = include_str!("notify.rs");
+        let command_body = source
+            .split("pub fn command(self, title: &str, body: &str) -> Command")
+            .nth(1)
+            .and_then(|rest| rest.split("\n/// One popup").next())
+            .expect("SystemDelivery::command body");
+        assert_eq!(
+            command_body
+                .matches("sanitize_inherited_appimage_environment")
+                .count(),
+            2,
+            "both NotifySend and OsaScript must sanitize inherited AppImage environment"
+        );
+    }
+
+    #[test]
     fn the_settings_page_edits_the_same_choices_the_file_holds() {
         let mut notifier = built(NotifyPreferences::default(), profile(Transport::Bell, None));
         assert!(notifier.enabled());
@@ -2177,6 +2288,72 @@ mod tests {
                 request_id: vibex_core::RequestId::new(),
             }),
             NotificationKind::NeedsInput
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_child_bounded_reaps_fast_exiting_child_cleanly() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn fast-exiting child");
+        let pid = child.id();
+        let started = Instant::now();
+
+        assert!(
+            reap_child_bounded(child, Duration::from_secs(2)),
+            "fast-exiting child should exit within timeout"
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run kill -0")
+                .success(),
+            "reaped child pid {pid} should no longer exist in process table"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_child_bounded_kills_and_reaps_wedged_child_on_timeout() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exec sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeping child");
+        let pid = child.id();
+        let started = Instant::now();
+
+        assert!(
+            !reap_child_bounded(child, Duration::from_millis(120)),
+            "sleeping child must be killed when timeout expires"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded reaper should stop promptly after timeout (took {elapsed:?})"
+        );
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("run kill -0")
+                .success(),
+            "timed-out child pid {pid} must be killed and reaped"
         );
     }
 

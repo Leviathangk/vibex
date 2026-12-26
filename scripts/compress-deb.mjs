@@ -1,12 +1,14 @@
 import { spawnSync } from "node:child_process";
 import {
+  lstatSync,
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { gunzipSync } from "node:zlib";
 
@@ -24,6 +26,8 @@ const AR_HEADER_BYTES = 60;
 const AR_NAME_BYTES = 16;
 const MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
 const XZ_PRESET = "-9";
+const XZ_TIMEOUT_MS = 600_000;
+let tempSeq = 0;
 
 function isDeb(path) {
   return path.toLowerCase().endsWith(".deb");
@@ -104,13 +108,24 @@ function writeAr(members) {
 function xzCompress(data) {
   const result = spawnSync("xz", ["--compress", "--stdout", XZ_PRESET, "--threads=0"], {
     input: data,
-    maxBuffer: MAX_ARCHIVE_BYTES
+    maxBuffer: MAX_ARCHIVE_BYTES,
+    timeout: XZ_TIMEOUT_MS
   });
   if (result.error) {
+    if (result.error.code === "ETIMEDOUT") {
+      throw new Error(`xz timed out after ${XZ_TIMEOUT_MS}ms while repacking the deb payload`);
+    }
     throw new Error(`xz is required to repack the deb payload: ${result.error.message}`);
   }
+  if (result.signal) {
+    throw new Error(
+      `xz terminated by signal ${result.signal}: ${(result.stderr ?? "").toString().trim()}`
+    );
+  }
   if (result.status !== 0) {
-    throw new Error(`xz exited with status ${result.status}: ${result.stderr.toString().trim()}`);
+    throw new Error(
+      `xz exited with status ${result.status}: ${(result.stderr ?? "").toString().trim()}`
+    );
   }
   return result.stdout;
 }
@@ -197,8 +212,26 @@ export function normalizeControlTarVersion(tarBuffer) {
  * Returns `null` when the archive is already xz-compressed, so packaging steps
  * that run the script twice stay idempotent.
  */
-export function compressDebPackage(path) {
+export function compressDebPackage(path, options = {}) {
+  const {
+    maxArchiveBytes = MAX_ARCHIVE_BYTES,
+    maxDecompressedBytes = MAX_ARCHIVE_BYTES
+  } = options ?? {};
+  const stats = lstatSync(path);
+  if (stats.isSymbolicLink() || !stats.isFile()) {
+    throw new Error(`refusing non-regular .deb path: ${path}`);
+  }
+  if (stats.size > maxArchiveBytes) {
+    throw new Error(
+      `.deb archive exceeds maximum allowed size (${maxArchiveBytes} bytes): ${path}`
+    );
+  }
   const original = readFileSync(path);
+  if (original.length > maxArchiveBytes) {
+    throw new Error(
+      `.deb archive exceeds maximum allowed size (${maxArchiveBytes} bytes): ${path}`
+    );
+  }
   const members = parseAr(original);
   const replacements = new Map([
     ["control.tar.gz", "control.tar.xz"],
@@ -208,7 +241,7 @@ export function compressDebPackage(path) {
   for (const member of members) {
     const replacement = replacements.get(member.name);
     if (!replacement) continue;
-    let tar = gunzipSync(member.data);
+    let tar = gunzipSync(member.data, { maxOutputLength: maxDecompressedBytes });
     if (member.name === "control.tar.gz") {
       tar = normalizeControlTarVersion(tar);
     }
@@ -218,9 +251,23 @@ export function compressDebPackage(path) {
   }
   if (!changed) return null;
   const compressed = writeAr(members);
-  const temporary = `${path}.tmp`;
-  writeFileSync(temporary, compressed);
-  renameSync(temporary, path);
+  const seq = (tempSeq += 1);
+  const temporary = join(
+    dirname(path),
+    `.${basename(path)}.tmp-${process.pid}-${Date.now()}-${seq}`
+  );
+  try {
+    writeFileSync(temporary, compressed, { flag: "wx" });
+    if (statSync(temporary).size <= 0) {
+      throw new Error(`compressed archive written to ${temporary} is empty`);
+    }
+    renameSync(temporary, path);
+  } catch (error) {
+    if (error?.code !== "EEXIST") {
+      rmSync(temporary, { force: true });
+    }
+    throw error;
+  }
   return { before: original.length, after: compressed.length };
 }
 

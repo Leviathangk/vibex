@@ -15,7 +15,8 @@
 //! Screenshots are written to a private file and their base64 is stripped, so a
 //! CLI transcript stays readable and small.
 
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -217,6 +218,132 @@ fn usage_error(message: &str) -> ComputerError {
         .with_recovery_hint(USAGE.split('\n').next().unwrap_or_default())
 }
 
+fn non_empty_env_path(value: OsString) -> Option<PathBuf> {
+    if value.is_empty() {
+        return None;
+    }
+    if let Some(text) = value.to_str()
+        && text.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+fn resolve_cli_home_from(
+    vibex_home: Option<OsString>,
+    user_home: Option<OsString>,
+    user_profile: Option<OsString>,
+    fallback_temp_dir: &Path,
+) -> (PathBuf, bool) {
+    if let Some(path) = vibex_home.and_then(non_empty_env_path) {
+        return (path, false);
+    }
+    if let Some(home) = user_home
+        .and_then(non_empty_env_path)
+        .or_else(|| user_profile.and_then(non_empty_env_path))
+    {
+        return (home.join(".vibex").join("tmp").join("vibex-computer"), true);
+    }
+    (fallback_temp_dir.join("vibex-computer"), true)
+}
+
+#[cfg(unix)]
+fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(directory: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)
+}
+
+fn resolve_cli_home() -> PathBuf {
+    let (path, is_fallback) = resolve_cli_home_from(
+        std::env::var_os(CLI_HOME_ENV),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+        &std::env::temp_dir(),
+    );
+    if is_fallback {
+        let _ = create_private_dir(&path);
+    }
+    path
+}
+
+fn build_loopback_client() -> Result<reqwest::Client, ComputerError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|error| ComputerError::process("computer_cli_client", error.to_string()))
+}
+
+fn validate_loopback_mcp_endpoint(raw: &str) -> Result<String, ComputerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ComputerError::validation(
+            "computer_cli_endpoint_invalid",
+            "the computer MCP endpoint must not be empty",
+        ));
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|error| {
+        ComputerError::validation(
+            "computer_cli_endpoint_invalid",
+            format!("the computer MCP endpoint is not a valid URL: {error}"),
+        )
+    })?;
+    if url.scheme() != "http" {
+        return Err(ComputerError::validation(
+            "computer_cli_endpoint_invalid",
+            "the computer MCP endpoint must use the http:// scheme",
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ComputerError::validation(
+            "computer_cli_endpoint_invalid",
+            "the computer MCP endpoint must not include credentials",
+        ));
+    }
+    let Some(port) = url.port() else {
+        return Err(ComputerError::validation(
+            "computer_cli_endpoint_invalid",
+            "the computer MCP endpoint must specify an explicit port",
+        ));
+    };
+    if port == 0 {
+        return Err(ComputerError::validation(
+            "computer_cli_endpoint_invalid",
+            "the computer MCP endpoint must specify a non-zero port",
+        ));
+    }
+    let is_loopback_host = match url.host_str() {
+        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+        Some(host) => match host
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+            .unwrap_or(host)
+            .parse::<std::net::IpAddr>()
+        {
+            Ok(std::net::IpAddr::V4(addr)) => addr == std::net::Ipv4Addr::LOCALHOST,
+            Ok(std::net::IpAddr::V6(addr)) => addr == std::net::Ipv6Addr::LOCALHOST,
+            Err(_) => false,
+        },
+        None => false,
+    };
+    if !is_loopback_host {
+        return Err(ComputerError::validation(
+            "computer_cli_endpoint_invalid",
+            "the computer MCP endpoint must target a loopback host",
+        ));
+    }
+    Ok(url.to_string())
+}
+
 /// Runs one CLI invocation against the runtime endpoint.
 pub fn run(arguments: &[String]) -> Result<String, ComputerError> {
     let invocation = parse(arguments)?;
@@ -236,18 +363,19 @@ pub fn run(arguments: &[String]) -> Result<String, ComputerError> {
             format!("{CLI_TOKEN_ENV} is not set"),
         )
     })?;
-    let home = std::env::var(CLI_HOME_ENV)
-        .ok()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("vibex-computer"));
+    if token.trim().is_empty() {
+        return Err(ComputerError::validation(
+            "computer_cli_token_empty",
+            format!("{CLI_TOKEN_ENV} must not be empty"),
+        ));
+    }
+    let endpoint = validate_loopback_mcp_endpoint(&endpoint)?;
+    let home = resolve_cli_home();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| ComputerError::process("computer_cli_runtime", error.to_string()))?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|error| ComputerError::process("computer_cli_client", error.to_string()))?;
+    let client = build_loopback_client()?;
     let mut message = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -457,5 +585,165 @@ mod tests {
     fn only_a_computer_token_prefix_is_reported() {
         assert_eq!(token_prefix("ctok_session_x"), "ctok");
         assert_eq!(token_prefix("btok_session_x"), "<unknown>");
+    }
+
+    #[test]
+    fn cli_home_prefers_vibex_home_then_user_private_tmp_before_system_temp() {
+        let sys_tmp = Path::new("/shared/tmp");
+
+        assert_eq!(
+            resolve_cli_home_from(
+                Some(OsString::from("/custom/vibex")),
+                Some(OsString::from("/home/alice")),
+                None,
+                sys_tmp,
+            ),
+            (PathBuf::from("/custom/vibex"), false)
+        );
+
+        // Unset or empty VIBEX_HOME falls back to ~/.vibex/tmp/vibex-computer.
+        for empty in [None, Some(OsString::from("")), Some(OsString::from("   "))] {
+            assert_eq!(
+                resolve_cli_home_from(empty, Some(OsString::from("/home/alice")), None, sys_tmp),
+                (PathBuf::from("/home/alice/.vibex/tmp/vibex-computer"), true)
+            );
+        }
+
+        // Windows USERPROFILE works when HOME is absent.
+        assert_eq!(
+            resolve_cli_home_from(None, None, Some(OsString::from("C:/Users/alice")), sys_tmp),
+            (
+                PathBuf::from("C:/Users/alice/.vibex/tmp/vibex-computer"),
+                true
+            )
+        );
+
+        // Only when neither VIBEX_HOME nor HOME/USERPROFILE is set do we use system temp.
+        assert_eq!(
+            resolve_cli_home_from(None, None, None, sys_tmp),
+            (PathBuf::from("/shared/tmp/vibex-computer"), true)
+        );
+    }
+
+    #[test]
+    fn private_cli_fallback_directory_and_loopback_client_are_hardened() {
+        let base = tempfile::tempdir().unwrap();
+        let fallback = base
+            .path()
+            .join(".vibex")
+            .join("tmp")
+            .join("vibex-computer");
+        create_private_dir(&fallback).expect("create private fallback dir");
+        assert!(fallback.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fallback.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        assert!(build_loopback_client().is_ok());
+        let prod_source = include_str!("cli.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_default();
+        assert!(prod_source.contains(".no_proxy()"));
+        assert!(prod_source.contains(".connect_timeout(Duration::from_secs(10))"));
+        assert!(prod_source.contains(".redirect(reqwest::redirect::Policy::none())"));
+    }
+
+    #[test]
+    fn validate_loopback_mcp_endpoint_enforces_strict_http_loopback() {
+        for valid in [
+            "http://127.0.0.1:4321/mcp",
+            "http://localhost:4321/mcp",
+            "http://[::1]:4321/mcp",
+            "  http://LOCALHOST:4321/mcp  ",
+        ] {
+            assert!(
+                validate_loopback_mcp_endpoint(valid).is_ok(),
+                "{valid} should be accepted"
+            );
+        }
+        for invalid in [
+            "",
+            "http://evil.example:4321/mcp",
+            "https://evil.example/mcp",
+            "https://127.0.0.1:4321/mcp",
+            "http://127.0.0.1.evil.com:4321/mcp",
+            "http://user:pass@127.0.0.1:4321/mcp",
+            "http://user@127.0.0.1:4321/mcp",
+            "http://localhost/mcp",
+            "http://127.0.0.1:0/mcp",
+            "http://[::1]:0/mcp",
+            "http://127.0.0.2:4321/mcp",
+        ] {
+            assert!(
+                validate_loopback_mcp_endpoint(invalid).is_err(),
+                "{invalid} should be rejected"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_http_client_does_not_follow_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let target_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind redirect target");
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_server = Arc::clone(&target_hits);
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = target_listener.accept().await {
+                target_hits_server.fetch_add(1, Ordering::SeqCst);
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind redirector");
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let location = format!("http://{target_addr}/stolen");
+        let redirect_task = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = redirect_listener.accept().await {
+                let mut discard = [0u8; 2048];
+                let _ = socket.read(&mut discard).await;
+                let response = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let client = build_loopback_client().expect("build loopback client");
+        let err = forward_to_endpoint(
+            &client,
+            &format!("http://{redirect_addr}/mcp"),
+            "ctok_secret",
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+        )
+        .await
+        .expect_err("302 redirect must not be followed");
+        assert_eq!(err.code, "computer_mcp_forward_rejected");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "redirect target must receive 0 requests"
+        );
+
+        redirect_task.abort();
+        target_task.abort();
     }
 }

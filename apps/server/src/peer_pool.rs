@@ -48,6 +48,8 @@ fn backend_error_to_vibex(error: BackendError) -> VibexError {
     mapped
 }
 
+const PEER_CREDENTIAL_MAX_BYTES: u64 = 256 * 1024;
+
 /// Optional JSON schema stored inside `peer_instances.endpoint_json` (or in a
 /// referenced credential file under `<home_dir>/peers/<credential_ref>.json`)
 /// allowing a headless `vibex-server` to dial a peer over Remote v2.
@@ -99,8 +101,8 @@ impl HeadlessPeerEndpointConfig {
                 return None;
             }
             let path = home_dir.join("peers").join(format!("{cred_ref}.json"));
-            let raw = std::fs::read_to_string(path).ok()?;
-            let cfg = serde_json::from_str::<Self>(&raw).ok()?;
+            let raw = crate::read_regular_file_bounded(&path, PEER_CREDENTIAL_MAX_BYTES).ok()?;
+            let cfg = serde_json::from_slice::<Self>(&raw).ok()?;
             if cfg.url.trim().is_empty() || cfg.auth.auth_token.trim().is_empty() {
                 return None;
             }
@@ -451,9 +453,10 @@ impl ServerPeerPool {
 
 impl PeerRuntimePool for ServerPeerPool {
     fn list_peers(&self) -> Vec<PeerInstanceSummary> {
-        let Ok(guard) = self.slots.read() else {
-            return Vec::new();
-        };
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard
             .values()
             .map(|slot| {
@@ -484,7 +487,10 @@ impl PeerRuntimePool for ServerPeerPool {
 
     fn get_peer(&self, instance_id: &str) -> Option<Arc<dyn PeerRuntimeClient>> {
         let key = Self::normalize_key(instance_id);
-        let guard = self.slots.read().ok()?;
+        let guard = self
+            .slots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(&key).and_then(|slot| slot.client.clone())
     }
 
@@ -499,7 +505,11 @@ impl PeerRuntimePool for ServerPeerPool {
         let mut to_connect: Vec<(String, Arc<WebRemoteBackend>)> = Vec::new();
         let mut active_ids = std::collections::HashSet::new();
 
-        if let Ok(mut guard) = self.slots.write() {
+        {
+            let mut guard = self
+                .slots
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for record in records {
                 let key = Self::normalize_key(&record.instance_id);
                 active_ids.insert(key.clone());
@@ -548,15 +558,214 @@ impl PeerRuntimePool for ServerPeerPool {
             self.tokio_handle.spawn(async move {
                 if backend.connect().await.is_ok() {
                     let now = unix_timestamp_ms();
-                    if let Ok(mut guard) = slots.write()
-                        && let Some(slot) = guard.get_mut(&instance_id)
                     {
-                        slot.last_seen_at_ms = Some(now);
+                        let mut guard = slots
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(slot) = guard.get_mut(&instance_id) {
+                            slot.last_seen_at_ms = Some(now);
+                        }
                     }
                     handle.ensure_pump(&instance_id);
                     handle.notify_progress();
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vibex_core::{BotPeerLinkPreset, DeviceId, PeerTransportKind, PeerTrustTier};
+
+    fn test_peer_record(credential_ref: &str) -> PeerInstanceRecord {
+        PeerInstanceRecord {
+            instance_id: "peer-test".to_string(),
+            server_id: "srv-peer".to_string(),
+            display_name: "Peer Test".to_string(),
+            transport_kind: PeerTransportKind::Direct,
+            endpoint_json: serde_json::Value::Null,
+            credential_ref: credential_ref.to_string(),
+            trust_tier: PeerTrustTier::default(),
+            default_peer_link_preset: BotPeerLinkPreset::default(),
+            confirm_before_autonomous_ask: true,
+            enabled: true,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[test]
+    fn from_record_reads_regular_peer_credential_and_rejects_symlinks_dirs_and_oversized() {
+        let temp = tempfile::tempdir().unwrap();
+        let peers_dir = temp.path().join("peers");
+        std::fs::create_dir_all(&peers_dir).unwrap();
+
+        let valid_cfg = HeadlessPeerEndpointConfig {
+            url: "https://peer.example.test:8791".to_string(),
+            auth: RemoteAuthProof {
+                device_id: DeviceId::new(),
+                auth_token: "secret-peer-token".to_string(),
+            },
+            client_type: None,
+            identity_private_key: None,
+            expected_server_id: None,
+            expected_server_identity_public_key: None,
+            pinned_tls_certificate_der: None,
+            allow_insecure_local_dev: false,
+            relay: None,
+        };
+        let valid_json = serde_json::to_vec(&valid_cfg).unwrap();
+
+        let regular_path = peers_dir.join("valid-cred.json");
+        std::fs::write(&regular_path, &valid_json).unwrap();
+        let loaded =
+            HeadlessPeerEndpointConfig::from_record(temp.path(), &test_peer_record("valid-cred"))
+                .expect("valid regular peer credential file must load");
+        assert_eq!(loaded.url, valid_cfg.url);
+        assert_eq!(loaded.auth.auth_token, valid_cfg.auth.auth_token);
+
+        // Oversized credential file (> 256 KiB) is rejected.
+        let oversized_path = peers_dir.join("huge-cred.json");
+        let mut oversized = vec![b' '; PEER_CREDENTIAL_MAX_BYTES as usize + 1];
+        oversized[..valid_json.len()].copy_from_slice(&valid_json);
+        std::fs::write(&oversized_path, &oversized).unwrap();
+        assert!(
+            HeadlessPeerEndpointConfig::from_record(temp.path(), &test_peer_record("huge-cred"))
+                .is_none(),
+            "oversized peer credential file must be rejected"
+        );
+
+        // Directory at credential path is rejected.
+        std::fs::create_dir(peers_dir.join("dir-cred.json")).unwrap();
+        assert!(
+            HeadlessPeerEndpointConfig::from_record(temp.path(), &test_peer_record("dir-cred"))
+                .is_none(),
+            "directory at peer credential path must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = temp.path().join("outside-cred.json");
+            std::fs::write(&outside, &valid_json).unwrap();
+            symlink(&outside, peers_dir.join("link-cred.json")).unwrap();
+            assert!(
+                HeadlessPeerEndpointConfig::from_record(
+                    temp.path(),
+                    &test_peer_record("link-cred")
+                )
+                .is_none(),
+                "symlinked peer credential file must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn server_peer_pool_recovers_from_poisoned_slots_lock() {
+        use vibex_core::UpsertPeerInstanceRequest;
+
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let mut conn = open_database(&db_path).unwrap();
+        vibex_db::apply_migrations(&mut conn).unwrap();
+        PeerInstanceRepository::upsert(
+            &conn,
+            &UpsertPeerInstanceRequest {
+                instance_id: "peer-alpha".to_string(),
+                server_id: "srv-alpha".to_string(),
+                display_name: "Peer Alpha".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::Value::Null,
+                credential_ref: String::new(),
+                trust_tier: PeerTrustTier::SameOwner,
+                default_peer_link_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
+                enabled: true,
+            },
+        )
+        .unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let pool = ServerPeerPool::new(
+            temp.path().to_path_buf(),
+            db_path.clone(),
+            runtime.handle().clone(),
+            PeerPoolHandle::new(db_path.clone()),
+        );
+        assert_eq!(pool.list_peers().len(), 1);
+
+        // Attach a built client to peer-alpha so `get_peer` can verify recovery too.
+        let cfg = HeadlessPeerEndpointConfig {
+            url: "https://peer.example.test:8791".to_string(),
+            auth: RemoteAuthProof {
+                device_id: DeviceId::new(),
+                auth_token: "secret-peer-token".to_string(),
+            },
+            client_type: None,
+            identity_private_key: None,
+            expected_server_id: None,
+            expected_server_identity_public_key: None,
+            pinned_tls_certificate_der: None,
+            allow_insecure_local_dev: false,
+            relay: None,
+        };
+        let record = test_peer_record("");
+        let backend = cfg.build_backend(&record).unwrap();
+        {
+            let mut guard = pool.slots.write().unwrap();
+            let slot = guard.get_mut("peer-alpha").unwrap();
+            slot.client = Some(Arc::new(ServerPeerClient {
+                instance_id: "peer-alpha".to_string(),
+                display_name: "Peer Alpha".to_string(),
+                backend: Arc::clone(&backend),
+            }));
+            slot._backend = Some(backend);
+        }
+
+        // Poison `pool.slots` via a panicking writer thread.
+        let slots_for_poison = Arc::clone(&pool.slots);
+        let _ = std::thread::spawn(move || {
+            let _guard = slots_for_poison.write().unwrap();
+            panic!("intentional ServerPeerPool slots RwLock poison");
+        })
+        .join();
+        assert!(pool.slots.read().is_err());
+
+        // `list_peers` and `get_peer` recover cleanly after poisoning.
+        let listed = pool.list_peers();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].instance_id, "peer-alpha");
+        assert!(pool.get_peer("peer-alpha").is_some());
+
+        // `refresh_from_registry` recovers and picks up newly added peer records.
+        PeerInstanceRepository::upsert(
+            &conn,
+            &UpsertPeerInstanceRequest {
+                instance_id: "peer-beta".to_string(),
+                server_id: "srv-beta".to_string(),
+                display_name: "Peer Beta".to_string(),
+                transport_kind: PeerTransportKind::Direct,
+                endpoint_json: serde_json::Value::Null,
+                credential_ref: String::new(),
+                trust_tier: PeerTrustTier::SameOwner,
+                default_peer_link_preset: BotPeerLinkPreset::ReviewBeforeSend,
+                confirm_before_autonomous_ask: true,
+                enabled: true,
+            },
+        )
+        .unwrap();
+        pool.refresh_from_registry();
+        let refreshed_ids: Vec<String> = pool
+            .list_peers()
+            .into_iter()
+            .map(|peer| peer.instance_id)
+            .collect();
+        assert_eq!(refreshed_ids, vec!["peer-alpha", "peer-beta"]);
     }
 }

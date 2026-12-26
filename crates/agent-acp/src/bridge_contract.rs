@@ -33,6 +33,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_PROMPT_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 const MCP_MARKER_TIMEOUT: Duration = Duration::from_secs(20);
 const CANCEL_DELAY: Duration = Duration::from_millis(300);
+const MAX_BRIDGE_STDOUT_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct BridgeContractMcpFixture {
@@ -181,14 +182,7 @@ impl AcpBridgeContractRunner {
         self.verify_set_model(descriptor, connection, &session_id, &session_new, results)
             .await;
 
-        let attachment_path = workspace.join("bridge-contract-attachment.txt");
-        fs::write(&attachment_path, b"vibex bridge contract attachment\n").map_err(|error| {
-            VibexError::storage(
-                "acp_bridge_contract_attachment_write_failed",
-                "ACP bridge contract attachment fixture could not be written",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        let attachment_path = write_bridge_contract_attachment(workspace)?;
         let prompt = vec![
             json!({
                 "type": "text",
@@ -676,9 +670,9 @@ impl BridgeConnection {
             Arc::clone(&pending),
             Arc::clone(&permission_requests),
         ));
+        let mut stderr = stderr;
         let stderr_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(_line)) = lines.next_line().await {}
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         });
         Ok(Self {
             child,
@@ -721,7 +715,7 @@ impl BridgeConnection {
         let (sender, receiver) = oneshot::channel();
         self.pending
             .lock()
-            .map_err(|_| contract_lock_error())?
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id, sender);
         let message = json!({
             "jsonrpc": "2.0",
@@ -732,7 +726,7 @@ impl BridgeConnection {
         if let Err(error) = write_json_line(&self.stdin, &message).await {
             self.pending
                 .lock()
-                .map_err(|_| contract_lock_error())?
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&id);
             return Err(error);
         }
@@ -753,9 +747,10 @@ impl BridgeConnection {
                 ));
             }
             Err(_) => {
-                if let Ok(mut requests) = self.pending.lock() {
-                    requests.remove(&pending.id);
-                }
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&pending.id);
                 return Err(VibexError::process(
                     "acp_bridge_contract_request_timeout",
                     "ACP bridge contract request timed out",
@@ -830,27 +825,127 @@ fn rpc_error_is_blocked(error: &Value) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-async fn read_adapter_output<R>(
+enum BoundedLineOutcome {
+    Line,
+    OversizedDiscarded,
+    Eof,
+}
+
+async fn read_bounded_line<R>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLineOutcome>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    buf.clear();
+    let mut oversized = false;
+    let mut saw_any = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !saw_any {
+                return Ok(BoundedLineOutcome::Eof);
+            }
+            if oversized {
+                return Ok(BoundedLineOutcome::OversizedDiscarded);
+            }
+            break;
+        }
+        saw_any = true;
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let segment = available[..newline_pos]
+                .strip_suffix(b"\r")
+                .unwrap_or(&available[..newline_pos]);
+            if !oversized {
+                if buf.len().saturating_add(segment.len()) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                    buf.shrink_to(0);
+                } else {
+                    buf.extend_from_slice(segment);
+                }
+            }
+            reader.consume(newline_pos + 1);
+            if oversized {
+                return Ok(BoundedLineOutcome::OversizedDiscarded);
+            }
+            break;
+        }
+
+        let len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(len) > max_bytes {
+                oversized = true;
+                buf.clear();
+                buf.shrink_to(0);
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(len);
+    }
+
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(BoundedLineOutcome::Line)
+}
+
+async fn read_adapter_output<R, W>(
     stdout: R,
-    stdin: Arc<AsyncMutex<ChildStdin>>,
+    stdin: Arc<AsyncMutex<W>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     permission_requests: Arc<AtomicU64>,
 ) where
     R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+    read_adapter_output_with_limit(
+        stdout,
+        stdin,
+        pending,
+        permission_requests,
+        MAX_BRIDGE_STDOUT_LINE_BYTES,
+    )
+    .await;
+}
+
+async fn read_adapter_output_with_limit<R, W>(
+    stdout: R,
+    stdin: Arc<AsyncMutex<W>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    permission_requests: Arc<AtomicU64>,
+    max_line_bytes: usize,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(stdout);
+    let mut line_buf = Vec::new();
+    while let Ok(outcome) = read_bounded_line(&mut reader, &mut line_buf, max_line_bytes).await {
+        match outcome {
+            BoundedLineOutcome::Eof => break,
+            BoundedLineOutcome::OversizedDiscarded => continue,
+            BoundedLineOutcome::Line => {}
+        }
+        let Ok(message) = serde_json::from_slice::<Value>(&line_buf) else {
             continue;
         };
         let _decoded = decode_incoming(&message);
         if message.get("method").is_none() {
             let id = message.get("id").and_then(Value::as_u64);
-            if let Some(id) = id
-                && let Ok(mut requests) = pending.lock()
-                && let Some(sender) = requests.remove(&id)
-            {
-                let _ = sender.send(message);
+            if let Some(id) = id {
+                let sender = pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .remove(&id);
+                if let Some(sender) = sender {
+                    let _ = sender.send(message);
+                }
             }
             continue;
         }
@@ -907,7 +1002,10 @@ fn permission_denied_response(request: &Value) -> Value {
     })
 }
 
-async fn write_json_line(stdin: &Arc<AsyncMutex<ChildStdin>>, message: &Value) -> VibexResult<()> {
+async fn write_json_line<W>(stdin: &Arc<AsyncMutex<W>>, message: &Value) -> VibexResult<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut bytes = serde_json::to_vec(message).map_err(|error| {
         VibexError::validation(
             "acp_bridge_contract_request_encode_failed",
@@ -1073,6 +1171,22 @@ async fn wait_for_marker(path: &Path, wait: Duration) -> bool {
     .is_ok()
 }
 
+fn write_bridge_contract_attachment(workspace: &Path) -> VibexResult<PathBuf> {
+    let attachment_path = workspace.join("bridge-contract-attachment.txt");
+    crate::private_fs::write_private_runtime_file_atomic(
+        &attachment_path,
+        b"vibex bridge contract attachment\n",
+    )
+    .map_err(|error| {
+        VibexError::storage(
+            "acp_bridge_contract_attachment_write_failed",
+            "ACP bridge contract attachment fixture could not be written",
+        )
+        .with_diagnostic("error", error.code)
+    })?;
+    Ok(attachment_path)
+}
+
 fn validate_contract_workspace(workspace: &Path) -> VibexResult<()> {
     if !workspace.is_absolute() || !workspace.is_dir() {
         return Err(VibexError::validation(
@@ -1081,13 +1195,6 @@ fn validate_contract_workspace(workspace: &Path) -> VibexResult<()> {
         ));
     }
     Ok(())
-}
-
-fn contract_lock_error() -> VibexError {
-    VibexError::provider(
-        "acp_bridge_contract_lock_poisoned",
-        "ACP bridge contract pending request state could not be locked",
-    )
 }
 
 #[cfg(test)]
@@ -1165,5 +1272,152 @@ mod tests {
     async fn marker_wait_is_bounded() {
         let temp = TempDir::new().unwrap();
         assert!(!wait_for_marker(&temp.path().join("missing"), Duration::from_millis(5)).await);
+    }
+
+    #[test]
+    fn bridge_contract_attachment_writes_atomically_with_0600_and_rejects_symlinks() {
+        let temp = TempDir::new().unwrap();
+        let written = write_bridge_contract_attachment(temp.path()).unwrap();
+        assert_eq!(written, temp.path().join("bridge-contract-attachment.txt"));
+        assert_eq!(
+            fs::read(&written).unwrap(),
+            b"vibex bridge contract attachment\n"
+        );
+        assert!(fs::read_dir(temp.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")
+        }));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert_eq!(
+                fs::metadata(&written).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+
+            let symlink_dir = TempDir::new().unwrap();
+            let victim = temp.path().join("outside-victim.txt");
+            fs::write(&victim, b"untouched").unwrap();
+            symlink(
+                &victim,
+                symlink_dir.path().join("bridge-contract-attachment.txt"),
+            )
+            .unwrap();
+            let err = write_bridge_contract_attachment(symlink_dir.path()).unwrap_err();
+            assert_eq!(err.code, "acp_bridge_contract_attachment_write_failed");
+            assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_adapter_output_recovers_poisoned_pending_mutex() {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().unwrap().insert(7, tx);
+
+        let poisoned_ref = Arc::clone(&pending);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_ref.lock().unwrap();
+            panic!("intentional pending map poison");
+        })
+        .join();
+        assert!(pending.is_poisoned());
+
+        let stdout = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n";
+        let stdin = Arc::new(AsyncMutex::new(tokio::io::sink()));
+        let permission_requests = Arc::new(AtomicU64::new(0));
+        read_adapter_output(
+            &stdout[..],
+            stdin,
+            Arc::clone(&pending),
+            permission_requests,
+        )
+        .await;
+
+        let delivered = rx
+            .await
+            .expect("response must be delivered even after pending mutex poison");
+        assert_eq!(delivered["result"]["ok"], true);
+        assert!(
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_adapter_output_discards_oversized_newline_free_line_and_resumes() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct OversizedThenValidReader {
+            prefix_remaining: usize,
+            tail: &'static [u8],
+            tail_offset: usize,
+            suffix_remaining: usize,
+        }
+
+        impl tokio::io::AsyncRead for OversizedThenValidReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.prefix_remaining > 0 {
+                    let count = self.prefix_remaining.min(buf.remaining()).min(16 * 1024);
+                    buf.initialize_unfilled_to(count).fill(b'x');
+                    buf.advance(count);
+                    self.prefix_remaining -= count;
+                    return Poll::Ready(Ok(()));
+                }
+                if self.tail_offset < self.tail.len() {
+                    let remaining = &self.tail[self.tail_offset..];
+                    let count = remaining.len().min(buf.remaining());
+                    buf.put_slice(&remaining[..count]);
+                    self.tail_offset += count;
+                    return Poll::Ready(Ok(()));
+                }
+                if self.suffix_remaining > 0 {
+                    let count = self.suffix_remaining.min(buf.remaining()).min(16 * 1024);
+                    buf.initialize_unfilled_to(count).fill(b'y');
+                    buf.advance(count);
+                    self.suffix_remaining -= count;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().unwrap().insert(42, tx);
+
+        // Stream a >16 MiB newline-free line, a newline, a valid JSON-RPC response,
+        // and then an unterminated >16 MiB trailing line at EOF.
+        let reader = OversizedThenValidReader {
+            prefix_remaining: MAX_BRIDGE_STDOUT_LINE_BYTES + 64 * 1024,
+            tail: b"\n{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"recovered\":true}}\r\n",
+            tail_offset: 0,
+            suffix_remaining: MAX_BRIDGE_STDOUT_LINE_BYTES + 32 * 1024,
+        };
+        let stdin = Arc::new(AsyncMutex::new(tokio::io::sink()));
+        let permission_requests = Arc::new(AtomicU64::new(0));
+        read_adapter_output(reader, stdin, Arc::clone(&pending), permission_requests).await;
+
+        let delivered = rx
+            .await
+            .expect("valid JSON-RPC line following oversized line must still be delivered");
+        assert_eq!(delivered["result"]["recovered"], true);
+        assert!(
+            pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
     }
 }

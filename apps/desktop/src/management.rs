@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(test)]
 use std::num::IntErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -78,6 +78,164 @@ const MANAGEMENT_AGENT_INSTALL_REMOTE_REFRESH_INTERVAL: Duration = Duration::fro
 /// turns a typed word into one request instead of one per character. Enter and
 /// the Search button still ask immediately.
 const MARKET_AUTO_SEARCH_DEBOUNCE: Duration = Duration::from_millis(300);
+
+static MANAGEMENT_JSON_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_MANAGEMENT_JSON_TEMP_ATTEMPTS: usize = 64;
+const MAX_MANAGEMENT_PREFS_JSON_BYTES: usize = 1024 * 1024;
+
+fn read_management_json_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing to read non-regular management JSON file {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "refusing to read non-regular management JSON file {}",
+                path.display()
+            ),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "management JSON file {} exceeds {max_bytes}-byte limit",
+                path.display()
+            ),
+        ));
+    }
+
+    let initial_capacity = (meta.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "management JSON file {} exceeds {max_bytes}-byte limit",
+                path.display()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn create_unique_private_management_temp(
+    path: &Path,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_MANAGEMENT_JSON_TEMP_ATTEMPTS {
+        let seq = MANAGEMENT_JSON_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary management JSON file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_management_json_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_management_json_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "management JSON path must include a file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_unique_private_management_temp(path, &file_name)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_management_json_replacing(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
 const PROVIDER_OPTION_WEBSITE_URL: &str = "ccSwitchWebsiteUrl";
 const PROVIDER_OPTION_CC_SWITCH_DB_PATH: &str = "ccSwitchDbPath";
 /// The mutation id a models.dev catalogue refresh holds while it runs.
@@ -231,6 +389,14 @@ pub(crate) enum ManagementEvent {
     ApplyPluginTheme {
         light_id: Option<String>,
         dark_id: Option<String>,
+    },
+    /// User scaffolded a new plugin with "Create with AI" and the workbench
+    /// should open a new Agent session pre-populated with the starter prompt.
+    StartPluginAuthoringSession {
+        plugin_id: String,
+        directory: String,
+        prompt: String,
+        is_local: bool,
     },
 }
 
@@ -473,6 +639,7 @@ pub struct ManagementCenter {
     /// so live theme try-on previews can always stage Theme Pack v2 assets
     /// locally for the desktop shell.
     local_home_dir: Option<PathBuf>,
+    authority_storage_key: Option<String>,
     /// Authority-agnostic handle for the sections whose Remote v2 contract is
     /// implemented. A paired runtime leaves `runtime` empty, so these sections
     /// are the only ones that can drive a headless authority.
@@ -1075,6 +1242,7 @@ impl ManagementCenter {
         Self {
             runtime: None,
             local_home_dir: None,
+            authority_storage_key: None,
             backend: None,
             terminal_transport: None,
             navigation: ManagementNavigation::default(),
@@ -1330,6 +1498,10 @@ impl ManagementCenter {
         self.gateway_refresh_task = None;
         self.gateway_name_editing = false;
         self.gateway_name_error = None;
+        self.provider_favorites.clear();
+        self.provider_favorites_path = None;
+        self.dismissed_user_presets.clear();
+        self.dismissed_user_presets_path = None;
         self.providers.clear();
         self.provider_bindings.clear();
         self.model_routes.clear();
@@ -1492,6 +1664,10 @@ impl ManagementCenter {
         self.local_home_dir = Some(home_dir);
     }
 
+    pub fn set_authority_storage_key(&mut self, key: Option<String>) {
+        self.authority_storage_key = key;
+    }
+
     /// Installs the authority-agnostic backend handle.
     ///
     /// A local authority also installs `runtime`; a paired remote authority
@@ -1652,6 +1828,7 @@ impl ManagementCenter {
             self.reset_for_instance_switch(cx);
         }
         self.local_home_dir = Some(runtime.config().home_dir.clone());
+        self.authority_storage_key = None;
         self.runtime = Some(runtime);
         self.error = None;
         self.notice = None;
@@ -8411,16 +8588,39 @@ impl ManagementCenter {
         }));
     }
 
-    fn ensure_provider_favorites_loaded(&mut self) {
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
+    fn management_prefs_dir(&self) -> Option<PathBuf> {
+        if let Some(runtime) = self.runtime.as_ref() {
+            return Some(runtime.config().home_dir.clone());
+        }
+        let local_home = self.local_home_dir.as_ref()?;
+        let scope = self
+            .authority_storage_key
+            .as_deref()
+            .unwrap_or("remote")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        let scope = if scope.is_empty() {
+            "remote".to_string()
+        } else {
+            scope
         };
+        Some(local_home.join("remote-management-prefs").join(scope))
+    }
+
+    fn ensure_provider_favorites_loaded(&mut self) {
         if self.provider_favorites_path.is_none() {
-            let path = runtime
-                .config()
-                .home_dir
-                .join("management-provider-favorites.json");
-            if let Ok(bytes) = std::fs::read(&path)
+            let Some(base_dir) = self.management_prefs_dir() else {
+                return;
+            };
+            let path = base_dir.join("management-provider-favorites.json");
+            if let Ok(bytes) = read_management_json_bounded(&path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
                 && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
             {
                 self.provider_favorites = ids.into_iter().collect();
@@ -8436,11 +8636,12 @@ impl ManagementCenter {
         if let Ok(bytes) =
             serde_json::to_vec_pretty(&self.provider_favorites.iter().cloned().collect::<Vec<_>>())
         {
-            let _ = std::fs::write(path, bytes);
+            let _ = write_management_json_atomic(path, &bytes);
         }
     }
 
     fn toggle_provider_favorite(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        self.ensure_provider_favorites_loaded();
         if !self.provider_favorites.remove(&profile_id) {
             self.provider_favorites.insert(profile_id);
         }
@@ -8450,15 +8651,12 @@ impl ManagementCenter {
 
     /// Reads the templates the user removed from the preset library.
     fn ensure_dismissed_user_presets_loaded(&mut self) {
-        let Some(runtime) = self.runtime.as_ref() else {
-            return;
-        };
         if self.dismissed_user_presets_path.is_none() {
-            let path = runtime
-                .config()
-                .home_dir
-                .join("management-provider-preset-dismissals.json");
-            if let Ok(bytes) = std::fs::read(&path)
+            let Some(base_dir) = self.management_prefs_dir() else {
+                return;
+            };
+            let path = base_dir.join("management-provider-preset-dismissals.json");
+            if let Ok(bytes) = read_management_json_bounded(&path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
                 && let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes)
             {
                 self.dismissed_user_presets = ids.into_iter().collect();
@@ -8478,7 +8676,7 @@ impl ManagementCenter {
                 .cloned()
                 .collect::<Vec<_>>(),
         ) {
-            let _ = std::fs::write(path, bytes);
+            let _ = write_management_json_atomic(path, &bytes);
         }
     }
 
@@ -19273,5 +19471,219 @@ mod auto_include_tests {
             assert!(!center.mcp_editor_open);
             assert!(!center.skill_editor_open);
         });
+    }
+
+    fn management_json_tmp_entries(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect()
+    }
+
+    #[test]
+    fn write_management_json_atomic_enforces_0600_overwrites_and_cleans_up_on_rename_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir
+            .path()
+            .join("nested")
+            .join("management-provider-favorites.json");
+
+        write_management_json_atomic(&target, br#"["provider-a"]"#).expect("initial write");
+        assert_eq!(std::fs::read(&target).unwrap(), br#"["provider-a"]"#);
+        assert!(management_json_tmp_entries(target.parent().unwrap()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        write_management_json_atomic(&target, br#"["provider-a","provider-b"]"#)
+            .expect("atomic overwrite");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            br#"["provider-a","provider-b"]"#
+        );
+        assert!(management_json_tmp_entries(target.parent().unwrap()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let blocking_dir = dir.path().join("blocked.json");
+        std::fs::create_dir(&blocking_dir).expect("create blocking dir");
+        assert!(
+            write_management_json_atomic(&blocking_dir, br#"[]"#).is_err(),
+            "rename over existing directory must fail"
+        );
+        assert!(
+            management_json_tmp_entries(dir.path()).is_empty(),
+            "failed write_management_json_atomic must clean up sibling .tmp. files"
+        );
+
+        let err = write_management_json_atomic(Path::new(""), br#"[]"#)
+            .expect_err("empty path must fail with InvalidInput");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by management tests"]
+    fn write_management_json_atomic_bare_relative_helper() {
+        if std::env::var_os("VIBEX_MANAGEMENT_JSON_BARE_RELATIVE").is_none() {
+            return;
+        }
+        let path = Path::new("management-provider-favorites.json");
+        assert_eq!(path.parent(), Some(Path::new("")));
+        write_management_json_atomic(path, br#"["fav-1"]"#)
+            .expect("bare relative management JSON write must succeed");
+    }
+
+    #[test]
+    fn write_management_json_atomic_supports_bare_relative_filename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(dir.path())
+            .args([
+                "--exact",
+                "management::auto_include_tests::write_management_json_atomic_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_MANAGEMENT_JSON_BARE_RELATIVE", "1")
+            .output()
+            .expect("run management bare relative helper");
+        assert!(
+            output.status.success(),
+            "management bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written = dir.path().join("management-provider-favorites.json");
+        assert_eq!(std::fs::read(&written).unwrap(), br#"["fav-1"]"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&written).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(management_json_tmp_entries(dir.path()).is_empty());
+    }
+
+    #[gpui::test]
+    fn save_provider_favorites_and_dismissed_presets_persist_atomically_0600(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (center, cx) = cx.add_window_view(ManagementCenter::new);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let favorites_path = dir.path().join("management-provider-favorites.json");
+        let dismissals_path = dir
+            .path()
+            .join("management-provider-preset-dismissals.json");
+
+        center.update(cx, |center, _| {
+            center.provider_favorites_path = Some(favorites_path.clone());
+            center.provider_favorites.insert("provider-1".to_string());
+            center.save_provider_favorites();
+
+            center.dismissed_user_presets_path = Some(dismissals_path.clone());
+            center
+                .dismissed_user_presets
+                .insert("preset-src-1".to_string());
+            center.save_dismissed_user_presets();
+        });
+
+        let favs: Vec<String> =
+            serde_json::from_slice(&std::fs::read(&favorites_path).unwrap()).unwrap();
+        assert_eq!(favs, vec!["provider-1".to_string()]);
+        let dismissed: Vec<String> =
+            serde_json::from_slice(&std::fs::read(&dismissals_path).unwrap()).unwrap();
+        assert_eq!(dismissed, vec!["preset-src-1".to_string()]);
+        assert!(management_json_tmp_entries(dir.path()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&favorites_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&dismissals_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn read_management_json_bounded_validates_files_size_dirs_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("management-provider-favorites.json");
+        let payload = br#"["provider-a","provider-b"]"#;
+        write_management_json_atomic(&target, payload).expect("write valid management json");
+
+        let read_back = read_management_json_bounded(&target, MAX_MANAGEMENT_PREFS_JSON_BYTES)
+            .expect("valid regular file should be read");
+        assert_eq!(read_back, payload);
+
+        // Exact limit succeeds, limit - 1 fails with InvalidData.
+        assert_eq!(
+            read_management_json_bounded(&target, payload.len()).expect("exact limit succeeds"),
+            payload
+        );
+        let oversized_err = read_management_json_bounded(&target, payload.len() - 1)
+            .expect_err("oversized management JSON must be rejected");
+        assert_eq!(oversized_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Directories are rejected.
+        let sub_dir = dir.path().join("not-a-file.json");
+        std::fs::create_dir(&sub_dir).expect("create directory");
+        let dir_err = read_management_json_bounded(&sub_dir, MAX_MANAGEMENT_PREFS_JSON_BYTES)
+            .expect_err("directory must be rejected");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+
+        // On Linux, symlinks fail via O_NOFOLLOW and FIFOs fail via O_NONBLOCK without hanging.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let link_path = dir.path().join("favorites-link.json");
+            std::os::unix::fs::symlink(&target, &link_path).expect("create symlink");
+            assert!(
+                read_management_json_bounded(&link_path, MAX_MANAGEMENT_PREFS_JSON_BYTES).is_err(),
+                "symlink must be rejected via O_NOFOLLOW"
+            );
+
+            let fifo_path = dir.path().join("favorites.fifo");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo CString");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let fifo_err =
+                read_management_json_bounded(&fifo_path, MAX_MANAGEMENT_PREFS_JSON_BYTES)
+                    .expect_err("FIFO must be rejected without blocking");
+            assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidData);
+        }
     }
 }

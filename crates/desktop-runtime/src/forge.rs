@@ -317,11 +317,17 @@ impl ForgeHandle {
 
         let cache_key: ReadinessCacheKey = (kind, host.clone(), account_login.clone());
         let now_ms = unix_timestamp_ms();
-        if let Ok(guard) = self.inner.readiness_cache.lock()
-            && let Some(cached) = guard.get(&cache_key)
-            && now_ms < cached.expires_at_ms
         {
-            return Ok((cached.readiness.clone(), cached.capabilities.clone(), repo));
+            let guard = self
+                .inner
+                .readiness_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cached) = guard.get(&cache_key)
+                && now_ms < cached.expires_at_ms
+            {
+                return Ok((cached.readiness.clone(), cached.capabilities.clone(), repo));
+            }
         }
 
         let provider = self
@@ -335,9 +341,12 @@ impl ForgeHandle {
             .map_err(ForgeError::into_vibex_error)?;
         let capabilities = provider.capabilities();
 
-        if readiness.is_ready()
-            && let Ok(mut guard) = self.inner.readiness_cache.lock()
-        {
+        if readiness.is_ready() {
+            let mut guard = self
+                .inner
+                .readiness_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.insert(
                 cache_key,
                 CachedReadiness {
@@ -352,9 +361,11 @@ impl ForgeHandle {
     }
 
     fn invalidate_readiness_for_host(&self, host: &str) {
-        if let Ok(mut guard) = self.inner.readiness_cache.lock() {
-            guard.retain(|(_, h, _), _| !h.eq_ignore_ascii_case(host));
-        }
+        self.inner
+            .readiness_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|(_, h, _), _| !h.eq_ignore_ascii_case(host));
     }
 
     pub async fn get_branch_status(
@@ -2031,7 +2042,6 @@ impl ForgeHandle {
         &self,
         input: SaveForgeGitHubAppProfileInput,
     ) -> VibexResult<SaveForgeGitHubAppProfileOutcome> {
-        const MAX_PEM_FILE_BYTES: u64 = 64 * 1024;
         if input.app_id == 0 {
             return Err(VibexError::validation(
                 "forge_github_app_id_invalid",
@@ -2066,39 +2076,7 @@ impl ForgeHandle {
             .filter(|s| !s.is_empty())
         {
             let expanded = expand_tilde_path(path_raw);
-            let meta = std::fs::metadata(&expanded).map_err(|err| {
-                VibexError::validation(
-                    "forge_github_app_pem_unreadable",
-                    format!(
-                        "cannot access private key file '{}': {err}",
-                        expanded.display()
-                    ),
-                )
-            })?;
-            if !meta.is_file() {
-                return Err(VibexError::validation(
-                    "forge_github_app_pem_not_file",
-                    format!(
-                        "private key path '{}' is not a regular file",
-                        expanded.display()
-                    ),
-                ));
-            }
-            if meta.len() > MAX_PEM_FILE_BYTES {
-                return Err(VibexError::validation(
-                    "forge_github_app_pem_too_large",
-                    "private key file exceeds 64 KiB limit",
-                ));
-            }
-            let content = std::fs::read_to_string(&expanded).map_err(|err| {
-                VibexError::validation(
-                    "forge_github_app_pem_read_failed",
-                    format!(
-                        "failed to read private key file '{}': {err}",
-                        expanded.display()
-                    ),
-                )
-            })?;
+            let content = read_github_app_pem_file_bounded(&expanded, MAX_PEM_FILE_BYTES as usize)?;
             Some(content)
         } else {
             None
@@ -4376,6 +4354,137 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+const MAX_PEM_FILE_BYTES: u64 = 64 * 1024;
+
+fn pem_too_large_error(max_bytes: usize) -> VibexError {
+    let message = if max_bytes as u64 == MAX_PEM_FILE_BYTES {
+        "private key file exceeds 64 KiB limit".to_string()
+    } else {
+        format!("private key file exceeds {max_bytes} byte limit")
+    };
+    VibexError::validation("forge_github_app_pem_too_large", message)
+}
+
+fn read_github_app_pem_file_bounded(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> VibexResult<String> {
+    use std::io::Read as _;
+
+    let max_bytes_u64 = max_bytes as u64;
+    let pre_meta = std::fs::metadata(path).map_err(|err| {
+        VibexError::validation(
+            "forge_github_app_pem_read_failed",
+            format!(
+                "failed to read private key file '{}': {err}",
+                path.display()
+            ),
+        )
+    })?;
+    if !pre_meta.is_file() {
+        return Err(VibexError::validation(
+            "forge_github_app_pem_not_file",
+            format!(
+                "private key path '{}' is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    if pre_meta.len() > max_bytes_u64 {
+        return Err(pem_too_large_error(max_bytes));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+
+    let file = options.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if matches!(err.raw_os_error(), Some(libc::EISDIR | libc::ENXIO)) {
+            return VibexError::validation(
+                "forge_github_app_pem_not_file",
+                format!(
+                    "private key path '{}' is not a regular file",
+                    path.display()
+                ),
+            );
+        }
+        VibexError::validation(
+            "forge_github_app_pem_read_failed",
+            format!(
+                "failed to read private key file '{}': {err}",
+                path.display()
+            ),
+        )
+    })?;
+
+    let opened_meta = file.metadata().map_err(|err| {
+        VibexError::validation(
+            "forge_github_app_pem_read_failed",
+            format!(
+                "failed to read private key file '{}': {err}",
+                path.display()
+            ),
+        )
+    })?;
+    if !opened_meta.is_file() {
+        return Err(VibexError::validation(
+            "forge_github_app_pem_not_file",
+            format!(
+                "private key path '{}' is not a regular file",
+                path.display()
+            ),
+        ));
+    }
+    if opened_meta.len() > max_bytes_u64 {
+        return Err(pem_too_large_error(max_bytes));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(VibexError::validation(
+                "forge_github_app_pem_read_failed",
+                format!(
+                    "failed to read private key file '{}': file changed while opening",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    let initial_cap = usize::try_from(opened_meta.len().min(max_bytes_u64)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(max_bytes_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            VibexError::validation(
+                "forge_github_app_pem_read_failed",
+                format!(
+                    "failed to read private key file '{}': {err}",
+                    path.display()
+                ),
+            )
+        })?;
+    if bytes.len() as u64 > max_bytes_u64 {
+        return Err(pem_too_large_error(max_bytes));
+    }
+
+    String::from_utf8(bytes).map_err(|err| {
+        VibexError::validation(
+            "forge_github_app_pem_read_failed",
+            format!(
+                "failed to read private key file '{}': {err}",
+                path.display()
+            ),
+        )
+    })
+}
+
 fn load_github_app_pem_secret(profile: &ForgeGitHubAppProfile) -> VibexResult<String> {
     vibex_config_switch::secrets::resolve_provider_secret_reference(
         profile.secret_backend,
@@ -4861,5 +4970,171 @@ Also ignore inline `#777` token.
                 .any(|(k, v)| k == "GH_TOKEN" && v == "ghs_test_steward_token_1234567890"),
             "human Repo Hub call must stay on personal gh CLI session"
         );
+    }
+
+    #[test]
+    fn forge_readiness_cache_recovers_from_poisoned_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("vibex.db");
+        {
+            let mut conn = open_database(&db_path).unwrap();
+            vibex_db::apply_migrations(&mut conn).unwrap();
+        }
+        let mock = Arc::new(MockCliRunner::new());
+        let forge = ForgeHandle::with_runner(db_path, mock, Arc::new(RateLimitBreaker::new()));
+
+        let _ = std::thread::spawn({
+            let inner = Arc::clone(&forge.inner);
+            move || {
+                let mut guard = inner.readiness_cache.lock().unwrap();
+                guard.insert(
+                    (ForgeKind::GitHub, "github.com".to_string(), None),
+                    CachedReadiness {
+                        readiness: ForgeReadiness {
+                            kind: ForgeKind::GitHub,
+                            host: "github.com".to_string(),
+                            binary_present: true,
+                            cli_version: Some("2.0.0".to_string()),
+                            version_supported: true,
+                            authenticated: true,
+                            active_login: Some("octocat".to_string()),
+                            missing_scopes: Vec::new(),
+                            rate_limit_reset_at_ms: None,
+                            diagnostic: None,
+                        },
+                        capabilities: ForgeCapabilities::github(),
+                        expires_at_ms: unix_timestamp_ms() + 60_000,
+                    },
+                );
+                guard.insert(
+                    (ForgeKind::GitLab, "gitlab.com".to_string(), None),
+                    CachedReadiness {
+                        readiness: ForgeReadiness {
+                            kind: ForgeKind::GitLab,
+                            host: "gitlab.com".to_string(),
+                            binary_present: true,
+                            cli_version: Some("1.0.0".to_string()),
+                            version_supported: true,
+                            authenticated: true,
+                            active_login: Some("tanuki".to_string()),
+                            missing_scopes: Vec::new(),
+                            rate_limit_reset_at_ms: None,
+                            diagnostic: None,
+                        },
+                        capabilities: ForgeCapabilities::gitlab(),
+                        expires_at_ms: unix_timestamp_ms() + 60_000,
+                    },
+                );
+                panic!("intentional readiness_cache poison");
+            }
+        })
+        .join();
+        assert!(forge.inner.readiness_cache.is_poisoned());
+
+        forge.invalidate_readiness_for_host("github.com");
+        let guard = forge
+            .inner
+            .readiness_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(!guard.contains_key(&(ForgeKind::GitHub, "github.com".to_string(), None)));
+        assert!(guard.contains_key(&(ForgeKind::GitLab, "gitlab.com".to_string(), None)));
+    }
+
+    #[test]
+    fn github_app_pem_file_reader_bounds_size_follows_regular_symlinks_and_rejects_special_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem_body = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----\n";
+
+        // 1. Valid regular PEM file succeeds.
+        let pem_path = dir.path().join("app.pem");
+        std::fs::write(&pem_path, pem_body).unwrap();
+        assert_eq!(
+            read_github_app_pem_file_bounded(&pem_path, MAX_PEM_FILE_BYTES as usize).unwrap(),
+            pem_body
+        );
+
+        // 2. Exact boundary succeeds; +1 byte fails with `forge_github_app_pem_too_large`.
+        let exact_path = dir.path().join("exact.pem");
+        std::fs::write(&exact_path, "a".repeat(MAX_PEM_FILE_BYTES as usize)).unwrap();
+        assert_eq!(
+            read_github_app_pem_file_bounded(&exact_path, MAX_PEM_FILE_BYTES as usize)
+                .unwrap()
+                .len(),
+            MAX_PEM_FILE_BYTES as usize
+        );
+
+        let oversize_path = dir.path().join("oversize.pem");
+        std::fs::write(&oversize_path, "b".repeat(MAX_PEM_FILE_BYTES as usize + 1)).unwrap();
+        let oversize_err =
+            read_github_app_pem_file_bounded(&oversize_path, MAX_PEM_FILE_BYTES as usize)
+                .expect_err("oversized PEM must fail");
+        assert_eq!(oversize_err.code, "forge_github_app_pem_too_large");
+
+        // 3. Directory fails with `forge_github_app_pem_not_file`.
+        let subdir = dir.path().join("pem-dir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let dir_err = read_github_app_pem_file_bounded(&subdir, MAX_PEM_FILE_BYTES as usize)
+            .expect_err("directory must fail");
+        assert_eq!(dir_err.code, "forge_github_app_pem_not_file");
+
+        // 4. Missing file and invalid UTF-8 fail with `forge_github_app_pem_read_failed`.
+        let missing = dir.path().join("missing.pem");
+        let missing_err = read_github_app_pem_file_bounded(&missing, MAX_PEM_FILE_BYTES as usize)
+            .expect_err("missing PEM must fail");
+        assert_eq!(missing_err.code, "forge_github_app_pem_read_failed");
+
+        let invalid_utf8 = dir.path().join("invalid.pem");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        let utf8_err = read_github_app_pem_file_bounded(&invalid_utf8, MAX_PEM_FILE_BYTES as usize)
+            .expect_err("non-UTF-8 PEM must fail");
+        assert_eq!(utf8_err.code, "forge_github_app_pem_read_failed");
+
+        // 5. Unix symlink-to-regular succeeds, while symlink-to-dir, dangling symlink,
+        //    FIFO, and symlink-to-FIFO are rejected cleanly without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let pem_link = dir.path().join("app-link.pem");
+            symlink(&pem_path, &pem_link).unwrap();
+            assert_eq!(
+                read_github_app_pem_file_bounded(&pem_link, MAX_PEM_FILE_BYTES as usize).unwrap(),
+                pem_body
+            );
+
+            let dir_link = dir.path().join("dir-link.pem");
+            symlink(&subdir, &dir_link).unwrap();
+            let dir_link_err =
+                read_github_app_pem_file_bounded(&dir_link, MAX_PEM_FILE_BYTES as usize)
+                    .expect_err("symlink to directory must fail");
+            assert_eq!(dir_link_err.code, "forge_github_app_pem_not_file");
+
+            let dangling_link = dir.path().join("dangling.pem");
+            symlink(&missing, &dangling_link).unwrap();
+            let dangling_err =
+                read_github_app_pem_file_bounded(&dangling_link, MAX_PEM_FILE_BYTES as usize)
+                    .expect_err("dangling symlink must fail");
+            assert_eq!(dangling_err.code, "forge_github_app_pem_read_failed");
+
+            let fifo_path = dir.path().join("key.fifo");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+
+            let fifo_err =
+                read_github_app_pem_file_bounded(&fifo_path, MAX_PEM_FILE_BYTES as usize)
+                    .expect_err("FIFO must fail without blocking");
+            assert_eq!(fifo_err.code, "forge_github_app_pem_not_file");
+
+            let fifo_link = dir.path().join("fifo-link.pem");
+            symlink(&fifo_path, &fifo_link).unwrap();
+            let fifo_link_err =
+                read_github_app_pem_file_bounded(&fifo_link, MAX_PEM_FILE_BYTES as usize)
+                    .expect_err("symlink to FIFO must fail without blocking");
+            assert_eq!(fifo_link_err.code, "forge_github_app_pem_not_file");
+        }
     }
 }

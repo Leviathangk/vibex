@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -93,15 +93,18 @@ impl BrowserHandoffRegistry {
     }
 
     pub fn register_operation(&self, operation_id: &AgentAuthenticationOperationId) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.entry(operation_id.clone()).or_default();
-        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(operation_id.clone())
+            .or_default();
     }
 
     pub fn remove_operation(&self, operation_id: &AgentAuthenticationOperationId) {
-        if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(operation_id);
-        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(operation_id);
     }
 
     pub fn latest(
@@ -110,8 +113,10 @@ impl BrowserHandoffRegistry {
     ) -> Option<AgentAuthBrowserHandoff> {
         self.entries
             .lock()
-            .ok()
-            .and_then(|entries| entries.get(operation_id)?.latest.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(operation_id)?
+            .latest
+            .clone()
     }
 
     pub fn record_captured_url(
@@ -129,7 +134,10 @@ impl BrowserHandoffRegistry {
         }
         let normalized = parsed.to_string();
         let callback = extract_loopback_callback_target(&parsed);
-        let mut entries = self.entries.lock().ok()?;
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = entries.get_mut(operation_id)?;
         // Multiple interception layers (PATH shim, DYLD interposer, stderr/PTY
         // scraper) may observe the same OAuth URL for one operation; deduplicate
@@ -161,12 +169,10 @@ impl BrowserHandoffRegistry {
         request: AgentAuthCallbackForwardRequest,
     ) -> VibexResult<AgentAuthCallbackForwardResponse> {
         let (allowed_ports, default_port) = {
-            let entries = self.entries.lock().map_err(|_| {
-                VibexError::process(
-                    "agent_auth_browser_bridge_poisoned",
-                    "Browser authentication handoff registry lock was poisoned",
-                )
-            })?;
+            let entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(entry) = entries.get(&request.operation_id) else {
                 return Err(VibexError::conflict(
                     "agent_auth_callback_operation_inactive",
@@ -214,21 +220,10 @@ impl BrowserHandoffRegistry {
             _ => None,
         };
 
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(CALLBACK_FORWARD_TIMEOUT)
-            .build()
-            .map_err(|error| {
-                VibexError::process(
-                    "agent_auth_callback_http_client_failed",
-                    "Failed to initialize loopback callback HTTP client",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
+        let client = loopback_callback_http_client()?;
 
         let response = send_loopback_callback(
-            &client,
+            client,
             port,
             &path_and_query,
             &method,
@@ -433,6 +428,40 @@ impl Drop for BrowserLaunchInterceptor {
     }
 }
 
+fn non_empty_absolute_env_path(raw: std::ffi::OsString) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.to_str().is_some_and(|text| text.trim().is_empty()) {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    path.is_absolute().then_some(path)
+}
+
+fn bridge_temp_base_dir_from(
+    tmpdir_env: Option<std::ffi::OsString>,
+    home_env: Option<std::ffi::OsString>,
+    fallback_temp: PathBuf,
+) -> PathBuf {
+    if let Some(tmpdir) = tmpdir_env.and_then(non_empty_absolute_env_path) {
+        return tmpdir;
+    }
+    if let Some(home) = home_env.and_then(non_empty_absolute_env_path) {
+        return home.join("tmp");
+    }
+    fallback_temp
+}
+
+fn bridge_temp_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    let home_env = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home_env = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    bridge_temp_base_dir_from(std::env::var_os("TMPDIR"), home_env, std::env::temp_dir())
+}
+
 fn create_private_bridge_dir(
     operation_id: &AgentAuthenticationOperationId,
 ) -> VibexResult<PathBuf> {
@@ -441,7 +470,7 @@ fn create_private_bridge_dir(
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
         .collect::<String>();
-    let base = std::env::temp_dir().join(format!(
+    let base = bridge_temp_base_dir().join(format!(
         "vibex-auth-bridge-{}-{}-{}",
         std::process::id(),
         suffix,
@@ -452,14 +481,59 @@ fn create_private_bridge_dir(
 }
 
 fn create_private_subdir(path: &Path) -> VibexResult<()> {
-    fs::create_dir_all(path).map_err(|error| {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(VibexError::process(
+                    "agent_auth_browser_bridge_dir_failed",
+                    "Refusing symlink or non-directory for remote browser authentication bridge",
+                )
+                .with_diagnostic("path", path.display().to_string()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            builder.create(path).map_err(|create_error| {
+                VibexError::process(
+                    "agent_auth_browser_bridge_dir_failed",
+                    "Failed to create temporary directory for remote browser authentication bridge",
+                )
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", create_error.to_string())
+            })?;
+        }
+        Err(error) => {
+            return Err(VibexError::process(
+                "agent_auth_browser_bridge_dir_failed",
+                "Failed to inspect temporary directory for remote browser authentication bridge",
+            )
+            .with_diagnostic("path", path.display().to_string())
+            .with_diagnostic("error", error.to_string()));
+        }
+    }
+
+    let metadata = fs::symlink_metadata(path).map_err(|error| {
         VibexError::process(
             "agent_auth_browser_bridge_dir_failed",
-            "Failed to create temporary directory for remote browser authentication bridge",
+            "Failed to verify temporary directory for remote browser authentication bridge",
         )
         .with_diagnostic("path", path.display().to_string())
         .with_diagnostic("error", error.to_string())
     })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(VibexError::process(
+            "agent_auth_browser_bridge_dir_failed",
+            "Refusing symlink or non-directory for remote browser authentication bridge",
+        )
+        .with_diagnostic("path", path.display().to_string()));
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -476,32 +550,66 @@ fn create_private_subdir(path: &Path) -> VibexResult<()> {
 }
 
 #[cfg(unix)]
-fn write_executable_script(path: &Path, content: &str) -> VibexResult<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn write_private_new_file(
+    path: &Path,
+    content: &[u8],
+    mode: u32,
+    write_message: &'static str,
+    chmod_message: &'static str,
+) -> VibexResult<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
-    fs::write(path, content).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write remote browser interceptor shim",
-        )
-        .with_diagnostic("path", path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_chmod_failed",
-            "Failed to mark remote browser interceptor shim executable",
-        )
-        .with_diagnostic("path", path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(path)
+        .map_err(|error| {
+            VibexError::process("agent_auth_browser_shim_write_failed", write_message)
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", error.to_string())
+        })?;
+
+    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(
+            VibexError::process("agent_auth_browser_shim_chmod_failed", chmod_message)
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", error.to_string()),
+        );
+    }
+
+    if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(
+            VibexError::process("agent_auth_browser_shim_write_failed", write_message)
+                .with_diagnostic("path", path.display().to_string())
+                .with_diagnostic("error", error.to_string()),
+        );
+    }
+
     Ok(())
+}
+
+#[cfg(unix)]
+fn write_executable_script(path: &Path, content: &str) -> VibexResult<()> {
+    write_private_new_file(
+        path,
+        content.as_bytes(),
+        0o700,
+        "Failed to write remote browser interceptor shim",
+        "Failed to mark remote browser interceptor shim executable",
+    )
 }
 
 #[cfg(unix)]
 fn install_browser_shims(bin_dir: &Path) -> VibexResult<PathBuf> {
     const SHIM_SCRIPT: &str = r#"#!/bin/sh
 set -eu
+umask 077
 unset DYLD_INSERT_LIBRARIES
 capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
 url=""
@@ -519,13 +627,14 @@ for arg in "$@"; do
 done
 if [ -n "$url" ] && [ -n "$capture_dir" ] && [ -d "$capture_dir" ]; then
   i=0
-  while :; do
+  while [ "$i" -lt 1024 ]; do
     dst="$capture_dir/url_$$_${i}.url"
     tmp="$capture_dir/.url_$$_${i}.tmp"
-    if [ ! -e "$dst" ] && [ ! -e "$tmp" ]; then
-      printf '%s\n' "$url" > "$tmp"
-      mv "$tmp" "$dst"
-      break
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ] && ( set -C; printf '%s\n' "$url" > "$tmp" ) 2>/dev/null; then
+      if mv "$tmp" "$dst" 2>/dev/null; then
+        break
+      fi
+      rm -f "$tmp"
     fi
     i=$((i + 1))
   done
@@ -535,6 +644,7 @@ exit 0
 
     const OSASCRIPT_SHIM_SCRIPT: &str = r#"#!/bin/sh
 set -eu
+umask 077
 unset DYLD_INSERT_LIBRARIES
 capture_dir="${VIBEX_AUTH_BROWSER_CAPTURE_DIR:-}"
 saw_open_location=0
@@ -559,13 +669,14 @@ for arg in "$@"; do
 done
 if [ "$saw_open_location" -eq 1 ] && [ -n "$url" ] && [ -n "$capture_dir" ] && [ -d "$capture_dir" ]; then
   i=0
-  while :; do
+  while [ "$i" -lt 1024 ]; do
     dst="$capture_dir/url_$$_${i}.url"
     tmp="$capture_dir/.url_$$_${i}.tmp"
-    if [ ! -e "$dst" ] && [ ! -e "$tmp" ]; then
-      printf '%s\n' "$url" > "$tmp"
-      mv "$tmp" "$dst"
-      break
+    if [ ! -e "$dst" ] && [ ! -L "$dst" ] && ( set -C; printf '%s\n' "$url" > "$tmp" ) 2>/dev/null; then
+      if mv "$tmp" "$dst" 2>/dev/null; then
+        break
+      fi
+      rm -f "$tmp"
     fi
     i=$((i + 1))
   done
@@ -624,23 +735,23 @@ fi
              unset _vibex_orig_zdotdir\n\
              {RESTORE_SNIPPET}"
         );
-        fs::write(zdotdir.join(rc_name), script).map_err(|error| {
-            VibexError::process(
-                "agent_auth_browser_shim_write_failed",
-                "Failed to write remote browser shell PATH guard",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        write_private_new_file(
+            &zdotdir.join(rc_name),
+            script.as_bytes(),
+            0o600,
+            "Failed to write remote browser shell PATH guard",
+            "Failed to restrict permissions on remote browser shell PATH guard",
+        )?;
     }
 
     let bash_env = zdotdir.join("bash_env.sh");
-    fs::write(&bash_env, RESTORE_SNIPPET).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write remote browser bash PATH guard",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
+    write_private_new_file(
+        &bash_env,
+        RESTORE_SNIPPET.as_bytes(),
+        0o600,
+        "Failed to write remote browser bash PATH guard",
+        "Failed to restrict permissions on remote browser bash PATH guard",
+    )?;
 
     let mut env = vec![
         (
@@ -716,21 +827,63 @@ fn install_macos_sandbox_profiles(temp_dir: &Path) -> VibexResult<(PathBuf, Path
 
     let primary = temp_dir.join("macos-auth-primary.sb");
     let fallback = temp_dir.join("macos-auth-fallback.sb");
-    fs::write(&primary, PRIMARY_PROFILE).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write macOS auth Seatbelt profile",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
-    fs::write(&fallback, FALLBACK_PROFILE).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write macOS auth fallback Seatbelt profile",
-        )
-        .with_diagnostic("error", error.to_string())
-    })?;
+    write_private_new_file(
+        &primary,
+        PRIMARY_PROFILE.as_bytes(),
+        0o600,
+        "Failed to write macOS auth Seatbelt profile",
+        "Failed to restrict permissions on macOS auth Seatbelt profile",
+    )?;
+    if let Err(error) = write_private_new_file(
+        &fallback,
+        FALLBACK_PROFILE.as_bytes(),
+        0o600,
+        "Failed to write macOS auth fallback Seatbelt profile",
+        "Failed to restrict permissions on macOS auth fallback Seatbelt profile",
+    ) {
+        let _ = fs::remove_file(&primary);
+        return Err(error);
+    }
     Ok((primary, fallback))
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+const MACOS_SANDBOX_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(any(target_os = "macos", all(unix, test)))]
+const MACOS_SANDBOX_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn run_bounded_status_probe(mut command: std::process::Command, timeout: Duration) -> bool {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(MACOS_SANDBOX_PROBE_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -746,16 +899,9 @@ fn select_working_macos_sandbox_profile(temp_dir: &Path) -> Option<PathBuf> {
     }
     let (primary, fallback) = install_macos_sandbox_profiles(temp_dir).ok()?;
     for candidate in [primary, fallback] {
-        let ok = std::process::Command::new("/usr/bin/sandbox-exec")
-            .arg("-f")
-            .arg(&candidate)
-            .arg("/usr/bin/true")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if ok {
+        let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+        command.arg("-f").arg(&candidate).arg("/usr/bin/true");
+        if run_bounded_status_probe(command, MACOS_SANDBOX_PROBE_TIMEOUT) {
             return Some(candidate);
         }
     }
@@ -764,27 +910,16 @@ fn select_working_macos_sandbox_profile(temp_dir: &Path) -> Option<PathBuf> {
 
 #[cfg(vibex_has_macos_browser_shim_dylib)]
 fn install_macos_browser_shim_dylib(temp_dir: &Path) -> VibexResult<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-
     let lib_dir = temp_dir.join("lib");
     create_private_subdir(&lib_dir)?;
     let dylib_path = lib_dir.join("libvibex_auth_browser_shim.dylib");
-    fs::write(&dylib_path, MACOS_BROWSER_SHIM_DYLIB_BYTES).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_write_failed",
-            "Failed to write macOS browser interposer dylib",
-        )
-        .with_diagnostic("path", dylib_path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
-    fs::set_permissions(&dylib_path, fs::Permissions::from_mode(0o755)).map_err(|error| {
-        VibexError::process(
-            "agent_auth_browser_shim_chmod_failed",
-            "Failed to mark macOS browser interposer dylib executable",
-        )
-        .with_diagnostic("path", dylib_path.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
+    write_private_new_file(
+        &dylib_path,
+        MACOS_BROWSER_SHIM_DYLIB_BYTES,
+        0o700,
+        "Failed to write macOS browser interposer dylib",
+        "Failed to mark macOS browser interposer dylib executable",
+    )?;
     Ok(dylib_path)
 }
 
@@ -798,17 +933,36 @@ fn prepend_colon_env_list(var_name: &str, entry: &str) -> String {
 
 #[cfg(windows)]
 fn install_browser_shims(bin_dir: &Path) -> VibexResult<PathBuf> {
+    use std::io::Write as _;
+
     const SHIM_SCRIPT: &str = "@echo off\r\nsetlocal enabledelayedexpansion\r\nif \"%VIBEX_AUTH_BROWSER_CAPTURE_DIR%\"==\"\" exit /b 0\r\nfor %%A in (%*) do (\r\n  set \"ARG=%%~A\"\r\n  if /i \"!ARG:~0,7!\"==\"http://\" set \"URL=!ARG!\"\r\n  if /i \"!ARG:~0,8!\"==\"https://\" set \"URL=!ARG!\"\r\n)\r\nif not defined URL exit /b 0\r\nset \"TMP=%VIBEX_AUTH_BROWSER_CAPTURE_DIR%\\.url_%RANDOM%.tmp\"\r\nset \"DST=%VIBEX_AUTH_BROWSER_CAPTURE_DIR%\\url_%RANDOM%.url\"\r\n> \"%TMP%\" echo !URL!\r\nmove /y \"%TMP%\" \"%DST%\" >nul\r\nexit /b 0\r\n";
 
     let primary = bin_dir.join("vibex-browser-shim.cmd");
-    fs::write(&primary, SHIM_SCRIPT).map_err(|error| {
-        VibexError::process(
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&primary)
+        .map_err(|error| {
+            VibexError::process(
+                "agent_auth_browser_shim_write_failed",
+                "Failed to write remote browser interceptor shim",
+            )
+            .with_diagnostic("path", primary.display().to_string())
+            .with_diagnostic("error", error.to_string())
+        })?;
+    if let Err(error) = file
+        .write_all(SHIM_SCRIPT.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&primary);
+        return Err(VibexError::process(
             "agent_auth_browser_shim_write_failed",
             "Failed to write remote browser interceptor shim",
         )
         .with_diagnostic("path", primary.display().to_string())
-        .with_diagnostic("error", error.to_string())
-    })?;
+        .with_diagnostic("error", error.to_string()));
+    }
     Ok(primary)
 }
 
@@ -820,6 +974,16 @@ fn prepend_to_current_path(bin_dir: &Path) -> String {
     std::env::join_paths(&paths)
         .map(|joined| joined.to_string_lossy().into_owned())
         .unwrap_or_else(|_| bin_dir.to_string_lossy().into_owned())
+}
+
+const MAX_OAUTH_CAPTURE_FILE_BYTES: usize = 64 * 1024;
+
+fn read_oauth_capture_file(path: &Path) -> Option<String> {
+    crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        path,
+        MAX_OAUTH_CAPTURE_FILE_BYTES,
+    )
+    .ok()
 }
 
 async fn drain_capture_dir(
@@ -846,7 +1010,7 @@ async fn drain_capture_dir(
         .collect::<Vec<_>>();
     files.sort();
     for path in files {
-        let content = fs::read_to_string(&path).ok();
+        let content = read_oauth_capture_file(&path);
         let _ = fs::remove_file(&path);
         if let Some(raw_url) = content {
             let effective_url = if antigravity_1_5_32_workaround {
@@ -981,6 +1145,28 @@ fn parse_allowed_http_method(raw: &str) -> VibexResult<reqwest::Method> {
             "Unsupported HTTP method for OAuth callback forwarding",
         )),
     }
+}
+
+static LOOPBACK_CALLBACK_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+
+fn loopback_callback_http_client() -> VibexResult<&'static reqwest::Client> {
+    LOOPBACK_CALLBACK_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .timeout(CALLBACK_FORWARD_TIMEOUT)
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| {
+            VibexError::process(
+                "agent_auth_callback_http_client_failed",
+                "Failed to initialize loopback callback HTTP client",
+            )
+            .with_diagnostic("error", error.clone())
+        })
 }
 
 async fn send_loopback_callback(
@@ -1535,5 +1721,477 @@ mod tests {
         let _ = fs::remove_dir_all(&marked_dir);
 
         server.abort();
+    }
+
+    #[test]
+    fn loopback_callback_http_client_reuses_pooled_instance() {
+        let first = loopback_callback_http_client().expect("first pooled client");
+        let second = loopback_callback_http_client().expect("second pooled client");
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_and_osascript_shims_write_0600_and_refuse_dangling_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        create_private_subdir(&bin_dir).expect("create bin dir");
+        let browser_shim = install_browser_shims(&bin_dir).expect("install shims");
+        let osascript_shim = bin_dir.join("osascript");
+
+        let cases = [
+            (
+                "browser",
+                browser_shim,
+                vec![
+                    "https://accounts.example.test/oauth?state=s1&code_challenge=c1".to_string(),
+                ],
+                "https://accounts.example.test/oauth?state=s1&code_challenge=c1",
+            ),
+            (
+                "osascript",
+                osascript_shim,
+                vec![
+                    "-e".to_string(),
+                    "open location \"https://accounts.example.test/oauth?state=s2&code_challenge=c2\""
+                        .to_string(),
+                ],
+                "https://accounts.example.test/oauth?state=s2&code_challenge=c2",
+            ),
+        ];
+
+        for (label, shim_path, shim_args, expected_url) in cases {
+            let capture_dir = dir.path().join(format!("capture-{label}"));
+            let victim_dir = dir.path().join(format!("victim-{label}"));
+            create_private_subdir(&capture_dir).expect("create capture dir");
+            create_private_subdir(&victim_dir).expect("create victim dir");
+            let victim_tmp = victim_dir.join("tmp-target");
+            let victim_dst = victim_dir.join("dst-target");
+
+            // Use `exec` so the pre-seeded `.url_$$_0.tmp` and `url_$$_1.url`
+            // dangling symlinks collide deterministically with the shim's PID.
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(
+                    "umask 0022\n\
+                     ln -s \"$1\" \"$3/.url_$$_0.tmp\"\n\
+                     ln -s \"$2\" \"$3/url_$$_1.url\"\n\
+                     shift 3\n\
+                     exec \"$@\"",
+                )
+                .arg("vibex-shim-test")
+                .arg(&victim_tmp)
+                .arg(&victim_dst)
+                .arg(&capture_dir)
+                .arg(&shim_path)
+                .args(&shim_args)
+                .env(VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV, &capture_dir)
+                .stdin(std::process::Stdio::null());
+            let output = cmd.output().expect("execute shim");
+            assert!(
+                output.status.success(),
+                "{label} shim failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            assert!(
+                !victim_tmp.exists(),
+                "{label} shim must not follow dangling .tmp symlink"
+            );
+            assert!(
+                !victim_dst.exists(),
+                "{label} shim must not follow dangling .url symlink"
+            );
+
+            let captured_files = fs::read_dir(&capture_dir)
+                .expect("read capture dir")
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "url")
+                        && !fs::symlink_metadata(path)
+                            .expect("symlink_metadata")
+                            .file_type()
+                            .is_symlink()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                captured_files.len(),
+                1,
+                "{label} shim should produce exactly one regular captured .url file"
+            );
+            let captured = &captured_files[0];
+            assert!(
+                captured
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.ends_with("_2.url")),
+                "{label} shim should skip slots 0 and 1, got {}",
+                captured.display()
+            );
+            let mode = fs::metadata(captured)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{label} captured .url file must be mode 0600");
+            assert_eq!(
+                fs::read_to_string(captured)
+                    .expect("read captured url")
+                    .trim(),
+                expected_url
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shim_guard_and_sandbox_writers_enforce_0700_0600_and_reject_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        create_private_subdir(&bin_dir).expect("create bin dir");
+        install_browser_shims(&bin_dir).expect("install shims");
+        let wrapper = install_macos_auth_exec_wrapper(&bin_dir).expect("install exec wrapper");
+
+        for name in UNIX_BROWSER_SHIM_NAMES
+            .iter()
+            .copied()
+            .chain(std::iter::once("osascript"))
+        {
+            let mode = fs::metadata(bin_dir.join(name))
+                .expect("shim metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "shim {name} must have mode 0700");
+        }
+        assert_eq!(
+            fs::metadata(&wrapper)
+                .expect("wrapper metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let victim = dir.path().join("symlink-victim");
+        let blocked_script = bin_dir.join("blocked-script");
+        symlink(&victim, &blocked_script).expect("create dangling script symlink");
+        let err = write_executable_script(&blocked_script, "#!/bin/sh\nexit 0\n")
+            .expect_err("write_executable_script must reject pre-existing symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "dangling symlink target must not be created"
+        );
+
+        let guard_root = dir.path().join("guards-ok");
+        create_private_subdir(&guard_root).expect("create guard_root");
+        install_macos_shell_path_guards(&guard_root, None).expect("install shell guards");
+        let zdotdir = guard_root.join("zdotdir");
+        for name in [".zshenv", ".zprofile", ".zshrc", "bash_env.sh"] {
+            let mode = fs::metadata(zdotdir.join(name))
+                .expect("guard metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "shell guard {name} must have mode 0600");
+        }
+
+        let guard_blocked = dir.path().join("guards-blocked");
+        let blocked_zdotdir = guard_blocked.join("zdotdir");
+        create_private_subdir(&blocked_zdotdir).expect("create blocked zdotdir");
+        symlink(&victim, blocked_zdotdir.join(".zshenv")).expect("create .zshenv symlink");
+        let err = install_macos_shell_path_guards(&guard_blocked, None)
+            .expect_err("install_macos_shell_path_guards must reject pre-existing symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "shell guard symlink target must not be created"
+        );
+
+        let sb_root = dir.path().join("sb-ok");
+        create_private_subdir(&sb_root).expect("create sb_root");
+        let (primary, fallback) =
+            install_macos_sandbox_profiles(&sb_root).expect("install sandbox profiles");
+        for path in [&primary, &fallback] {
+            let mode = fs::metadata(path)
+                .expect("sandbox profile metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "Seatbelt profile {} must be 0600",
+                path.display()
+            );
+        }
+
+        let sb_blocked_primary = dir.path().join("sb-blocked-primary");
+        create_private_subdir(&sb_blocked_primary).expect("create sb_blocked_primary");
+        symlink(&victim, sb_blocked_primary.join("macos-auth-primary.sb"))
+            .expect("create primary symlink");
+        let err = install_macos_sandbox_profiles(&sb_blocked_primary)
+            .expect_err("install_macos_sandbox_profiles must reject primary symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "primary Seatbelt symlink target must not be created"
+        );
+
+        let sb_blocked_fallback = dir.path().join("sb-blocked-fallback");
+        create_private_subdir(&sb_blocked_fallback).expect("create sb_blocked_fallback");
+        symlink(&victim, sb_blocked_fallback.join("macos-auth-fallback.sb"))
+            .expect("create fallback symlink");
+        let err = install_macos_sandbox_profiles(&sb_blocked_fallback)
+            .expect_err("install_macos_sandbox_profiles must reject fallback symlink");
+        assert_eq!(err.code, "agent_auth_browser_shim_write_failed");
+        assert!(
+            !victim.exists(),
+            "fallback Seatbelt symlink target must not be created"
+        );
+        assert!(
+            !sb_blocked_fallback.join("macos-auth-primary.sb").exists(),
+            "primary profile should be cleaned up when fallback profile creation fails"
+        );
+    }
+
+    #[test]
+    fn browser_bridge_production_code_avoids_raw_fs_write_for_shims_and_profiles() {
+        let source = include_str!("agent_auth_browser_bridge.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("agent_auth_browser_bridge.rs test boundary");
+        assert!(
+            !production.contains("fs::write("),
+            "production code must use create_new(true) private writers instead of fs::write"
+        );
+        assert!(production.contains("umask 077"));
+        assert!(production.contains("set -C"));
+        assert!(production.contains(".create_new(true)"));
+    }
+
+    #[test]
+    fn bridge_temp_base_dir_prefers_tmpdir_then_home_tmp_then_fallback() {
+        use std::ffi::OsString;
+
+        let abs = |rel: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!(r"C:\{}", rel.replace('/', "\\")))
+            } else {
+                PathBuf::from(format!("/{rel}"))
+            }
+        };
+        let fallback = abs("fallback/tmp");
+        let custom_tmpdir = abs("custom/tmpdir");
+        let home_alice = abs("home/alice");
+        let home_alice_tmp = home_alice.join("tmp");
+
+        assert_eq!(
+            bridge_temp_base_dir_from(
+                Some(custom_tmpdir.as_os_str().to_os_string()),
+                Some(home_alice.as_os_str().to_os_string()),
+                fallback.clone(),
+            ),
+            custom_tmpdir
+        );
+        assert_eq!(
+            bridge_temp_base_dir_from(
+                Some(OsString::from("   ")),
+                Some(home_alice.as_os_str().to_os_string()),
+                fallback.clone(),
+            ),
+            home_alice_tmp
+        );
+        assert_eq!(
+            bridge_temp_base_dir_from(
+                Some(OsString::from("relative/tmp")),
+                Some(home_alice.as_os_str().to_os_string()),
+                fallback.clone(),
+            ),
+            home_alice_tmp
+        );
+        assert_eq!(
+            bridge_temp_base_dir_from(None, None, fallback.clone()),
+            fallback
+        );
+    }
+
+    #[test]
+    fn create_private_subdir_enforces_0700_and_rejects_symlinks_and_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let created = dir.path().join("nested").join("private-dir");
+        create_private_subdir(&created).expect("create private subdir");
+        assert!(created.is_dir());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert_eq!(
+                fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+
+            // Symlink to an existing directory must be rejected without modifying target mode.
+            let target_dir = dir.path().join("outside-target");
+            fs::create_dir(&target_dir).unwrap();
+            fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let dir_link = dir.path().join("symlink-dir");
+            symlink(&target_dir, &dir_link).unwrap();
+            let err =
+                create_private_subdir(&dir_link).expect_err("symlink directory must be rejected");
+            assert_eq!(err.code, "agent_auth_browser_bridge_dir_failed");
+            assert_eq!(
+                fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+
+            // Dangling symlink must be rejected without creating its target.
+            let missing_target = dir.path().join("never-created");
+            let dangling_link = dir.path().join("dangling-link");
+            symlink(&missing_target, &dangling_link).unwrap();
+            let err = create_private_subdir(&dangling_link)
+                .expect_err("dangling symlink must be rejected");
+            assert_eq!(err.code, "agent_auth_browser_bridge_dir_failed");
+            assert!(!missing_target.exists());
+        }
+
+        // Pre-existing regular file must be rejected.
+        let file_path = dir.path().join("regular-file");
+        fs::write(&file_path, b"data").unwrap();
+        let err = create_private_subdir(&file_path).expect_err("regular file must be rejected");
+        assert_eq!(err.code, "agent_auth_browser_bridge_dir_failed");
+    }
+
+    #[tokio::test]
+    async fn browser_handoff_registry_recovers_from_poisoned_entries_mutex() {
+        let registry = Arc::new(BrowserHandoffRegistry::new());
+        let op_id = AgentAuthenticationOperationId::new();
+        registry.register_operation(&op_id);
+
+        let _ = std::thread::spawn({
+            let registry = Arc::clone(&registry);
+            move || {
+                let _guard = registry.entries.lock().unwrap();
+                panic!("intentional entries poison");
+            }
+        })
+        .join();
+        assert!(registry.entries.is_poisoned());
+
+        let captured = registry
+            .record_captured_url(
+                &op_id,
+                "https://auth.example.com/authorize?redirect_uri=http%3A%2F%2F127.0.0.1%3A43210%2Fcallback",
+            )
+            .expect("record_captured_url must recover from poisoned entries mutex");
+        assert_eq!(captured.callback_port, Some(43210));
+        assert_eq!(
+            registry.latest(&op_id).map(|h| h.sequence),
+            Some(captured.sequence)
+        );
+
+        let op2 = AgentAuthenticationOperationId::new();
+        registry.register_operation(&op2);
+        registry.remove_operation(&op_id);
+        assert!(registry.latest(&op_id).is_none());
+
+        // forward_callback on inactive operation returns operation_inactive rather than poisoned error.
+        let err = registry
+            .forward_callback(AgentAuthCallbackForwardRequest {
+                operation_id: op_id,
+                path_and_query: "/callback?code=ok".to_string(),
+                method: "GET".to_string(),
+                headers: Vec::new(),
+                body_base64: None,
+            })
+            .await
+            .expect_err("removed op should be inactive");
+        assert_eq!(err.code, "agent_auth_callback_operation_inactive");
+    }
+
+    #[tokio::test]
+    async fn oauth_capture_reader_rejects_symlinks_directories_and_oversize_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let capture_dir = dir.path().join("capture");
+        fs::create_dir_all(&capture_dir).unwrap();
+
+        // Valid regular capture file.
+        let valid_file = capture_dir.join("01_valid.url");
+        fs::write(&valid_file, "https://auth.example.com/ok\n").unwrap();
+
+        // Directory with .url extension.
+        let dir_entry = capture_dir.join("02_dir.url");
+        fs::create_dir_all(&dir_entry).unwrap();
+
+        // Oversize capture file (> MAX_OAUTH_CAPTURE_FILE_BYTES).
+        let oversize_file = capture_dir.join("03_oversize.url");
+        let mut huge = String::from("https://auth.example.com/huge?");
+        huge.push_str(&"a".repeat(MAX_OAUTH_CAPTURE_FILE_BYTES + 32));
+        fs::write(&oversize_file, huge).unwrap();
+        assert!(read_oauth_capture_file(&oversize_file).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("secret.url");
+            fs::write(&outside, "https://auth.example.com/symlink-secret\n").unwrap();
+            let link = capture_dir.join("04_link.url");
+            symlink(&outside, &link).unwrap();
+            assert!(
+                read_oauth_capture_file(&link).is_none(),
+                "symlinked OAuth capture file must be rejected via O_NOFOLLOW"
+            );
+        }
+
+        let registry = BrowserHandoffRegistry::new();
+        let op_id = AgentAuthenticationOperationId::new();
+        registry.register_operation(&op_id);
+        drain_capture_dir(&capture_dir, &op_id, &registry).await;
+
+        let latest = registry
+            .latest(&op_id)
+            .expect("valid regular capture file should be ingested");
+        assert_eq!(latest.url, "https://auth.example.com/ok");
+        assert_eq!(latest.sequence, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_status_probe_succeeds_rejects_nonzero_and_kills_hung_child() {
+        let mut ok_cmd = std::process::Command::new("/bin/sh");
+        ok_cmd.args(["-c", "exit 0"]);
+        assert!(run_bounded_status_probe(
+            ok_cmd,
+            MACOS_SANDBOX_PROBE_TIMEOUT
+        ));
+
+        let mut fail_cmd = std::process::Command::new("/bin/sh");
+        fail_cmd.args(["-c", "exit 1"]);
+        assert!(!run_bounded_status_probe(
+            fail_cmd,
+            MACOS_SANDBOX_PROBE_TIMEOUT
+        ));
+
+        let mut hung_cmd = std::process::Command::new("/bin/sh");
+        hung_cmd.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        assert!(!run_bounded_status_probe(
+            hung_cmd,
+            Duration::from_millis(150)
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung status probe must be killed and reaped promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

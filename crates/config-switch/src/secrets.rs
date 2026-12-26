@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -9,17 +9,21 @@ use vibex_core::{
     VibexError, VibexResult,
 };
 
+use crate::plugin::{ConfinedFileReadError, open_regular_file_single_open};
+
 #[cfg(all(not(test), feature = "os-keychain"))]
 const VIBEX_SECRET_SERVICE: &str = "dev.vibex.provider-secrets";
 
 #[cfg(all(not(test), feature = "os-keychain"))]
 const VIBEX_IM_SECRET_SERVICE: &str = "dev.vibex.im-secrets";
 
-#[cfg(not(test))]
 const IM_HOST_SECRET_FILE: &str = "im-secrets.json";
 
 /// Host-side secret file used when no usable OS keychain exists.
 const HOST_SECRET_FILE: &str = "provider-secrets.json";
+
+/// Hard upper bound for host-owned JSON secret files.
+const MAX_HOST_SECRET_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -469,12 +473,53 @@ fn delete_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<()> {
     write_host_secret_file(root, &secrets)
 }
 
+fn read_private_secret_file_bytes(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let (file, fstat) = match open_regular_file_single_open(path) {
+        Ok(opened) => opened,
+        Err(ConfinedFileReadError::NotFound) => return Ok(None),
+        Err(ConfinedFileReadError::Io(err)) => return Err(err),
+        Err(other) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                other.to_string(),
+            ));
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (fstat.permissions().mode() & 0o777) != 0o600 {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("secret file exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    let initial_cap =
+        usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    std::io::Read::take(file, (max_bytes as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("secret file exceeds {max_bytes}-byte limit"),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 fn read_host_secret_file(root: &Path) -> VibexResult<BTreeMap<String, String>> {
     let path = host_secret_path(root);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(host_secret_file_error("read", &path, &error)),
+    let Some(bytes) = read_private_secret_file_bytes(&path, MAX_HOST_SECRET_FILE_BYTES)
+        .map_err(|error| host_secret_file_error("read", &path, &error))?
+    else {
+        return Ok(BTreeMap::new());
     };
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(BTreeMap::new());
@@ -490,11 +535,61 @@ fn read_host_secret_file(root: &Path) -> VibexResult<BTreeMap<String, String>> {
     })
 }
 
+const HOST_SECRET_TEMP_RETRIES: usize = 64;
+
+fn create_unique_host_secret_temp(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..HOST_SECRET_TEMP_RETRIES {
+        let temp_path = unique_host_secret_temp_path(path);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&temp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&temp_path);
+                        return Err(error);
+                    }
+                }
+                return Ok((temp_path, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary host secret file",
+    ))
+}
+
+fn write_host_secret_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (temp_path, mut file) = create_unique_host_secret_temp(path)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
 fn write_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) -> VibexResult<()> {
     std::fs::create_dir_all(root)
         .map_err(|error| host_secret_file_error("create", root, &error))?;
     let path = host_secret_path(root);
-    let temp_path = unique_host_secret_temp_path(&path);
     let bytes = serde_json::to_vec_pretty(secrets).map_err(|error| {
         VibexError::storage(
             "provider_secret_host_file_write_failed",
@@ -503,27 +598,8 @@ fn write_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) -> Vi
         .with_diagnostic("backend", "host_file")
         .with_diagnostic("error", error.to_string())
     })?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = options.open(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp_path, &path)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(host_secret_file_error("write", &path, &error));
-    }
-    Ok(())
+    write_host_secret_file_atomic(&path, &bytes)
+        .map_err(|error| host_secret_file_error("write", &path, &error))
 }
 
 fn host_secret_file_error(action: &'static str, path: &Path, error: &std::io::Error) -> VibexError {
@@ -714,15 +790,14 @@ fn im_keyring_entry(lookup_key: &str) -> VibexResult<keyring::Entry> {
     })
 }
 
-/// The IM host-file backend, reached only from the `not(test)` branches of
-/// [`resolve_im_secret`], [`store_im_secret`], and [`delete_im_secret`]: the
-/// tests answer from the in-memory store instead, so without this gate the
-/// cluster reads as dead code in a test build.
-#[cfg(not(test))]
 fn im_host_secret_path(root: &Path) -> PathBuf {
     root.join(IM_HOST_SECRET_FILE)
 }
 
+/// The IM host-file write/store/delete helpers are reached only from the
+/// `not(test)` branches of [`resolve_im_secret`], [`store_im_secret`], and
+/// [`delete_im_secret`]: the tests answer from the in-memory store instead, so
+/// without this gate they read as dead code in a test build.
 #[cfg(not(test))]
 fn store_im_host_file_secret(root: &Path, lookup_key: &str, secret: &str) -> VibexResult<()> {
     let _guard = lock_host_secret_file();
@@ -750,13 +825,12 @@ fn delete_im_host_file_secret(root: &Path, lookup_key: &str) -> VibexResult<()> 
     write_im_host_secret_file(root, &secrets)
 }
 
-#[cfg(not(test))]
 fn read_im_host_secret_file(root: &Path) -> VibexResult<BTreeMap<String, String>> {
     let path = im_host_secret_path(root);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(im_host_secret_file_error("read", &path, &error)),
+    let Some(bytes) = read_private_secret_file_bytes(&path, MAX_HOST_SECRET_FILE_BYTES)
+        .map_err(|error| im_host_secret_file_error("read", &path, &error))?
+    else {
+        return Ok(BTreeMap::new());
     };
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(BTreeMap::new());
@@ -777,7 +851,6 @@ fn write_im_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) ->
     std::fs::create_dir_all(root)
         .map_err(|error| im_host_secret_file_error("create", root, &error))?;
     let path = im_host_secret_path(root);
-    let temp_path = unique_host_secret_temp_path(&path);
     let bytes = serde_json::to_vec_pretty(secrets).map_err(|error| {
         VibexError::storage(
             "im_secret_host_file_write_failed",
@@ -786,30 +859,10 @@ fn write_im_host_secret_file(root: &Path, secrets: &BTreeMap<String, String>) ->
         .with_diagnostic("backend", "host_file")
         .with_diagnostic("error", error.to_string())
     })?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let result = (|| -> std::io::Result<()> {
-        {
-            let mut file = options.open(&temp_path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        std::fs::rename(&temp_path, &path)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(im_host_secret_file_error("write", &path, &error));
-    }
-    Ok(())
+    write_host_secret_file_atomic(&path, &bytes)
+        .map_err(|error| im_host_secret_file_error("write", &path, &error))
 }
 
-#[cfg(not(test))]
 fn im_host_secret_file_error(
     action: &'static str,
     path: &Path,
@@ -940,5 +993,203 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_secret_file_write_skips_preexisting_symlink_and_enforces_0600() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let _guard = lock_host_secret_file();
+        let dir = tempfile::tempdir().unwrap();
+        let path = host_secret_path(dir.path());
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+
+        let next_seq = HOST_SECRET_TEMP_COUNTER.load(Ordering::Relaxed);
+        let trap_tmp = dir.path().join(format!(
+            "{HOST_SECRET_FILE}.{}.{next_seq}.tmp",
+            std::process::id()
+        ));
+        symlink(&victim, &trap_tmp).unwrap();
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("k".to_string(), "super-secret".to_string());
+        write_host_secret_file(dir.path(), &secrets).expect("retry should skip symlink collision");
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "untouched",
+            "symlink target must never be overwritten"
+        );
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "secret file must have 0600 permissions");
+        let parsed: BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed.get("k").map(String::as_str), Some("super-secret"));
+    }
+
+    #[test]
+    fn host_secret_file_write_cleans_up_temp_file_on_failure() {
+        let _guard = lock_host_secret_file();
+        let dir = tempfile::tempdir().unwrap();
+        let target_as_dir = host_secret_path(dir.path());
+        std::fs::create_dir_all(&target_as_dir).unwrap();
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("k".to_string(), "secret".to_string());
+        let err = write_host_secret_file(dir.path(), &secrets)
+            .expect_err("renaming onto a directory must fail");
+        assert_eq!(err.code, "provider_secret_host_file_write_failed");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed write must clean up its temp file, found: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn host_secret_file_read_rejects_oversized_and_directory_paths() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing IM secret file returns an empty map without error.
+        assert!(read_im_host_secret_file(dir.path()).unwrap().is_empty());
+
+        // Oversized provider and IM secret files (> 4 MiB) are rejected.
+        let oversized_provider = host_secret_path(dir.path());
+        std::fs::File::create(&oversized_provider)
+            .unwrap()
+            .set_len((MAX_HOST_SECRET_FILE_BYTES + 1) as u64)
+            .unwrap();
+        let err = load_host_file_secret(dir.path(), "k")
+            .expect_err("oversized provider secret file must be rejected");
+        assert_eq!(err.code, "provider_secret_host_file_read_failed");
+
+        let oversized_im = im_host_secret_path(dir.path());
+        std::fs::File::create(&oversized_im)
+            .unwrap()
+            .set_len((MAX_HOST_SECRET_FILE_BYTES + 1) as u64)
+            .unwrap();
+        let err = read_im_host_secret_file(dir.path())
+            .expect_err("oversized IM secret file must be rejected");
+        assert_eq!(err.code, "im_secret_host_file_read_failed");
+
+        // Directory at either secret file path is rejected.
+        let dir_case = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host_secret_path(dir_case.path())).unwrap();
+        std::fs::create_dir_all(im_host_secret_path(dir_case.path())).unwrap();
+        let err = read_host_secret_file(dir_case.path())
+            .expect_err("directory at provider secret path must be rejected");
+        assert_eq!(err.code, "provider_secret_host_file_read_failed");
+        let err = read_im_host_secret_file(dir_case.path())
+            .expect_err("directory at IM secret path must be rejected");
+        assert_eq!(err.code, "im_secret_host_file_read_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_secret_file_read_rejects_symlinks_and_fifos_without_blocking() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        // Symlinks must be rejected without opening or modifying their targets.
+        let sym_dir = tempfile::tempdir().unwrap();
+        let target = sym_dir.path().join("outside-secrets.json");
+        std::fs::write(&target, r#"{"k":"do-not-read"}"#).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        symlink(&target, host_secret_path(sym_dir.path())).unwrap();
+        symlink(&target, im_host_secret_path(sym_dir.path())).unwrap();
+
+        let err = load_host_file_secret(sym_dir.path(), "k")
+            .expect_err("symlinked provider secret file must be rejected");
+        assert_eq!(err.code, "provider_secret_host_file_read_failed");
+
+        let err = read_im_host_secret_file(sym_dir.path())
+            .expect_err("symlinked IM secret file must be rejected");
+        assert_eq!(err.code, "im_secret_host_file_read_failed");
+
+        let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            target_mode, 0o644,
+            "O_NOFOLLOW must reject symlink without touching target permissions"
+        );
+
+        // FIFOs must be rejected immediately without blocking on open/read.
+        let fifo_dir = tempfile::tempdir().unwrap();
+        let provider_fifo = host_secret_path(fifo_dir.path());
+        let status = std::process::Command::new("mkfifo")
+            .arg(&provider_fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for provider secret FIFO");
+
+        let im_fifo = im_host_secret_path(fifo_dir.path());
+        let status = std::process::Command::new("mkfifo")
+            .arg(&im_fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed for IM secret FIFO");
+
+        let err = load_host_file_secret(fifo_dir.path(), "k")
+            .expect_err("FIFO at provider secret path must be rejected without blocking");
+        assert_eq!(err.code, "provider_secret_host_file_read_failed");
+
+        let err = read_im_host_secret_file(fifo_dir.path())
+            .expect_err("FIFO at IM secret path must be rejected without blocking");
+        assert_eq!(err.code, "im_secret_host_file_read_failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_secret_file_read_tightens_permissive_0644_mode_to_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider_path = host_secret_path(dir.path());
+        std::fs::write(&provider_path, r#"{"k":"provider-secret"}"#).unwrap();
+        std::fs::set_permissions(&provider_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&provider_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+
+        assert_eq!(
+            load_host_file_secret(dir.path(), "k").unwrap().as_deref(),
+            Some("provider-secret")
+        );
+        assert_eq!(
+            std::fs::metadata(&provider_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "reading an overly permissive provider secret file must tighten mode to 0600"
+        );
+
+        let im_path = im_host_secret_path(dir.path());
+        std::fs::write(&im_path, r#"{"bot":"im-secret"}"#).unwrap();
+        std::fs::set_permissions(&im_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_im_host_secret_file(dir.path())
+                .unwrap()
+                .get("bot")
+                .map(String::as_str),
+            Some("im-secret")
+        );
+        assert_eq!(
+            std::fs::metadata(&im_path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "reading an overly permissive IM secret file must tighten mode to 0600"
+        );
     }
 }

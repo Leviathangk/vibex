@@ -256,6 +256,9 @@ const ACP_INTERRUPT_SETTLE_TIMEOUT: Duration = Duration::from_millis(400);
 const ACP_INTERRUPT_SETTLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const ACP_DEBUG_LOG_LIMIT: usize = 256;
 const ACP_FS_READ_BYTE_LIMIT: u64 = 10 * 1024 * 1024;
+const ACP_CODEX_CONFIG_FINGERPRINT_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
+const DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT: usize = 1024;
+const DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT: u64 = 4096;
 /// Concurrency and deadline for host filesystem work. Both exist to protect
 /// the JSON-RPC reader task, which is the connection's liveness guarantee.
 const ACP_FS_CONCURRENT_OPERATION_LIMIT: usize = 8;
@@ -467,6 +470,17 @@ const AGENT_MALFORMED_TOOL_CALL_CODE: &str = "agent_malformed_tool_call";
 // OpenCode retries transient model failures with a 2/4/8/16/30-second backoff.
 // Eight consecutive failures preserve a roughly two-minute recovery window.
 const OPENCODE_STREAM_ERROR_LIMIT: u8 = 8;
+/// Maximum number of per-session OpenCode stream errors retained on a shared process.
+const MAX_OPENCODE_STREAM_ERRORS: usize = 256;
+/// Hard per-line cap for ACP child stdout JSON-RPC frames (64 MiB).
+///
+/// Generous enough for large base64 screenshot or tool payloads while
+/// preventing multi-GiB newline-free output from OOMing the host.
+const MAX_ACP_STDOUT_LINE_BYTES: usize = 64 * 1024 * 1024;
+/// Hard per-line prefix cap for ACP child stderr diagnostic lines (256 KiB).
+const MAX_ACP_STDERR_LINE_BYTES: usize = 256 * 1024;
+/// Reusable line buffer capacity retained between reads (64 KiB).
+const ACP_LINE_BUFFER_RETAIN_CAPACITY: usize = 64 * 1024;
 // stdout RPC responses and stderr model failures are drained by independent
 // tasks, so a terminal RPC error must allow the stderr reader to catch up.
 const OPENCODE_STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -4732,11 +4746,10 @@ impl AuthBrowserOutputCapture {
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_path = self.capture_dir.join(format!(".acp_{pid}_{seq}.tmp"));
         let dst_path = self.capture_dir.join(format!("acp_{pid}_{seq}.url"));
-        if std::fs::write(&tmp_path, format!("{url}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp_path, &dst_path);
-        }
+        let payload = format!("{url}\n");
+        let _ =
+            crate::antigravity::write_private_capture_file_atomic(&dst_path, payload.as_bytes());
     }
 }
 
@@ -5889,7 +5902,8 @@ impl AcpSessionAttachment {
         }
     }
 
-    fn merge_and_publish_usage(&self, decoded: DecodedAcpUsage, allow_recent: bool) -> bool {
+    fn merge_and_publish_usage(&self, mut decoded: DecodedAcpUsage, allow_recent: bool) -> bool {
+        normalize_decoded_usage_for_agent(&self.process().agent_id, &mut decoded.cumulative);
         let observed_at_ms = unix_timestamp_ms();
         let (changed, event) = {
             let Ok(mut state) = self.state.lock() else {
@@ -9741,24 +9755,28 @@ impl AcpProcess {
         let Some(native_session_id) = native_session_id else {
             return;
         };
-        let Ok(mut pending) = self.pending_prompt_requests.lock() else {
-            return;
-        };
+        let mut pending = self
+            .pending_prompt_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if pending.get(native_session_id) == Some(&request_id) {
             pending.remove(native_session_id);
         }
     }
 
     fn clear_pending_prompt_request_id(&self, request_id: u64) {
-        if let Ok(mut pending) = self.pending_prompt_requests.lock() {
-            pending.retain(|_, pending_id| *pending_id != request_id);
-        }
+        self.pending_prompt_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, pending_id| *pending_id != request_id);
     }
 
     fn is_pending_prompt_request_id(&self, request_id: u64) -> bool {
         self.pending_prompt_requests
             .lock()
-            .is_ok_and(|pending| pending.values().any(|pending_id| *pending_id == request_id))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .any(|pending_id| *pending_id == request_id)
     }
 
     fn has_pending_registration_request(&self) -> bool {
@@ -9934,22 +9952,25 @@ impl AcpProcess {
     }
 
     fn clear_pending_prompt_for_session(&self, native_session_id: &str) {
-        if let Ok(mut pending) = self.pending_prompt_requests.lock() {
-            pending.remove(native_session_id);
-        }
+        self.pending_prompt_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(native_session_id);
     }
 
     fn clear_opencode_stream_error(&self, native_session_id: &str) {
-        if let Ok(mut errors) = self.opencode_stream_errors.lock() {
-            errors.remove(native_session_id);
-        }
+        self.opencode_stream_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(native_session_id);
     }
 
     fn latest_opencode_process_stream_error(&self, native_session_id: &str) -> Option<String> {
         self.opencode_stream_errors
             .lock()
-            .ok()
-            .and_then(|errors| errors.get(native_session_id).cloned())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(native_session_id)
+            .cloned()
     }
 
     fn cancel_started_request(&self, request_id: u64) {
@@ -9970,8 +9991,8 @@ impl AcpProcess {
         let request_id = self
             .pending_prompt_requests
             .lock()
-            .ok()
-            .and_then(|mut pending| pending.remove(native_session_id));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(native_session_id);
         let Some(request_id) = request_id else {
             return false;
         };
@@ -10062,25 +10083,16 @@ impl AcpProcess {
             );
         if let Some(native_session_id) = prompt_session_id.as_deref() {
             self.clear_opencode_stream_error(native_session_id);
-            let inserted = self
-                .pending_prompt_requests
+            self.pending_prompt_requests
                 .lock()
-                .map(|mut pending| {
-                    pending.insert(native_session_id.to_string(), id);
-                })
-                .map_err(|_| lock_poisoned_error("pendingPromptRequests"));
-            if let Err(error) = inserted {
-                if let Ok(mut pending) = self.pending_requests.lock() {
-                    pending.remove(&id);
-                }
-                return Err(error);
-            }
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(native_session_id.to_string(), id);
         }
         let stderr_sequence = self
             .debug_log
             .lock()
-            .map(|debug_log| debug_log.next_sequence)
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_sequence;
         if let Err(error) = self.send_value(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -10480,8 +10492,8 @@ impl AcpProcess {
     fn stderr_summary_since(&self, sequence: u64) -> Option<String> {
         self.debug_log
             .lock()
-            .ok()
-            .and_then(|debug_log| debug_log.trailing_stderr_since(sequence))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .trailing_stderr_since(sequence)
     }
 
     async fn wait_for_stderr_summary(&self) -> Option<String> {
@@ -10680,9 +10692,10 @@ impl AcpProcess {
     }
 
     fn handle_stderr_line(self: &Arc<Self>, line: &str) {
-        if let Ok(mut debug_log) = self.debug_log.lock() {
-            debug_log.record_line(AcpDebugDirection::Stderr, line);
-        }
+        self.debug_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_line(AcpDebugDirection::Stderr, line);
         if let Some(capture) = self.auth_browser_capture.as_ref() {
             capture.record_text(line);
         }
@@ -10693,15 +10706,54 @@ impl AcpProcess {
             return;
         };
 
-        if let Ok(mut errors) = self.opencode_stream_errors.lock() {
+        let mut needs_eviction = false;
+        {
+            let mut errors = self
+                .opencode_stream_errors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if errors.contains_key(&error.native_session_id)
+                || errors.len() < MAX_OPENCODE_STREAM_ERRORS
+            {
+                errors.insert(error.native_session_id.clone(), error.message.clone());
+            } else {
+                needs_eviction = true;
+            }
+        }
+        if needs_eviction {
+            let active_sessions: BTreeSet<String> = self
+                .pending_prompt_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .keys()
+                .cloned()
+                .collect();
+            let mut errors = self
+                .opencode_stream_errors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !errors.contains_key(&error.native_session_id)
+                && errors.len() >= MAX_OPENCODE_STREAM_ERRORS
+            {
+                let evict_key = errors
+                    .keys()
+                    .find(|key| !active_sessions.contains(*key))
+                    .or_else(|| errors.keys().next())
+                    .cloned();
+                let Some(evict_key) = evict_key else {
+                    break;
+                };
+                errors.remove(&evict_key);
+            }
             errors.insert(error.native_session_id.clone(), error.message.clone());
         }
 
         let request_id = self
             .pending_prompt_requests
             .lock()
-            .ok()
-            .and_then(|pending| pending.get(&error.native_session_id).copied());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&error.native_session_id)
+            .copied();
         let Some(request_id) = request_id else {
             return;
         };
@@ -10807,8 +10859,9 @@ impl AcpProcess {
         let is_current_prompt = self
             .pending_prompt_requests
             .lock()
-            .ok()
-            .and_then(|pending| pending.get(&error.native_session_id).copied())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&error.native_session_id)
+            .copied()
             == Some(request_id);
         if !is_current_prompt {
             return;
@@ -11302,15 +11355,7 @@ impl AcpProcess {
             .and_then(Value::as_u64)
             .map(|limit| limit as usize);
         self.spawn_fs_operation(rpc_id, move || {
-            match std::fs::metadata(&path) {
-                Ok(metadata) if metadata.len() > ACP_FS_READ_BYTE_LIMIT => {
-                    return Err((-32603, "file exceeds the ACP read size limit".to_string()));
-                }
-                Err(err) => return Err((-32603, format!("failed to stat file: {err}"))),
-                _ => {}
-            }
-            let content = std::fs::read_to_string(&path)
-                .map_err(|err| (-32603, format!("failed to read file: {err}")))?;
+            let content = read_acp_fs_text_file(&path)?;
             let content = match (line, limit) {
                 (None, None) => content,
                 (line, limit) => {
@@ -11929,9 +11974,10 @@ impl AcpProcess {
     }
 
     fn fail_pending_requests(&self, failure: AcpRpcFailure) {
-        if let Ok(mut pending) = self.pending_prompt_requests.lock() {
-            pending.clear();
-        }
+        self.pending_prompt_requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         let drained: Vec<PendingTransportResponse> = match self.pending_requests.lock() {
             Ok(mut pending) => pending.drain().map(|(_, response)| response).collect(),
             Err(_) => Vec::new(),
@@ -15450,6 +15496,144 @@ fn pid_is_known_dead(pid: u32) -> bool {
     }
 }
 
+#[derive(Debug)]
+enum AcpRegularFileReadError {
+    Stat(std::io::Error),
+    NotRegularFile,
+    TooLarge,
+    #[cfg(unix)]
+    ChangedWhileOpening,
+    Read(std::io::Error),
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+/// Opens `path` once with `O_NONBLOCK` on Unix (following symlinks to regular
+/// files), verifies both pre-open and post-open metadata agree on a regular
+/// file within `max_bytes` and matching `(dev, ino)` on Unix, and reads at most
+/// `max_bytes` bytes via `Read::take(max_bytes + 1)`.
+fn read_acp_regular_file_bytes(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, AcpRegularFileReadError> {
+    use std::io::Read as _;
+
+    let pre_meta = std::fs::metadata(path).map_err(AcpRegularFileReadError::Stat)?;
+    if !pre_meta.is_file() {
+        return Err(AcpRegularFileReadError::NotRegularFile);
+    }
+    if pre_meta.len() > max_bytes {
+        return Err(AcpRegularFileReadError::TooLarge);
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EISDIR | libc::ENXIO)) => {
+            return Err(AcpRegularFileReadError::NotRegularFile);
+        }
+        Err(err) => return Err(AcpRegularFileReadError::Read(err)),
+    };
+
+    let opened_meta = file.metadata().map_err(AcpRegularFileReadError::Stat)?;
+    if !opened_meta.is_file() {
+        return Err(AcpRegularFileReadError::NotRegularFile);
+    }
+    if opened_meta.len() > max_bytes {
+        return Err(AcpRegularFileReadError::TooLarge);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(AcpRegularFileReadError::ChangedWhileOpening);
+        }
+    }
+
+    let initial_cap = usize::try_from(opened_meta.len().min(max_bytes).min(64 * 1024)).unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(AcpRegularFileReadError::Read)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(AcpRegularFileReadError::TooLarge);
+    }
+    Ok(raw)
+}
+
+fn read_acp_regular_file_utf8(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, AcpRegularFileReadError> {
+    let raw = read_acp_regular_file_bytes(path, max_bytes)?;
+    String::from_utf8(raw).map_err(AcpRegularFileReadError::InvalidUtf8)
+}
+
+fn read_acp_fs_text_file(path: &Path) -> Result<String, (i64, String)> {
+    read_acp_regular_file_utf8(path, ACP_FS_READ_BYTE_LIMIT).map_err(|err| match err {
+        AcpRegularFileReadError::Stat(err) => (-32603, format!("failed to stat file: {err}")),
+        AcpRegularFileReadError::NotRegularFile => {
+            (-32603, "path is not a regular file".to_string())
+        }
+        AcpRegularFileReadError::TooLarge => {
+            (-32603, "file exceeds the ACP read size limit".to_string())
+        }
+        #[cfg(unix)]
+        AcpRegularFileReadError::ChangedWhileOpening => {
+            (-32603, "file changed while opening".to_string())
+        }
+        AcpRegularFileReadError::Read(err) => (-32603, format!("failed to read file: {err}")),
+        AcpRegularFileReadError::InvalidUtf8(err) => {
+            (-32603, format!("failed to read file: {err}"))
+        }
+    })
+}
+
+fn read_deepseek_harness_lock_file_nofollow(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.file_type().is_file()
+            || meta.len() > DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT
+        {
+            return None;
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT {
+        return None;
+    }
+
+    let initial_cap =
+        usize::try_from(meta.len().min(DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT)).unwrap_or(0);
+    let mut raw = Vec::with_capacity(initial_cap);
+    file.take(DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT {
+        return None;
+    }
+    String::from_utf8(raw).ok()
+}
+
 /// Removes stale `.lock` files left behind in `dsh-acp`'s cache directory when
 /// a previous DeepSeek Harness process was killed mid-download/extraction.
 ///
@@ -15464,7 +15648,10 @@ fn reap_stale_deepseek_harness_runtime_locks_in_dir(cache_dir: &Path) -> usize {
         return 0;
     };
     let mut removed = 0;
-    for entry in entries.flatten() {
+    for entry in entries
+        .take(DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT)
+        .flatten()
+    {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -15472,7 +15659,7 @@ fn reap_stale_deepseek_harness_runtime_locks_in_dir(cache_dir: &Path) -> usize {
         if !name.starts_with('.') || !name.ends_with(".lock") {
             continue;
         }
-        let Ok(contents) = std::fs::read_to_string(&path) else {
+        let Some(contents) = read_deepseek_harness_lock_file_nofollow(&path) else {
             continue;
         };
         let Ok(pid) = contents.trim().parse::<u32>() else {
@@ -19409,23 +19596,18 @@ impl AcpRuntimeClient {
             }
         });
 
-        // Reader task: dispatch agent stdout JSON-RPC traffic.
+        // Reader task: dispatch agent stdout JSON-RPC traffic with a hard line cap
+        // that drains oversized newline-free garbage without closing the pipe.
         let reader_process = Arc::clone(&process);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                reader_process.handle_line(&line).await;
-            }
-            reader_process.handle_process_exit().await;
+            pump_acp_stdout_lines(stdout, reader_process, MAX_ACP_STDOUT_LINE_BYTES).await;
         });
 
-        // Stderr task: retain diagnostics and bridge OpenCode model failures.
+        // Stderr task: retain bounded diagnostics and bridge OpenCode model failures
+        // without unboundedly buffering newline-free stderr output.
         let stderr_process = Arc::clone(&process);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                stderr_process.handle_stderr_line(&line);
-            }
+            pump_acp_stderr_lines(stderr, stderr_process, MAX_ACP_STDERR_LINE_BYTES).await;
         });
 
         Ok(process)
@@ -24629,7 +24811,9 @@ where
             let codex_dir = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
             let config_path = codex_dir.join("config.toml");
             let mut candidates = vec![config_path.clone()];
-            if let Ok(raw) = fs::read_to_string(&config_path) {
+            if let Ok(raw) =
+                read_acp_regular_file_utf8(&config_path, ACP_CODEX_CONFIG_FINGERPRINT_BYTE_LIMIT)
+            {
                 if let Some(catalog_path) =
                     extract_codex_model_catalog_json_path(&raw, &codex_dir, home)
                 {
@@ -24803,7 +24987,8 @@ where
         hash_component(&mut hasher, b"file");
         hash_component(&mut hasher, path.to_string_lossy().as_bytes());
         if metadata.len() <= NATIVE_CONFIG_FINGERPRINT_MAX_BYTES
-            && let Ok(bytes) = fs::read(&path)
+            && let Ok(bytes) =
+                read_acp_regular_file_bytes(&path, NATIVE_CONFIG_FINGERPRINT_MAX_BYTES)
         {
             hash_component(&mut hasher, &bytes);
         } else {
@@ -29689,6 +29874,42 @@ fn decode_usage_token_fields(
     }
 }
 
+/// Normalizes adapter-reported token counters into Vibex's exclusive-input
+/// contract (`input_tokens` excludes `cached_read_tokens`).
+///
+/// Adapters whose `inputTokens` already includes `cachedReadTokens` (such as
+/// `codex-acp` forwarding Codex's OpenAI `last_token_usage`) have
+/// `cached_read_tokens` subtracted from `input_tokens` so downstream live UI
+/// and SQLite analytics never double-count cached tokens. When `totalTokens`
+/// is present and already proves `inputTokens` is exclusive (guarding against
+/// future upstream adapter changes), `input_tokens` is left unchanged.
+///
+/// For cumulative counters where every turn satisfies
+/// `delta_cached_read <= delta_input_inclusive`, the normalized cumulative
+/// uncached input `sum(delta_input_inclusive - delta_cached_read)` stays
+/// monotonic non-decreasing across turns.
+fn normalize_decoded_usage_for_agent(agent_id: &AgentId, tokens: &mut AgentUsageTokenValues) {
+    if !agent_usage_reporting_contract(agent_id).input_tokens_include_cached_read {
+        return;
+    }
+    let (Some(input), Some(cached_read)) = (tokens.input_tokens, tokens.cached_read_tokens) else {
+        return;
+    };
+    if cached_read == 0 || input < cached_read {
+        return;
+    }
+    let already_exclusive = tokens.total_tokens.is_some_and(|total| {
+        let exclusive_sum = input
+            .saturating_add(cached_read)
+            .saturating_add(tokens.cached_write_tokens.unwrap_or(0))
+            .saturating_add(tokens.output_tokens.unwrap_or(0));
+        exclusive_sum <= total
+    });
+    if !already_exclusive {
+        tokens.input_tokens = Some(input.saturating_sub(cached_read));
+    }
+}
+
 fn decode_context_window_usage(update: &Value) -> AcpUsageDecode {
     let mut diagnostics = Vec::with_capacity(8);
     let used = bounded_usage_token(update, "used", false, true, &mut diagnostics);
@@ -30894,11 +31115,7 @@ fn image_content_block(attachment: &ProviderTurnAttachment) -> Option<Value> {
     use base64::Engine as _;
 
     let path = attachment.local_path.as_ref()?;
-    let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > ACP_IMAGE_ATTACHMENT_BYTE_LIMIT {
-        return None;
-    }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = read_acp_regular_file_bytes(path, ACP_IMAGE_ATTACHMENT_BYTE_LIMIT).ok()?;
     let mime_type = attachment
         .mime_type
         .clone()
@@ -30908,6 +31125,200 @@ fn image_content_block(attachment: &ProviderTurnAttachment) -> Option<Value> {
         "data": base64::engine::general_purpose::STANDARD.encode(bytes),
         "mimeType": mime_type
     }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedAsyncLineStatus {
+    /// Underlying stream reached EOF before any bytes were read for a line.
+    Eof,
+    /// Complete line read within `max_bytes` (trailing `\n` and optional `\r` stripped).
+    Line,
+    /// Line exceeded `max_bytes`; remainder through `\n` (or EOF) was drained without
+    /// retaining it in memory. When `retain_prefix` is `true`, `buf` holds the first
+    /// `max_bytes` bytes; otherwise `buf` is cleared and shrunk.
+    Truncated { discarded_bytes: usize },
+}
+
+async fn read_bounded_async_line<R>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+    retain_prefix: bool,
+) -> std::io::Result<BoundedAsyncLineStatus>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    buf.clear();
+    let mut saw_any_byte = false;
+    let mut found_newline = false;
+    let mut stripped_cr = false;
+    let mut truncated = false;
+    let mut discarded_bytes = 0usize;
+
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if available.is_empty() {
+            if !saw_any_byte {
+                return Ok(BoundedAsyncLineStatus::Eof);
+            }
+            break;
+        }
+        saw_any_byte = true;
+
+        let newline_pos = available.iter().position(|&byte| byte == b'\n');
+        let (mut chunk, consume_len, chunk_ends_line) = match newline_pos {
+            Some(idx) => (&available[..idx], idx + 1, true),
+            None => (available, available.len(), false),
+        };
+        if chunk_ends_line {
+            found_newline = true;
+            if chunk.ends_with(b"\r") {
+                chunk = &chunk[..chunk.len() - 1];
+                stripped_cr = true;
+            }
+        }
+
+        if !truncated {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if chunk.len() <= remaining {
+                if !chunk.is_empty() {
+                    let needed = buf.len() + chunk.len();
+                    if needed > buf.capacity() {
+                        let target_cap =
+                            buf.capacity().saturating_mul(2).max(needed).min(max_bytes);
+                        buf.reserve_exact(target_cap - buf.len());
+                    }
+                    buf.extend_from_slice(chunk);
+                }
+            } else {
+                discarded_bytes = discarded_bytes.saturating_add(chunk.len() - remaining);
+                if retain_prefix {
+                    let to_copy = &chunk[..remaining];
+                    if !to_copy.is_empty() {
+                        let needed = buf.len() + to_copy.len();
+                        if needed > buf.capacity() {
+                            let target_cap =
+                                buf.capacity().saturating_mul(2).max(needed).min(max_bytes);
+                            buf.reserve_exact(target_cap - buf.len());
+                        }
+                        buf.extend_from_slice(to_copy);
+                    }
+                } else {
+                    buf.clear();
+                    buf.shrink_to(ACP_LINE_BUFFER_RETAIN_CAPACITY);
+                }
+                truncated = true;
+            }
+        } else {
+            discarded_bytes = discarded_bytes.saturating_add(chunk.len());
+        }
+
+        reader.consume(consume_len);
+        if chunk_ends_line {
+            break;
+        }
+    }
+
+    if found_newline && !stripped_cr && !truncated && buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+
+    if truncated {
+        Ok(BoundedAsyncLineStatus::Truncated { discarded_bytes })
+    } else {
+        Ok(BoundedAsyncLineStatus::Line)
+    }
+}
+
+async fn pump_acp_stdout_lines<R>(reader: R, process: Arc<AcpProcess>, max_line_bytes: usize)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    loop {
+        match read_bounded_async_line(&mut reader, &mut line_buf, max_line_bytes, false).await {
+            Ok(BoundedAsyncLineStatus::Eof) => break,
+            Ok(BoundedAsyncLineStatus::Line) => {
+                let line = String::from_utf8_lossy(&line_buf);
+                process.handle_line(&line).await;
+                if line_buf.capacity() > ACP_LINE_BUFFER_RETAIN_CAPACITY {
+                    line_buf.clear();
+                    line_buf.shrink_to(ACP_LINE_BUFFER_RETAIN_CAPACITY);
+                }
+            }
+            Ok(BoundedAsyncLineStatus::Truncated { discarded_bytes }) => {
+                line_buf.clear();
+                line_buf.shrink_to(ACP_LINE_BUFFER_RETAIN_CAPACITY);
+                let warning = format!(
+                    "discarded oversized ACP stdout line exceeding {max_line_bytes} bytes ({discarded_bytes} excess bytes drained)"
+                );
+                process.log_context.for_operation("stdout_read").emit(
+                    RuntimeLogLevel::Warn,
+                    "acp_stdout_line_oversized",
+                    RuntimeMetricResult::Failure,
+                    Some("acp_stdout_line_oversized"),
+                    None,
+                );
+                tracing::warn!(
+                    target: "vibex_agent_acp",
+                    process_instance = %process.process_instance_id.as_str(),
+                    max_line_bytes,
+                    discarded_bytes,
+                    "{warning}"
+                );
+                process
+                    .debug_log
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .record_line(AcpDebugDirection::Stderr, &warning);
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "vibex_agent_acp",
+                    process_instance = %process.process_instance_id.as_str(),
+                    error = %error,
+                    "ACP stdout reader exited on I/O error"
+                );
+                break;
+            }
+        }
+    }
+    process.handle_process_exit().await;
+}
+
+async fn pump_acp_stderr_lines<R>(reader: R, process: Arc<AcpProcess>, max_line_bytes: usize)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    loop {
+        match read_bounded_async_line(&mut reader, &mut line_buf, max_line_bytes, true).await {
+            Ok(BoundedAsyncLineStatus::Eof) => break,
+            Ok(BoundedAsyncLineStatus::Line | BoundedAsyncLineStatus::Truncated { .. }) => {
+                let line = String::from_utf8_lossy(&line_buf);
+                process.handle_stderr_line(&line);
+                if line_buf.capacity() > ACP_LINE_BUFFER_RETAIN_CAPACITY {
+                    line_buf.clear();
+                    line_buf.shrink_to(ACP_LINE_BUFFER_RETAIN_CAPACITY);
+                }
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "vibex_agent_acp",
+                    process_instance = %process.process_instance_id.as_str(),
+                    error = %error,
+                    "ACP stderr reader exited on I/O error"
+                );
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -32226,10 +32637,12 @@ mod tests {
         let claude = agent_usage_reporting_contract(&AgentId::parse("claude").unwrap());
         assert_eq!(claude.counter_scope, AgentUsageCounterScope::Turn);
         assert!(!claude.usage_update_is_request_total);
+        assert!(!claude.input_tokens_include_cached_read);
 
         let codex = agent_usage_reporting_contract(&AgentId::parse("codex").unwrap());
         assert_eq!(codex.counter_scope, AgentUsageCounterScope::Request);
         assert!(codex.usage_update_is_request_total);
+        assert!(codex.input_tokens_include_cached_read);
 
         // deepseek-harness-acp sums the prompt window its `beginPrompt()` reset
         // and forwards each completed message's own total through
@@ -32237,6 +32650,7 @@ mod tests {
         let harness = agent_usage_reporting_contract(&AgentId::parse("deepseek-harness").unwrap());
         assert_eq!(harness.counter_scope, AgentUsageCounterScope::Turn);
         assert!(harness.usage_update_is_request_total);
+        assert!(!harness.input_tokens_include_cached_read);
 
         // zcode-acp-server forwards the backend's per-turn usage object on the
         // prompt result (no `_meta.dev.vibex/usageScope` declaration), while its
@@ -32244,16 +32658,116 @@ mod tests {
         let zcode = agent_usage_reporting_contract(&AgentId::parse("zcode").unwrap());
         assert_eq!(zcode.counter_scope, AgentUsageCounterScope::Turn);
         assert!(!zcode.usage_update_is_request_total);
+        assert!(!zcode.input_tokens_include_cached_read);
 
         // agy_acp_server sums per-turn usage on `session/prompt` results while
         // `usage_update.used` reports current context-window occupancy.
         let antigravity = agent_usage_reporting_contract(&AgentId::parse("antigravity").unwrap());
         assert_eq!(antigravity.counter_scope, AgentUsageCounterScope::Turn);
         assert!(!antigravity.usage_update_is_request_total);
+        assert!(!antigravity.input_tokens_include_cached_read);
 
         let unknown = agent_usage_reporting_contract(&AgentId::parse("gemini").unwrap());
         assert_eq!(unknown.counter_scope, AgentUsageCounterScope::Session);
         assert!(!unknown.usage_update_is_request_total);
+        assert!(!unknown.input_tokens_include_cached_read);
+    }
+
+    #[test]
+    fn normalize_decoded_usage_for_codex_avoids_cached_input_double_count_and_stays_monotonic() {
+        let codex = AgentId::parse("codex").unwrap();
+        let claude = AgentId::parse("claude").unwrap();
+
+        // Exact Issue #141 Codex scenario with totalTokens present.
+        let mut codex_with_total = decode_prompt_response_usage(&json!({
+            "usage": {
+                "inputTokens": 126_900,
+                "outputTokens": 1_000,
+                "thoughtTokens": 400,
+                "cachedReadTokens": 126_321,
+                "totalTokens": 127_900
+            }
+        }))
+        .usage
+        .unwrap()
+        .cumulative;
+        normalize_decoded_usage_for_agent(&codex, &mut codex_with_total);
+        assert_eq!(codex_with_total.input_tokens, Some(579));
+        assert_eq!(codex_with_total.cached_read_tokens, Some(126_321));
+        assert_eq!(codex_with_total.output_tokens, Some(1_000));
+        assert_eq!(codex_with_total.thought_tokens, Some(400));
+        assert_eq!(codex_with_total.total_tokens, Some(127_900));
+
+        // Codex scenario when totalTokens is omitted.
+        let mut codex_without_total = decode_prompt_response_usage(&json!({
+            "usage": {
+                "inputTokens": 126_900,
+                "outputTokens": 1_000,
+                "cachedReadTokens": 126_321
+            }
+        }))
+        .usage
+        .unwrap()
+        .cumulative;
+        normalize_decoded_usage_for_agent(&codex, &mut codex_without_total);
+        assert_eq!(codex_without_total.input_tokens, Some(579));
+        assert_eq!(codex_without_total.cached_read_tokens, Some(126_321));
+
+        // Guard: if a future codex-acp switches to exclusive inputTokens,
+        // totalTokens proves inclusivity is absent and inputTokens stays untouched.
+        let mut codex_already_exclusive = AgentUsageTokenValues {
+            input_tokens: Some(8_000),
+            output_tokens: Some(1_000),
+            cached_read_tokens: Some(2_000),
+            total_tokens: Some(11_000),
+            ..AgentUsageTokenValues::default()
+        };
+        normalize_decoded_usage_for_agent(&codex, &mut codex_already_exclusive);
+        assert_eq!(codex_already_exclusive.input_tokens, Some(8_000));
+
+        // Anthropic / Claude exclusive counters are never altered.
+        let mut claude_exclusive = decode_prompt_response_usage(&json!({
+            "usage": {
+                "inputTokens": 600,
+                "outputTokens": 90,
+                "thoughtTokens": 30,
+                "cachedReadTokens": 1_400,
+                "cachedWriteTokens": 250,
+                "totalTokens": 2_370
+            }
+        }))
+        .usage
+        .unwrap()
+        .cumulative;
+        normalize_decoded_usage_for_agent(&claude, &mut claude_exclusive);
+        assert_eq!(claude_exclusive.input_tokens, Some(600));
+        assert_eq!(claude_exclusive.cached_read_tokens, Some(1_400));
+
+        // Multi-turn cumulative inclusive updates remain monotonic non-decreasing
+        // after normalization (including 100% cache hit turns).
+        let cumulative_turns = [
+            (1_000_u64, 0_u64, 200_u64, 1_200_u64, 1_000_u64),
+            (3_000, 1_500, 500, 3_500, 1_500),
+            (5_000, 3_500, 600, 5_600, 1_500),
+        ];
+        let mut previous_uncached = 0_u64;
+        let mut previous_cached = 0_u64;
+        for (input, cached, output, total, expected_uncached) in cumulative_turns {
+            let mut reading = AgentUsageTokenValues {
+                input_tokens: Some(input),
+                cached_read_tokens: Some(cached),
+                output_tokens: Some(output),
+                total_tokens: Some(total),
+                ..AgentUsageTokenValues::default()
+            };
+            normalize_decoded_usage_for_agent(&codex, &mut reading);
+            let uncached = reading.input_tokens.unwrap();
+            assert_eq!(uncached, expected_uncached);
+            assert!(uncached >= previous_uncached);
+            assert!(cached >= previous_cached);
+            previous_uncached = uncached;
+            previous_cached = cached;
+        }
     }
 
     #[test]
@@ -59446,6 +59960,50 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn auth_browser_output_capture_writes_0600_files_and_cleans_up_on_rename_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let capture = AuthBrowserOutputCapture::from_env_overlays(&[(
+            VIBEX_AUTH_BROWSER_CAPTURE_DIR_ENV.to_string(),
+            temp.path().to_string_lossy().into_owned(),
+        )])
+        .expect("capture should activate");
+
+        capture.write_captured_url(
+            "https://accounts.google.com/o/oauth2/v2/auth?state=s1&code_challenge=c1",
+        );
+        let pid = std::process::id();
+        let first_file = temp.path().join(format!("acp_{pid}_0.url"));
+        assert_eq!(
+            std::fs::read_to_string(&first_file).unwrap(),
+            "https://accounts.google.com/o/oauth2/v2/auth?state=s1&code_challenge=c1\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&first_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "captured acp URL file must be 0600");
+        }
+
+        // Occupy the next sequence destination with a directory so rename fails
+        // and verify no `.tmp.` files are leaked.
+        let blocked_dst = temp.path().join(format!("acp_{pid}_1.url"));
+        std::fs::create_dir_all(&blocked_dst).unwrap();
+        capture.write_captured_url(
+            "https://accounts.google.com/o/oauth2/v2/auth?state=s2&code_challenge=c2",
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rename failure in AuthBrowserOutputCapture must clean up temp files: {leftovers:?}"
+        );
+    }
+
+    #[test]
     fn loopback_no_proxy_preserves_existing_and_direct_wildcard() {
         // Ambient unset (e.g. macOS system SOCKS proxy with no NO_PROXY env):
         // loopback hosts must be added so Python/WebSocket harnesses bypass SOCKS.
@@ -60353,6 +60911,597 @@ for line in sys.stdin:
                 caps["elicitation"],
                 json!({ "form": {}, "url": {} }),
                 "agent={agent}"
+            );
+        }
+    }
+
+    fn test_opencode_bridge_process(
+        outbound: Option<mpsc::UnboundedSender<String>>,
+    ) -> Arc<AcpProcess> {
+        Arc::new(AcpProcess {
+            process_instance_id: AcpProcessInstanceId::new(),
+            exit_reporter: None,
+            agent_id: AgentId::parse(OPENCODE_AGENT_ID).unwrap(),
+            auth_source: RuntimeAuthSource::provider_profile(ProviderProfileId::new()),
+            auth_source_revision: 0,
+            adapter_version: "1.0.0".to_string(),
+            compatibility_identity: "opencode@1".to_string(),
+            event_enricher: AgentEventEnricherKind::Passthrough,
+            workspace_root: std::env::temp_dir(),
+            fs_write_roots: Mutex::new(vec![std::env::temp_dir()]),
+            transcript_strategy: None,
+            transcript_home: None,
+            antigravity_home: None,
+            auth_browser_capture: None,
+            session_request_meta: None,
+            fs_operation_permits: Arc::new(tokio::sync::Semaphore::new(
+                ACP_FS_CONCURRENT_OPERATION_LIMIT,
+            )),
+            command_display: "opencode".to_string(),
+            args_display: String::new(),
+            startup_model: None,
+            startup_mode: None,
+            antigravity_unified_cli_acp: false,
+            provider_auth_method: None,
+            outbound: Mutex::new(outbound),
+            next_request_id: AtomicU64::new(1),
+            pending_requests: Mutex::new(HashMap::new()),
+            pending_prompt_requests: Mutex::new(HashMap::new()),
+            opencode_stream_errors: Mutex::new(HashMap::new()),
+            unbarriered_session_registrations: AtomicU64::new(0),
+            probe_config_update_waiters: Mutex::new(HashMap::new()),
+            probe_initial_config_update: Mutex::new(None),
+            pending_available_commands: Mutex::new(PendingAvailableCommandCatalogs::default()),
+            pending_session_replays: Mutex::new(HashMap::new()),
+            active_terminal_owners: Mutex::new(HashMap::new()),
+            request_admission: Mutex::new(()),
+            shared: Mutex::new(ProcessShared::default()),
+            debug_log: Arc::new(Mutex::new(AcpDebugLog::default())),
+            child: tokio::sync::Mutex::new(None),
+            shutdown_lock: tokio::sync::Mutex::new(()),
+            terminal_host: Arc::new(DisabledAcpTerminalHost),
+            runtime_config_states: Arc::new(Mutex::new(HashMap::new())),
+            profile_config_evidence: Arc::new(Mutex::new(BTreeMap::new())),
+            terminal_tools_enabled: false,
+            terminal_auth_enabled: false,
+            mcp_servers: Vec::new(),
+            process_strategy_requested: AcpProcessStrategy::PerSession,
+            process_strategy_effective: AcpProcessStrategy::PerSession,
+            pool_fallback_reason: None,
+            model_id_projection: AcpModelIdProjection::default(),
+            opencode_error_bridge_enabled: true,
+            attachment_router: Weak::new(),
+            quota_updates: broadcast::channel(16).0,
+            agent_mode_changes: broadcast::channel(16).0,
+            database_path: None,
+            observability: Arc::new(RuntimeObservability::new()),
+            log_context: RuntimeLogContext::new("test_opencode_bridge"),
+            lifecycle_events: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn bounded_stderr_reader_delivers_256kib_prefix_drains_remainder_and_delivers_next_line()
+    {
+        assert_eq!(MAX_ACP_STDERR_LINE_BYTES, 256 * 1024);
+
+        // 1. Direct unit check on `read_bounded_async_line` with >3 MiB single line.
+        let prefix = b"message=\"stream error\" session.id=ses_oversized error.error=\"Rate limit exceeded\" pad=";
+        let excess_len = 3 * 1024 * 1024;
+        let padding_len = MAX_ACP_STDERR_LINE_BYTES - prefix.len() + excess_len;
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let write_task = tokio::spawn(async move {
+            writer.write_all(prefix).await.unwrap();
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut remaining = padding_len;
+            while remaining > 0 {
+                let take = remaining.min(chunk.len());
+                writer.write_all(&chunk[..take]).await.unwrap();
+                remaining -= take;
+            }
+            writer
+                .write_all(b"\nsecond valid stderr line\r\n")
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut line_buf = Vec::new();
+        let status = read_bounded_async_line(
+            &mut buf_reader,
+            &mut line_buf,
+            MAX_ACP_STDERR_LINE_BYTES,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            status,
+            BoundedAsyncLineStatus::Truncated {
+                discarded_bytes: excess_len,
+            }
+        );
+        assert_eq!(line_buf.len(), MAX_ACP_STDERR_LINE_BYTES);
+        assert!(line_buf.starts_with(prefix));
+
+        let next_status = read_bounded_async_line(
+            &mut buf_reader,
+            &mut line_buf,
+            MAX_ACP_STDERR_LINE_BYTES,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_status, BoundedAsyncLineStatus::Line);
+        assert_eq!(line_buf, b"second valid stderr line");
+
+        let eof_status = read_bounded_async_line(
+            &mut buf_reader,
+            &mut line_buf,
+            MAX_ACP_STDERR_LINE_BYTES,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(eof_status, BoundedAsyncLineStatus::Eof);
+        write_task.await.unwrap();
+
+        // 2. End-to-end `pump_acp_stderr_lines`: parses prefix error, drains multi-MiB
+        // remainder without closing the pipe, and records the subsequent valid line.
+        let process = test_opencode_bridge_process(None);
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let pump_process = Arc::clone(&process);
+        let pump_task = tokio::spawn(async move {
+            pump_acp_stderr_lines(reader, pump_process, MAX_ACP_STDERR_LINE_BYTES).await;
+        });
+
+        writer.write_all(prefix).await.unwrap();
+        let chunk = vec![b'y'; 64 * 1024];
+        for _ in 0..48 {
+            writer
+                .write_all(&chunk)
+                .await
+                .expect("stderr pipe must remain open while draining oversized line");
+        }
+        writer
+            .write_all(b"\nfollow-up diagnostic line after huge stderr dump\n")
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+        pump_task.await.unwrap();
+
+        assert_eq!(
+            process
+                .latest_opencode_process_stream_error("ses_oversized")
+                .as_deref(),
+            Some("Rate limit exceeded")
+        );
+        let summary = process.stderr_summary().expect("stderr summary recorded");
+        assert!(summary.contains("follow-up diagnostic line after huge stderr dump"));
+    }
+
+    #[tokio::test]
+    async fn bounded_stdout_reader_drains_oversized_line_and_delivers_next_jsonrpc_line() {
+        assert_eq!(MAX_ACP_STDOUT_LINE_BYTES, 64 * 1024 * 1024);
+
+        // Verify `read_bounded_async_line` drops and shrinks oversized stdout buffer.
+        let cap = 256 * 1024;
+        let excess = 1024 * 1024;
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let write_task = tokio::spawn(async move {
+            let chunk = vec![b'z'; 64 * 1024];
+            let mut remaining = cap + excess;
+            while remaining > 0 {
+                let take = remaining.min(chunk.len());
+                writer.write_all(&chunk[..take]).await.unwrap();
+                remaining -= take;
+            }
+            writer
+                .write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n")
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let mut buf_reader = BufReader::new(reader);
+        let mut line_buf = Vec::new();
+        let status = read_bounded_async_line(&mut buf_reader, &mut line_buf, cap, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            BoundedAsyncLineStatus::Truncated {
+                discarded_bytes: excess,
+            }
+        );
+        assert!(line_buf.is_empty());
+        assert!(line_buf.capacity() <= ACP_LINE_BUFFER_RETAIN_CAPACITY);
+
+        let next_status = read_bounded_async_line(&mut buf_reader, &mut line_buf, cap, false)
+            .await
+            .unwrap();
+        assert_eq!(next_status, BoundedAsyncLineStatus::Line);
+        assert_eq!(
+            std::str::from_utf8(&line_buf).unwrap(),
+            r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#
+        );
+        write_task.await.unwrap();
+
+        // End-to-end `pump_acp_stdout_lines`: writer drains >2 MiB garbage past cap without
+        // BrokenPipe, oversized line is logged to debug_log, and the next JSON-RPC response
+        // resolves an in-flight pending request intact.
+        let process = test_opencode_bridge_process(None);
+        let (tx, rx) = oneshot::channel();
+        process.pending_requests.lock().unwrap().insert(
+            42,
+            PendingTransportResponse {
+                response: tx,
+                registration_release: None,
+            },
+        );
+
+        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+        let pump_process = Arc::clone(&process);
+        let pump_task = tokio::spawn(async move {
+            pump_acp_stdout_lines(reader, pump_process, 256 * 1024).await;
+        });
+
+        let garbage = vec![b'g'; 64 * 1024];
+        for _ in 0..32 {
+            writer
+                .write_all(&garbage)
+                .await
+                .expect("stdout pipe must remain open while draining oversized garbage");
+        }
+        writer
+            .write_all(b"\n{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"recovered\":true}}\n")
+            .await
+            .unwrap();
+        writer.shutdown().await.unwrap();
+
+        let response = rx
+            .await
+            .expect("pending JSON-RPC response must resolve after oversized line")
+            .expect("response payload should succeed");
+        assert_eq!(response, json!({ "recovered": true }));
+
+        pump_task.await.unwrap();
+        let summary = process
+            .stderr_summary()
+            .expect("oversized stdout warning should be recorded in debug_log");
+        assert!(summary.contains("discarded oversized ACP stdout line"));
+    }
+
+    #[test]
+    fn handle_stderr_line_recovers_poisoned_mutexes_and_caps_opencode_stream_errors() {
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let process = test_opencode_bridge_process(Some(outbound_tx));
+
+        // Seed a pending prompt request and an in-flight RPC responder so we can verify
+        // poisoned `pending_prompt_requests` recovery end-to-end.
+        let (resp_tx, mut resp_rx) = oneshot::channel();
+        process.pending_requests.lock().unwrap().insert(
+            99,
+            PendingTransportResponse {
+                response: resp_tx,
+                registration_release: None,
+            },
+        );
+        process
+            .pending_prompt_requests
+            .lock()
+            .unwrap()
+            .insert("ses_active".to_string(), 99);
+
+        // Poison `debug_log`, `opencode_stream_errors`, and `pending_prompt_requests`.
+        let debug_log_clone = Arc::clone(&process.debug_log);
+        let _ = std::thread::spawn(move || {
+            let _guard = debug_log_clone.lock().unwrap();
+            panic!("poison debug_log");
+        })
+        .join();
+        assert!(process.debug_log.is_poisoned());
+
+        let proc_for_errors = Arc::clone(&process);
+        let _ = std::thread::spawn(move || {
+            let _guard = proc_for_errors.opencode_stream_errors.lock().unwrap();
+            panic!("poison opencode_stream_errors");
+        })
+        .join();
+        assert!(process.opencode_stream_errors.is_poisoned());
+
+        let proc_for_pending = Arc::clone(&process);
+        let _ = std::thread::spawn(move || {
+            let _guard = proc_for_pending.pending_prompt_requests.lock().unwrap();
+            panic!("poison pending_prompt_requests");
+        })
+        .join();
+        assert!(process.pending_prompt_requests.is_poisoned());
+
+        // Record an error for the active pending session first.
+        process.handle_stderr_line(
+            "message=\"stream error\" session.id=ses_active error.error=\"Rate limit exceeded\"",
+        );
+        assert_eq!(
+            process
+                .latest_opencode_process_stream_error("ses_active")
+                .as_deref(),
+            Some("Rate limit exceeded")
+        );
+        assert!(
+            process
+                .stderr_summary()
+                .is_some_and(|summary| summary.contains("Rate limit exceeded"))
+        );
+
+        // Flood more than `MAX_OPENCODE_STREAM_ERRORS` (256) distinct sessions and verify
+        // the map stays capped at 256 while preserving the active pending session.
+        for idx in 0..(MAX_OPENCODE_STREAM_ERRORS + 64) {
+            let line = format!(
+                "message=\"stream error\" session.id=ses_idle_{idx} error.error=\"Transient failure #{idx}\""
+            );
+            process.handle_stderr_line(&line);
+            let count = process
+                .opencode_stream_errors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
+            assert!(
+                count <= MAX_OPENCODE_STREAM_ERRORS,
+                "opencode_stream_errors exceeded cap: {count} > {MAX_OPENCODE_STREAM_ERRORS}"
+            );
+        }
+        assert_eq!(
+            process
+                .opencode_stream_errors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            MAX_OPENCODE_STREAM_ERRORS
+        );
+        assert_eq!(
+            process
+                .latest_opencode_process_stream_error("ses_active")
+                .as_deref(),
+            Some("Rate limit exceeded"),
+            "active pending session error should be preserved over idle entries"
+        );
+        let last_session = format!("ses_idle_{}", MAX_OPENCODE_STREAM_ERRORS + 63);
+        assert!(
+            process
+                .latest_opencode_process_stream_error(&last_session)
+                .is_some()
+        );
+
+        // Verify `fail_pending_opencode_prompt` and `clear_opencode_stream_error` also recover
+        // from the poisoned mutexes cleanly.
+        process.fail_pending_opencode_prompt(
+            99,
+            OpenCodeStreamError {
+                native_session_id: "ses_active".to_string(),
+                message: "Rate limit exceeded".to_string(),
+                disposition: OpenCodeStreamErrorDisposition::UserActionRequired,
+            },
+        );
+        let failure = resp_rx
+            .try_recv()
+            .expect("pending prompt request should fail cleanly despite poisoned mutex")
+            .expect_err("expected RPC error");
+        assert_eq!(failure.code, OPENCODE_MODEL_API_ERROR_CODE);
+        assert!(
+            outbound_rx
+                .try_recv()
+                .expect("session/cancel notification sent")
+                .contains("session/cancel")
+        );
+        assert!(
+            process
+                .pending_prompt_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        process.clear_opencode_stream_error("ses_active");
+        assert!(
+            process
+                .latest_opencode_process_stream_error("ses_active")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn deepseek_harness_runtime_locks_hardens_symlinks_fifos_oversized_and_entry_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let dead_lock = dir.path().join(".dead.lock");
+        let live_lock = dir.path().join(".live.lock");
+        let oversized_lock = dir.path().join(".oversized.lock");
+        std::fs::write(&dead_lock, "0\n").unwrap();
+        std::fs::write(&live_lock, format!("{}\n", std::process::id())).unwrap();
+        std::fs::write(
+            &oversized_lock,
+            format!(
+                "0\n{}",
+                " ".repeat(DEEPSEEK_HARNESS_LOCK_FILE_BYTE_LIMIT as usize)
+            ),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (outside_target, symlink_lock, fifo_lock) = {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let outside_target = outside.path().join("victim.txt");
+            std::fs::write(&outside_target, "0\n").unwrap();
+            let symlink_lock = dir.path().join(".symlink.lock");
+            symlink(&outside_target, &symlink_lock).unwrap();
+
+            let fifo_lock = dir.path().join(".fifo.lock");
+            let c_fifo = CString::new(fifo_lock.as_os_str().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+            (outside_target, symlink_lock, fifo_lock)
+        };
+        #[cfg(not(unix))]
+        let _ = &outside;
+
+        let removed = reap_stale_deepseek_harness_runtime_locks_in_dir(dir.path());
+        assert_eq!(removed, 1);
+        assert!(!dead_lock.exists(), "valid dead-PID lock must be reaped");
+        assert!(live_lock.exists(), "live-PID lock must be preserved");
+        assert!(
+            oversized_lock.exists(),
+            "oversized lock file must be ignored"
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                symlink_lock.symlink_metadata().is_ok(),
+                "symlink lock must not be followed or unlinked"
+            );
+            assert!(
+                outside_target.exists(),
+                "symlink target outside cache dir must remain untouched"
+            );
+            assert!(
+                fifo_lock.symlink_metadata().is_ok(),
+                "FIFO lock must be ignored without blocking or unlinking"
+            );
+        }
+
+        // Verify the 1024-entry directory scan cap prevents unbounded directory scans.
+        let capped_dir = tempfile::tempdir().unwrap();
+        for idx in 0..(DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT + 32) {
+            std::fs::write(
+                capped_dir.path().join(format!(".lock-{idx:04}.lock")),
+                "0\n",
+            )
+            .unwrap();
+        }
+        let capped_removed = reap_stale_deepseek_harness_runtime_locks_in_dir(capped_dir.path());
+        assert_eq!(capped_removed, DEEPSEEK_HARNESS_LOCK_SCAN_ENTRY_LIMIT);
+    }
+
+    #[test]
+    fn acp_fs_read_image_and_codex_fingerprint_reject_special_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+
+        let regular_txt = dir.path().join("hello.txt");
+        std::fs::write(&regular_txt, "hello acp").unwrap();
+        assert_eq!(read_acp_fs_text_file(&regular_txt).unwrap(), "hello acp");
+
+        let dir_err = read_acp_fs_text_file(&subdir).unwrap_err();
+        assert_eq!(dir_err, (-32603, "path is not a regular file".to_string()));
+
+        let oversized_txt = dir.path().join("oversized.txt");
+        std::fs::File::create(&oversized_txt)
+            .unwrap()
+            .set_len(ACP_FS_READ_BYTE_LIMIT + 1)
+            .unwrap();
+        let oversized_err = read_acp_fs_text_file(&oversized_txt).unwrap_err();
+        assert_eq!(
+            oversized_err,
+            (-32603, "file exceeds the ACP read size limit".to_string())
+        );
+
+        let regular_png = dir.path().join("pixel.png");
+        std::fs::write(&regular_png, b"\x89PNG\r\n\x1a\n").unwrap();
+        let valid_image = image_content_block(&ProviderTurnAttachment {
+            label: "pixel.png".to_string(),
+            mime_type: Some("image/png".to_string()),
+            uri: None,
+            local_path: Some(regular_png.clone()),
+        })
+        .expect("regular image file should succeed");
+        assert_eq!(valid_image["type"], "image");
+        assert_eq!(valid_image["mimeType"], "image/png");
+
+        assert!(
+            image_content_block(&ProviderTurnAttachment {
+                label: "subdir".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: None,
+                local_path: Some(subdir.clone()),
+            })
+            .is_none(),
+            "directory must be rejected by image_content_block"
+        );
+
+        let oversized_png = dir.path().join("oversized.png");
+        std::fs::File::create(&oversized_png)
+            .unwrap()
+            .set_len(ACP_IMAGE_ATTACHMENT_BYTE_LIMIT + 1)
+            .unwrap();
+        assert!(
+            image_content_block(&ProviderTurnAttachment {
+                label: "oversized.png".to_string(),
+                mime_type: Some("image/png".to_string()),
+                uri: None,
+                local_path: Some(oversized_png),
+            })
+            .is_none(),
+            "oversized image must be rejected by image_content_block"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Workspace symlinks to regular files remain permitted for handle_fs_read.
+            let symlink_txt = dir.path().join("link.txt");
+            symlink(&regular_txt, &symlink_txt).unwrap();
+            assert_eq!(read_acp_fs_text_file(&symlink_txt).unwrap(), "hello acp");
+
+            // FIFOs must be rejected immediately without blocking.
+            let fifo = dir.path().join("pipe.fifo");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+            let fifo_err = read_acp_fs_text_file(&fifo).unwrap_err();
+            assert_eq!(fifo_err, (-32603, "path is not a regular file".to_string()));
+            assert!(
+                image_content_block(&ProviderTurnAttachment {
+                    label: "pipe.fifo".to_string(),
+                    mime_type: Some("image/png".to_string()),
+                    uri: None,
+                    local_path: Some(fifo.clone()),
+                })
+                .is_none(),
+                "FIFO must be rejected without blocking by image_content_block"
+            );
+
+            // Codex config.toml fingerprint: symlink to regular config works, FIFO does not block.
+            let no_env = |_: &str| -> Option<String> { None };
+            let home = tempfile::tempdir().unwrap();
+            let codex_dir = home.path().join(".codex");
+            std::fs::create_dir_all(&codex_dir).unwrap();
+            let real_config = dir.path().join("real-codex-config.toml");
+            std::fs::write(&real_config, "model_provider = \"openai\"\n").unwrap();
+            let linked_config = codex_dir.join("config.toml");
+            symlink(&real_config, &linked_config).unwrap();
+            assert!(
+                native_agent_config_fingerprint_with_home("codex", home.path(), &no_env).is_some(),
+                "symlinked codex config.toml to a regular file should be accepted"
+            );
+
+            let fifo_home = tempfile::tempdir().unwrap();
+            let fifo_codex_dir = fifo_home.path().join(".codex");
+            std::fs::create_dir_all(&fifo_codex_dir).unwrap();
+            let fifo_config = fifo_codex_dir.join("config.toml");
+            let c_fifo_config = CString::new(fifo_config.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo_config.as_ptr(), 0o600) }, 0);
+            assert!(
+                native_agent_config_fingerprint_with_home("codex", fifo_home.path(), &no_env)
+                    .is_none(),
+                "FIFO codex config.toml must be ignored without blocking"
             );
         }
     }

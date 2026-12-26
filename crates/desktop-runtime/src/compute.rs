@@ -22,8 +22,10 @@
 //! Agent on its own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -38,12 +40,12 @@ use vibex_core::{
     COMPUTE_JOB_MAX_IDEMPOTENCY_KEY_CHARS, COMPUTE_JOB_READ_MAX_BYTES, ComputeExecJobRequest,
     ComputeExecListJobsResponse, ComputeExecMethod, ComputeExecReadResponse,
     ComputeExecStatusResponse, ComputeExecSubmitRequest, ComputeExecUploadChunkRequest,
-    ComputeJobSpec, ComputeJobView, ComputeSnapshotPart, ComputeWipeReceipt, DeviceId,
-    ErrorCategory, PermissionActionDetail, PermissionRequest, PermissionRequestStatus,
-    PermissionResponseKind, PermissionRiskCategory, REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1,
-    RemoteAuditAction, RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind,
-    RemoteDeviceRole, RemoteDeviceRpcRequestV2, RemoteDeviceStatus, RequestId, VibexError,
-    VibexResult, VibexSessionId, VibexUseRef, VibexUseResourceKind, compute_codes, hex_sha256,
+    ComputeJobSpec, ComputeJobView, ComputeSnapshotPart, DeviceId, ErrorCategory,
+    PermissionActionDetail, PermissionRequest, PermissionRequestStatus, PermissionResponseKind,
+    PermissionRiskCategory, REMOTE_CAPABILITY_COMPUTE_EXEC_JOBS_V1, RemoteAuditAction,
+    RemoteAuditOutcome, RemoteAuditRecord, RemoteAuditTargetKind, RemoteDeviceRole,
+    RemoteDeviceRpcRequestV2, RemoteDeviceStatus, RequestId, VibexError, VibexResult,
+    VibexSessionId, VibexUseRef, VibexUseResourceKind, compute_codes, hex_sha256,
     unix_timestamp_ms, vibex_use_codes,
 };
 use vibex_db::{
@@ -100,52 +102,7 @@ struct PersistedComputeWorkers {
     enabled_device_ids: Vec<String>,
 }
 
-/// One paired compute worker, for the status view and tool routing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputeWorkerSummary {
-    pub device_id: String,
-    pub display_name: String,
-    pub active: bool,
-    pub connected: bool,
-    /// The connection advertises `compute_exec.jobs.v1`.
-    pub runs_jobs: bool,
-    /// A human allowed agents to use this worker.
-    pub enabled: bool,
-    pub status: Option<ComputeExecStatusResponse>,
-}
-
-impl ComputeWorkerSummary {
-    pub fn usable(&self) -> bool {
-        self.active && self.connected && self.runs_jobs && self.enabled
-    }
-}
-
-/// One job, for the status view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ComputeJobSummary {
-    pub job_id: String,
-    pub session_id: String,
-    pub device_id: String,
-    pub worker_name: String,
-    pub command: String,
-    pub state: String,
-    pub exit_code: Option<i64>,
-    pub error_code: Option<String>,
-    pub created_at_ms: i64,
-    pub finished_at_ms: Option<i64>,
-    pub output_bytes: u64,
-    pub receipt: Option<ComputeWipeReceipt>,
-    /// The worker is unreachable; the job waits for it.
-    pub disconnected: bool,
-}
-
-impl ComputeJobSummary {
-    pub fn is_terminal(&self) -> bool {
-        job_states::is_terminal(&self.state)
-    }
-}
+pub use vibex_core::{ComputeJobSummary, ComputeWorkerSummary};
 
 /// Mirror of a job's output, by worker offset.
 ///
@@ -389,19 +346,120 @@ fn not_found() -> VibexError {
     )
 }
 
+static COMPUTE_WORKERS_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_private_compute_workers_temp(
+    path: &Path,
+    file_name: &str,
+) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = COMPUTE_WORKERS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary compute workers file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_compute_workers_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_compute_workers_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "compute workers path must include a file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp_path, mut file) = create_unique_private_compute_workers_temp(path, &file_name)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    if let Err(error) = rename_compute_workers_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn storage(error: impl std::fmt::Display) -> VibexError {
     VibexError::storage("compute_storage_failed", "compute job storage failed")
         .with_diagnostic("error", error.to_string())
 }
 
+const MAX_COMPUTE_WORKERS_FILE_BYTES: usize = 256 * 1024;
+
+fn load_enabled_compute_workers(home_dir: &Path) -> BTreeSet<String> {
+    crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        &home_dir.join(COMPUTE_WORKERS_FILE),
+        MAX_COMPUTE_WORKERS_FILE_BYTES,
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<PersistedComputeWorkers>(&raw).ok())
+    .map(|file| file.enabled_device_ids.into_iter().collect())
+    .unwrap_or_default()
+}
+
 impl ComputeRuntime {
     pub fn new(home_dir: PathBuf, manager: Arc<AgentManager>, gateway: RemoteGateway) -> Arc<Self> {
         let db_path = manager.database_path().to_path_buf();
-        let enabled = std::fs::read_to_string(home_dir.join(COMPUTE_WORKERS_FILE))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<PersistedComputeWorkers>(&raw).ok())
-            .map(|file| file.enabled_device_ids.into_iter().collect())
-            .unwrap_or_default();
+        let enabled = load_enabled_compute_workers(&home_dir);
         let (changed, _) = watch::channel(0);
         Arc::new(Self {
             home_dir,
@@ -478,12 +536,12 @@ impl ComputeRuntime {
             self.gateway.connected_device_capabilities(),
             self.enabled
                 .lock()
-                .map(|set| set.clone())
-                .unwrap_or_default(),
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
             self.statuses
                 .lock()
-                .map(|map| map.clone())
-                .unwrap_or_default(),
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
         )
     }
 
@@ -547,10 +605,11 @@ impl ComputeRuntime {
             })
             .collect::<Vec<_>>();
         for (device_id, status) in futures_util::future::join_all(probes).await {
-            if let Ok(status) = status
-                && let Ok(mut statuses) = self.statuses.lock()
-            {
-                statuses.insert(device_id, status);
+            if let Ok(status) = status {
+                self.statuses
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(device_id, status);
             }
         }
         self.workers().await
@@ -578,7 +637,7 @@ impl ComputeRuntime {
             let mut set = self
                 .enabled
                 .lock()
-                .map_err(|_| storage("enabled worker set is unavailable"))?;
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if enabled {
                 set.insert(device_id.to_string());
             } else {
@@ -586,17 +645,20 @@ impl ComputeRuntime {
             }
             set.iter().cloned().collect::<Vec<_>>()
         };
-        if !enabled && let Ok(mut grants) = self.session_grants.lock() {
+        if !enabled {
             // A worker that is switched off and on again asks for approval
             // again in every session.
-            grants.retain(|(_, worker)| worker != device_id);
+            self.session_grants
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|(_, worker)| worker != device_id);
         }
         let encoded = serde_json::to_vec_pretty(&PersistedComputeWorkers {
             enabled_device_ids: ids,
         })
         .map_err(storage)?;
-        std::fs::create_dir_all(&self.home_dir).map_err(storage)?;
-        std::fs::write(self.home_dir.join(COMPUTE_WORKERS_FILE), encoded).map_err(storage)?;
+        write_compute_workers_atomic(&self.home_dir.join(COMPUTE_WORKERS_FILE), &encoded)
+            .map_err(storage)?;
         write_audit(
             &conn,
             &parsed,
@@ -829,9 +891,10 @@ impl ComputeRuntime {
             }),
             cancel,
         });
-        if let Ok(mut jobs) = self.jobs.lock() {
-            jobs.insert(stored.job_id.clone(), live.clone());
-        }
+        self.jobs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(stored.job_id.clone(), live.clone());
         let plan = DrivePlan {
             job_id: stored.job_id.clone(),
             session_id: session.id.clone(),
@@ -977,9 +1040,10 @@ impl ComputeRuntime {
             })?;
         let device_id = DeviceId::parse(&worker.device_id)?;
         if let Ok(status) = self.worker_status(&device_id).await {
-            if let Ok(mut statuses) = self.statuses.lock() {
-                statuses.insert(worker.device_id.clone(), status.clone());
-            }
+            self.statuses
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(worker.device_id.clone(), status.clone());
             worker.status = Some(status);
         }
         if let Some(reason) = worker
@@ -1039,14 +1103,15 @@ impl ComputeRuntime {
         let live = self
             .jobs
             .lock()
-            .ok()
-            .and_then(|jobs| jobs.get(job_id).cloned());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(job_id)
+            .cloned();
         let (text, offset, next, truncated_before, error_message) = match live {
             Some(live) => {
                 let state = live
                     .state
                     .lock()
-                    .map_err(|_| storage("job state is unavailable"))?;
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let output = &state.output;
                 let after = if tail {
                     // The tail, ending at what has been read so far.
@@ -1112,13 +1177,17 @@ impl ComputeRuntime {
 
     /// One job, live state first, the ledger otherwise.
     fn summary(&self, job_id: &str) -> VibexResult<ComputeJobSummary> {
-        if let Some(live) = self
+        let live = self
             .jobs
             .lock()
-            .ok()
-            .and_then(|jobs| jobs.get(job_id).cloned())
-            && let Ok(state) = live.state.lock()
-        {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(job_id)
+            .cloned();
+        if let Some(live) = live {
+            let state = live
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             return Ok(summary_of(
                 &state.record,
                 &state.worker_name,
@@ -1166,14 +1235,16 @@ impl ComputeRuntime {
         let live = self
             .jobs
             .lock()
-            .map(|jobs| jobs.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         Ok(records
             .into_iter()
             .map(|record| {
-                if let Some(job) = live.get(&record.job_id)
-                    && let Ok(state) = job.state.lock()
-                {
+                if let Some(job) = live.get(&record.job_id) {
+                    let state = job
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     return summary_of(
                         &state.record,
                         &state.worker_name,
@@ -1202,17 +1273,20 @@ impl ComputeRuntime {
         let live = self
             .jobs
             .lock()
-            .ok()
-            .and_then(|jobs| jobs.get(job_id).cloned());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(job_id)
+            .cloned();
         let Some(live) = live else {
             // Nothing drives the job any more; it is already settled.
             return self.summary(job_id);
         };
-        let device_id = live
-            .state
-            .lock()
-            .ok()
-            .and_then(|state| DeviceId::parse(&state.record.device_id).ok());
+        let device_id = {
+            let state = live
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            DeviceId::parse(&state.record.device_id).ok()
+        };
         if let Some(device_id) = device_id.as_ref() {
             self.audit_async(
                 device_id,
@@ -1256,9 +1330,10 @@ impl ComputeRuntime {
         // The settled record is written and audited before anyone can see the
         // job as finished, so a reader that sees it finished finds its row.
         let (record, receipt) = {
-            let Ok(state) = live.state.lock() else {
-                return;
-            };
+            let state = live
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut record = state.record.clone();
             record.state = settled.state.clone();
             if settled.error_code.is_some() {
@@ -1323,7 +1398,11 @@ impl ComputeRuntime {
                 .await;
             }
         }
-        if let Ok(mut state) = live.state.lock() {
+        {
+            let mut state = live
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.record = record;
             state.disconnected = false;
             if settled.error_message.is_some() {
@@ -1336,28 +1415,33 @@ impl ComputeRuntime {
         let job_id = plan.job_id.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(LIVE_RETENTION_MS as u64)).await;
-            if let Ok(mut jobs) = runtime.jobs.lock() {
-                jobs.remove(&job_id);
-            }
+            runtime
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&job_id);
         });
     }
 
     async fn set_state(&self, live: &LiveJob, state: &str) {
-        let record = live.state.lock().ok().map(|mut guard| {
+        let record = {
+            let mut guard = live
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.record.state = state.to_string();
             guard.record.updated_at_ms = unix_timestamp_ms();
             guard.record.clone()
-        });
-        if let Some(record) = record {
-            self.save(record).await;
-        }
+        };
+        self.save(record).await;
         self.notify();
     }
 
     fn worker_still_enabled(&self, device_id: &DeviceId) -> bool {
         self.enabled
             .lock()
-            .is_ok_and(|enabled| enabled.contains(device_id.as_str()))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(device_id.as_str())
     }
 
     fn cancelled(live: &LiveJob) -> bool {
@@ -1400,14 +1484,16 @@ impl ComputeRuntime {
             && self
                 .session_grants
                 .lock()
-                .is_ok_and(|grants| grants.contains(&grant));
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&grant);
         if !granted {
             match self.request_approval(live, plan, &packed).await {
                 Approval::Once => {}
                 Approval::ForSession => {
-                    if let Ok(mut grants) = self.session_grants.lock() {
-                        grants.insert(grant);
-                    }
+                    self.session_grants
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(grant);
                 }
                 Approval::Denied => {
                     self.audit_async(
@@ -1485,14 +1571,17 @@ impl ComputeRuntime {
             Ok(view) => view,
             Err(error) => return Settled::error(&error),
         };
-        if let Ok(mut state) = live.state.lock() {
-            state.record.worker_job_id = Some(submitted.job_id.clone());
-            state.view = Some(submitted.clone());
-        }
         let worker_job_id = submitted.job_id.clone();
-        if let Some(record) = live.state.lock().ok().map(|state| state.record.clone()) {
-            self.save(record).await;
-        }
+        let record = {
+            let mut state = live
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.record.worker_job_id = Some(worker_job_id.clone());
+            state.view = Some(submitted);
+            state.record.clone()
+        };
+        self.save(record).await;
         {
             self.audit_async(
                 &plan.device_id,
@@ -1585,9 +1674,10 @@ impl ComputeRuntime {
                     .await
                 {
                     Ok(view) => {
-                        if let Ok(mut state) = live.state.lock() {
-                            state.view = Some(view);
-                        }
+                        live.state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .view = Some(view);
                         self.notify();
                         break;
                     }
@@ -1625,9 +1715,10 @@ impl ComputeRuntime {
                 CANCEL_TIMEOUT_MS,
             )
             .await?;
-        if let Ok(mut state) = live.state.lock() {
-            state.view = Some(view.clone());
-        }
+        live.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .view = Some(view.clone());
         Ok(view)
     }
 
@@ -1649,7 +1740,12 @@ impl ComputeRuntime {
                     Err(_) => {}
                 }
             }
-            let after = live.state.lock().map(|state| state.output.end).unwrap_or(0);
+            let after = live
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .output
+                .end;
             let read: VibexResult<ComputeExecReadResponse> = self
                 .call(
                     &plan.device_id,
@@ -1669,7 +1765,11 @@ impl ComputeRuntime {
                     let terminal = read.job.state.is_terminal();
                     let caught_up = read.next_offset >= read.job.output_bytes;
                     let got_output = !read.output.is_empty();
-                    if let Ok(mut state) = live.state.lock() {
+                    let changed = {
+                        let mut state = live
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         state.disconnected = false;
                         for chunk in read.output {
                             state.output.push(chunk.offset, chunk.len, chunk.text);
@@ -1680,17 +1780,15 @@ impl ComputeRuntime {
                             state.output.start = state.output.start.max(read.truncated_before);
                         }
                         apply_view(&mut state, &read.job);
-                    }
-                    // The ledger is written when the job's state, exit or
-                    // receipt changes, not on every poll.
-                    let changed = live.state.lock().ok().and_then(|state| {
+                        // The ledger is written when the job's state, exit or
+                        // receipt changes, not on every poll.
                         let key = (
                             state.record.state.clone(),
                             state.record.exit_code,
                             state.record.receipt_json.is_some(),
                         );
                         (saved.as_ref() != Some(&key)).then(|| (key, state.record.clone()))
-                    });
+                    };
                     if let Some((key, record)) = changed {
                         self.save(record).await;
                         saved = Some(key);
@@ -1724,9 +1822,10 @@ impl ComputeRuntime {
                 Err(error) => {
                     let now = unix_timestamp_ms();
                     let since = *unreachable_since.get_or_insert(now);
-                    if let Ok(mut state) = live.state.lock() {
-                        state.disconnected = true;
-                    }
+                    live.state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .disconnected = true;
                     self.notify();
                     if now - since > RECONNECT_WINDOW_MS {
                         return Settled {
@@ -1763,7 +1862,11 @@ impl ComputeRuntime {
                 .into_iter()
                 .find(|job| job.job_id == worker_job_id)
         {
-            if let Ok(mut state) = live.state.lock() {
+            {
+                let mut state = live
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 apply_view(&mut state, &view);
             }
             return Settled {

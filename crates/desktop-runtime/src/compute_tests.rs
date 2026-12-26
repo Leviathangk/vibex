@@ -8,8 +8,8 @@ use std::sync::Mutex as StdMutex;
 use tokio::net::TcpListener;
 use vibex_core::{
     AgentId, AgentSessionSafety, AgentSessionState, ComputeJobState, ComputeWipeReason,
-    ComputeWorkerCapacity, ComputeWorkerLimits, ComputeWorkerQueue, PermissionResolution,
-    REMOTE_CAPABILITY_COMPUTE_EXEC_V1, RemoteAuthProof, RemoteClientType,
+    ComputeWipeReceipt, ComputeWorkerCapacity, ComputeWorkerLimits, ComputeWorkerQueue,
+    PermissionResolution, REMOTE_CAPABILITY_COMPUTE_EXEC_V1, RemoteAuthProof, RemoteClientType,
     RemoteDeviceRpcResponseV2, WorkspaceMode,
 };
 use vibex_db::{SessionRepository, WorkspaceRepository};
@@ -971,4 +971,396 @@ fn mirror_offsets_follow_raw_bytes_even_for_invalid_utf8() {
     assert_eq!((text.as_str(), next), ("\u{FFFD}\u{FFFD}", 2));
     let (text, start, next) = mirror.read(2, 100);
     assert_eq!((text.as_str(), start, next), ("ok\n", 2, 5));
+}
+
+fn compute_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .expect("read compute dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".tmp."))
+        })
+        .collect()
+}
+
+#[test]
+fn write_compute_workers_atomic_enforces_0600_atomic_overwrite_and_cleanup() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let target = temp_dir.path().join(COMPUTE_WORKERS_FILE);
+
+    // Temp file must be created with 0600 from creation on Unix.
+    let (probe_tmp, probe_file) =
+        create_unique_private_compute_workers_temp(&target, COMPUTE_WORKERS_FILE)
+            .expect("create unique private temp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = probe_file
+            .metadata()
+            .expect("probe temp metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "temp file must be created with 0600 mode");
+    }
+    drop(probe_file);
+    std::fs::remove_file(&probe_tmp).expect("remove probe temp");
+
+    write_compute_workers_atomic(&target, br#"{"enabledDeviceIds":["dev-1"]}"#)
+        .expect("initial write");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read initial"),
+        r#"{"enabledDeviceIds":["dev-1"]}"#
+    );
+    assert!(
+        compute_tmp_entries(temp_dir.path()).is_empty(),
+        "initial write must leave no sibling .tmp. files"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&target)
+            .expect("target metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "compute-workers.json must be 0600");
+    }
+
+    // Atomic overwrite replaces contents and preserves 0600 without stray temps.
+    write_compute_workers_atomic(&target, br#"{"enabledDeviceIds":["dev-1","dev-2"]}"#)
+        .expect("atomic overwrite");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read overwritten"),
+        r#"{"enabledDeviceIds":["dev-1","dev-2"]}"#
+    );
+    assert!(
+        compute_tmp_entries(temp_dir.path()).is_empty(),
+        "atomic overwrite must leave no sibling .tmp. files"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&target)
+            .expect("overwritten metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "overwritten compute-workers.json must be 0600");
+    }
+
+    // Symlink non-traversal on both colliding temp files and destination symlink.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let sentinel = temp_dir.path().join("sentinel.txt");
+        std::fs::write(&sentinel, b"untouched").expect("write sentinel");
+
+        let symlink_dir = temp_dir.path().join("symlink-case");
+        std::fs::create_dir_all(&symlink_dir).expect("create symlink dir");
+        let dest_link = symlink_dir.join(COMPUTE_WORKERS_FILE);
+        symlink(&sentinel, &dest_link).expect("create destination symlink");
+
+        let pid = std::process::id();
+        let base_seq = COMPUTE_WORKERS_TEMP_SEQ.load(Ordering::Relaxed);
+        for seq in base_seq..base_seq + 8 {
+            let colliding_tmp =
+                symlink_dir.join(format!(".{COMPUTE_WORKERS_FILE}.tmp.{pid}.{seq}"));
+            symlink(&sentinel, &colliding_tmp).expect("seed colliding temp symlink");
+        }
+
+        write_compute_workers_atomic(&dest_link, br#"{"enabledDeviceIds":["dev-3"]}"#)
+            .expect("write must skip temp symlinks and replace destination symlink");
+        assert_eq!(
+            std::fs::read(&sentinel).expect("read sentinel"),
+            b"untouched"
+        );
+        let meta = std::fs::symlink_metadata(&dest_link).expect("dest symlink metadata");
+        assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+
+    // Rename failure onto an existing directory must clean up sibling .tmp. file.
+    let blocked_dir = temp_dir.path().join("blocked-workers.json");
+    std::fs::create_dir_all(&blocked_dir).expect("create blocking dir");
+    let err = write_compute_workers_atomic(&blocked_dir, br#"{"enabledDeviceIds":[]}"#)
+        .expect_err("rename over directory must fail");
+    assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(
+        compute_tmp_entries(temp_dir.path()).is_empty(),
+        "failed rename must clean up sibling .tmp. file"
+    );
+
+    let invalid = write_compute_workers_atomic(Path::new(""), br#"{}"#)
+        .expect_err("empty path must be rejected");
+    assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+#[ignore = "invoked as an isolated subprocess by write_compute_workers_atomic_supports_bare_relative_filename"]
+fn write_compute_workers_atomic_bare_relative_helper() {
+    if std::env::var_os("VIBEX_COMPUTE_WORKERS_BARE_RELATIVE_TEST").is_none() {
+        return;
+    }
+    let path = Path::new(COMPUTE_WORKERS_FILE);
+    assert_eq!(path.parent(), Some(Path::new("")));
+    write_compute_workers_atomic(path, br#"{"enabledDeviceIds":["rel-1"]}"#)
+        .expect("bare relative write must succeed");
+}
+
+#[test]
+fn write_compute_workers_atomic_supports_bare_relative_filename() {
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+        .current_dir(temp_dir.path())
+        .args([
+            "--exact",
+            "compute::tests::write_compute_workers_atomic_bare_relative_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("VIBEX_COMPUTE_WORKERS_BARE_RELATIVE_TEST", "1")
+        .output()
+        .expect("run bare relative helper");
+    assert!(
+        output.status.success(),
+        "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written = temp_dir.path().join(COMPUTE_WORKERS_FILE);
+    assert_eq!(
+        std::fs::read_to_string(&written).expect("read written"),
+        r#"{"enabledDeviceIds":["rel-1"]}"#
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&written)
+            .expect("bare relative metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(
+        compute_tmp_entries(temp_dir.path()).is_empty(),
+        "bare relative write must leave no sibling .tmp. files"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_worker_enabled_persists_compute_workers_atomically_with_0600() {
+    let harness = Harness::start().await;
+    let home_dir = harness.directory.path().join("home");
+    let workers_path = home_dir.join(COMPUTE_WORKERS_FILE);
+
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, true)
+        .expect("enable worker");
+    let enabled_persisted: PersistedComputeWorkers =
+        serde_json::from_slice(&std::fs::read(&workers_path).expect("read enabled workers"))
+            .expect("parse enabled workers");
+    assert_eq!(
+        enabled_persisted.enabled_device_ids,
+        vec![harness.device_id.clone()]
+    );
+    assert!(
+        compute_tmp_entries(&home_dir).is_empty(),
+        "enable must leave no .tmp. files"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&workers_path)
+            .expect("workers metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "compute-workers.json must be 0600");
+    }
+
+    harness
+        .compute
+        .set_worker_enabled(&harness.device_id, false)
+        .expect("disable worker");
+    let disabled_persisted: PersistedComputeWorkers =
+        serde_json::from_slice(&std::fs::read(&workers_path).expect("read disabled workers"))
+            .expect("parse disabled workers");
+    assert!(disabled_persisted.enabled_device_ids.is_empty());
+    assert!(
+        compute_tmp_entries(&home_dir).is_empty(),
+        "disable must leave no .tmp. files"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&workers_path)
+            .expect("workers metadata after disable")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "overwritten compute-workers.json must be 0600");
+    }
+
+    harness.stop().await;
+}
+
+#[test]
+fn load_enabled_compute_workers_rejects_symlinks_directories_and_oversize_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workers_path = dir.path().join(COMPUTE_WORKERS_FILE);
+
+    // Valid regular file loads cleanly.
+    std::fs::write(&workers_path, r#"{"enabledDeviceIds":["worker-1"]}"#).unwrap();
+    let loaded = load_enabled_compute_workers(dir.path());
+    assert!(loaded.contains("worker-1"));
+    std::fs::remove_file(&workers_path).unwrap();
+
+    // Directory is rejected.
+    std::fs::create_dir_all(&workers_path).unwrap();
+    assert!(load_enabled_compute_workers(dir.path()).is_empty());
+    std::fs::remove_dir_all(&workers_path).unwrap();
+
+    // Oversize file (> MAX_COMPUTE_WORKERS_FILE_BYTES) is rejected.
+    let mut oversize = String::from(r#"{"enabledDeviceIds":["worker-big"]}"#);
+    oversize.push_str(&" ".repeat(MAX_COMPUTE_WORKERS_FILE_BYTES + 16));
+    std::fs::write(&workers_path, oversize).unwrap();
+    assert!(load_enabled_compute_workers(dir.path()).is_empty());
+    std::fs::remove_file(&workers_path).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let external = dir.path().join("external-workers.json");
+        std::fs::write(&external, r#"{"enabledDeviceIds":["worker-symlink"]}"#).unwrap();
+        symlink(&external, &workers_path).unwrap();
+        assert!(
+            load_enabled_compute_workers(dir.path()).is_empty(),
+            "symlinked compute-workers.json must be rejected via O_NOFOLLOW"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compute_runtime_recovers_from_poisoned_mutexes() {
+    let harness = Harness::start().await;
+    let compute = Arc::clone(&harness.compute);
+    let device_id = harness.device_id.clone();
+
+    // Poison enabled, statuses, session_grants, and jobs mutexes.
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        let device_id = device_id.clone();
+        move || {
+            let mut enabled = compute.enabled.lock().unwrap();
+            enabled.insert(device_id);
+            panic!("poison enabled");
+        }
+    })
+    .join();
+    assert!(compute.enabled.is_poisoned());
+
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        move || {
+            let _statuses = compute.statuses.lock().unwrap();
+            panic!("poison statuses");
+        }
+    })
+    .join();
+    assert!(compute.statuses.is_poisoned());
+
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        let device_id = device_id.clone();
+        move || {
+            let mut grants = compute.session_grants.lock().unwrap();
+            grants.insert(("session_1".to_string(), device_id));
+            panic!("poison session_grants");
+        }
+    })
+    .join();
+    assert!(compute.session_grants.is_poisoned());
+
+    let (cancel, _) = watch::channel(false);
+    let live = Arc::new(LiveJob {
+        state: StdMutex::new(LiveState {
+            record: ComputeJobLedgerRecord {
+                job_id: "job_poison_1".to_string(),
+                session_id: "session_1".to_string(),
+                device_id: device_id.clone(),
+                worker_job_id: None,
+                idempotency_key: "idem-1".to_string(),
+                spec_fingerprint: "fp-1".to_string(),
+                command_summary: "echo hi".to_string(),
+                state: "running".to_string(),
+                exit_code: None,
+                error_code: None,
+                receipt_json: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+                finished_at_ms: None,
+            },
+            worker_name: "worker-box".to_string(),
+            view: None,
+            output: OutputMirror::default(),
+            disconnected: false,
+            error_message: None,
+        }),
+        cancel,
+    });
+    let _ = std::thread::spawn({
+        let live = Arc::clone(&live);
+        move || {
+            let mut state = live.state.lock().unwrap();
+            state.output.push(0, 5, "hello".to_string());
+            panic!("poison live.state");
+        }
+    })
+    .join();
+    assert!(live.state.is_poisoned());
+
+    let _ = std::thread::spawn({
+        let compute = Arc::clone(&compute);
+        let live = Arc::clone(&live);
+        move || {
+            let mut jobs = compute.jobs.lock().unwrap();
+            jobs.insert("job_poison_1".to_string(), live);
+            panic!("poison jobs");
+        }
+    })
+    .join();
+    assert!(compute.jobs.is_poisoned());
+
+    // All operations recover cleanly across every poisoned mutex.
+    let parsed_device = DeviceId::parse(&device_id).unwrap();
+    assert!(compute.worker_still_enabled(&parsed_device));
+    let (_, enabled_set, _) = compute.cached_inputs();
+    assert!(enabled_set.contains(&device_id));
+
+    let summary = compute
+        .summary("job_poison_1")
+        .expect("summary should recover from poisoned jobs and live.state");
+    assert_eq!(summary.job_id, "job_poison_1");
+    assert_eq!(summary.worker_name, "worker-box");
+
+    let view = compute
+        .view_json("job_poison_1", 0, 100, false)
+        .expect("view_json should recover from poisoned jobs and live.state");
+    assert_eq!(view["output"], "hello");
+
+    compute
+        .set_worker_enabled(&device_id, false)
+        .expect("set_worker_enabled should recover from poisoned enabled and session_grants");
+    assert!(!compute.worker_still_enabled(&parsed_device));
+
+    harness.stop().await;
 }

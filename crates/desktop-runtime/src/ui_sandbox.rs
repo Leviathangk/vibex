@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use command_group::{AsyncCommandGroup as _, AsyncGroupChild};
 use tokio::process::Command;
 use tokio::time::timeout;
 use url::Url;
@@ -27,6 +28,10 @@ pub const UI_SURFACE_STRICT_CSP: &str = "default-src 'none'; style-src 'unsafe-i
 
 /// Snapshot capture timeout in milliseconds.
 const SNAPSHOT_TIMEOUT_MS: u64 = 8_000;
+/// Bounded wait time after terminating a headless snapshot process group.
+const SNAPSHOT_PROCESS_GROUP_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
+const SNAPSHOT_PROCESS_GROUP_REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Maximum accepted PNG snapshot size (6 MiB).
 const MAX_SNAPSHOT_PNG_BYTES: usize = 6 * 1024 * 1024;
 
@@ -119,13 +124,13 @@ pub fn inline_workspace_html_assets(
             reject_hidden_segments(rel)?;
         }
 
-        let metadata = std::fs::metadata(&canonical).map_err(|_| {
+        let canonical_meta = std::fs::metadata(&canonical).map_err(|_| {
             VibexError::validation(
                 "ui_html_asset_unreadable",
                 format!("asset `{name}` metadata could not be read"),
             )
         })?;
-        if !metadata.is_file() {
+        if !canonical_meta.is_file() {
             return Err(VibexError::validation(
                 "ui_html_asset_not_file",
                 format!("asset `{name}` must be a regular file"),
@@ -141,8 +146,43 @@ pub fn inline_workspace_html_assets(
             )
         })?;
 
-        let size = metadata.len() as usize;
-        if size > UI_SURFACE_MAX_HTML_ASSET_BYTES {
+        let mut open_options = std::fs::OpenOptions::new();
+        open_options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_options.custom_flags(libc::O_NONBLOCK);
+        }
+        let file = open_options.open(&canonical).map_err(|_| {
+            VibexError::validation(
+                "ui_html_asset_read_failed",
+                format!("failed to read asset `{name}`"),
+            )
+        })?;
+        let file_meta = file.metadata().map_err(|_| {
+            VibexError::validation(
+                "ui_html_asset_unreadable",
+                format!("asset `{name}` metadata could not be read"),
+            )
+        })?;
+        if !file_meta.is_file() {
+            return Err(VibexError::validation(
+                "ui_html_asset_not_file",
+                format!("asset `{name}` must be a regular file"),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if (file_meta.dev(), file_meta.ino()) != (canonical_meta.dev(), canonical_meta.ino()) {
+                return Err(VibexError::validation(
+                    "ui_html_asset_read_failed",
+                    format!("asset `{name}` changed on disk while being opened"),
+                ));
+            }
+        }
+
+        if file_meta.len() > UI_SURFACE_MAX_HTML_ASSET_BYTES as u64 {
             return Err(VibexError::validation(
                 "ui_html_asset_too_large",
                 format!(
@@ -150,8 +190,8 @@ pub fn inline_workspace_html_assets(
                 ),
             ));
         }
-        total_bytes = total_bytes.saturating_add(size);
-        if total_bytes > UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES {
+        let remaining_budget = UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES.saturating_sub(total_bytes);
+        if file_meta.len() > remaining_budget as u64 {
             return Err(VibexError::validation(
                 "ui_html_assets_total_too_large",
                 format!(
@@ -160,16 +200,37 @@ pub fn inline_workspace_html_assets(
             ));
         }
 
-        let bytes = std::fs::read(&canonical).map_err(|_| {
-            VibexError::validation(
-                "ui_html_asset_read_failed",
-                format!("failed to read asset `{name}`"),
-            )
-        })?;
+        let initial_cap = usize::try_from(
+            file_meta
+                .len()
+                .min(UI_SURFACE_MAX_HTML_ASSET_BYTES as u64)
+                .min(64 * 1024),
+        )
+        .unwrap_or(0);
+        let mut bytes = Vec::with_capacity(initial_cap);
+        {
+            use std::io::Read as _;
+            let read_limit = (UI_SURFACE_MAX_HTML_ASSET_BYTES as u64).saturating_add(1);
+            file.take(read_limit).read_to_end(&mut bytes).map_err(|_| {
+                VibexError::validation(
+                    "ui_html_asset_read_failed",
+                    format!("failed to read asset `{name}`"),
+                )
+            })?;
+        }
         if bytes.len() > UI_SURFACE_MAX_HTML_ASSET_BYTES {
             return Err(VibexError::validation(
                 "ui_html_asset_too_large",
                 format!("asset `{name}` exceeds size limit"),
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES {
+            return Err(VibexError::validation(
+                "ui_html_assets_total_too_large",
+                format!(
+                    "combined local assets exceed the {UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES}-byte total limit"
+                ),
             ));
         }
         if mime == "image/svg+xml" {
@@ -595,6 +656,58 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80
 }
 
+struct SnapshotProcessGroupGuard {
+    child: AsyncGroupChild,
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    disarmed: bool,
+}
+
+impl SnapshotProcessGroupGuard {
+    fn new(child: AsyncGroupChild) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id().and_then(|id| libc::pid_t::try_from(id).ok());
+        Self {
+            child,
+            #[cfg(unix)]
+            pgid,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    async fn kill_and_reap(&mut self) {
+        self.disarmed = true;
+        let _ = self.child.start_kill();
+        let _ = timeout(SNAPSHOT_PROCESS_GROUP_REAP_TIMEOUT, self.child.wait()).await;
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let deadline = tokio::time::Instant::now() + SNAPSHOT_PROCESS_GROUP_REAP_TIMEOUT;
+            while tokio::time::Instant::now() < deadline {
+                // SAFETY: signal 0 only checks whether any process in `-pgid` still exists.
+                let alive = unsafe { libc::kill(-pgid, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                if !alive {
+                    break;
+                }
+                tokio::time::sleep(SNAPSHOT_PROCESS_GROUP_REAP_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+impl Drop for SnapshotProcessGroupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = self.child.start_kill();
+        }
+    }
+}
+
 /// Captures a PNG snapshot of a sandboxed HTML document using a local headless
 /// Chromium-family browser when one is installed.
 ///
@@ -610,31 +723,122 @@ pub async fn capture_html_snapshot_png(
 ) -> Option<CapturedHtmlSnapshot> {
     let installations = vibex_browser::discovery::cached_installations();
     let executable = installations.first()?.executable.clone();
+    capture_html_snapshot_png_with_executable(
+        Path::new(&executable),
+        sandboxed_html,
+        width,
+        height,
+        scratch_root,
+        Duration::from_millis(SNAPSHOT_TIMEOUT_MS),
+    )
+    .await
+}
 
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir == Path::new(".") {
+        return Ok(());
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(meta) = std::fs::symlink_metadata(dir)
+            && meta.file_type().is_dir()
+        {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_private_new_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+    }
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn prepare_private_snapshot_scratch(
+    scratch_root: &Path,
+    run_dir: &Path,
+    sandboxed_html: &[u8],
+) -> std::io::Result<PathBuf> {
+    ensure_private_dir(scratch_root)?;
+    if let Ok(meta) = std::fs::symlink_metadata(run_dir)
+        && !meta.file_type().is_dir()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "snapshot run directory path is not a regular directory",
+        ));
+    }
+    ensure_private_dir(run_dir)?;
+    let html_path = run_dir.join("index.html");
+    if let Err(error) = write_private_new_file(&html_path, sandboxed_html) {
+        let _ = std::fs::remove_dir_all(run_dir);
+        return Err(error);
+    }
+    Ok(html_path)
+}
+
+async fn capture_html_snapshot_png_with_executable(
+    executable: &Path,
+    sandboxed_html: &str,
+    width: u32,
+    height: u32,
+    scratch_root: &Path,
+    snapshot_timeout: Duration,
+) -> Option<CapturedHtmlSnapshot> {
     let render_width = width.clamp(360, 1440);
     let render_height = height.clamp(240, 1600);
 
     let run_dir = scratch_root.join(format!("snap-{}", uuid_like_token()));
-    if tokio::fs::create_dir_all(&run_dir).await.is_err() {
+    let scratch_root_owned = scratch_root.to_path_buf();
+    let run_dir_for_prep = run_dir.clone();
+    let html_bytes = sandboxed_html.as_bytes().to_vec();
+    let Ok(Ok(html_path)) = tokio::task::spawn_blocking(move || {
+        prepare_private_snapshot_scratch(&scratch_root_owned, &run_dir_for_prep, &html_bytes)
+    })
+    .await
+    else {
         return None;
-    }
+    };
 
-    let html_path = run_dir.join("index.html");
     let png_path = run_dir.join("snapshot.png");
-    let write_ok = tokio::fs::write(&html_path, sandboxed_html.as_bytes())
-        .await
-        .is_ok();
-    if !write_ok {
-        let _ = tokio::fs::remove_dir_all(&run_dir).await;
-        return None;
-    }
-
     let Ok(file_url) = Url::from_file_path(&html_path) else {
         let _ = tokio::fs::remove_dir_all(&run_dir).await;
         return None;
     };
 
-    let mut cmd = Command::new(&executable);
+    let mut cmd = Command::new(executable);
     vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.arg("--headless=new")
@@ -665,34 +869,74 @@ pub async fn capture_html_snapshot_png(
     let spawned = vibex_core::process_environment::spawn_on_parent_death_signal_thread(move || {
         let _runtime_guard = runtime_handle.as_ref().map(tokio::runtime::Handle::enter);
         vibex_core::process_environment::attach_parent_death_signal(cmd.as_std_mut());
-        cmd.spawn()
+        let mut process_group = cmd.group();
+        #[cfg(windows)]
+        process_group.creation_flags(vibex_core::process_environment::WINDOWS_CREATE_NO_WINDOW);
+        process_group.kill_on_drop(true).spawn()
     });
 
     let result = match spawned {
-        Ok(mut child) => match timeout(Duration::from_millis(SNAPSHOT_TIMEOUT_MS), async move {
-            child.wait().await
-        })
-        .await
-        {
-            Ok(Ok(status)) if status.success() => tokio::fs::read(&png_path)
-                .await
-                .ok()
-                .filter(|bytes| bytes.len() <= MAX_SNAPSHOT_PNG_BYTES)
-                .and_then(|png_bytes| {
-                    let (w, h) = parse_png_dimensions(&png_bytes)?;
-                    Some(CapturedHtmlSnapshot {
-                        png_bytes,
-                        width: w,
-                        height: h,
-                    })
-                }),
-            _ => None,
-        },
+        Ok(child) => {
+            let mut guard = SnapshotProcessGroupGuard::new(child);
+            match timeout(snapshot_timeout, guard.child.wait()).await {
+                Ok(Ok(status)) if status.success() => {
+                    guard.disarm();
+                    read_bounded_snapshot_png(&png_path, MAX_SNAPSHOT_PNG_BYTES)
+                        .await
+                        .and_then(|png_bytes| {
+                            let (w, h) = parse_png_dimensions(&png_bytes)?;
+                            Some(CapturedHtmlSnapshot {
+                                png_bytes,
+                                width: w,
+                                height: h,
+                            })
+                        })
+                }
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+                    guard.kill_and_reap().await;
+                    None
+                }
+            }
+        }
         Err(_) => None,
     };
 
     let _ = tokio::fs::remove_dir_all(&run_dir).await;
     result
+}
+
+async fn read_bounded_snapshot_png(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt as _;
+
+    #[cfg(not(unix))]
+    {
+        let lstat = tokio::fs::symlink_metadata(path).await.ok()?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return None;
+        }
+    }
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = options.open(path).await.ok()?;
+    let meta = file.metadata().await.ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+
+    let initial_cap = usize::try_from(meta.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit).read_to_end(&mut bytes).await.ok()?;
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
 }
 
 fn uuid_like_token() -> String {
@@ -1480,5 +1724,323 @@ mod tests {
         assert!(production.contains("spawn_on_parent_death_signal_thread"));
         assert!(production.contains("attach_parent_death_signal"));
         assert!(!production.contains("cmd.status()"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn html_snapshot_timeout_kills_and_reaps_wrapper_and_grandchild_process_group() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let scratch_root = temp.path().join("scratch");
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let pids_tmp = temp.path().join("pids.tmp");
+        let pids_file = temp.path().join("pids.txt");
+        let wrapper = temp.path().join("fake-chromium.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             sleep 60 &\n\
+             grandchild=$!\n\
+             printf '%s %s\\n' \"$$\" \"$grandchild\" > \"{}\"\n\
+             mv \"{}\" \"{}\"\n\
+             wait \"$grandchild\"\n",
+            pids_tmp.display(),
+            pids_tmp.display(),
+            pids_file.display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let captured = capture_html_snapshot_png_with_executable(
+            &wrapper,
+            "<!DOCTYPE html><html><body>slow render</body></html>",
+            800,
+            600,
+            &scratch_root,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(captured.is_none(), "timed-out snapshot must return None");
+
+        let raw_pids = std::fs::read_to_string(&pids_file)
+            .expect("wrapper script should have recorded wrapper and grandchild PIDs");
+        let mut parts = raw_pids.split_whitespace();
+        let wrapper_pid: libc::pid_t = parts
+            .next()
+            .expect("wrapper pid")
+            .parse()
+            .expect("valid wrapper pid");
+        let grandchild_pid: libc::pid_t = parts
+            .next()
+            .expect("grandchild pid")
+            .parse()
+            .expect("valid grandchild pid");
+        assert!(wrapper_pid > 0 && grandchild_pid > 0 && wrapper_pid != grandchild_pid);
+
+        for (label, pid) in [("wrapper", wrapper_pid), ("grandchild", grandchild_pid)] {
+            // SAFETY: signal 0 only probes process existence.
+            let rc = unsafe { libc::kill(pid, 0) };
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                rc, -1,
+                "{label} PID {pid} must be terminated on snapshot timeout"
+            );
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ESRCH),
+                "{label} PID {pid} must be reaped (ESRCH), got {err}"
+            );
+        }
+
+        let remaining_entries: Vec<_> = std::fs::read_dir(&scratch_root)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            remaining_entries.is_empty(),
+            "run_dir must be removed after killing the process group"
+        );
+    }
+
+    #[test]
+    fn private_snapshot_scratch_enforces_0700_0600_and_rejects_symlinked_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let scratch_root = temp.path().join("scratch");
+        std::fs::create_dir_all(&scratch_root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&scratch_root, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        let run_dir = scratch_root.join("snap-private");
+        let html = b"<!DOCTYPE html><html><body>private card</body></html>";
+        let html_path =
+            prepare_private_snapshot_scratch(&scratch_root, &run_dir, html).expect("prepare");
+        assert_eq!(html_path, run_dir.join("index.html"));
+        assert_eq!(std::fs::read(&html_path).unwrap(), html);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert_eq!(
+                std::fs::metadata(&scratch_root)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "scratch_root must be tightened to 0700"
+            );
+            assert_eq!(
+                std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "run_dir must be created with mode 0700"
+            );
+            assert_eq!(
+                std::fs::metadata(&html_path).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "index.html must be created with mode 0600"
+            );
+
+            // "." must be accepted without altering directory permissions.
+            ensure_private_dir(Path::new(".")).expect("dot dir no-op");
+
+            // Symlinked scratch_root must not have its target permissions mutated.
+            let external_dir = temp.path().join("external-dir");
+            std::fs::create_dir_all(&external_dir).unwrap();
+            std::fs::set_permissions(&external_dir, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let linked_root = temp.path().join("linked-scratch");
+            symlink(&external_dir, &linked_root).unwrap();
+            ensure_private_dir(&linked_root).unwrap();
+            assert_eq!(
+                std::fs::metadata(&external_dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755,
+                "ensure_private_dir must not follow symlinks when tightening permissions"
+            );
+
+            // Pre-existing symlinked index.html inside run_dir must be rejected and run_dir cleaned up.
+            let victim = temp.path().join("victim.html");
+            std::fs::write(&victim, b"untouched").unwrap();
+            let symlink_run_dir = scratch_root.join("snap-symlink");
+            std::fs::create_dir_all(&symlink_run_dir).unwrap();
+            symlink(&victim, symlink_run_dir.join("index.html")).unwrap();
+
+            let err = prepare_private_snapshot_scratch(&scratch_root, &symlink_run_dir, html)
+                .expect_err("pre-existing symlinked index.html must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                std::fs::read(&victim).unwrap(),
+                b"untouched",
+                "create_new(true) must never write through a pre-existing symlink"
+            );
+            assert!(
+                !symlink_run_dir.exists(),
+                "run_dir must be cleaned up when index.html creation fails"
+            );
+
+            // Pre-existing symlink at run_dir itself must be rejected without touching its target.
+            let linked_run_dir = scratch_root.join("snap-linked-dir");
+            symlink(&external_dir, &linked_run_dir).unwrap();
+            let err = prepare_private_snapshot_scratch(&scratch_root, &linked_run_dir, html)
+                .expect_err("symlinked run_dir must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(external_dir.is_dir());
+            assert!(!external_dir.join("index.html").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_snapshot_png_streams_regular_files_and_rejects_oversize_dirs_symlinks_and_fifos()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+
+        let valid = temp.path().join("valid.png");
+        std::fs::write(&valid, png_bytes).unwrap();
+        assert_eq!(
+            read_bounded_snapshot_png(&valid, png_bytes.len()).await,
+            Some(png_bytes.to_vec())
+        );
+
+        let empty = temp.path().join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_bounded_snapshot_png(&empty, 128).await.is_none());
+
+        let oversize = temp.path().join("oversize.png");
+        std::fs::write(&oversize, vec![b'P'; 129]).unwrap();
+        assert!(read_bounded_snapshot_png(&oversize, 128).await.is_none());
+
+        let dir_path = temp.path().join("dir.png");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        assert!(read_bounded_snapshot_png(&dir_path, 128).await.is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let link = temp.path().join("link.png");
+            symlink(&valid, &link).unwrap();
+            assert!(read_bounded_snapshot_png(&link, 128).await.is_none());
+
+            let fifo = temp.path().join("pipe.png");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(read_bounded_snapshot_png(&fifo, 128).await.is_none());
+
+            // End-to-end check: a browser executable that replaces snapshot.png with a symlink
+            // must be rejected cleanly by capture_html_snapshot_png_with_executable.
+            let scratch_root = temp.path().join("scratch");
+            std::fs::create_dir_all(&scratch_root).unwrap();
+            let symlink_writer = temp.path().join("fake-symlink-chromium.sh");
+            let script = format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   case \"$arg\" in\n\
+                     --screenshot=*) ln -s \"{}\" \"${{arg#--screenshot=}}\" ;;\n\
+                   esac\n\
+                 done\n\
+                 exit 0\n",
+                valid.display()
+            );
+            std::fs::write(&symlink_writer, script).unwrap();
+            std::fs::set_permissions(&symlink_writer, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            let captured = capture_html_snapshot_png_with_executable(
+                &symlink_writer,
+                "<!DOCTYPE html><html><body>hi</body></html>",
+                640,
+                480,
+                &scratch_root,
+                Duration::from_secs(2),
+            )
+            .await;
+            assert!(
+                captured.is_none(),
+                "symlinked snapshot.png must be rejected by O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_html_assets_rejects_oversize_total_limit_directories_and_fifos() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let html = r#"<img src="vibex-asset://a"><img src="vibex-asset://b">"#;
+
+        let oversize = workspace.join("huge.png");
+        std::fs::write(&oversize, vec![0u8; UI_SURFACE_MAX_HTML_ASSET_BYTES + 1]).unwrap();
+        let err = inline_workspace_html_assets(
+            html,
+            &[UiHtmlAssetInput {
+                name: "a".to_string(),
+                path: "huge.png".to_string(),
+            }],
+            std::slice::from_ref(&workspace),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ui_html_asset_too_large");
+
+        // Cumulative total budget enforcement across multiple valid-sized assets.
+        let chunk_size = UI_SURFACE_MAX_HTML_ASSET_BYTES;
+        let count_to_exceed = (UI_SURFACE_MAX_HTML_TOTAL_ASSET_BYTES / chunk_size) + 1;
+        let mut many_assets = Vec::new();
+        for idx in 0..count_to_exceed {
+            let filename = format!("part_{idx}.png");
+            std::fs::write(workspace.join(&filename), vec![0u8; chunk_size]).unwrap();
+            many_assets.push(UiHtmlAssetInput {
+                name: format!("p{idx}"),
+                path: filename,
+            });
+        }
+        let err =
+            inline_workspace_html_assets(html, &many_assets, std::slice::from_ref(&workspace))
+                .unwrap_err();
+        assert_eq!(err.code, "ui_html_assets_total_too_large");
+
+        // Directory with image extension must be rejected as not a regular file.
+        let dir_asset = workspace.join("folder.png");
+        std::fs::create_dir_all(&dir_asset).unwrap();
+        let err = inline_workspace_html_assets(
+            html,
+            &[UiHtmlAssetInput {
+                name: "a".to_string(),
+                path: "folder.png".to_string(),
+            }],
+            std::slice::from_ref(&workspace),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "ui_html_asset_not_file");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let fifo = workspace.join("pipe.png");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            let err = inline_workspace_html_assets(
+                html,
+                &[UiHtmlAssetInput {
+                    name: "a".to_string(),
+                    path: "pipe.png".to_string(),
+                }],
+                std::slice::from_ref(&workspace),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "ui_html_asset_not_file");
+        }
     }
 }

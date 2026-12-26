@@ -21,6 +21,10 @@ const DEFAULT_NIGHTLY_REPO = "vibex-ai/vibex-nightly";
 const DEFAULT_BRANCH = "main";
 const DEFAULT_WORKFLOW = "ci.yml";
 const MAX_NIGHTLY_SEQUENCE = 99;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const GITHUB_API_ORIGIN = "https://api.github.com";
+const DEFAULT_MAX_GITHUB_JSON_BYTES = 16 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
 const SOURCE_SHA_MARKER = /<!--\s*vibex-source-sha:\s*([0-9a-f]{7,40})\s*-->/iu;
 
 function fail(message) {
@@ -219,20 +223,209 @@ function parseArguments(argv) {
   return options;
 }
 
-async function githubJson(path, { token = "", allowNotFound = false } = {}) {
+function toBufferChunk(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (typeof chunk === "string") return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return Buffer.from(chunk);
+}
+
+async function assertGithubApiResponseOrigin(path, response) {
+  const resUrl = typeof response?.url === "string" ? response.url : "";
+  if (!resUrl) return;
+  let parsed = null;
+  try {
+    parsed = new URL(resUrl);
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || parsed.protocol !== "https:" || parsed.origin !== GITHUB_API_ORIGIN) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`GitHub API ${path} redirected off ${GITHUB_API_ORIGIN}: ${resUrl}`);
+  }
+}
+
+async function readBoundedErrorText(response, maxBytes = MAX_ERROR_BODY_BYTES) {
+  if (response.body) {
+    const chunks = [];
+    let bytes = 0;
+    try {
+      if (typeof response.body.getReader === "function") {
+        const reader = response.body.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const data = toBufferChunk(value);
+            const remaining = maxBytes - bytes;
+            if (data.byteLength > remaining) {
+              if (remaining > 0) {
+                chunks.push(data.subarray(0, remaining));
+                bytes += remaining;
+              }
+              await reader.cancel().catch(() => {});
+              break;
+            }
+            chunks.push(data);
+            bytes += data.byteLength;
+            if (bytes >= maxBytes) {
+              await reader.cancel().catch(() => {});
+              break;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else {
+        let truncated = false;
+        for await (const chunk of response.body) {
+          const data = toBufferChunk(chunk);
+          const remaining = maxBytes - bytes;
+          if (data.byteLength > remaining) {
+            if (remaining > 0) {
+              chunks.push(data.subarray(0, remaining));
+              bytes += remaining;
+            }
+            truncated = true;
+            break;
+          }
+          chunks.push(data);
+          bytes += data.byteLength;
+          if (bytes >= maxBytes) {
+            truncated = true;
+            break;
+          }
+        }
+        if (truncated) {
+          await response.body.cancel?.().catch(() => {});
+        }
+      }
+    } catch {
+      await response.body.cancel?.().catch(() => {});
+    }
+    return Buffer.concat(chunks, bytes).toString("utf8");
+  }
+  if (typeof response.text === "function") {
+    const raw = await response.text().catch(() => "");
+    return Buffer.from(String(raw), "utf8").subarray(0, maxBytes).toString("utf8");
+  }
+  return "";
+}
+
+async function readBoundedJson(response, maxBytes, label) {
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (
+    contentLengthHeader !== null &&
+    contentLengthHeader !== undefined &&
+    contentLengthHeader !== ""
+  ) {
+    const trimmed = contentLengthHeader.trim();
+    if (!/^\d+$/u.test(trimmed)) {
+      await response.body?.cancel?.().catch(() => {});
+      fail(`${label} sent an invalid Content-Length header: ${contentLengthHeader}`);
+    }
+    const expectedBytes = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(expectedBytes)) {
+      await response.body?.cancel?.().catch(() => {});
+      fail(`${label} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
+    }
+    if (expectedBytes > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      fail(`${label} Content-Length ${expectedBytes} exceeds maximum allowed ${maxBytes} bytes`);
+    }
+  }
+
+  if (response.body) {
+    const chunks = [];
+    let bytes = 0;
+    if (typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const data = toBufferChunk(value);
+          bytes += data.byteLength;
+          if (bytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            fail(`${label} body exceeded maximum allowed ${maxBytes} bytes`);
+          }
+          chunks.push(data);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      let exceeded = false;
+      for await (const chunk of response.body) {
+        const data = toBufferChunk(chunk);
+        bytes += data.byteLength;
+        if (bytes > maxBytes) {
+          exceeded = true;
+          break;
+        }
+        chunks.push(data);
+      }
+      if (exceeded) {
+        await response.body.cancel?.().catch(() => {});
+        fail(`${label} body exceeded maximum allowed ${maxBytes} bytes`);
+      }
+    }
+    return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8"));
+  }
+  if (typeof response.arrayBuffer === "function") {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.byteLength > maxBytes) {
+      fail(`${label} body exceeded maximum allowed ${maxBytes} bytes`);
+    }
+    return JSON.parse(buffer.toString("utf8"));
+  }
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      fail(`${label} body exceeded maximum allowed ${maxBytes} bytes`);
+    }
+    return JSON.parse(text);
+  }
+  return response.json();
+}
+
+export async function githubJson(
+  path,
+  {
+    token = "",
+    allowNotFound = false,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    maxBytes = DEFAULT_MAX_GITHUB_JSON_BYTES,
+    fetchImpl = fetch
+  } = {}
+) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    fail(`invalid maxBytes ceiling: ${maxBytes}`);
+  }
   const headers = {
     Accept: "application/vnd.github+json",
     "User-Agent": "vibex-nightly-plan",
     "X-GitHub-Api-Version": "2022-11-28"
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`https://api.github.com${path}`, { headers });
-  if (allowNotFound && response.status === 404) return null;
+  const response = await fetchImpl(`${GITHUB_API_ORIGIN}${path}`, {
+    headers,
+    redirect: "error",
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  await assertGithubApiResponseOrigin(path, response);
+  if (allowNotFound && response.status === 404) {
+    await response.body?.cancel?.().catch(() => {});
+    return null;
+  }
   if (!response.ok) {
-    const body = await response.text().catch(() => "");
+    const body = await readBoundedErrorText(response, MAX_ERROR_BODY_BYTES);
     fail(`GitHub API ${path} failed (${response.status}): ${body.slice(0, 300)}`);
   }
-  return response.json();
+  return readBoundedJson(response, maxBytes, `GitHub API ${path}`);
 }
 
 export function isTrustedGreenRun(run, sourceRepo) {
@@ -375,7 +568,7 @@ function assert(condition, message) {
   if (!condition) fail(`self-test failed: ${message}`);
 }
 
-function runSelfTest() {
+async function runSelfTest() {
   assert(nextNightlyBaseVersion("0.1.14") === "0.1.15", "next patch base version");
   assert(nextNightlyBaseVersion("0.1.14-rc.1") === "0.1.15", "prerelease base still increments patch");
   assert(
@@ -574,6 +767,201 @@ function runSelfTest() {
     "commit ahead of branch must be rejected"
   );
   assert(!isCommitOnBranchComparison(null), "missing comparison must be rejected");
+
+  // githubJson attaches AbortSignal.timeout, returns JSON on 200, tolerates 404
+  // when allowNotFound is true, and throws on non-OK HTTP responses.
+  let capturedUrl = "";
+  let capturedInit = null;
+  const okPayload = await githubJson("/repos/vibex-ai/vibex/releases/latest", {
+    token: "test-token",
+    fetchImpl: async (url, init) => {
+      capturedUrl = url;
+      capturedInit = init;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ tag_name: "v0.2.0" })
+      };
+    }
+  });
+  assert(
+    capturedUrl === "https://api.github.com/repos/vibex-ai/vibex/releases/latest",
+    `unexpected githubJson URL: ${capturedUrl}`
+  );
+  assert(capturedInit?.signal instanceof AbortSignal, "githubJson must pass an AbortSignal timeout");
+  assert(capturedInit?.redirect === "error", "githubJson must disallow redirects");
+  assert(
+    capturedInit?.headers?.Authorization === "Bearer test-token",
+    "githubJson must forward Bearer token"
+  );
+  assert(okPayload?.tag_name === "v0.2.0", "githubJson must return parsed JSON on 200");
+
+  let notFoundSawSignal = false;
+  let notFoundCancelled = false;
+  const notFound = await githubJson("/repos/vibex-ai/vibex-nightly/releases/latest", {
+    allowNotFound: true,
+    fetchImpl: async (_url, init) => {
+      notFoundSawSignal = init?.signal instanceof AbortSignal;
+      return new Response(
+        new ReadableStream({
+          cancel() {
+            notFoundCancelled = true;
+          }
+        }),
+        { status: 404 }
+      );
+    }
+  });
+  assert(notFoundSawSignal, "githubJson allowNotFound request must pass an AbortSignal timeout");
+  assert(notFound === null, "githubJson with allowNotFound: true must return null on 404");
+  assert(notFoundCancelled, "githubJson allowNotFound 404 must cancel response.body");
+
+  // Oversized Content-Length and chunked JSON bodies must be rejected and cancel response.body.
+  let clCancelled = false;
+  let clRejected = false;
+  try {
+    await githubJson("/repos/vibex-ai/vibex/tags", {
+      maxBytes: 32,
+      fetchImpl: async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              clCancelled = true;
+            }
+          }),
+          { status: 200, headers: { "content-length": "128" } }
+        )
+    });
+  } catch (error) {
+    clRejected = error instanceof Error && error.message.includes("exceeds maximum allowed 32");
+  }
+  assert(clRejected && clCancelled, "githubJson must reject oversized Content-Length and cancel body");
+
+  let streamCancelled = false;
+  let streamRejected = false;
+  try {
+    await githubJson("/repos/vibex-ai/vibex/tags", {
+      maxBytes: 24,
+      fetchImpl: async () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              controller.enqueue(new Uint8Array(16).fill(0x20));
+            },
+            cancel() {
+              streamCancelled = true;
+            }
+          }),
+          { status: 200 }
+        )
+    });
+  } catch (error) {
+    streamRejected = error instanceof Error && error.message.includes("exceeded maximum allowed 24");
+  }
+  assert(streamRejected && streamCancelled, "githubJson must reject oversized streamed JSON and cancel body");
+
+  // Oversized error bodies must stop at MAX_ERROR_BODY_BYTES and cancel the remaining stream.
+  let errCancelled = false;
+  let errPulls = 0;
+  let errRejected = false;
+  try {
+    await githubJson("/repos/vibex-ai/vibex/tags", {
+      fetchImpl: async () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              errPulls += 1;
+              controller.enqueue(new Uint8Array(32 * 1024).fill(0x45));
+            },
+            cancel() {
+              errCancelled = true;
+            }
+          }),
+          { status: 502 }
+        )
+    });
+  } catch (error) {
+    errRejected = error instanceof Error && error.message.includes("(502)");
+  }
+  assert(errRejected && errCancelled && errPulls <= 3, "githubJson must bound error bodies and cancel remainder");
+
+  // Off-origin and HTTPS->HTTP downgraded response.url values must be rejected and cancel response.body.
+  for (const badUrl of [
+    "http://api.github.com/repos/vibex-ai/vibex/tags",
+    "https://evil.example/repos/vibex-ai/vibex/tags"
+  ]) {
+    let badUrlCancelled = false;
+    let badUrlRejected = false;
+    try {
+      await githubJson("/repos/vibex-ai/vibex/tags", {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          url: badUrl,
+          headers: new Headers(),
+          body: new ReadableStream({
+            cancel() {
+              badUrlCancelled = true;
+            }
+          })
+        })
+      });
+    } catch (error) {
+      badUrlRejected = error instanceof Error && error.message.includes("redirected off");
+    }
+    assert(badUrlRejected && badUrlCancelled, `githubJson must reject ${badUrl} and cancel body`);
+  }
+
+  for (const [status, allowNotFound] of [
+    [404, false],
+    [500, true]
+  ]) {
+    let sawSignal = false;
+    let threw = false;
+    try {
+      await githubJson("/repos/vibex-ai/vibex/tags", {
+        allowNotFound,
+        fetchImpl: async (_url, init) => {
+          sawSignal = init?.signal instanceof AbortSignal;
+          return {
+            ok: false,
+            status,
+            text: async () => `HTTP ${status}`
+          };
+        }
+      });
+    } catch (error) {
+      threw = error instanceof Error && error.message.includes(`(${status})`);
+    }
+    assert(sawSignal, `githubJson (${status}) must pass an AbortSignal timeout`);
+    assert(threw, `githubJson must throw on HTTP ${status} (allowNotFound=${allowNotFound})`);
+  }
+
+  let timedOut = false;
+  try {
+    await githubJson("/repos/vibex-ai/vibex/tags", {
+      timeoutMs: 25,
+      fetchImpl: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          const keepAlive = setTimeout(
+            () => reject(new Error("expected AbortSignal timeout")),
+            5_000
+          );
+          init.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(keepAlive);
+              reject(init.signal.reason);
+            },
+            { once: true }
+          );
+        })
+    });
+  } catch (error) {
+    timedOut = Boolean(error && typeof error === "object" && error.name === "TimeoutError");
+  }
+  assert(timedOut, "githubJson must abort when timeoutMs elapses");
+
   console.log("nightly-plan self-test passed");
 }
 
@@ -594,7 +982,7 @@ async function main() {
     return;
   }
   if (options.selfTest) {
-    runSelfTest();
+    await runSelfTest();
     return;
   }
 

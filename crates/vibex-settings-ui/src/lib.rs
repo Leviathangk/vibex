@@ -46,7 +46,8 @@ pub use bridge::{
     ImSessionBindingRow, LocalClientsStatusSnapshot, NAV_GROUPS, OperatorAccessSnapshot,
     OperatorApprovalDefault, OperatorAuditRow, OperatorIssuedSecretBanner, OperatorListenerState,
     OperatorPrincipalRow, PairedPhoneDeviceRow, PendingSshSetupItem, PhoneDeviceTone,
-    PhoneDevicesSnapshot, PhoneDevicesStatus, ProvisioningPhase, SettingsBridge, SettingsCommand,
+    PhoneDevicesSnapshot, PhoneDevicesStatus, PluginImChannelOption, ProvisioningPhase,
+    SettingsBridge, SettingsCommand, SettingsInstanceOption, SettingsInstanceSwitcherSnapshot,
     SettingsLocale, SettingsSection, SettingsSnapshot, SettingsUiAppearance, ShortcutCategory,
     ShortcutRowSnapshot, ShortcutsSnapshot, SpeechDownloadSnapshot, SpeechModelRowSnapshot,
     SpeechRuntimeMetaSnapshot, SshDiscoveredHost, SshLogSnapshot, SshProvisioningDialogSnapshot,
@@ -61,9 +62,11 @@ pub use search::{
 };
 pub use theme::{SettingsTheme, SettingsThemePalette, ThemeRgba};
 
-use crate::controls::{begin_page_render, ghost_btn, icon_btn};
+use crate::controls::{anchored_menu_overlay, begin_page_render, ghost_btn, icon_btn};
 use crate::state::{ActiveSettingsModal, OperatorListenerDraft, SettingsUiSignals};
 use crate::theme::{mix_hsla, with_alpha};
+
+const INSTANCE_SWITCHER_DROPDOWN_ID: &str = "settings-header-instance-switcher";
 
 const SETTINGS_HEADER_HEIGHT: f32 = 46.0;
 const SETTINGS_NAVIGATION_WIDTH: f32 = 236.0;
@@ -215,6 +218,7 @@ pub fn SettingsRoot() -> impl IntoElement {
     let active_section_sig = signal(effective_section_for(&initial));
     let last_snap_section = signal(effective_section_for(&initial));
     let can_undo_sig = signal(initial.can_undo);
+    let instance_switcher_sig = signal(initial.instance_switcher.clone());
     let ui_font_sig = signal(
         initial
             .ui_appearance
@@ -432,6 +436,9 @@ pub fn SettingsRoot() -> impl IntoElement {
             if snap.can_undo != can_undo_sig.get_untracked() {
                 can_undo_sig.set(snap.can_undo);
             }
+            if snap.instance_switcher != instance_switcher_sig.get_untracked() {
+                instance_switcher_sig.set(snap.instance_switcher.clone());
+            }
             let next_font = snap
                 .ui_appearance
                 .ui_font_family
@@ -539,8 +546,245 @@ pub fn SettingsRoot() -> impl IntoElement {
             theme,
         );
 
-        // Top content header bar (46px, breadcrumb: Settings > <Section>, borderless tonal)
+        // Top content header bar (46px, breadcrumb: Settings > <Section> [Instance v], borderless tonal)
         let b_header = b_shell.clone();
+        let b_switcher = b_shell.clone();
+        let switcher_ref = element_ref();
+        let header_instance_switcher = dynamic(move || {
+            let sw = instance_switcher_sig.get();
+            if sw.options.len() <= 1 {
+                return view().size(px(0.0)).into_element();
+            }
+            let is_local = sw.active_is_local;
+            let is_connecting = sw.active_is_connecting;
+            let rest_bg = if is_local {
+                theme.surface_subtle
+            } else {
+                theme.tinted_surface(theme.primary)
+            };
+            let open_bg = if is_local {
+                theme.surface_active
+            } else {
+                mix_hsla(rest_bg, theme.primary, if theme.dark { 0.14 } else { 0.10 })
+            };
+            let hover_bg = if is_local {
+                mix_hsla(rest_bg, theme.fg, if theme.dark { 0.08 } else { 0.05 })
+            } else {
+                mix_hsla(rest_bg, theme.primary, if theme.dark { 0.09 } else { 0.06 })
+            };
+            let pill_fg = if is_local { theme.fg } else { theme.primary };
+            let icon_fg = if is_local {
+                theme.fg_muted
+            } else {
+                theme.primary
+            };
+
+            let trigger_open = signals.open_dropdown;
+            let trigger_search = signals.dropdown_search;
+            let mut trigger = button()
+                .element_ref(&switcher_ref)
+                .on_press(move || {
+                    if trigger_open.get_untracked().as_deref()
+                        == Some(INSTANCE_SWITCHER_DROPDOWN_ID)
+                    {
+                        trigger_open.set(None);
+                        trigger_search.set(String::new());
+                    } else {
+                        signals.close_popovers();
+                        trigger_open.set(Some(INSTANCE_SWITCHER_DROPDOWN_ID.to_string()));
+                    }
+                })
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded(px(7.5))
+                .bg(move || {
+                    if trigger_open.get().as_deref() == Some(INSTANCE_SWITCHER_DROPDOWN_ID) {
+                        open_bg
+                    } else {
+                        rest_bg
+                    }
+                })
+                .flex_row()
+                .items_center()
+                .gap(px(5.5))
+                .flex_shrink_0()
+                .transition_all()
+                .duration(120.0)
+                .ease_out()
+                .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(open_bg))
+                .child(
+                    svg(if is_local {
+                        icons::monitor()
+                    } else {
+                        icons::server()
+                    })
+                    .size(px(13.0))
+                    .flex_shrink_0()
+                    .text_color(icon_fg),
+                )
+                .child(
+                    text(sw.active_label.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pill_fg)
+                        .max_w(px(160.0))
+                        .truncate(),
+                );
+            if is_connecting {
+                trigger = trigger.child(
+                    view()
+                        .size(px(6.0))
+                        .rounded(px(999.0))
+                        .flex_shrink_0()
+                        .bg(theme.warning),
+                );
+            }
+            trigger = trigger.child(dynamic(move || {
+                svg(
+                    if trigger_open.get().as_deref() == Some(INSTANCE_SWITCHER_DROPDOWN_ID) {
+                        icons::chevron_up()
+                    } else {
+                        icons::chevron_down()
+                    },
+                )
+                .size(px(11.0))
+                .flex_shrink_0()
+                .text_color(with_alpha(pill_fg, 0.75))
+                .into_element()
+            }));
+
+            let b_menu = b_switcher.clone();
+            let popover_layer = dynamic(move || {
+                if signals.open_dropdown.get().as_deref() != Some(INSTANCE_SWITCHER_DROPDOWN_ID) {
+                    return view().size(px(0.0)).into_element();
+                }
+                let sw_menu = instance_switcher_sig.get();
+                let mut menu_body = view()
+                    .w_full()
+                    .min_w(px(184.0))
+                    .max_w(px(260.0))
+                    .flex_col()
+                    .gap(px(2.0));
+
+                for opt in &sw_menu.options {
+                    let selected = opt.runtime_id == sw_menu.active_runtime_id;
+                    let opt_id = opt.runtime_id.clone();
+                    let b_item = b_menu.clone();
+                    let row_bg: Hsla = if selected {
+                        theme.surface_subtle
+                    } else {
+                        rgba(0x00000000).into()
+                    };
+                    let row_hover = theme.surface_hover;
+                    let check_color = if opt.is_local {
+                        theme.fg
+                    } else {
+                        theme.primary
+                    };
+                    let label_color = if opt.is_online || opt.is_local || opt.is_connecting {
+                        theme.fg
+                    } else {
+                        theme.fg_muted
+                    };
+
+                    let mut check_slot = view()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center();
+                    if selected {
+                        check_slot = check_slot
+                            .child(svg(icons::check()).size(px(13.0)).text_color(check_color));
+                    }
+
+                    let mut item = button()
+                        .on_press(move || {
+                            signals.open_dropdown.set(None);
+                            signals.dropdown_search.set(String::new());
+                            b_item.send(SettingsCommand::SwitchRuntimeInstance(opt_id.clone()));
+                        })
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(row_bg)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .transition_colors()
+                        .duration(100.0)
+                        .ease_out()
+                        .hover(move |s| s.bg(row_hover))
+                        .child(check_slot)
+                        .child(
+                            text(opt.label.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(label_color)
+                                .truncate(),
+                        );
+
+                    if opt.is_connecting {
+                        item = item.child(
+                            text(loc.tr("Connecting", "连接中", "連線中"))
+                                .text_size(px(11.0))
+                                .text_color(theme.warning)
+                                .flex_shrink_0(),
+                        );
+                    } else if !opt.is_local && !opt.is_online {
+                        item = item.child(
+                            text(loc.tr("Offline", "离线", "離線"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted)
+                                .flex_shrink_0(),
+                        );
+                    } else if opt.is_local
+                        && !matches!(
+                            opt.label.trim().to_ascii_lowercase().as_str(),
+                            "local" | "this machine"
+                        )
+                        && !matches!(opt.label.trim(), "本机" | "本地" | "本機")
+                    {
+                        item = item.child(
+                            text(loc.tr("Local", "本机", "本機"))
+                                .text_size(px(11.0))
+                                .text_color(theme.fg_muted)
+                                .flex_shrink_0(),
+                        );
+                    }
+
+                    menu_body = menu_body.child(item);
+                }
+
+                anchored_menu_overlay(
+                    &switcher_ref,
+                    196.0,
+                    theme,
+                    move || {
+                        signals.open_dropdown.set(None);
+                        signals.dropdown_search.set(String::new());
+                    },
+                    menu_body.into_element(),
+                )
+            });
+
+            view()
+                .flex_row()
+                .items_center()
+                .flex_shrink_0()
+                .child(trigger)
+                .child(popover_layer)
+                .into_element()
+        });
+
         let header_right = dynamic(move || {
             let can_undo = can_undo_sig.get();
             let b_undo = b_header.clone();
@@ -548,7 +792,7 @@ pub fn SettingsRoot() -> impl IntoElement {
             let mut row = view()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .flex_shrink_0();
             if can_undo {
                 row = row.child(icon_btn(
@@ -586,27 +830,36 @@ pub fn SettingsRoot() -> impl IntoElement {
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
                     .min_w(px(0.0))
+                    .flex_1()
                     .child(
-                        text(loc.tr("Settings", "设置", "設定"))
-                            .text_size(px(13.5))
-                            .text_color(theme.fg_muted)
-                            .flex_shrink_0(),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w(px(0.0))
+                            .child(
+                                text(loc.tr("Settings", "设置", "設定"))
+                                    .text_size(px(13.5))
+                                    .text_color(theme.fg_muted)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                svg(icons::chevron_right())
+                                    .size(px(13.0))
+                                    .flex_shrink_0()
+                                    .text_color(with_alpha(theme.fg_muted, 0.65)),
+                            )
+                            .child(
+                                text(move || active_section_sig.get().label(loc))
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg)
+                                    .truncate(),
+                            ),
                     )
-                    .child(
-                        svg(icons::chevron_right())
-                            .size(px(13.0))
-                            .flex_shrink_0()
-                            .text_color(with_alpha(theme.fg_muted, 0.65)),
-                    )
-                    .child(
-                        text(move || active_section_sig.get().label(loc))
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.fg)
-                            .truncate(),
-                    ),
+                    .child(header_instance_switcher),
             )
             .child(header_right);
 
@@ -1894,6 +2147,11 @@ mod tests {
             anchored_body.contains(".inset_0()") && !anchored_body.contains(".anchor("),
             "Settings anchored menus must stay unanchored inside the Dialog surface rather than deferring behind Dialog at priority 1"
         );
+        assert!(
+            anchored_body.contains("watch_measure(")
+                && !anchored_body.contains("anchor_ref.measure()"),
+            "anchored_menu_overlay must resolve anchor and panel bounds via watch_measure rather than racing spawn+measure() before commit"
+        );
 
         // Placement math: below & right-aligned when space fits, flip above near bottom edge.
         let (x_below, y_below) = controls::compute_anchored_menu_position(
@@ -1920,6 +2178,434 @@ mod tests {
         assert!(
             !connections.contains(".z_index(45)"),
             "Row overflow menus must use anchored_menu_overlay instead of inline absolute positioning"
+        );
+        assert!(
+            !connections.contains("let open_menu_id = signals.conn_open_row_menu.get();"),
+            "render_connections_section must read conn_open_row_menu inside a per-row dynamic, not at page level"
+        );
+        assert!(
+            !connections.contains("let open_row_menu = signals.op_open_row_menu.get();"),
+            "principals_list must read op_open_row_menu inside a per-row dynamic, not at list level"
+        );
+    }
+
+    #[derive(Default)]
+    struct TestTextEngine;
+
+    impl nsh_core::TextEngine for TestTextEngine {
+        type Prepared = usize;
+
+        fn prepare(&self, text: &nsh_core::AttributedText) -> usize {
+            text.text.chars().count()
+        }
+
+        fn measure(&self, &chars: &usize, max_width: Option<Points>) -> Size<Points> {
+            let w = (chars as f32) * 8.0;
+            match max_width.map(|m| m.0) {
+                Some(max) if max > 0.0 && w > max => Size {
+                    width: Points(max),
+                    height: Points((w / max).ceil().max(1.0) * 16.0),
+                },
+                _ => Size {
+                    width: Points(w),
+                    height: Points(16.0),
+                },
+            }
+        }
+
+        fn layout(&self, _: &usize, _: Size<Points>) -> nsh_core::TextLayout {
+            nsh_core::TextLayout(Arc::new(()))
+        }
+    }
+
+    #[derive(Default)]
+    struct HeadlessMountState {
+        parents: std::collections::HashMap<nsh_core::NodeId, nsh_core::NodeId>,
+        frames: std::collections::HashMap<nsh_core::NodeId, Bounds<Points>>,
+        opacities: std::collections::HashMap<nsh_core::NodeId, f32>,
+        texts: std::collections::HashMap<nsh_core::NodeId, String>,
+        press_nodes: Vec<nsh_core::NodeId>,
+    }
+
+    impl HeadlessMountState {
+        fn apply(&mut self, batch: Option<nsh_core::MountBatch>) {
+            let Some(batch) = batch else { return };
+            for item in batch.items {
+                match item {
+                    nsh_core::MountItem::Insert { parent, child, .. } => {
+                        self.parents.insert(child, parent);
+                    }
+                    nsh_core::MountItem::Remove { id } => {
+                        self.parents.remove(&id);
+                    }
+                    nsh_core::MountItem::Delete { id } => {
+                        self.parents.remove(&id);
+                        self.frames.remove(&id);
+                        self.opacities.remove(&id);
+                        self.texts.remove(&id);
+                        self.press_nodes.retain(|&n| n != id);
+                    }
+                    nsh_core::MountItem::Frame { id, frame } => {
+                        self.frames.insert(id, frame);
+                    }
+                    nsh_core::MountItem::ViewStyle { id, style } => {
+                        self.opacities.insert(id, style.opacity);
+                    }
+                    nsh_core::MountItem::Text { id, text, .. } => {
+                        self.texts.insert(id, text.text.clone());
+                    }
+                    nsh_core::MountItem::Events { id, events } => {
+                        if events.contains(nsh_core::EventKind::Press) {
+                            if !self.press_nodes.contains(&id) {
+                                self.press_nodes.push(id);
+                            }
+                        } else {
+                            self.press_nodes.retain(|&n| n != id);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn find_text_node(&self, expected: &str) -> Option<nsh_core::NodeId> {
+            self.texts
+                .iter()
+                .find_map(|(&id, text)| (text == expected).then_some(id))
+        }
+
+        /// Walks ancestors of `node` to find the floating menu panel (a direct
+        /// child of the full-root overlay) and returns `(frame, opacity)`.
+        fn ancestor_panel_frame_and_opacity(
+            &self,
+            mut node: nsh_core::NodeId,
+            viewport: (f32, f32),
+        ) -> Option<(Bounds<Points>, f32)> {
+            while let Some(&parent) = self.parents.get(&node) {
+                if let (Some(&frame), Some(&parent_frame)) =
+                    (self.frames.get(&node), self.frames.get(&parent))
+                {
+                    let parent_is_full_overlay = (parent_frame.size.width.0 - viewport.0).abs()
+                        < 1.0
+                        && (parent_frame.size.height.0 - viewport.1).abs() < 1.0
+                        && frame.size.width.0 < viewport.0 - 1.0;
+                    if parent_is_full_overlay {
+                        let opacity = self.opacities.get(&node).copied().unwrap_or(1.0);
+                        return Some((frame, opacity));
+                    }
+                }
+                node = parent;
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn anchored_menu_overlay_positions_newly_created_anchor_in_same_render_pass() {
+        #[component]
+        fn SamePassAnchorHarness() -> impl IntoElement {
+            let open = signal(false);
+            let theme = SettingsTheme::for_mode(true);
+            view().size_full().p(px(20.0)).child(dynamic(move || {
+                let is_open = open.get();
+                // Deliberately create a fresh ElementRef in the same render pass
+                // as `anchored_menu_overlay` to guard against the pre-commit
+                // `spawn + measure()` race.
+                let anchor = element_ref();
+                let trigger = view()
+                    .element_ref(&anchor)
+                    .ml(px(580.0))
+                    .mt(px(100.0))
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .on_press(move || open.set(true))
+                    .child(text("More"));
+                let mut container = view().flex_row().child(trigger);
+                if is_open {
+                    container = container.child(controls::anchored_menu_overlay(
+                        &anchor,
+                        184.0,
+                        theme,
+                        move || open.set(false),
+                        view()
+                            .w(px(184.0))
+                            .h(px(96.0))
+                            .child(text("Menu Action"))
+                            .into_element(),
+                    ));
+                }
+                container
+            }))
+        }
+
+        let mut core = nsh_core::Core::new(
+            TestTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(640.0),
+            },
+        );
+        let root = nsh_core::element::Root::new::<SamePassAnchorHarness>(|| ());
+        core.mount_root(&root);
+
+        let mut mounted = HeadlessMountState::default();
+        mounted.apply(core.commit());
+        let trigger_btn = mounted
+            .press_nodes
+            .first()
+            .copied()
+            .expect("trigger button should mount with a Press listener");
+
+        // Reproduce nsh-engine `Driver::turn()` ordering: dispatch press, then
+        // `run_component_tasks()` BEFORE `commit()`.
+        assert!(core.component_event(
+            trigger_btn,
+            nsh_core::EventKind::Press,
+            &nsh_core::EventPayload::None,
+        ));
+        core.run_component_tasks();
+        mounted.apply(core.commit());
+
+        let action_node = mounted
+            .find_text_node("Menu Action")
+            .expect("overflow menu content should mount after pressing trigger");
+        let (panel_frame, panel_opacity) = mounted
+            .ancestor_panel_frame_and_opacity(action_node, (960.0, 640.0))
+            .expect("menu panel should mount inside the full-viewport overlay");
+
+        assert!(
+            (panel_opacity - 1.0).abs() < 0.01,
+            "menu panel must settle to visible opacity 1.0 on the opening commit, got {panel_opacity}"
+        );
+        assert!(
+            panel_frame.origin.x.0 >= 0.0
+                && panel_frame.origin.y.0 >= 0.0
+                && panel_frame.origin.x.0 + panel_frame.size.width.0 <= 960.0
+                && panel_frame.origin.y.0 + panel_frame.size.height.0 <= 640.0,
+            "menu panel must be positioned on-screen rather than parked at -10000: {panel_frame:?}"
+        );
+        // Trigger is at x = 20 + 580 = 600, y = 20 + 100 = 120, size = 28x28;
+        // panel right edge aligns with trigger right edge (628), top = 120 + 28 + 4 = 152.
+        let expected_left = 628.0 - panel_frame.size.width.0;
+        assert!(
+            (panel_frame.origin.x.0 - expected_left).abs() <= 1.0,
+            "expected right-aligned left {expected_left}, got {:?}",
+            panel_frame.origin.x
+        );
+        assert!(
+            (panel_frame.origin.y.0 - 152.0).abs() <= 1.0,
+            "expected top 152.0 (4px below trigger), got {:?}",
+            panel_frame.origin.y
+        );
+    }
+
+    #[test]
+    fn connections_and_operator_overflow_menus_open_visible_on_press() {
+        use std::cell::RefCell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        thread_local! {
+            static CONN_TEST_CTX: RefCell<Option<(Arc<SettingsBridge>, Arc<AtomicUsize>)>> =
+                const { RefCell::new(None) };
+            static OP_TEST_CTX: RefCell<Option<Arc<SettingsBridge>>> =
+                const { RefCell::new(None) };
+        }
+
+        // 1. Remote instances ("Configured connections") overflow menu
+        #[component]
+        fn ConnectionsOverflowHarness() -> impl IntoElement {
+            let (bridge, outer_renders) = CONN_TEST_CTX
+                .with(|slot| slot.borrow().clone())
+                .expect("connections test context");
+            let signals = SettingsUiSignals::new();
+            let theme = SettingsTheme::for_mode(true);
+            let snap_sig = signal(bridge.latest_snapshot());
+            view().size_full().child(dynamic(move || {
+                outer_renders.fetch_add(1, Ordering::SeqCst);
+                let snap = snap_sig.get();
+                sections_connections::render_connections_section(&snap, signals, &bridge, theme)
+            }))
+        }
+
+        let mut conn_snap = SettingsSnapshot {
+            locale: SettingsLocale::En,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut conn_snap.connections)
+            .rows
+            .push(ConnectionRowSnapshot {
+                id: "ssh-txy".into(),
+                name: "txy".into(),
+                alias: "txy".into(),
+                user: "ubuntu".into(),
+                host: "43.167.162.82".into(),
+                port: 22,
+                version: Some("0.1.13".into()),
+                status: ConnectionRowStatus::Connected,
+                transport: ConnectionTransport::Ssh,
+                wsl_provisioning: false,
+                registered_runtime_id: Some("rt-txy".into()),
+                ssh_operation: None,
+                ssh_maintenance_busy: false,
+                uses_adopted_home: false,
+            });
+        let (conn_bridge, _conn_rx) = SettingsBridge::new(conn_snap);
+        let outer_renders = Arc::new(AtomicUsize::new(0));
+        CONN_TEST_CTX.with(|slot| {
+            *slot.borrow_mut() = Some((conn_bridge, outer_renders.clone()));
+        });
+
+        let mut conn_core = nsh_core::Core::new(
+            TestTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(640.0),
+            },
+        );
+        let conn_root = nsh_core::element::Root::new::<ConnectionsOverflowHarness>(|| ());
+        conn_core.mount_root(&conn_root);
+        let mut conn_state = HeadlessMountState::default();
+        conn_state.apply(conn_core.commit());
+        assert_eq!(outer_renders.load(Ordering::SeqCst), 1);
+
+        // Press the row's overflow button (the last pressable button in the row).
+        let more_btn = *conn_state
+            .press_nodes
+            .last()
+            .expect("connections row should mount the overflow button");
+        assert!(conn_core.component_event(
+            more_btn,
+            nsh_core::EventKind::Press,
+            &nsh_core::EventPayload::None,
+        ));
+        conn_core.run_component_tasks();
+        conn_state.apply(conn_core.commit());
+
+        assert_eq!(
+            outer_renders.load(Ordering::SeqCst),
+            1,
+            "opening a connection row overflow menu must not re-render the outer page dynamic"
+        );
+        let edit_ssh_node = conn_state
+            .find_text_node("Edit SSH profile")
+            .expect("pressing Remote instances overflow button must open the row menu");
+        assert!(conn_state.find_text_node("Reconnect").is_some());
+        assert!(conn_state.find_text_node("View server log").is_some());
+        assert!(conn_state.find_text_node("Remove").is_some());
+        let (conn_panel_frame, conn_panel_opacity) = conn_state
+            .ancestor_panel_frame_and_opacity(edit_ssh_node, (960.0, 640.0))
+            .expect("connections row menu must render inside the full-viewport overlay");
+        assert!((conn_panel_opacity - 1.0).abs() < 0.01);
+        assert!(
+            conn_panel_frame.origin.x.0 >= 0.0
+                && conn_panel_frame.origin.y.0 >= 0.0
+                && conn_panel_frame.origin.x.0 + conn_panel_frame.size.width.0 <= 960.0
+                && conn_panel_frame.origin.y.0 + conn_panel_frame.size.height.0 <= 640.0,
+            "connections overflow menu must be visible within the viewport: {conn_panel_frame:?}"
+        );
+
+        // 2. Operator access ("Access tokens") overflow menu
+        #[component]
+        fn OperatorOverflowHarness() -> impl IntoElement {
+            let bridge = OP_TEST_CTX
+                .with(|slot| slot.borrow().clone())
+                .expect("operator test context");
+            let signals = SettingsUiSignals::new();
+            let theme = SettingsTheme::for_mode(true);
+            let snap_sig = signal(bridge.latest_snapshot());
+            let reveal_seq = signal(0u64);
+            view()
+                .size_full()
+                .child(sections_connections::render_operator_access_section(
+                    snap_sig,
+                    SettingsLocale::En,
+                    signals,
+                    &bridge,
+                    theme,
+                    reveal_seq,
+                ))
+        }
+
+        let mut op_snap = SettingsSnapshot {
+            locale: SettingsLocale::En,
+            ..Default::default()
+        };
+        {
+            let op = Arc::make_mut(&mut op_snap.operator_access);
+            op.has_backend = true;
+            op.principals.push(OperatorPrincipalRow {
+                id: "tok-1".into(),
+                name: "mcp-local".into(),
+                scopes: vec!["sessions.read".into()],
+                token_prefix: "vbx_1234".into(),
+                created_at_ms: 1_700_000_000_000,
+                expires_at_ms: None,
+                last_used_at_ms: None,
+                revoked: false,
+                default_approval_policy: None,
+                allowed_workspaces: Vec::new(),
+                allowed_agents: Vec::new(),
+                rate_limit_per_minute: None,
+                revealed_secret: None,
+                revealing: false,
+            });
+        }
+        let (op_bridge, _op_rx) = SettingsBridge::new(op_snap);
+        OP_TEST_CTX.with(|slot| {
+            *slot.borrow_mut() = Some(op_bridge);
+        });
+
+        let mut op_core = nsh_core::Core::new(
+            TestTextEngine,
+            Size {
+                width: Points(960.0),
+                height: Points(640.0),
+            },
+        );
+        let op_root = nsh_core::element::Root::new::<OperatorOverflowHarness>(|| ());
+        op_core.mount_root(&op_root);
+        let mut op_state = HeadlessMountState::default();
+        op_state.apply(op_core.commit());
+        assert!(
+            op_state.find_text_node("mcp-local").is_some(),
+            "operator token row should be rendered"
+        );
+
+        // Find the principal row's 26x26 overflow icon button (immediately following Copy/Show).
+        let op_more_btn = op_state
+            .press_nodes
+            .iter()
+            .copied()
+            .find(|id| {
+                op_state.frames.get(id).is_some_and(|f| {
+                    (f.size.width.0 - 26.0).abs() < 0.5 && (f.size.height.0 - 26.0).abs() < 0.5
+                })
+            })
+            .expect("operator token row should mount its 26x26 overflow icon button");
+        assert!(op_core.component_event(
+            op_more_btn,
+            nsh_core::EventKind::Press,
+            &nsh_core::EventPayload::None,
+        ));
+        op_core.run_component_tasks();
+        op_state.apply(op_core.commit());
+
+        let rotate_node = op_state
+            .find_text_node("Rotate token")
+            .expect("pressing Access token overflow button must open the token row menu");
+        assert!(op_state.find_text_node("Edit").is_some());
+        assert!(op_state.find_text_node("Revoke").is_some());
+        assert!(op_state.find_text_node("Delete").is_some());
+        let (op_panel_frame, op_panel_opacity) = op_state
+            .ancestor_panel_frame_and_opacity(rotate_node, (960.0, 640.0))
+            .expect("operator token row menu must render inside the full-viewport overlay");
+        assert!((op_panel_opacity - 1.0).abs() < 0.01);
+        assert!(
+            op_panel_frame.origin.x.0 >= 0.0
+                && op_panel_frame.origin.y.0 >= 0.0
+                && op_panel_frame.origin.x.0 + op_panel_frame.size.width.0 <= 960.0
+                && op_panel_frame.origin.y.0 + op_panel_frame.size.height.0 <= 640.0,
+            "operator token overflow menu must be visible within the viewport: {op_panel_frame:?}"
         );
     }
 
@@ -2155,6 +2841,23 @@ mod tests {
         assert!(
             prod_src.contains("suppress_page_motion_for_reopen"),
             "reopening Settings must not trigger a delayed nested page fade-in during the dialog entrance"
+        );
+    }
+
+    #[test]
+    fn settings_header_instance_switcher_supports_multi_instance_dropdown() {
+        let root_src = include_str!("lib.rs");
+        let prod_src = root_src
+            .split_once("#[cfg(test)]")
+            .map(|(head, _)| head)
+            .unwrap_or(root_src);
+        assert!(
+            prod_src.contains("SettingsCommand::SwitchRuntimeInstance"),
+            "Settings header switcher must dispatch SwitchRuntimeInstance for any selected host"
+        );
+        assert!(
+            prod_src.contains("anchored_menu_overlay("),
+            "Settings header switcher must open an anchored dropdown menu overlay"
         );
     }
 

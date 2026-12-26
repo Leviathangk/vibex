@@ -392,6 +392,7 @@ fn probe_playback_command() -> Option<AudioCommandSpec> {
 
 fn build_audio_command(spec: &AudioCommandSpec) -> Command {
     let mut cmd = Command::new(&spec.program);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut());
     vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut());
     cmd.args(&spec.args)
         .stderr(Stdio::null())
@@ -474,9 +475,10 @@ impl SystemAudioBackend {
     }
 
     fn set_state(&self, next: VoiceDeviceState) {
-        if let Ok(mut guard) = self.device_state.lock() {
-            *guard = next;
-        }
+        *self
+            .device_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = next;
     }
 
     fn ensure_playback_process(&mut self) -> RealtimeResult<&mut ActivePlaybackProcess> {
@@ -554,14 +556,16 @@ impl AudioBackend for SystemAudioBackend {
                             spec.backend_label
                         );
                         if attempt > MAX_CAPTURE_RESTART_ATTEMPTS {
-                            if let Ok(mut guard) = state_ref.lock() {
-                                *guard = VoiceDeviceState::Degraded { reason };
-                            }
+                            *state_ref
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                VoiceDeviceState::Degraded { reason };
                             return;
                         }
-                        if let Ok(mut guard) = state_ref.lock() {
-                            *guard = VoiceDeviceState::Recovering { attempt };
-                        }
+                        *state_ref
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            VoiceDeviceState::Recovering { attempt };
                         tokio::time::sleep(compute_recovery_backoff(base_backoff, attempt)).await;
                         continue;
                     }
@@ -572,9 +576,9 @@ impl AudioBackend for SystemAudioBackend {
                     return;
                 };
 
-                if let Ok(mut guard) = state_ref.lock() {
-                    *guard = VoiceDeviceState::Healthy;
-                }
+                *state_ref
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = VoiceDeviceState::Healthy;
 
                 let mut pending_bytes = Vec::with_capacity(CAPTURE_CHUNK_BYTES * 2);
                 let mut read_buf = [0u8; CAPTURE_CHUNK_BYTES * 2];
@@ -622,23 +626,26 @@ impl AudioBackend for SystemAudioBackend {
                         spec.backend_label
                     );
                     warn!("{reason}");
-                    if let Ok(mut guard) = state_ref.lock() {
-                        *guard = VoiceDeviceState::Degraded { reason };
-                    }
+                    *state_ref
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        VoiceDeviceState::Degraded { reason };
                     return;
                 }
                 if attempt > MAX_CAPTURE_RESTART_ATTEMPTS {
-                    if let Ok(mut guard) = state_ref.lock() {
-                        *guard = VoiceDeviceState::Degraded {
+                    *state_ref
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        VoiceDeviceState::Degraded {
                             reason: "microphone stream disconnected after recovery retries"
                                 .to_string(),
                         };
-                    }
                     return;
                 }
-                if let Ok(mut guard) = state_ref.lock() {
-                    *guard = VoiceDeviceState::Recovering { attempt };
-                }
+                *state_ref
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    VoiceDeviceState::Recovering { attempt };
                 tokio::time::sleep(compute_recovery_backoff(base_backoff, attempt)).await;
             }
         });
@@ -704,10 +711,8 @@ impl AudioBackend for SystemAudioBackend {
     fn device_state(&self) -> VoiceDeviceState {
         self.device_state
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or(VoiceDeviceState::Degraded {
-                reason: "audio device state unavailable".to_string(),
-            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -1027,5 +1032,189 @@ mod tests {
         let _ = cap_child.kill().await;
         drop(backend);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_audio_command_wires_appimage_sanitization_and_windows_no_window() {
+        let spec = AudioCommandSpec::new(
+            "pw-record",
+            vec![
+                "--raw".to_string(),
+                "--format".to_string(),
+                "s16".to_string(),
+            ],
+            "pipewire",
+        );
+        let cmd = build_audio_command(&spec);
+        assert_eq!(cmd.as_std().get_program(), "pw-record");
+        let args: Vec<&str> = cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(args, vec!["--raw", "--format", "s16"]);
+
+        let source = include_str!("audio_system.rs");
+        let production = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let fn_body = production
+            .split("fn build_audio_command(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn spawn_audio_command(").next())
+            .expect("build_audio_command body");
+        assert!(
+            fn_body.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(cmd.as_std_mut())"
+            ),
+            "build_audio_command must sanitize inherited AppImage environment"
+        );
+        assert!(
+            fn_body.contains(
+                "vibex_core::process_environment::apply_windows_no_window(cmd.as_std_mut())"
+            ),
+            "build_audio_command must apply Windows CREATE_NO_WINDOW"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as a child process by build_audio_command AppImage sanitization test"]
+    fn build_audio_command_appimage_sanitization_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+
+        if std::env::var_os("VIBEX_TEST_AUDIO_APPIMAGE").is_none() {
+            return;
+        }
+        let spec = AudioCommandSpec::new("pw-record", vec!["--raw".to_string()], "pipewire");
+        let cmd = build_audio_command(&spec);
+        let envs: BTreeMap<OsString, Option<OsString>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/opt/host/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("QT_PLUGIN_PATH")), Some(&None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_audio_command_strips_appimage_ld_library_path_and_appdir() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+        use std::path::Path;
+
+        // Direct policy check via sanitize_appimage_environment on a built audio command.
+        let spec = AudioCommandSpec::new("parecord", vec!["--raw".to_string()], "pulseaudio");
+        let mut cmd = build_audio_command(&spec);
+        let app_dir = Path::new("/tmp/.mount_vibex-test");
+        let inherited = BTreeMap::from([
+            (
+                "LD_LIBRARY_PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/lib:/usr/local/lib"),
+            ),
+            ("APPDIR", OsString::from("/tmp/.mount_vibex-test")),
+            ("APPIMAGE", OsString::from("/opt/Vibex.AppImage")),
+        ]);
+        vibex_core::process_environment::sanitize_appimage_environment(
+            cmd.as_std_mut(),
+            app_dir,
+            |key| inherited.get(key).cloned(),
+        );
+        let envs: BTreeMap<OsString, Option<OsString>> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/usr/local/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+
+        // End-to-end check running `build_audio_command` inside an isolated AppImage env.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "audio_system::tests::build_audio_command_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_TEST_AUDIO_APPIMAGE", "1")
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .env("QT_PLUGIN_PATH", "/tmp/.mount_vibex-test/usr/plugins")
+            .output()
+            .expect("spawn audio AppImage sanitization test helper");
+        assert!(
+            output.status.success(),
+            "audio AppImage helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn device_state_mutex_recovers_after_poison_across_set_read_and_capture() {
+        let mut backend = SystemAudioBackend::with_commands_and_backoff(
+            Some(AudioCommandSpec::new(
+                "/nonexistent/vibex-missing-capture-binary",
+                Vec::new(),
+                "missing-test",
+            )),
+            None,
+            Duration::from_millis(10),
+        );
+
+        // Poison device_state mutex.
+        let state_for_poison = Arc::clone(&backend.device_state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_for_poison.lock().unwrap();
+            panic!("intentional device_state poison");
+        })
+        .join();
+        assert!(backend.device_state.is_poisoned());
+
+        // device_state() recovers existing state instead of returning fallback unavailable.
+        match backend.device_state() {
+            VoiceDeviceState::Degraded { reason } => {
+                assert!(reason.contains("playback command unavailable"), "{reason}");
+            }
+            other => panic!("expected preserved Degraded state, got {other:?}"),
+        }
+
+        // set_state() recovers and writes through poisoned mutex.
+        backend.set_state(VoiceDeviceState::Healthy);
+        assert_eq!(backend.device_state(), VoiceDeviceState::Healthy);
+
+        // Capture loop transitions also recover poisoned mutex and reach Degraded on spawn failure.
+        let _rx = backend
+            .start_capture_16k()
+            .await
+            .expect("capture task spawns");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let VoiceDeviceState::Degraded { reason } = backend.device_state()
+                && reason.contains("spawn failed")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "capture task did not update poisoned device_state; current={:?}",
+                backend.device_state()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }

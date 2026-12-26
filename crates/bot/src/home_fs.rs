@@ -15,10 +15,216 @@
 //!   - `scratch/` (ephemeral scratch workspace)
 
 use std::fs;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use vibex_core::{BOT_MAX_SOUL_BYTES, BotSoulDrift, VibexError, VibexResult};
+
+/// Hard upper bound on any single Bot regular file read (memory, topic, soul, archive, journal).
+pub(crate) const MAX_BOT_REGULAR_FILE_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+#[cfg(unix)]
+pub(crate) const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+/// Returns `true` iff `path` exists as a real non-symlink directory.
+pub(crate) fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+/// Rejects `path` if it exists as a symlink or non-directory; missing paths are allowed.
+pub(crate) fn reject_symlink_or_non_dir_if_present(
+    path: &Path,
+    err_code: &'static str,
+) -> VibexResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            Err(VibexError::storage(
+                err_code,
+                format!(
+                    "refusing to traverse symlink or non-directory {}",
+                    path.display()
+                ),
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(VibexError::storage(
+            err_code,
+            format!("failed to inspect directory {}: {err}", path.display()),
+        )),
+    }
+}
+
+/// Reads a regular UTF-8 file up to `max_bytes` without following symlinks,
+/// defending against TOCTOU path swaps via `O_NOFOLLOW` and `(dev, ino)` matching.
+///
+/// Returns `Ok(None)` when `path` does not exist (`NotFound`).
+pub(crate) fn read_bounded_regular_utf8_file(
+    path: &Path,
+    max_bytes: u64,
+    err_code: &'static str,
+) -> VibexResult<Option<String>> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VibexError::storage(
+                err_code,
+                format!("failed to inspect {}: {err}", path.display()),
+            ));
+        }
+    };
+    if lstat.file_type().is_symlink() {
+        return Err(VibexError::storage(
+            err_code,
+            format!("refusing to read symlink {}", path.display()),
+        ));
+    }
+    if !lstat.file_type().is_file() {
+        return Err(VibexError::storage(
+            err_code,
+            format!("refusing to read non-regular file {}", path.display()),
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(VibexError::storage(
+                err_code,
+                format!("failed to read {}: {err}", path.display()),
+            ));
+        }
+    };
+
+    let fstat = file.metadata().map_err(|err| {
+        VibexError::storage(
+            err_code,
+            format!("failed to inspect {}: {err}", path.display()),
+        )
+    })?;
+    if !fstat.is_file() {
+        return Err(VibexError::storage(
+            err_code,
+            format!("refusing to read non-regular file {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(VibexError::storage(
+                err_code,
+                format!("file {} changed concurrently while opening", path.display()),
+            ));
+        }
+    }
+    if fstat.len() > max_bytes {
+        return Err(VibexError::storage(
+            err_code,
+            format!(
+                "file {} exceeds maximum readable size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+
+    let capacity = (fstat.len() as usize)
+        .min(max_bytes as usize)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(capacity);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            VibexError::storage(
+                err_code,
+                format!("failed to read {}: {err}", path.display()),
+            )
+        })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(VibexError::storage(
+            err_code,
+            format!(
+                "file {} exceeds maximum readable size of {max_bytes} bytes",
+                path.display()
+            ),
+        ));
+    }
+
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        VibexError::storage(
+            err_code,
+            format!("file {} is not valid UTF-8: {err}", path.display()),
+        )
+    })
+}
 
 /// Resolved filesystem paths for a single Bot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,13 +347,31 @@ impl BotHomeFs {
         }
         self.sync_soul_mirror(&paths, soul)?;
         self.write_managed_agents_md(&paths, bot_name)?;
-        if !paths.memory_md_path.exists() {
-            fs::write(&paths.memory_md_path, "# Memory\n").map_err(|err| {
-                VibexError::storage(
+        let mut memory_options = fs::OpenOptions::new();
+        memory_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            memory_options.mode(0o600);
+        }
+        match memory_options.open(&paths.memory_md_path) {
+            Ok(mut file) => {
+                file.write_all(b"# Memory\n")
+                    .and_then(|()| file.sync_all())
+                    .map_err(|err| {
+                        VibexError::storage(
+                            "bot_memory_init_failed",
+                            format!("failed to initialize MEMORY.md: {err}"),
+                        )
+                    })?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(VibexError::storage(
                     "bot_memory_init_failed",
                     format!("failed to initialize MEMORY.md: {err}"),
-                )
-            })?;
+                ));
+            }
         }
         Ok(paths)
     }
@@ -166,7 +390,7 @@ impl BotHomeFs {
                 format!("failed to create meta dir: {err}"),
             )
         })?;
-        atomic_write(&paths.soul_path, soul.as_bytes())?;
+        atomic_write_with_mode(&paths.soul_path, soul.as_bytes(), true)?;
         set_owner_only_permissions(&paths.soul_path)?;
         Ok(sha256_hex(soul.as_bytes()))
     }
@@ -177,15 +401,36 @@ impl BotHomeFs {
         paths: &BotHomePaths,
         db_sha256: &str,
     ) -> VibexResult<Option<BotSoulDrift>> {
-        if !paths.soul_path.exists() {
-            return Ok(None);
+        match fs::symlink_metadata(&paths.meta_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(VibexError::storage(
+                    "bot_soul_read_failed",
+                    format!(
+                        "refusing to read SOUL.md from symlink or non-directory {}",
+                        paths.meta_dir.display()
+                    ),
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(VibexError::storage(
+                    "bot_soul_read_failed",
+                    format!(
+                        "failed to inspect meta dir {}: {err}",
+                        paths.meta_dir.display()
+                    ),
+                ));
+            }
         }
-        let disk_content = fs::read_to_string(&paths.soul_path).map_err(|err| {
-            VibexError::storage(
-                "bot_soul_read_failed",
-                format!("failed to read SOUL.md: {err}"),
-            )
-        })?;
+        let Some(disk_content) = read_bounded_regular_utf8_file(
+            &paths.soul_path,
+            MAX_BOT_REGULAR_FILE_READ_BYTES,
+            "bot_soul_read_failed",
+        )?
+        else {
+            return Ok(None);
+        };
         let disk_sha256 = sha256_hex(disk_content.as_bytes());
         if disk_sha256 == db_sha256 {
             Ok(None)
@@ -308,26 +553,105 @@ pub(crate) fn sanitize_filename_component(input: &str) -> String {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> VibexResult<()> {
+    atomic_write_with_mode(path, bytes, true)
+}
+
+fn reject_symlink_target(path: &Path) -> VibexResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(VibexError::storage(
+            "bot_atomic_write_symlink_rejected",
+            format!("refusing to write through symlink {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(VibexError::storage(
+            "bot_atomic_write_failed",
+            format!("failed to inspect target {}: {err}", path.display()),
+        )),
+    }
+}
+
+pub(crate) fn atomic_write_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    owner_only: bool,
+) -> VibexResult<()> {
     let parent = path.parent().ok_or_else(|| {
         VibexError::storage("bot_atomic_write_failed", "missing parent directory")
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        if owner_only {
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|err| {
+            VibexError::storage(
+                "bot_atomic_write_failed",
+                format!("failed to create directory {}: {err}", parent.display()),
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
     fs::create_dir_all(parent).map_err(|err| {
         VibexError::storage(
             "bot_atomic_write_failed",
             format!("failed to create directory {}: {err}", parent.display()),
         )
     })?;
+    reject_symlink_target(path)?;
+
     let tmp = parent.join(format!(
         ".{}.tmp.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         uuid::Uuid::new_v4()
     ));
-    fs::write(&tmp, bytes).map_err(|err| {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = owner_only;
+
+    let mut file = options.open(&tmp).map_err(|err| {
         VibexError::storage(
             "bot_atomic_write_failed",
-            format!("failed to write temp file {}: {err}", tmp.display()),
+            format!("failed to create temp file {}: {err}", tmp.display()),
         )
     })?;
+    #[cfg(unix)]
+    if owner_only {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp);
+            return Err(VibexError::storage(
+                "bot_atomic_write_failed",
+                format!(
+                    "failed to set 0600 permissions on temp file {}: {err}",
+                    tmp.display()
+                ),
+            ));
+        }
+    }
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(VibexError::storage(
+            "bot_atomic_write_failed",
+            format!("failed to write temp file {}: {err}", tmp.display()),
+        ));
+    }
+    drop(file);
+    if let Err(err) = reject_symlink_target(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     fs::rename(&tmp, path).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         VibexError::storage(
@@ -402,6 +726,233 @@ mod tests {
         let drift = fs_mgr.detect_soul_drift(&paths, &db_hash).unwrap().unwrap();
         assert_ne!(drift.disk_sha256, drift.db_sha256);
         assert!(drift.disk_content.contains("Edited externally"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_soul_mirror_sets_owner_only_permissions_without_tmp_leftovers() {
+        let root = std::env::temp_dir().join(format!("vibex-bot-soul-{}", uuid::Uuid::new_v4()));
+        let fs_mgr = BotHomeFs::new(root.clone());
+        let paths = fs_mgr.paths_for_slug("secure-bot");
+
+        let hash1 = fs_mgr
+            .sync_soul_mirror(&paths, "# Soul v1\n")
+            .expect("initial soul sync");
+        assert_eq!(hash1, sha256_hex(b"# Soul v1\n"));
+        assert_eq!(fs::read_to_string(&paths.soul_path).unwrap(), "# Soul v1\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&paths.soul_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // Loosen mode on the existing inode and verify replacement still produces 0600.
+            fs::set_permissions(&paths.soul_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let hash2 = fs_mgr
+            .sync_soul_mirror(&paths, "# Soul v2\n")
+            .expect("overwrite soul sync");
+        assert_eq!(hash2, sha256_hex(b"# Soul v2\n"));
+        assert_eq!(fs::read_to_string(&paths.soul_path).unwrap(), "# Soul v2\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&paths.soul_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let leftovers: Vec<String> = fs::read_dir(&paths.meta_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected temp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn atomic_write_cleans_up_temp_file_on_rename_failure() {
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-atomic-fail-{}", uuid::Uuid::new_v4()));
+        let target_dir = root.join("occupied-target");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let err1 = atomic_write(&target_dir, b"payload").expect_err("rename over dir must fail");
+        assert_eq!(err1.code, "bot_atomic_write_failed");
+        let err2 = atomic_write_with_mode(&target_dir, b"secret", true)
+            .expect_err("owner-only rename over dir must fail");
+        assert_eq!(err2.code, "bot_atomic_write_failed");
+
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files must be cleaned up on failure: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_bot_layout_preserves_existing_memory_md_under_concurrent_calls() {
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-memory-race-{}", uuid::Uuid::new_v4()));
+        let fs_mgr = BotHomeFs::new(root.clone());
+
+        // 1. Existing MEMORY.md content must never be overwritten by concurrent layout ensures.
+        let paths = fs_mgr
+            .ensure_bot_layout("race-bot", "Race Bot", "# Soul\n")
+            .expect("initial layout");
+        let custom_memory = "# Memory\n- Persistent user fact that must survive.\n";
+        fs::write(&paths.memory_md_path, custom_memory).unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let mgr = fs_mgr.clone();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..10 {
+                        mgr.ensure_bot_layout("race-bot", "Race Bot", "# Soul\n")
+                            .expect("concurrent ensure_bot_layout");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("thread join");
+        }
+        assert_eq!(
+            fs::read_to_string(&paths.memory_md_path).unwrap(),
+            custom_memory
+        );
+
+        // 2. Concurrent cold initialization of a brand-new slug must all succeed cleanly.
+        let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles2: Vec<_> = (0..8)
+            .map(|_| {
+                let mgr = fs_mgr.clone();
+                let barrier = std::sync::Arc::clone(&barrier2);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    mgr.ensure_bot_layout("cold-bot", "Cold Bot", "# Cold\n")
+                        .expect("concurrent cold ensure_bot_layout");
+                })
+            })
+            .collect();
+        for handle in handles2 {
+            handle.join().expect("thread join");
+        }
+        let cold_paths = fs_mgr.paths_for_slug("cold-bot");
+        assert_eq!(
+            fs::read_to_string(&cold_paths.memory_md_path).unwrap(),
+            "# Memory\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_enforces_owner_only_mode_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-atomic-sec-{}", uuid::Uuid::new_v4()));
+        let nested_dir = root.join("private-dir");
+        let file_path = nested_dir.join("MEMORY.md");
+        atomic_write(&file_path, b"# Secret\n").expect("atomic write should succeed");
+
+        let dir_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "newly created parent dir must be 0700");
+        let file_mode = fs::metadata(&file_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "atomic_write file must be 0600");
+
+        let outside = root.join("outside.txt");
+        fs::write(&outside, "untouched").unwrap();
+        let link_path = nested_dir.join("linked.md");
+        symlink(&outside, &link_path).unwrap();
+
+        let err = atomic_write(&link_path, b"overwrite").expect_err("symlink target must fail");
+        assert_eq!(err.code, "bot_atomic_write_symlink_rejected");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_soul_drift_rejects_symlinks_non_regular_and_oversized_files() {
+        let root =
+            std::env::temp_dir().join(format!("vibex-bot-soul-sec-{}", uuid::Uuid::new_v4()));
+        let fs_mgr = BotHomeFs::new(root.clone());
+        let paths = fs_mgr
+            .ensure_bot_layout("soul-sec", "Soul Sec", "# Soul\n")
+            .unwrap();
+        let db_hash = sha256_hex(b"# Soul\n");
+
+        // Missing SOUL.md returns Ok(None).
+        fs::remove_file(&paths.soul_path).unwrap();
+        assert!(
+            fs_mgr
+                .detect_soul_drift(&paths, &db_hash)
+                .unwrap()
+                .is_none()
+        );
+
+        // Directory at SOUL.md (non-regular) must fail with bot_soul_read_failed.
+        fs::create_dir_all(&paths.soul_path).unwrap();
+        let dir_err = fs_mgr
+            .detect_soul_drift(&paths, &db_hash)
+            .expect_err("directory SOUL.md must be rejected");
+        assert_eq!(dir_err.code, "bot_soul_read_failed");
+        fs::remove_dir(&paths.soul_path).unwrap();
+
+        // Oversized SOUL.md (> 8 MiB) must fail without reading past the cap.
+        let oversized = fs::File::create(&paths.soul_path).unwrap();
+        oversized
+            .set_len(MAX_BOT_REGULAR_FILE_READ_BYTES + 1)
+            .unwrap();
+        drop(oversized);
+        let size_err = fs_mgr
+            .detect_soul_drift(&paths, &db_hash)
+            .expect_err("oversized SOUL.md must be rejected");
+        assert_eq!(size_err.code, "bot_soul_read_failed");
+        fs::remove_file(&paths.soul_path).unwrap();
+
+        // Symlinked SOUL.md and symlinked meta/ directory must be rejected.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = root.join("outside-secret.txt");
+            fs::write(&outside, "SECRET_TOKEN").unwrap();
+            symlink(&outside, &paths.soul_path).unwrap();
+            let sym_err = fs_mgr
+                .detect_soul_drift(&paths, &db_hash)
+                .expect_err("symlink SOUL.md must be rejected");
+            assert_eq!(sym_err.code, "bot_soul_read_failed");
+            fs::remove_file(&paths.soul_path).unwrap();
+
+            let outside_dir = root.join("outside-meta");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("SOUL.md"), "EXTERNAL_SOUL").unwrap();
+            fs::remove_dir_all(&paths.meta_dir).unwrap();
+            symlink(&outside_dir, &paths.meta_dir).unwrap();
+            let meta_sym_err = fs_mgr
+                .detect_soul_drift(&paths, &db_hash)
+                .expect_err("symlink meta dir must be rejected");
+            assert_eq!(meta_sym_err.code, "bot_soul_read_failed");
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

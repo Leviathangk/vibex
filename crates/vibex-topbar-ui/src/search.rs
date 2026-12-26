@@ -260,28 +260,31 @@ impl GlobalSearchBridge {
     pub fn latest_snapshot(&self) -> GlobalSearchSnapshot {
         self.latest
             .lock()
-            .expect("global search snapshot lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
     pub fn push_snapshot(&self, snapshot: GlobalSearchSnapshot) {
         self.reduced_motion
             .store(snapshot.appearance.reduced_motion, Ordering::Relaxed);
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = snapshot.clone();
-        }
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
-        }
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|tx| tx.unbounded_send(snapshot.clone()).is_ok());
     }
 
     pub fn subscribe_snapshots(&self) -> UnboundedReceiver<GlobalSearchSnapshot> {
         let (tx, rx) = mpsc::unbounded();
         let current = self.latest_snapshot();
         let _ = tx.unbounded_send(current);
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(tx);
-        }
+        self.subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(tx);
         rx
     }
 
@@ -1123,18 +1126,29 @@ fn render_search_row(
         } => {
             let leading_icon = if let Some(uri) = icon_data_uri.as_deref().filter(|s| !s.is_empty())
             {
-                view()
-                    .size(px(20.0))
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        image(ImageSrc::from(uri.to_string()))
-                            .size(px(16.0))
-                            .rounded(px(4.0)),
-                    )
+                if let Some(mono_svg) = vibex_nsh_ui::icons::decode_monochrome_svg_data_uri(uri) {
+                    search_row_icon(ImageSrc::svg_markup(&mono_svg), 20.0, move || {
+                        if selected_coord.get() == Some(coords) {
+                            theme.primary
+                        } else {
+                            theme.fg_secondary
+                        }
+                    })
                     .into_element()
+                } else {
+                    view()
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            image(ImageSrc::from(uri.to_string()))
+                                .size(px(16.0))
+                                .rounded(px(4.0)),
+                        )
+                        .into_element()
+                }
             } else {
                 search_row_icon(icons::action_icon(icon_kind), 20.0, move || {
                     if selected_coord.get() == Some(coords) {
@@ -1313,5 +1327,45 @@ mod tests {
         assert!(prod_src.contains(".vertical(ScrollAlignment::Nearest)"));
         assert!(!prod_src.contains("keycap(\"←→\""));
         assert!(!prod_src.contains(".on_key_press("));
+    }
+
+    #[test]
+    fn global_search_bridge_recovers_from_poisoned_mutexes() {
+        let initial = GlobalSearchSnapshot {
+            revision: 1,
+            query: "initial".to_string(),
+            ..Default::default()
+        };
+        let (bridge, _cmd_rx) = GlobalSearchBridge::new(initial.clone());
+
+        let poison_latest = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_latest.latest.lock().unwrap();
+            panic!("poison latest");
+        })
+        .join();
+        assert!(bridge.latest.lock().is_err());
+
+        let poison_subs = Arc::clone(&bridge);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_subs.subscribers.lock().unwrap();
+            panic!("poison subscribers");
+        })
+        .join();
+        assert!(bridge.subscribers.lock().is_err());
+
+        assert_eq!(bridge.latest_snapshot(), initial);
+
+        let mut rx = bridge.subscribe_snapshots();
+        assert_eq!(rx.try_recv().unwrap(), initial);
+
+        let updated = GlobalSearchSnapshot {
+            revision: 2,
+            query: "updated".to_string(),
+            ..Default::default()
+        };
+        bridge.push_snapshot(updated.clone());
+        assert_eq!(bridge.latest_snapshot(), updated);
+        assert_eq!(rx.try_recv().unwrap(), updated);
     }
 }

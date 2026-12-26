@@ -16,6 +16,8 @@
 //! Everything here is deliberately outside `crates/vibex-tui`: the library is a
 //! client and must not know how to start or reach a runtime.
 
+use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -40,6 +42,161 @@ use vibex_remote_client::{
 use vibex_tui::{SeatKind, YieldSignal};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CREDENTIAL_FILE_BYTES: u64 = 64 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn read_private_credential_file(path: &Path) -> Result<Option<String>, SeatError> {
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SeatError::Environment {
+                detail: format!("could not inspect {}: {error}", path.display()),
+            });
+        }
+    };
+    if sym_meta.file_type().is_symlink() {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "refusing to read symlink credential file {}",
+                path.display()
+            ),
+        });
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "refusing to read non-regular credential file {}",
+                path.display()
+            ),
+        });
+    }
+    if sym_meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "credential file {} exceeds {} bytes",
+                path.display(),
+                MAX_CREDENTIAL_FILE_BYTES
+            ),
+        });
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(SeatError::Environment {
+                detail: format!("could not read {}: {error}", path.display()),
+            });
+        }
+    };
+    let open_meta = file.metadata().map_err(|error| SeatError::Environment {
+        detail: format!("could not inspect {}: {error}", path.display()),
+    })?;
+    if !open_meta.is_file() {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "refusing to read non-regular credential file {}",
+                path.display()
+            ),
+        });
+    }
+    if open_meta.len() > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "credential file {} exceeds {} bytes",
+                path.display(),
+                MAX_CREDENTIAL_FILE_BYTES
+            ),
+        });
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_CREDENTIAL_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| SeatError::Environment {
+            detail: format!("could not read {}: {error}", path.display()),
+        })?;
+    if bytes.len() as u64 > MAX_CREDENTIAL_FILE_BYTES {
+        return Err(SeatError::Environment {
+            detail: format!(
+                "credential file {} exceeds {} bytes",
+                path.display(),
+                MAX_CREDENTIAL_FILE_BYTES
+            ),
+        });
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| SeatError::Environment {
+            detail: format!("{} is not valid UTF-8: {error}", path.display()),
+        })
+}
 
 /// Errors that describe an actionable situation rather than a stack trace.
 #[derive(Debug)]
@@ -466,14 +623,8 @@ impl Seat {
     /// Use the credential saved by a previous pairing.
     async fn saved_credential(home: &Path) -> Result<Option<Self>, SeatError> {
         let path = credential_path(home);
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(SeatError::Environment {
-                    detail: format!("could not read {}: {error}", path.display()),
-                });
-            }
+        let Some(raw) = read_private_credential_file(&path)? else {
+            return Ok(None);
         };
         let stored: StoredCredential =
             serde_json::from_str(&raw).map_err(|error| SeatError::Environment {
@@ -697,14 +848,20 @@ impl Seat {
             runtime.set_home_owner_gateway_publisher(None);
             let _ = runtime.shutdown().await;
         }
-        if let Ok(mut waiters) = self.yield_waiters.lock() {
+        {
+            let mut waiters = self
+                .yield_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for tx in waiters.drain(..) {
                 let _ = tx.send(());
             }
         }
-        if let Ok(mut control) = self.owner_control.lock() {
-            drop(control.take());
-        }
+        let mut control = self
+            .owner_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(control.take());
     }
 }
 
@@ -751,7 +908,11 @@ impl HomeOwnerControlHooks for TuiHomeControlHooks {
             };
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        if let Ok(mut waiters) = self.yield_waiters.lock() {
+        {
+            let mut waiters = self
+                .yield_waiters
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             waiters.push(tx);
         }
         self.yield_signal.trigger();
@@ -943,7 +1104,7 @@ fn application_id(flavour: HomeFlavour) -> &'static str {
 }
 
 fn read_saved_url(path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = read_private_credential_file(path).ok().flatten()?;
     let stored: StoredCredential = serde_json::from_str(&raw).ok()?;
     Some(stored.server_url)
 }
@@ -1090,7 +1251,7 @@ fn save_bundle_credential(
 ) -> Result<(), SeatError> {
     let path = credential_path(home);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| SeatError::Environment {
+        ensure_private_parent_dir(parent).map_err(|error| SeatError::Environment {
             detail: format!("could not create {}: {error}", parent.display()),
         })?;
     }
@@ -1113,24 +1274,93 @@ fn save_bundle_credential(
     })
 }
 
-fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+fn ensure_private_parent_dir(parent: &Path) -> std::io::Result<()> {
+    if let Some(grandparent) = parent.parent()
+        && !grandparent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(grandparent)?;
+    }
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents)?;
-        file.flush()
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && parent.is_dir() => {
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, contents)
+        std::fs::create_dir_all(parent)
     }
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("credential");
+
+    let (mut file, tmp_path) = {
+        let mut attempts = 0usize;
+        loop {
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&candidate) {
+                Ok(file) => break (file, candidate),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 64 =>
+                {
+                    attempts += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    };
+
+    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    #[cfg(windows)]
+    let rename_result = match std::fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(path);
+            std::fs::rename(&tmp_path, path)
+        }
+        Err(error) => Err(error),
+    };
+    #[cfg(not(windows))]
+    let rename_result = std::fs::rename(&tmp_path, path);
+
+    if let Err(error) = rename_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1260,6 +1490,84 @@ mod tests {
     fn credential_path_lives_under_local_clients() {
         let path = credential_path(Path::new("/data/vibex"));
         assert!(path.ends_with("local-clients/tui-credential.json"));
+    }
+
+    #[test]
+    fn write_private_file_replaces_atomically_with_strict_0600_mode_and_no_temp_files() {
+        let directory = tempfile::tempdir().expect("temp home");
+        let path = credential_path(directory.path());
+        let parent = path.parent().expect("local-clients parent");
+
+        ensure_private_parent_dir(parent).expect("create local-clients dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "local-clients dir must be 0700");
+
+            // Loose permissions on an existing local-clients dir are tightened.
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ensure_private_parent_dir(parent).expect("tighten local-clients dir");
+            let tightened = std::fs::metadata(parent).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened, 0o700);
+        }
+
+        // Initial atomic creation writes exact contents with strict 0600 mode.
+        write_private_file(&path, b"{\"version\":1,\"token\":\"first\"}").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"version\":1,\"token\":\"first\"}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "newly created credential must be 0600");
+
+            // Simulate a pre-existing credential with loose 0644 permissions.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        // Replacing the credential atomically updates contents and restores 0600.
+        write_private_file(&path, b"{\"version\":2,\"token\":\"second\"}").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"version\":2,\"token\":\"second\"}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "overwriting a pre-existing 0644 credential must restore 0600"
+            );
+        }
+
+        // No sibling temporary files remain in local-clients.
+        let entries: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("tui-credential.json")]
+        );
+
+        // A failing rename (e.g. target is a directory) cleans up its temp file.
+        let dir_target = parent.join("not-a-file");
+        std::fs::create_dir(&dir_target).unwrap();
+        assert!(write_private_file(&dir_target, b"payload").is_err());
+        let mut names: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["not-a-file", "tui-credential.json"]);
     }
 
     #[test]
@@ -1479,5 +1787,133 @@ mod tests {
         let text = error.to_string();
         assert!(matches!(error, SeatError::Unreachable { .. }), "{text}");
         assert!(text.contains("127.0.0.1:1"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_credential_file_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, r#"{"serverUrl":"https://127.0.0.1:9999"}"#).unwrap();
+        let link = dir.path().join("tui-credential.json");
+        symlink(&target, &link).unwrap();
+
+        let err = read_private_credential_file(&link).expect_err("symlink must be rejected");
+        assert!(
+            matches!(err, SeatError::Environment { .. }),
+            "expected SeatError::Environment, got {err:?}"
+        );
+        assert!(read_saved_url(&link).is_none());
+    }
+
+    #[test]
+    fn private_credential_file_rejects_oversized_and_handles_missing_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let missing = dir.path().join("missing.json");
+        assert!(read_private_credential_file(&missing).unwrap().is_none());
+        assert!(read_saved_url(&missing).is_none());
+
+        let oversized = dir.path().join("oversized.json");
+        std::fs::write(
+            &oversized,
+            vec![b' '; MAX_CREDENTIAL_FILE_BYTES as usize + 1],
+        )
+        .unwrap();
+        let err = read_private_credential_file(&oversized)
+            .expect_err("oversized credential file must be rejected");
+        assert!(
+            matches!(err, SeatError::Environment { .. }),
+            "expected SeatError::Environment, got {err:?}"
+        );
+        assert!(read_saved_url(&oversized).is_none());
+
+        // A directory at the credential path is also rejected as non-regular.
+        let sub_dir = dir.path().join("dir-credential");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let err = read_private_credential_file(&sub_dir)
+            .expect_err("directory at credential path must be rejected");
+        assert!(matches!(err, SeatError::Environment { .. }));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authority_seat_yield_and_shutdown_recover_from_poisoned_mutexes() {
+        let directory = tempfile::tempdir().expect("temp home");
+        let home = directory.path().join("desktop-preview");
+        std::fs::create_dir_all(&home).expect("create the home");
+        let config = home_config(&home).expect("the config resolves");
+
+        let seat = Seat::take_authority(&home, &config)
+            .await
+            .expect("take authority succeeds")
+            .expect("authority seat acquired");
+        assert!(
+            seat.owner_control.lock().unwrap().is_some(),
+            "authority seat should install owner_control"
+        );
+
+        // Poison yield_waiters.
+        let waiters_for_poison = Arc::clone(&seat.yield_waiters);
+        let _ = std::thread::spawn(move || {
+            let _guard = waiters_for_poison.lock().unwrap();
+            panic!("intentional yield_waiters poison");
+        })
+        .join();
+        assert!(seat.yield_waiters.is_poisoned());
+
+        // Poison owner_control.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = seat.owner_control.lock().unwrap();
+            panic!("intentional owner_control poison");
+        }));
+        assert!(seat.owner_control.is_poisoned());
+
+        let yield_signal = seat.yield_signal.clone().expect("yield signal present");
+        let hooks = TuiHomeControlHooks {
+            runtime: Arc::clone(seat._runtime.as_ref().expect("runtime present")),
+            tokio_handle: tokio::runtime::Handle::current(),
+            application_id: config.application_id.clone(),
+            yield_signal: yield_signal.clone(),
+            yield_waiters: Arc::clone(&seat.yield_waiters),
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let yield_thread = std::thread::spawn(move || {
+            let outcome = hooks.request_yield(true, "poison-recovery-test".to_string());
+            let _ = done_tx.send(outcome);
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !yield_signal.is_triggered() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "request_yield did not trigger yield_signal"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Wait briefly to confirm request_yield did NOT drop tx prematurely and
+        // return early before shutdown completes.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            done_rx.try_recv().is_err(),
+            "request_yield must wait on shutdown even when yield_waiters is poisoned"
+        );
+
+        seat.shutdown().await;
+
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown must notify poisoned yield_waiters");
+        assert!(matches!(outcome, HomeYieldOutcome::Yielded));
+        yield_thread.join().expect("yield thread joined cleanly");
+
+        assert!(
+            seat.owner_control
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            "shutdown must release owner_control even when mutex was poisoned"
+        );
     }
 }

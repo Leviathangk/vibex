@@ -2,25 +2,42 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import console from "node:console";
 import {
+  closeSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
-  writeFileSync
+  writeFileSync,
+  writeSync
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REVIEW_PATH = "docs/licenses/pdfium-7881-review.json";
 const RELEASE_URL =
   "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F7881";
 const OUTPUT_ROOT = resolve(ROOT, "target/native/pdfium");
+
+let stageSeq = 0;
+
+function resolveTempBaseDir() {
+  try {
+    const preferred = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+    mkdirSync(preferred, { recursive: true, mode: 0o700 });
+    return preferred;
+  } catch {
+    return tmpdir();
+  }
+}
 
 function fail(message) {
   throw new Error(message);
@@ -102,9 +119,30 @@ function manifestFor(review, archive, output) {
   };
 }
 
-function verifyPrepared(output, manifest) {
+function isRegularFile(path) {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function matchesExpectedFile(path, expectedSha256, expectedBytes = null) {
+  try {
+    const stats = statSync(path);
+    if (!stats.isFile()) return false;
+    if (expectedBytes !== null && stats.size !== expectedBytes) return false;
+    const content = readFileSync(path);
+    if (expectedBytes !== null && content.length !== expectedBytes) return false;
+    return sha256(content) === expectedSha256;
+  } catch {
+    return false;
+  }
+}
+
+export function verifyPrepared(output, manifest) {
   const manifestPath = join(output, "manifest.json");
-  if (!existsSync(manifestPath)) return false;
+  if (!isRegularFile(manifestPath)) return false;
   let actual;
   try {
     actual = JSON.parse(readFileSync(manifestPath, "utf8"));
@@ -112,38 +150,166 @@ function verifyPrepared(output, manifest) {
     return false;
   }
   if (JSON.stringify(actual) !== JSON.stringify(manifest)) return false;
-  verifyFile(
-    join(output, manifest.library.path),
-    manifest.library.bytes,
-    manifest.library.sha256,
-    "prepared PDFium library"
-  );
-  for (const license of manifest.licenses) {
-    const content = readFileSync(join(output, license.path));
-    if (sha256(content) !== license.sha256) return false;
+  if (
+    !manifest?.library ||
+    !matchesExpectedFile(
+      join(output, manifest.library.path),
+      manifest.library.sha256,
+      manifest.library.bytes
+    )
+  ) {
+    return false;
   }
-  return existsSync(join(output, "PDFIUM-NOTICE.md"));
+  if (!Array.isArray(manifest.licenses)) return false;
+  for (const license of manifest.licenses) {
+    if (!matchesExpectedFile(join(output, license.path), license.sha256)) {
+      return false;
+    }
+  }
+  return isRegularFile(join(output, "PDFIUM-NOTICE.md"));
 }
 
-async function download(url, destination, expectedBytes) {
-  const response = await fetch(url, {
+async function cancelResponseBody(body) {
+  if (!body || typeof body.cancel !== "function") return;
+  try {
+    await body.cancel();
+  } catch {
+    // Ignore cancellation errors while aborting an already-rejected response.
+  }
+}
+
+function toBufferChunk(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (chunk instanceof Uint8Array) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return Buffer.from(chunk);
+}
+
+function writeAllSync(fd, chunk) {
+  let offset = 0;
+  while (offset < chunk.length) {
+    offset += writeSync(fd, chunk, offset, chunk.length - offset);
+  }
+}
+
+export async function downloadArchiveBounded(
+  url,
+  destination,
+  expectedBytes,
+  { fetchImpl = fetch, maxCeilingBytes = Math.max(expectedBytes, 16 * 1024 * 1024) } = {}
+) {
+  if (!Number.isFinite(maxCeilingBytes) || maxCeilingBytes < 0) {
+    fail("PDFium download requires a valid non-negative byte ceiling");
+  }
+  const response = await fetchImpl(url, {
     redirect: "follow",
     signal: AbortSignal.timeout(180_000)
   });
-  if (!response.ok) fail(`PDFium download returned HTTP ${response.status}`);
-  const content = Buffer.from(await response.arrayBuffer());
-  if (content.length > Math.max(expectedBytes, 16 * 1024 * 1024)) {
-    fail("PDFium download exceeded the bounded archive size");
+  if (!response.ok) {
+    await cancelResponseBody(response.body);
+    fail(`PDFium download returned HTTP ${response.status}`);
   }
-  writeFileSync(destination, content);
+  if (
+    typeof url === "string" &&
+    url.toLowerCase().startsWith("https://") &&
+    typeof response.url === "string" &&
+    response.url.length > 0 &&
+    !response.url.toLowerCase().startsWith("https://")
+  ) {
+    await cancelResponseBody(response.body);
+    fail(`PDFium download refused non-HTTPS redirect destination: ${response.url}`);
+  }
+
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  if (contentLengthHeader !== null && contentLengthHeader !== undefined) {
+    const trimmed = String(contentLengthHeader).trim();
+    if (trimmed.length > 0) {
+      const declaredBytes = Number(trimmed);
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxCeilingBytes) {
+        await cancelResponseBody(response.body);
+        fail("PDFium download exceeded the bounded archive size");
+      }
+    }
+  }
+
+  if (!response.body) {
+    fail("PDFium download returned an empty response body");
+  }
+
+  const fd = openSync(destination, "wx");
+  let closed = false;
+  let totalBytes = 0;
+  const reader = typeof response.body.getReader === "function" ? response.body.getReader() : null;
+  try {
+    if (reader) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = toBufferChunk(value);
+        totalBytes += chunk.length;
+        if (totalBytes > maxCeilingBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancellation errors on overflow abort.
+          }
+          fail("PDFium download exceeded the bounded archive size");
+        }
+        writeAllSync(fd, chunk);
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore lock release errors on completed streams.
+      }
+    } else {
+      for await (const rawChunk of response.body) {
+        const chunk = toBufferChunk(rawChunk);
+        totalBytes += chunk.length;
+        if (totalBytes > maxCeilingBytes) {
+          await cancelResponseBody(response.body);
+          fail("PDFium download exceeded the bounded archive size");
+        }
+        writeAllSync(fd, chunk);
+      }
+    }
+    closeSync(fd);
+    closed = true;
+  } catch (error) {
+    if (!closed) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    if (reader) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore cancel errors during cleanup.
+      }
+    }
+    rmSync(destination, { force: true });
+    throw error;
+  }
+}
+
+async function download(url, destination, expectedBytes) {
+  await downloadArchiveBounded(url, destination, expectedBytes);
 }
 
 function extractArchive(archive, output) {
-  const result = spawnSync("tar", ["-xzf", archive, "-C", output], {
-    cwd: ROOT,
-    encoding: "utf8",
-    timeout: 60_000
-  });
+  const result = spawnSync(
+    "tar",
+    ["--no-same-owner", "--no-same-permissions", "-xzf", archive, "-C", output],
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 60_000
+    }
+  );
   if (result.error) fail(`tar failed to start: ${result.error.message}`);
   if (result.status !== 0) fail(`tar extraction failed: ${result.stderr ?? "unknown error"}`);
 }
@@ -163,7 +329,47 @@ The complete, unmodified license texts are included in this directory under
 \`LICENSE\` and \`licenses/\`. Names of upstream projects or contributors may not be
 used to endorse Vibex. PDFium and its bundled components are provided without warranty.
 `;
-  writeFileSync(join(output, "PDFIUM-NOTICE.md"), notice);
+  writeFileSync(join(output, "PDFIUM-NOTICE.md"), notice, { flag: "wx" });
+}
+
+export function stagePreparedOutput(output, manifest, populateStage) {
+  const parent = dirname(output);
+  const name = basename(output);
+  mkdirSync(parent, { recursive: true });
+  const seq = (stageSeq += 1);
+  const token = `${name}-${process.pid}-${Date.now()}-${seq}`;
+  const stagedOutput = join(parent, `.stage-${token}`);
+  const backupOutput = join(parent, `.prev-${token}`);
+  let movedOldToBackup = false;
+  try {
+    mkdirSync(stagedOutput, { recursive: false });
+    populateStage(stagedOutput);
+    if (!verifyPrepared(stagedOutput, manifest)) {
+      fail("prepared PDFium runtime failed verification");
+    }
+    if (lstatSync(output, { throwIfNoEntry: false })) {
+      renameSync(output, backupOutput);
+      movedOldToBackup = true;
+    }
+    renameSync(stagedOutput, output);
+    if (movedOldToBackup) {
+      rmSync(backupOutput, { recursive: true, force: true });
+    }
+  } catch (error) {
+    rmSync(stagedOutput, { recursive: true, force: true });
+    if (
+      movedOldToBackup &&
+      !lstatSync(output, { throwIfNoEntry: false }) &&
+      lstatSync(backupOutput, { throwIfNoEntry: false })
+    ) {
+      try {
+        renameSync(backupOutput, output);
+      } catch {
+        // Preserve the original failure if restoring the previous directory also fails.
+      }
+    }
+    throw error;
+  }
 }
 
 async function main() {
@@ -188,7 +394,8 @@ async function main() {
   }
   if (offline) fail(`prepared PDFium runtime is stale or missing at ${repositoryPath(output)}`);
 
-  const temporary = mkdtempSync(join(tmpdir(), "vibex-pdfium-runtime-"));
+  const tempRoot = resolveTempBaseDir();
+  const temporary = mkdtempSync(join(tempRoot, "vibex-pdfium-runtime-"));
   try {
     const archivePath = join(temporary, archive.asset);
     const extracted = join(temporary, "extracted");
@@ -212,25 +419,30 @@ async function main() {
       if (sha256(content) !== license.sha256) fail(`PDFium license changed: ${license.path}`);
     }
 
-    rmSync(output, { recursive: true, force: true });
-    mkdirSync(output, { recursive: true });
-    mkdirSync(join(output, dirname(archive.libraryPath)), { recursive: true });
-    copyFileSync(join(extracted, archive.libraryPath), join(output, archive.libraryPath));
-    for (const license of review.licenseFiles) {
-      const destination = join(output, license.path);
-      mkdirSync(dirname(destination), { recursive: true });
-      copyFileSync(join(extracted, license.path), destination);
-    }
-    writeNotice(output, review);
-    writeFileSync(join(output, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-    if (!verifyPrepared(output, manifest)) fail("prepared PDFium runtime failed verification");
+    stagePreparedOutput(output, manifest, (stagedOutput) => {
+      mkdirSync(join(stagedOutput, dirname(archive.libraryPath)), { recursive: true });
+      copyFileSync(join(extracted, archive.libraryPath), join(stagedOutput, archive.libraryPath));
+      for (const license of review.licenseFiles) {
+        const destination = join(stagedOutput, license.path);
+        mkdirSync(dirname(destination), { recursive: true });
+        copyFileSync(join(extracted, license.path), destination);
+      }
+      writeNotice(stagedOutput, review);
+      writeFileSync(
+        join(stagedOutput, "manifest.json"),
+        `${JSON.stringify(manifest, null, 2)}\n`,
+        { flag: "wx" }
+      );
+    });
     console.log(`PDFium runtime prepared at ${repositoryPath(output)}`);
   } finally {
     rmSync(temporary, { recursive: true, force: true });
   }
 }
 
-await main().catch((error) => {
-  console.error(error.message);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  await main().catch((error) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  });
+}

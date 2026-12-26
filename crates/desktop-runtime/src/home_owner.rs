@@ -15,13 +15,14 @@
 //!   is actually held, so a stale file left after a crash cannot redirect
 //!   control requests to an unrelated process.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,14 +32,20 @@ use vibex_core::{RequestId, VibexError, VibexResult, unix_timestamp_ms};
 use crate::home_lock::home_lock_is_free;
 
 pub const RUNTIME_OWNER_FILE: &str = ".vibex-runtime-owner.json";
-const RUNTIME_OWNER_TEMP_FILE: &str = ".vibex-runtime-owner.json.tmp";
 pub const RUNTIME_OWNER_SCHEMA_VERSION: &str = "vibex-runtime-owner.v1";
 pub const RUNTIME_CONTROL_SCHEMA_VERSION: &str = "vibex-runtime-control.v1";
 
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_WAKE_TIMEOUT: Duration = Duration::from_millis(50);
 const DEFAULT_YIELD_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONTROL_LINE_BYTES: u64 = 64 * 1024;
+/// Bound concurrent control handlers so idle local sockets cannot
+/// head-of-line-block `Inspect`/`EnsureLocalGateway`/`YieldHome` or spawn
+/// unbounded threads.
+const MAX_CONCURRENT_CONTROL_CLIENTS: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+static OWNER_RECORD_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Which product host currently owns a runtime home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,13 +318,15 @@ pub struct HomeOwnerGatewayPublisher {
 
 impl HomeOwnerGatewayPublisher {
     pub fn update_local_gateway(&self, gateway: Option<HomeLocalGatewayRecord>) {
-        if let Ok(mut guard) = self.record.lock() {
-            if guard.local_gateway == gateway {
-                return;
-            }
-            guard.local_gateway = gateway;
-            let _ = write_owner_record(&self.record_path, &guard);
+        let mut guard = self
+            .record
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.local_gateway == gateway {
+            return;
         }
+        guard.local_gateway = gateway;
+        let _ = write_owner_record(&self.record_path, &guard);
     }
 }
 
@@ -351,16 +360,14 @@ impl HomeOwnerControlHandle {
             )
             .with_diagnostic("errorKind", format!("{:?}", error.kind()))
         })?;
-        let port = listener
-            .local_addr()
-            .map_err(|error| {
-                VibexError::process(
-                    "home_owner_control_addr_failed",
-                    "failed to read home control listener port",
-                )
-                .with_diagnostic("errorKind", format!("{:?}", error.kind()))
-            })?
-            .port();
+        let listen_addr = listener.local_addr().map_err(|error| {
+            VibexError::process(
+                "home_owner_control_addr_failed",
+                "failed to read home control listener port",
+            )
+            .with_diagnostic("errorKind", format!("{:?}", error.kind()))
+        })?;
+        let port = listen_addr.port();
         let instance_id = RequestId::new().to_string();
         let token = new_control_token();
         let record_path = config.home_dir.join(RUNTIME_OWNER_FILE);
@@ -389,6 +396,7 @@ impl HomeOwnerControlHandle {
             .spawn(move || {
                 serve_control_loop(
                     listener,
+                    listen_addr,
                     token,
                     hooks,
                     worker_record,
@@ -404,15 +412,17 @@ impl HomeOwnerControlHandle {
                 .with_diagnostic("errorKind", format!("{:?}", error.kind()))
             })?;
 
-        write_owner_record(&record_path, &record).map_err(|error| {
+        if let Err(error) = write_owner_record(&record_path, &record) {
             shutdown.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
-            VibexError::storage(
+            if wake_control_listener(listen_addr) {
+                let _ = worker.join();
+            }
+            return Err(VibexError::storage(
                 "home_owner_record_write_failed",
                 "failed to publish runtime home owner metadata",
             )
-            .with_diagnostic("errorKind", format!("{:?}", error.kind()))
-        })?;
+            .with_diagnostic("errorKind", format!("{:?}", error.kind())));
+        }
 
         Ok(Self {
             instance_id,
@@ -440,18 +450,21 @@ impl HomeOwnerControlHandle {
     }
 
     pub fn snapshot(&self) -> Option<HomeOwnerRecord> {
-        self.record.lock().ok().map(|guard| guard.clone())
+        Some(
+            self.record
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+        )
     }
 }
 
 impl Drop for HomeOwnerControlHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        // Wake the blocking `accept()` loop cleanly.
-        let _ = TcpStream::connect_timeout(
-            &SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
-            Duration::from_millis(100),
-        );
+        // Wake the blocking `accept()` loop cleanly so Drop never stalls on a
+        // silent listener or races a worker that already flipped `shutdown`.
+        let woke = wake_control_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)));
         // Only remove the record if it still belongs to this instance so we
         // never clobber a successor that already took over the home.
         let ours = read_home_owner_path(&self.record_path)
@@ -461,7 +474,7 @@ impl Drop for HomeOwnerControlHandle {
         }
         if let Some(worker) = self.worker.take() {
             // Avoid deadlocking if Drop is somehow triggered from the worker thread.
-            if worker.thread().id() != std::thread::current().id() {
+            if woke && worker.thread().id() != std::thread::current().id() {
                 let _ = worker.join();
             }
         }
@@ -473,8 +486,14 @@ pub fn read_home_owner(home: &Path) -> Option<HomeOwnerRecord> {
     read_home_owner_path(&home.join(RUNTIME_OWNER_FILE))
 }
 
+const MAX_HOME_OWNER_STATE_FILE_BYTES: usize = 64 * 1024;
+
 fn read_home_owner_path(path: &Path) -> Option<HomeOwnerRecord> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        path,
+        MAX_HOME_OWNER_STATE_FILE_BYTES,
+    )
+    .ok()?;
     let record: HomeOwnerRecord = serde_json::from_str(&raw).ok()?;
     if record.schema_version != RUNTIME_OWNER_SCHEMA_VERSION || record.instance_id.trim().is_empty()
     {
@@ -691,6 +710,15 @@ pub struct LegacyServerState {
     pub started_at_ms: i64,
 }
 
+fn read_legacy_server_state_path(path: &Path) -> Option<LegacyServerState> {
+    let raw = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        path,
+        MAX_HOME_OWNER_STATE_FILE_BYTES,
+    )
+    .ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
 /// Returns the legacy `server-state.json` metadata only when the home lock is
 /// currently held and `pid` is verified to be a live `vibex-server serve`
 /// process.
@@ -698,8 +726,7 @@ pub fn read_verified_legacy_server(home: &Path) -> Option<LegacyServerState> {
     if home_lock_is_free(home) {
         return None;
     }
-    let raw = fs::read(home.join("server-state.json")).ok()?;
-    let state: LegacyServerState = serde_json::from_slice(&raw).ok()?;
+    let state = read_legacy_server_state_path(&home.join("server-state.json"))?;
     if legacy_server_process_matches(state.pid) {
         Some(state)
     } else {
@@ -736,6 +763,68 @@ fn process_is_alive(pid: u32) -> bool {
     pid > 0 && unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_vibex_server_executable_bytes(executable: &[u8]) -> bool {
+    executable == b"vibex-server" || executable.ends_with(b"/vibex-server")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn matches_cmdline_vibex_server(arguments: &[&[u8]]) -> bool {
+    let Some(&executable) = arguments.first() else {
+        return false;
+    };
+    if !is_vibex_server_executable_bytes(executable) {
+        return false;
+    }
+    arguments
+        .get(1)
+        .is_none_or(|command| *command == b"serve".as_slice())
+}
+
+/// Parses unquoted `ps -o command=` output without splitting space-containing
+/// executable paths such as `/Applications/Vibex Preview.app/Contents/MacOS/vibex-server`.
+#[cfg_attr(any(target_os = "linux", not(unix)), allow(dead_code))]
+fn matches_ps_vibex_server_command(command_line: &str) -> bool {
+    const BINARY: &str = "vibex-server";
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let mut search_from = 0;
+    while let Some(rel_idx) = trimmed[search_from..].find(BINARY) {
+        let start = search_from + rel_idx;
+        let end = start + BINARY.len();
+        search_from = end;
+
+        let valid_start = start == 0 || trimmed.as_bytes()[start - 1] == b'/';
+        if !valid_start {
+            continue;
+        }
+        let rest = &trimmed[end..];
+        let valid_end =
+            rest.is_empty() || rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace);
+        if !valid_end {
+            continue;
+        }
+        if start > 0 {
+            let prefix = &trimmed[..start];
+            let has_separate_abs_arg = prefix
+                .as_bytes()
+                .windows(2)
+                .any(|window| window[0].is_ascii_whitespace() && window[1] == b'/');
+            if has_separate_abs_arg {
+                return false;
+            }
+        }
+        return rest
+            .split_ascii_whitespace()
+            .next()
+            .is_none_or(|argument| argument == "serve");
+    }
+    false
+}
+
 #[cfg(target_os = "linux")]
 fn legacy_server_process_matches(pid: u32) -> bool {
     if !process_is_alive(pid) {
@@ -748,15 +837,81 @@ fn legacy_server_process_matches(pid: u32) -> bool {
         .split(|byte| *byte == 0)
         .filter(|argument| !argument.is_empty())
         .collect::<Vec<_>>();
-    let Some(executable) = arguments.first() else {
-        return false;
+    matches_cmdline_vibex_server(&arguments)
+}
+
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+const LEGACY_PS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+const LEGACY_PS_PROBE_MAX_STDOUT_BYTES: usize = 64 * 1024;
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+const LEGACY_PS_PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(all(unix, any(not(target_os = "linux"), test)))]
+fn run_bounded_ps_probe_command(
+    mut command: std::process::Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Option<String> {
+    use std::process::Stdio;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     };
-    if !executable.ends_with(b"vibex-server") {
-        return false;
+    let Ok(reader) = std::thread::Builder::new()
+        .name("vibex-home-ps-probe".to_string())
+        .spawn(move || {
+            let mut captured = Vec::new();
+            let mut limited = stdout.take(max_stdout_bytes as u64);
+            let _ = limited.read_to_end(&mut captured);
+            let mut remaining = limited.into_inner();
+            let _ = io::copy(&mut remaining, &mut io::sink());
+            captured
+        })
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                let sleep_for = deadline
+                    .saturating_duration_since(now)
+                    .min(LEGACY_PS_PROBE_POLL_INTERVAL);
+                std::thread::sleep(sleep_for);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let status = status?;
+    if !status.success() {
+        let _ = reader.join();
+        return None;
     }
-    arguments
-        .get(1)
-        .is_none_or(|command| *command == b"serve".as_slice())
+    let captured = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&captured).into_owned())
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -764,24 +919,16 @@ fn legacy_server_process_matches(pid: u32) -> bool {
     if !process_is_alive(pid) {
         return false;
     }
-    let Ok(output) = std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "command="])
-        .output()
-    else {
+    let mut command = std::process::Command::new("ps");
+    command.args(["-p", &pid.to_string(), "-o", "command="]);
+    let Some(command) = run_bounded_ps_probe_command(
+        command,
+        LEGACY_PS_PROBE_TIMEOUT,
+        LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+    ) else {
         return false;
     };
-    if !output.status.success() {
-        return false;
-    }
-    let command = String::from_utf8_lossy(&output.stdout);
-    let mut arguments = command.split_whitespace();
-    let Some(executable) = arguments.next() else {
-        return false;
-    };
-    if !executable.ends_with("vibex-server") {
-        return false;
-    }
-    arguments.next().is_none_or(|argument| argument == "serve")
+    matches_ps_vibex_server_command(&command)
 }
 
 #[cfg(not(unix))]
@@ -856,24 +1003,169 @@ fn send_control_request(
     Ok(response)
 }
 
+fn wake_control_listener(addr: SocketAddr) -> bool {
+    match TcpStream::connect_timeout(&addr, CONTROL_WAKE_TIMEOUT) {
+        Ok(stream) => {
+            drop(stream);
+            true
+        }
+        Err(error) => matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+        ),
+    }
+}
+
+struct ControlClientSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl ControlClientSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_CONCURRENT_CONTROL_CLIENTS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ControlClientSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Tracks authorized control requests currently executing hooks or flushing
+/// their JSON response, excluding idle sockets waiting on initial request bytes.
+/// That lets `serve_control_loop` flush an in-flight `YieldHome` response on
+/// shutdown without stalling on idle local TCP peers.
+#[derive(Default)]
+struct InFlightControlResponses {
+    count: Mutex<usize>,
+    cvar: Condvar,
+}
+
+impl InFlightControlResponses {
+    fn enter(self: &Arc<Self>) -> InFlightControlGuard {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count += 1;
+        InFlightControlGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    fn wait_until_empty(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while *count > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_count, wait_result) = self
+                .cvar
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            count = next_count;
+            if wait_result.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+struct InFlightControlGuard {
+    tracker: Arc<InFlightControlResponses>,
+}
+
+impl Drop for InFlightControlGuard {
+    fn drop(&mut self) {
+        let mut count = self
+            .tracker
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.tracker.cvar.notify_all();
+        }
+    }
+}
+
 fn serve_control_loop(
     listener: TcpListener,
+    listen_addr: SocketAddr,
     token: String,
     hooks: Arc<dyn HomeOwnerControlHooks>,
     record: Arc<Mutex<HomeOwnerRecord>>,
     record_path: PathBuf,
     shutdown: Arc<AtomicBool>,
 ) {
-    for stream in listener.incoming().flatten() {
-        if shutdown.load(Ordering::SeqCst) {
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let in_flight = Arc::new(InFlightControlResponses::default());
+
+    loop {
+        if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let should_continue =
-            serve_control_connection(stream, &token, &hooks, &record, &record_path);
-        if !should_continue || shutdown.load(Ordering::SeqCst) {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        if shutdown.load(Ordering::Acquire) {
             break;
         }
+        let Some(slot) = ControlClientSlotGuard::try_acquire(&active_clients) else {
+            drop(stream);
+            continue;
+        };
+        let token = token.clone();
+        let hooks = Arc::clone(&hooks);
+        let record = Arc::clone(&record);
+        let record_path = record_path.clone();
+        let shutdown_for_worker = Arc::clone(&shutdown);
+        let in_flight_for_worker = Arc::clone(&in_flight);
+        let _ = std::thread::Builder::new()
+            .name("vibex-home-control-client".to_string())
+            .spawn(move || {
+                let _slot = slot;
+                let should_continue = serve_control_connection(
+                    stream,
+                    &token,
+                    &hooks,
+                    &record,
+                    &record_path,
+                    &in_flight_for_worker,
+                );
+                if !should_continue {
+                    shutdown_for_worker.store(true, Ordering::SeqCst);
+                    let _ = wake_control_listener(listen_addr);
+                }
+            });
     }
+
+    drop(listener);
+    in_flight.wait_until_empty(CONTROL_IO_TIMEOUT);
 }
 
 fn serve_control_connection(
@@ -882,6 +1174,7 @@ fn serve_control_connection(
     hooks: &Arc<dyn HomeOwnerControlHooks>,
     record: &Arc<Mutex<HomeOwnerRecord>>,
     record_path: &Path,
+    in_flight: &Arc<InFlightControlResponses>,
 ) -> bool {
     let _ = stream.set_read_timeout(Some(CONTROL_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONTROL_IO_TIMEOUT));
@@ -896,12 +1189,14 @@ fn serve_control_connection(
         return true;
     }
 
+    let _in_flight_guard = in_flight.enter();
     match request.action {
         HomeControlAction::Inspect => {
             let mut inspection = hooks.inspect();
-            if inspection.instance_id.is_empty()
-                && let Ok(guard) = record.lock()
-            {
+            if inspection.instance_id.is_empty() {
+                let guard = record
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 inspection.instance_id = guard.instance_id.clone();
             }
             let _ =
@@ -910,7 +1205,10 @@ fn serve_control_connection(
         }
         HomeControlAction::EnsureLocalGateway => match hooks.ensure_local_gateway() {
             Ok(gateway) => {
-                if let Ok(mut guard) = record.lock() {
+                {
+                    let mut guard = record
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.local_gateway = Some(gateway.clone());
                     let _ = write_owner_record(record_path, &guard);
                 }
@@ -931,9 +1229,10 @@ fn serve_control_connection(
                     false
                 }
                 HomeYieldOutcome::Busy { mut inspection } => {
-                    if inspection.instance_id.is_empty()
-                        && let Ok(guard) = record.lock()
-                    {
+                    if inspection.instance_id.is_empty() {
+                        let guard = record
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         inspection.instance_id = guard.instance_id.clone();
                     }
                     let _ =
@@ -988,14 +1287,21 @@ fn new_control_token() -> String {
 }
 
 fn write_owner_record(path: &Path, record: &HomeOwnerRecord) -> io::Result<()> {
-    let temporary = path.with_file_name(RUNTIME_OWNER_TEMP_FILE);
-    let mut file = create_private(&temporary)?;
     let bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
-    file.write_all(&bytes)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
+    let (temporary, mut file) = create_unique_private_temp(path)?;
+    let write_result = file
+        .write_all(&bytes)
+        .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.sync_all());
     drop(file);
-    replace_file(&temporary, path)?;
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Err(error) = replace_file(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
     if let Some(parent) = path.parent() {
         let _ = File::open(parent).and_then(|directory| directory.sync_all());
     }
@@ -1017,22 +1323,51 @@ fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(source, destination)
 }
 
-#[cfg_attr(not(unix), allow(unused_mut))]
-fn create_private(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+fn create_unique_private_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(Cow::Borrowed(RUNTIME_OWNER_FILE));
+    let prefix = if file_name.starts_with('.') {
+        file_name.into_owned()
+    } else {
+        format!(".{file_name}")
+    };
+
+    for _ in 0..64 {
+        let seq = OWNER_RECORD_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!("{prefix}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
-    let file = options.open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(file)
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary runtime owner file",
+    ))
 }
 
 #[cfg(test)]
@@ -1254,5 +1589,373 @@ mod tests {
         assert_eq!(found.instance_id, "successor-1");
         assert_eq!(found.local_gateway.unwrap().port, gw_port);
         drop(listener);
+    }
+
+    #[test]
+    fn legacy_server_process_matching_enforces_boundaries_and_spaces() {
+        assert!(is_vibex_server_executable_bytes(b"vibex-server"));
+        assert!(is_vibex_server_executable_bytes(b"/usr/bin/vibex-server"));
+        assert!(is_vibex_server_executable_bytes(
+            b"/Applications/Vibex Preview.app/Contents/MacOS/vibex-server"
+        ));
+        assert!(!is_vibex_server_executable_bytes(b"fake-vibex-server"));
+        assert!(!is_vibex_server_executable_bytes(
+            b"/usr/local/bin/fake-vibex-server"
+        ));
+        assert!(!is_vibex_server_executable_bytes(b"my_vibex-server"));
+        assert!(!is_vibex_server_executable_bytes(
+            b"/opt/vibex-server-helper"
+        ));
+
+        assert!(matches_cmdline_vibex_server(&[b"vibex-server".as_slice()]));
+        assert!(matches_cmdline_vibex_server(&[
+            b"/Applications/Vibex Preview.app/Contents/MacOS/vibex-server".as_slice(),
+            b"serve".as_slice(),
+            b"--no-pairing".as_slice(),
+        ]));
+        assert!(!matches_cmdline_vibex_server(&[
+            b"/usr/bin/fake-vibex-server".as_slice(),
+            b"serve".as_slice(),
+        ]));
+        assert!(!matches_cmdline_vibex_server(&[
+            b"/opt/vibex-server".as_slice(),
+            b"status".as_slice(),
+        ]));
+
+        assert!(matches_ps_vibex_server_command("vibex-server"));
+        assert!(matches_ps_vibex_server_command("vibex-server serve"));
+        assert!(matches_ps_vibex_server_command(
+            "vibex-server serve --no-pairing"
+        ));
+        assert!(matches_ps_vibex_server_command(
+            "/Applications/Vibex Preview.app/Contents/MacOS/vibex-server"
+        ));
+        assert!(matches_ps_vibex_server_command(
+            "  /Users/Alice Smith/bin/vibex-server serve\n"
+        ));
+        assert!(matches_ps_vibex_server_command(
+            "/opt/vibex-server/bin/vibex-server serve"
+        ));
+        assert!(!matches_ps_vibex_server_command(""));
+        assert!(!matches_ps_vibex_server_command("fake-vibex-server"));
+        assert!(!matches_ps_vibex_server_command(
+            "/usr/local/bin/fake-vibex-server serve"
+        ));
+        assert!(!matches_ps_vibex_server_command("my_vibex-server serve"));
+        assert!(!matches_ps_vibex_server_command(
+            "/Applications/Vibex Preview.app/Contents/MacOS/vibex-server-helper serve"
+        ));
+        assert!(!matches_ps_vibex_server_command(
+            "/Users/Alice Smith/bin/vibex-server status"
+        ));
+        assert!(!matches_ps_vibex_server_command("cat /opt/vibex-server"));
+        assert!(!matches_ps_vibex_server_command(
+            "/bin/sh -c /opt/vibex-server serve"
+        ));
+        assert!(!matches_ps_vibex_server_command(
+            "/opt/vibex-server --config /etc/vibex-server"
+        ));
+    }
+
+    #[test]
+    fn idle_local_sockets_do_not_head_of_line_block_inspect_or_yield() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DesktopHomeLock::acquire(dir.path(), "dev.vibex.desktop.test").unwrap();
+        let hooks = Arc::new(FakeHooks::new(lock, false));
+        let handle = HomeOwnerControlHandle::install(
+            HomeOwnerControlConfig {
+                home_dir: dir.path().to_path_buf(),
+                owner_kind: HomeOwnerKind::Desktop,
+                application_id: "dev.vibex.desktop.test".to_string(),
+                version: "0.2.0".to_string(),
+                local_gateway: None,
+                supervisor: None,
+            },
+            hooks.clone(),
+        )
+        .unwrap();
+
+        let record = read_live_home_owner(dir.path()).expect("live owner record");
+        let port = record.control_endpoint.as_ref().unwrap().port;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+
+        // Hold multiple idle sockets open without sending a newline.
+        let idle_sockets = (0..3)
+            .map(|_| TcpStream::connect_timeout(&addr, Duration::from_secs(1)).unwrap())
+            .collect::<Vec<_>>();
+
+        let inspect_started = Instant::now();
+        let inspected = inspect_home_owner(dir.path()).expect("inspect should not be blocked");
+        assert_eq!(inspected.owner_kind, HomeOwnerKind::Desktop);
+        assert!(
+            inspect_started.elapsed() < Duration::from_secs(1),
+            "Inspect was head-of-line-blocked by idle sockets: {:?}",
+            inspect_started.elapsed()
+        );
+
+        let yield_started = Instant::now();
+        let outcome =
+            request_home_yield(dir.path(), true, "concurrent-peer", Duration::from_secs(2))
+                .expect("yield should not be blocked");
+        assert_eq!(outcome, HomeYieldOutcome::Yielded);
+        assert!(
+            yield_started.elapsed() < Duration::from_secs(1),
+            "YieldHome was head-of-line-blocked by idle sockets: {:?}",
+            yield_started.elapsed()
+        );
+
+        // YieldHome should wake and stop the accept loop promptly even before Drop.
+        let close_deadline = Instant::now() + Duration::from_secs(1);
+        let mut closed = false;
+        while Instant::now() < close_deadline {
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_err() {
+                closed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            closed,
+            "control listener did not shut down promptly after YieldHome"
+        );
+
+        let drop_started = Instant::now();
+        drop(handle);
+        assert!(
+            drop_started.elapsed() < Duration::from_secs(1),
+            "dropping control handle stalled on idle sockets: {:?}",
+            drop_started.elapsed()
+        );
+        drop(idle_sockets);
+    }
+
+    #[test]
+    fn write_owner_record_uses_private_unique_temp_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RUNTIME_OWNER_FILE);
+        let mut record = HomeOwnerRecord {
+            schema_version: RUNTIME_OWNER_SCHEMA_VERSION.to_string(),
+            instance_id: "owner-1".to_string(),
+            owner_kind: HomeOwnerKind::Desktop,
+            application_id: "dev.vibex.desktop.test".to_string(),
+            version: "0.2.0".to_string(),
+            process_id: std::process::id(),
+            started_at_ms: unix_timestamp_ms(),
+            local_gateway: None,
+            control_endpoint: None,
+            supervisor: None,
+        };
+
+        write_owner_record(&path, &record).unwrap();
+        record.instance_id = "owner-2".to_string();
+        write_owner_record(&path, &record).unwrap();
+
+        let reloaded = read_home_owner_path(&path).expect("owner record should reload");
+        assert_eq!(reloaded.instance_id, "owner-2");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let has_tmp_after_success = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_success,
+            "successful write_owner_record must leave zero .tmp files"
+        );
+
+        // Writing onto an existing directory forces rename failure; temp file must be removed.
+        let dir_target = dir.path().join("cannot-replace-dir");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_owner_record(&dir_target, &record).is_err());
+
+        let has_tmp_after_error = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."));
+        assert!(
+            !has_tmp_after_error,
+            "failed write_owner_record must clean up its unique .tmp file"
+        );
+    }
+
+    #[test]
+    fn owner_and_legacy_server_readers_reject_symlinks_directories_and_oversize_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner_path = dir.path().join(RUNTIME_OWNER_FILE);
+        let legacy_path = dir.path().join("server-state.json");
+
+        // Directories rejected.
+        fs::create_dir_all(&owner_path).unwrap();
+        fs::create_dir_all(&legacy_path).unwrap();
+        assert!(read_home_owner_path(&owner_path).is_none());
+        assert!(read_legacy_server_state_path(&legacy_path).is_none());
+        fs::remove_dir_all(&owner_path).unwrap();
+        fs::remove_dir_all(&legacy_path).unwrap();
+
+        // Oversize files (> MAX_HOME_OWNER_STATE_FILE_BYTES) rejected.
+        let valid_owner = HomeOwnerRecord {
+            schema_version: RUNTIME_OWNER_SCHEMA_VERSION.to_string(),
+            instance_id: "inst-ok".to_string(),
+            owner_kind: HomeOwnerKind::Desktop,
+            application_id: "dev.vibex.desktop.test".to_string(),
+            version: "0.2.0".to_string(),
+            process_id: std::process::id(),
+            started_at_ms: 1,
+            local_gateway: None,
+            control_endpoint: None,
+            supervisor: None,
+        };
+        let mut huge_owner = serde_json::to_string(&valid_owner).unwrap();
+        huge_owner.push_str(&" ".repeat(MAX_HOME_OWNER_STATE_FILE_BYTES + 16));
+        fs::write(&owner_path, huge_owner).unwrap();
+        assert!(read_home_owner_path(&owner_path).is_none());
+        fs::remove_file(&owner_path).unwrap();
+
+        let valid_legacy = LegacyServerState {
+            pid: std::process::id(),
+            port: 1234,
+            version: "0.2.0".to_string(),
+            started_at_ms: 1,
+        };
+        let mut huge_legacy = serde_json::to_string(&valid_legacy).unwrap();
+        huge_legacy.push_str(&" ".repeat(MAX_HOME_OWNER_STATE_FILE_BYTES + 16));
+        fs::write(&legacy_path, huge_legacy).unwrap();
+        assert!(read_legacy_server_state_path(&legacy_path).is_none());
+        fs::remove_file(&legacy_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let real_owner = dir.path().join("real-owner.json");
+            fs::write(&real_owner, serde_json::to_vec(&valid_owner).unwrap()).unwrap();
+            symlink(&real_owner, &owner_path).unwrap();
+            assert!(
+                read_home_owner_path(&owner_path).is_none(),
+                "symlinked owner record must be rejected via O_NOFOLLOW"
+            );
+
+            let real_legacy = dir.path().join("real-server-state.json");
+            fs::write(&real_legacy, serde_json::to_vec(&valid_legacy).unwrap()).unwrap();
+            symlink(&real_legacy, &legacy_path).unwrap();
+            assert!(
+                read_legacy_server_state_path(&legacy_path).is_none(),
+                "symlinked server-state.json must be rejected via O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[test]
+    fn home_owner_recovers_from_poisoned_record_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DesktopHomeLock::acquire(dir.path(), "dev.vibex.desktop.test").unwrap();
+        let hooks = Arc::new(FakeHooks::new(lock, false));
+        let handle = HomeOwnerControlHandle::install(
+            HomeOwnerControlConfig {
+                home_dir: dir.path().to_path_buf(),
+                owner_kind: HomeOwnerKind::Desktop,
+                application_id: "dev.vibex.desktop.test".to_string(),
+                version: "0.2.0".to_string(),
+                local_gateway: None,
+                supervisor: None,
+            },
+            hooks,
+        )
+        .unwrap();
+
+        let _ = std::thread::spawn({
+            let record = Arc::clone(&handle.record);
+            move || {
+                let _guard = record.lock().unwrap();
+                panic!("intentional home_owner record poison");
+            }
+        })
+        .join();
+        assert!(handle.record.is_poisoned());
+
+        let snapshot = handle
+            .snapshot()
+            .expect("snapshot must recover from poisoned record mutex");
+        assert_eq!(snapshot.instance_id, handle.instance_id());
+
+        let updated_gw = HomeLocalGatewayRecord {
+            endpoint: "https://127.0.0.1:45678".to_string(),
+            port: 45678,
+            tls_mode: "pinned_certificate".to_string(),
+            pinned_certificate: true,
+        };
+        handle
+            .gateway_publisher()
+            .update_local_gateway(Some(updated_gw.clone()));
+        assert_eq!(
+            handle.snapshot().and_then(|rec| rec.local_gateway),
+            Some(updated_gw.clone())
+        );
+        assert_eq!(
+            read_live_home_owner(dir.path()).and_then(|rec| rec.local_gateway),
+            Some(updated_gw)
+        );
+        drop(handle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_ps_probe_command_caps_stdout_and_kills_hung_child() {
+        let mut ok_cmd = std::process::Command::new("/bin/sh");
+        ok_cmd.args(["-c", "printf '/usr/local/bin/vibex-server serve\\n'"]);
+        let out = run_bounded_ps_probe_command(
+            ok_cmd,
+            LEGACY_PS_PROBE_TIMEOUT,
+            LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+        )
+        .expect("bounded probe should capture normal output");
+        assert!(matches_ps_vibex_server_command(&out));
+
+        let mut fail_cmd = std::process::Command::new("/bin/sh");
+        fail_cmd.args(["-c", "exit 1"]);
+        assert!(
+            run_bounded_ps_probe_command(
+                fail_cmd,
+                LEGACY_PS_PROBE_TIMEOUT,
+                LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+            )
+            .is_none()
+        );
+
+        let mut noisy_cmd = std::process::Command::new("/bin/sh");
+        noisy_cmd.args([
+            "-c",
+            "dd if=/dev/zero bs=4096 count=32 2>/dev/null | tr '\\0' 'x'",
+        ]);
+        let capped = run_bounded_ps_probe_command(
+            noisy_cmd,
+            LEGACY_PS_PROBE_TIMEOUT,
+            LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+        )
+        .expect("noisy output must drain without hanging");
+        assert_eq!(capped.len(), LEGACY_PS_PROBE_MAX_STDOUT_BYTES);
+
+        let mut hung_cmd = std::process::Command::new("/bin/sh");
+        hung_cmd.args(["-c", "sleep 30"]);
+        let started = Instant::now();
+        assert!(
+            run_bounded_ps_probe_command(
+                hung_cmd,
+                Duration::from_millis(150),
+                LEGACY_PS_PROBE_MAX_STDOUT_BYTES,
+            )
+            .is_none()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung probe must be killed and reaped promptly: {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -691,3 +691,151 @@ pub fn provider_brand_logo(
 
     render_brand_mark(None, sparkles(), size_px, mono_color, fallback_color)
 }
+
+/// Returns `true` when raw SVG markup references `currentColor` (and does not
+/// declare multi-stop gradients), meaning the icon should be tinted with the
+/// active theme ink rather than rasterized with a fixed black default.
+pub fn svg_uses_current_color(markup: &str) -> bool {
+    let lower = markup.to_ascii_lowercase();
+    lower.contains("currentcolor")
+        && !lower.contains("<lineargradient")
+        && !lower.contains("<radialgradient")
+}
+
+/// Decodes a `data:image/svg+xml;base64,...` URI into raw SVG markup when the
+/// payload is a monochrome `currentColor` icon so `nsh` surfaces can render it
+/// through `svg(ImageSrc::svg_markup(...)).text_color(...)`.
+pub fn decode_monochrome_svg_data_uri(uri: &str) -> Option<String> {
+    const MAX_ENCODED_LEN: usize = 256 * 1024;
+    let trimmed = uri.trim();
+    let (header, payload) = trimmed.split_once(',')?;
+    let header_lower = header.to_ascii_lowercase();
+    if !header_lower.starts_with("data:image/svg+xml") || !header_lower.contains(";base64") {
+        return None;
+    }
+    if payload.is_empty() || payload.len() > MAX_ENCODED_LEN {
+        return None;
+    }
+    let bytes = decode_base64_standard(payload)?;
+    let markup = String::from_utf8(bytes).ok()?;
+    let trimmed_markup = markup.trim();
+    if !trimmed_markup.contains("<svg") || !svg_uses_current_color(trimmed_markup) {
+        return None;
+    }
+    Some(trimmed_markup.to_owned())
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_b64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn decode_monochrome_svg_data_uri_distinguishes_themed_and_colored_svgs() {
+        let themed = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="currentColor" d="M2 2h20v20H2z"/></svg>"#;
+        let themed_uri = format!(
+            "data:image/svg+xml;base64,{}",
+            encode_b64(themed.as_bytes())
+        );
+        assert_eq!(
+            decode_monochrome_svg_data_uri(&themed_uri).as_deref(),
+            Some(themed)
+        );
+
+        let colored = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#c7343a"/></svg>"##;
+        let colored_uri = format!(
+            "data:image/svg+xml;base64,{}",
+            encode_b64(colored.as_bytes())
+        );
+        assert!(decode_monochrome_svg_data_uri(&colored_uri).is_none());
+
+        assert!(decode_monochrome_svg_data_uri("data:image/png;base64,AAAA").is_none());
+    }
+
+    #[test]
+    fn official_iconify_monochrome_svgs_resolve_current_color_for_dark_and_light_modes() {
+        let notion = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="currentColor" d="M4 4h16v16H4z"/></svg>"#;
+        let todo = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="none"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21.38 6h-9.81m9.81 6h-9.81m9.81 6h-9.81M2.66 7.21l.88 1.08c.36.44.54.66.78.66s.42-.22.77-.67l2.72-3.35"/><rect width="5.15" height="5.15" fill="currentColor" opacity=".2" rx="1.5" transform="matrix(0 -1 -1 0 7.81 18.04)"/><rect width="5.15" height="5.15" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" rx="1.5" transform="matrix(0 -1 -1 0 7.81 18.04)"/></g></svg>"#;
+        let clock = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><g fill="currentColor" transform="translate(2 2) scale(1.25)"><path d="M8 3.5a.5.5 0 0 0-1 0V9a.5.5 0 0 0 .252.434l3.5 2a.5.5 0 0 0 .496-.868L8 8.71z"/><path d="M8 16A8 8 0 1 0 8 0a8 8 0 0 0 0 16m7-8A7 7 0 1 1 1 8a7 7 0 0 1 14 0"/></g></svg>"#;
+
+        for markup in [notion, todo, clock] {
+            let uri = format!(
+                "data:image/svg+xml;base64,{}",
+                encode_b64(markup.as_bytes())
+            );
+            let decoded = decode_monochrome_svg_data_uri(&uri)
+                .expect("iconify svg must decode as monochrome");
+            let drawing = nsh_core::svg::drawing(&decoded)
+                .expect("iconify svg must parse into nsh vector drawing");
+            assert!(
+                drawing.view_paints.iter().any(|(_, vp)| matches!(
+                    vp,
+                    nsh_core::canvas::ViewPaint::FillCurrentColor
+                        | nsh_core::canvas::ViewPaint::StrokeCurrentColor
+                )),
+                "drawing must bind currentColor to active theme text_color"
+            );
+        }
+    }
+}

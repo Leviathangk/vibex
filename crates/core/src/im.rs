@@ -20,6 +20,9 @@ use crate::workspace::WorkspaceMode;
 pub enum ImChannelKind {
     Telegram,
     Lark,
+    /// Connector plugin implementing an external chat platform (Slack, Discord,
+    /// WeCom, DingTalk, etc.) via `contributes.imChannels`.
+    Plugin,
 }
 
 impl ImChannelKind {
@@ -27,6 +30,7 @@ impl ImChannelKind {
         match self {
             Self::Telegram => "telegram",
             Self::Lark => "lark",
+            Self::Plugin => "plugin",
         }
     }
 
@@ -34,6 +38,7 @@ impl ImChannelKind {
         match value {
             "telegram" => Some(Self::Telegram),
             "lark" => Some(Self::Lark),
+            "plugin" => Some(Self::Plugin),
             _ => None,
         }
     }
@@ -45,6 +50,7 @@ impl ImChannelKind {
 pub enum ImChannelConfig {
     Telegram(ImTelegramConfig),
     Lark(ImLarkConfig),
+    Plugin(ImPluginChannelConfig),
 }
 
 impl ImChannelConfig {
@@ -52,8 +58,24 @@ impl ImChannelConfig {
         match self {
             Self::Telegram(_) => ImChannelKind::Telegram,
             Self::Lark(_) => ImChannelKind::Lark,
+            Self::Plugin(_) => ImChannelKind::Plugin,
         }
     }
+}
+
+/// Configuration binding an IM channel to a connector plugin's
+/// `contributes.imChannels` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImPluginChannelConfig {
+    pub plugin_id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub require_mention_in_groups: bool,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +221,68 @@ pub struct ImChannelDraft {
     pub event_filter: Vec<String>,
     #[serde(default)]
     pub locale: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelEnabledRequest {
+    pub channel_id: ImChannelId,
+    pub enabled: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelSecretUpdateRequest {
+    pub channel_id: ImChannelId,
+    pub bot_token: String,
+}
+
+impl std::fmt::Debug for ImChannelSecretUpdateRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImChannelSecretUpdateRequest")
+            .field("channel_id", &self.channel_id)
+            .field("bot_token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelDefaultSessionUpdate {
+    pub channel_id: ImChannelId,
+    pub default_session: Option<ImSessionDefaults>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelEventFilterUpdate {
+    pub channel_id: ImChannelId,
+    pub event_filter: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelLocaleUpdate {
+    pub channel_id: ImChannelId,
+    pub locale: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImChannelAppSecretUpdateRequest {
+    pub channel_id: ImChannelId,
+    pub app_secret: String,
+}
+
+impl std::fmt::Debug for ImChannelAppSecretUpdateRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ImChannelAppSecretUpdateRequest")
+            .field("channel_id", &self.channel_id)
+            .field("app_secret", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The event ids an IM channel may forward. `None`/empty means the default set.

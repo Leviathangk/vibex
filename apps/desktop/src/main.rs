@@ -131,6 +131,15 @@ fn run_computer_helper() -> Result<(), String> {
     vibex_computer::helper::run_helper_from_environment()
 }
 
+fn resolve_desktop_sentinel_home() -> std::path::PathBuf {
+    if let Some(env_home) = std::env::var_os("VIBEX_HOME").filter(|v| !v.is_empty()) {
+        return std::path::PathBuf::from(env_home);
+    }
+    vibex_desktop_runtime::DesktopRuntimeConfig::preview_default()
+        .map(|cfg| cfg.home_dir)
+        .unwrap_or_else(|_| std::env::temp_dir().join("vibex-home"))
+}
+
 fn main() {
     // GPUI's Windows startup path needs more than the default 1 MiB main
     // stack. Run the real entry point on a named thread with a bounded but
@@ -160,6 +169,11 @@ fn run() {
     for arg in raw_arguments {
         if arg == "--safe-mode" {
             vibex_desktop::enable_safe_mode();
+        } else if arg.starts_with("vibex://oauth/callback") {
+            let home = resolve_desktop_sentinel_home();
+            let _ =
+                vibex_desktop::plugin_host::oauth::write_plugin_oauth_deep_link_inbox(&home, &arg);
+            return;
         } else {
             arguments.push(arg);
         }
@@ -264,7 +278,11 @@ fn run() {
         });
         let serialized = serde_json::to_string_pretty(&report)
             .expect("terminal feasibility report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write terminal feasibility report: {error}");
             std::process::exit(1);
         });
@@ -280,7 +298,11 @@ fn run() {
             });
         let serialized =
             serde_json::to_string_pretty(&report).expect("PDF feasibility report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF feasibility report: {error}");
             std::process::exit(1);
         });
@@ -337,7 +359,11 @@ fn run() {
             });
         let serialized = serde_json::to_string_pretty(&report)
             .expect("PDF worker supervisor report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF worker supervisor report: {error}");
             std::process::exit(1);
         });
@@ -352,7 +378,11 @@ fn run() {
         });
         let serialized =
             serde_json::to_string_pretty(&report).expect("PDF worker soak report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF worker soak report: {error}");
             std::process::exit(1);
         });
@@ -390,7 +420,11 @@ fn run() {
         });
         let serialized =
             serde_json::to_string_pretty(&report).expect("PDF controller report should serialize");
-        std::fs::write(output, format!("{serialized}\n")).unwrap_or_else(|error| {
+        native_content::write_json_report_atomic(
+            std::path::Path::new(output),
+            format!("{serialized}\n").as_bytes(),
+        )
+        .unwrap_or_else(|error| {
             eprintln!("failed to write PDF controller report: {error}");
             std::process::exit(1);
         });
@@ -508,11 +542,35 @@ fn run() {
         None
     };
 
+    let sentinel_home = if matches!(launch_mode, LaunchMode::Workbench) {
+        let home = resolve_desktop_sentinel_home();
+        if !vibex_desktop::is_safe_mode()
+            && let vibex_desktop::plugin_host::BootSentinelOutcome::AutoSafeModeTriggered {
+                previous_failures,
+            } = vibex_desktop::plugin_host::begin_boot_watch(&home)
+        {
+            vibex_desktop::enable_safe_mode();
+            eprintln!(
+                "Vibex automatic safe mode triggered after {previous_failures} consecutive unclean startups: third-party plugins are disabled for this session."
+            );
+        }
+        Some(home)
+    } else {
+        None
+    };
+
     let application = vibex_desktop::platform::application();
     // On macOS a Dock click on the app icon reaches the running process as a
     // platform reopen request. The workbench owns that window, so the request
     // has to restore it instead of being dropped on the floor.
     application.on_reopen(system_tray::handle_reopen);
+    application.on_open_urls(|urls| {
+        for url in urls {
+            if url.starts_with("vibex://oauth/callback") {
+                let _ = vibex_desktop::plugin_host::oauth::deliver_plugin_oauth_deep_link(&url);
+            }
+        }
+    });
     application
         .with_assets(assets::VibexAssets)
         .run(move |cx: &mut App| {
@@ -565,6 +623,12 @@ fn run() {
                         }
                         cx.activate(true);
                     });
+                    if let Some(stable_home) = sentinel_home {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(5))
+                            .await;
+                        vibex_desktop::plugin_host::mark_boot_stable(&stable_home);
+                    }
                 })
                 .detach();
                 return;

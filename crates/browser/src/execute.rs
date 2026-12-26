@@ -5,7 +5,10 @@
 //! runtime knows the session, the tool, the element and the outcome without
 //! parsing anything from an agent's event stream.
 
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -33,8 +36,112 @@ use crate::visual;
 const MAX_WAIT_MS: u64 = 60_000;
 /// Default wait.
 const DEFAULT_WAIT_MS: u64 = 10_000;
+/// Largest local preview document encoded into a CDP `data:` URL fallback.
+const MAX_PREVIEW_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+/// Largest stored visual baseline PNG read for comparison.
+const MAX_VISUAL_BASELINE_BYTES: usize = 32 * 1024 * 1024;
 /// The selector the source probes mark their target with.
 const MARKER_SELECTOR: &str = "[data-vibex-source-target=\"1\"]";
+
+fn read_preview_data_url_bytes(path: &Path, max_bytes: usize) -> BrowserResult<Vec<u8>> {
+    let read_failed = |detail: String| {
+        BrowserError::validation(
+            "browser_preview_read_failed",
+            "the preview file could not be read",
+        )
+        .with_diagnostic("error", detail)
+    };
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| read_failed(error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| read_failed(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(read_failed(
+            "preview path is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(BrowserError::validation(
+            "browser_preview_too_large",
+            format!("the preview file exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    let capacity =
+        usize::try_from(metadata.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| read_failed(error.to_string()))?;
+    if bytes.len() > max_bytes {
+        return Err(BrowserError::validation(
+            "browser_preview_too_large",
+            format!("the preview file exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_visual_baseline_bytes(path: &Path, key: &str, max_bytes: usize) -> BrowserResult<Vec<u8>> {
+    let not_found = || {
+        BrowserError::validation(
+            "browser_baseline_not_found",
+            format!(
+                "no visual baseline named `{key}` has been stored. Call browser_snapshot_baseline \
+                 first."
+            ),
+        )
+    };
+    let lstat = fs::symlink_metadata(path).map_err(|_| not_found())?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(not_found());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(|_| not_found())?;
+    let fstat = file.metadata().map_err(|_| not_found())?;
+    if !fstat.is_file() {
+        return Err(not_found());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(not_found());
+        }
+    }
+    if fstat.len() > max_bytes as u64 {
+        return Err(BrowserError::validation(
+            "browser_baseline_too_large",
+            format!("the visual baseline `{key}` exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| not_found())?;
+    if bytes.len() > max_bytes {
+        return Err(BrowserError::validation(
+            "browser_baseline_too_large",
+            format!("the visual baseline `{key}` exceeds the {max_bytes} byte limit"),
+        ));
+    }
+    Ok(bytes)
+}
 
 /// The box `Overlay.highlightNode` draws for an element.
 ///
@@ -1853,13 +1960,18 @@ impl BrowserService {
                 &[resolved.to_string_lossy().to_string()],
             ));
         }
-        let bytes = std::fs::read(&resolved).map_err(|error| {
+        let resolved_for_read = resolved.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            read_preview_data_url_bytes(&resolved_for_read, MAX_PREVIEW_DATA_URL_BYTES)
+        })
+        .await
+        .map_err(|error| {
             BrowserError::validation(
                 "browser_preview_read_failed",
                 "the preview file could not be read",
             )
             .with_diagnostic("error", error.to_string())
-        })?;
+        })??;
         let mut encoded = String::from("data:text/html;charset=utf-8;base64,");
         {
             use base64::Engine as _;
@@ -2666,22 +2778,7 @@ impl BrowserService {
             ));
         }
         let path = self.baseline_path(key.trim())?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                BrowserError::storage(
-                    "browser_baseline_write_failed",
-                    "the baseline directory could not be created",
-                )
-                .with_diagnostic("error", error.to_string())
-            })?;
-        }
-        std::fs::write(&path, &bytes).map_err(|error| {
-            BrowserError::storage(
-                "browser_baseline_write_failed",
-                "the baseline could not be written",
-            )
-            .with_diagnostic("error", error.to_string())
-        })?;
+        write_baseline_atomic(&path, &bytes)?;
         let record = self
             .record(
                 ctx,
@@ -2719,7 +2816,12 @@ impl BrowserService {
             .map(|value| value.min(255) as u8)
             .unwrap_or(visual::DEFAULT_CHANNEL_TOLERANCE);
         let path = self.baseline_path(key.trim())?;
-        let baseline_bytes = std::fs::read(&path).map_err(|_| {
+        let baseline_key = key.trim().to_string();
+        let baseline_bytes = tokio::task::spawn_blocking(move || {
+            read_visual_baseline_bytes(&path, &baseline_key, MAX_VISUAL_BASELINE_BYTES)
+        })
+        .await
+        .map_err(|_| {
             BrowserError::validation(
                 "browser_baseline_not_found",
                 format!(
@@ -2728,7 +2830,7 @@ impl BrowserService {
                     key.trim()
                 ),
             )
-        })?;
+        })??;
         self.hide_highlight(&tab_id).await;
         let bytes = self.capture_at_a_fixed_viewport(&tab_id, true).await?;
         let baseline = visual::decode_image(&baseline_bytes)?;
@@ -3189,6 +3291,115 @@ fn fill_ledger_summary(name: &str, value: &str) -> String {
     format!("filled `{name}` with `{prefix}...(truncated)`")
 }
 
+static BASELINE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_baseline_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = BASELINE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary baseline file for {}",
+            path.display()
+        ),
+    ))
+}
+
+fn rename_baseline_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn write_baseline_atomic(path: &Path, bytes: &[u8]) -> BrowserResult<()> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            BrowserError::storage(
+                "browser_baseline_write_failed",
+                "the baseline path must include a file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            BrowserError::storage(
+                "browser_baseline_write_failed",
+                "the baseline directory could not be created",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    }
+    let (tmp, mut file) = create_unique_baseline_temp(path, &file_name).map_err(|error| {
+        BrowserError::storage(
+            "browser_baseline_write_failed",
+            "the baseline temporary file could not be created",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(BrowserError::storage(
+            "browser_baseline_write_failed",
+            "the baseline could not be written",
+        )
+        .with_diagnostic("error", error.to_string()));
+    }
+    if let Err(error) = rename_baseline_replacing(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(BrowserError::storage(
+            "browser_baseline_write_failed",
+            "the baseline could not be written",
+        )
+        .with_diagnostic("error", error.to_string()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3299,5 +3510,184 @@ mod tests {
         assert!(!path.to_string_lossy().contains(".."));
         assert!(path.to_string_lossy().contains("home_page"));
         assert!(service.baseline_path("///").is_err());
+    }
+
+    fn baseline_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read baseline dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_baseline_atomic_enforces_0600_overwrite_symlink_safety_and_cleanup() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let baseline_dir = temp_dir.path().join("baselines");
+        let baseline_path = baseline_dir.join("landing.png");
+
+        // Initial write creates parent dir and writes atomically with 0600 mode.
+        let v1 = b"\x89PNG\r\n\x1a\nbaseline-v1";
+        write_baseline_atomic(&baseline_path, v1).expect("initial baseline write");
+        assert_eq!(fs::read(&baseline_path).expect("read v1"), v1);
+        assert!(
+            baseline_tmp_entries(&baseline_dir).is_empty(),
+            "successful write must leave no sibling .tmp. files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&baseline_path)
+                .expect("v1 metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "baseline PNG must have 0600 mode");
+        }
+
+        // Atomic overwrite replaces content cleanly while preserving 0600 mode.
+        let v2 = b"\x89PNG\r\n\x1a\nbaseline-v2-updated";
+        write_baseline_atomic(&baseline_path, v2).expect("overwrite baseline");
+        assert_eq!(fs::read(&baseline_path).expect("read v2"), v2);
+        assert!(baseline_tmp_entries(&baseline_dir).is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&baseline_path)
+                .expect("v2 metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Symlink at target path is replaced without modifying the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = temp_dir.path().join("sentinel.png");
+            fs::write(&sentinel, b"do-not-overwrite").expect("write sentinel");
+            fs::remove_file(&baseline_path).expect("remove existing baseline");
+            symlink(&sentinel, &baseline_path).expect("create symlink");
+
+            let v3 = b"\x89PNG\r\n\x1a\nbaseline-v3";
+            write_baseline_atomic(&baseline_path, v3).expect("replace symlink atomically");
+
+            assert_eq!(
+                fs::read(&sentinel).expect("read sentinel"),
+                b"do-not-overwrite"
+            );
+            let meta = fs::symlink_metadata(&baseline_path).expect("symlink metadata");
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&baseline_path).expect("read v3"), v3);
+        }
+
+        // Rename error (blocking directory at target) maps to browser_baseline_write_failed and cleans up temp files.
+        let blocking_dir = baseline_dir.join("blocked.png");
+        fs::create_dir_all(&blocking_dir).expect("create blocking dir");
+        let err = write_baseline_atomic(&blocking_dir, v2)
+            .expect_err("renaming baseline over directory must fail");
+        assert_eq!(err.code, "browser_baseline_write_failed");
+        assert!(
+            baseline_tmp_entries(&baseline_dir).is_empty(),
+            "failed rename must clean up sibling .tmp. files"
+        );
+    }
+
+    #[test]
+    fn read_preview_data_url_bytes_enforces_limit_regular_file_and_nonblocking() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let ok_file = temp_dir.path().join("index.html");
+        fs::write(&ok_file, b"<h1>hi</h1>").expect("write html");
+        assert_eq!(
+            read_preview_data_url_bytes(&ok_file, 16).expect("read within limit"),
+            b"<h1>hi</h1>"
+        );
+
+        let too_large = temp_dir.path().join("huge.html");
+        fs::write(&too_large, vec![b'a'; 17]).expect("write oversized html");
+        let err = read_preview_data_url_bytes(&too_large, 16).unwrap_err();
+        assert_eq!(err.code, "browser_preview_too_large");
+
+        let dir_path = temp_dir.path().join("subdir");
+        fs::create_dir(&dir_path).expect("mkdir");
+        let err = read_preview_data_url_bytes(&dir_path, 16).unwrap_err();
+        assert_eq!(err.code, "browser_preview_read_failed");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            // Authorized symlink target is readable via preview reader.
+            let link = temp_dir.path().join("alias.html");
+            symlink(&ok_file, &link).expect("symlink");
+            assert_eq!(
+                read_preview_data_url_bytes(&link, 16).expect("read symlink"),
+                b"<h1>hi</h1>"
+            );
+
+            // FIFO must fail immediately without blocking thanks to O_NONBLOCK.
+            let fifo = temp_dir.path().join("pipe.html");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let err = read_preview_data_url_bytes(&fifo, 16).unwrap_err();
+            assert_eq!(err.code, "browser_preview_read_failed");
+        }
+    }
+
+    #[test]
+    fn read_visual_baseline_bytes_rejects_symlinks_non_regular_and_oversized() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let png = temp_dir.path().join("home.png");
+        fs::write(&png, b"\x89PNG\r\n\x1a\nok").expect("write png");
+        assert_eq!(
+            read_visual_baseline_bytes(&png, "home", 32).expect("read valid baseline"),
+            b"\x89PNG\r\n\x1a\nok"
+        );
+
+        let too_large = temp_dir.path().join("huge.png");
+        File::create(&too_large)
+            .and_then(|file| file.set_len(65))
+            .expect("create sparse oversized png");
+        let err = read_visual_baseline_bytes(&too_large, "huge", 64).unwrap_err();
+        assert_eq!(err.code, "browser_baseline_too_large");
+
+        let dir_path = temp_dir.path().join("dir.png");
+        fs::create_dir(&dir_path).expect("mkdir");
+        let err = read_visual_baseline_bytes(&dir_path, "dir", 64).unwrap_err();
+        assert_eq!(err.code, "browser_baseline_not_found");
+
+        let missing = temp_dir.path().join("missing.png");
+        let err = read_visual_baseline_bytes(&missing, "missing", 64).unwrap_err();
+        assert_eq!(err.code, "browser_baseline_not_found");
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let link = temp_dir.path().join("link.png");
+            symlink(&png, &link).expect("symlink");
+            let err = read_visual_baseline_bytes(&link, "link", 64).unwrap_err();
+            assert_eq!(err.code, "browser_baseline_not_found");
+
+            let fifo = temp_dir.path().join("fifo.png");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            let err = read_visual_baseline_bytes(&fifo, "fifo", 64).unwrap_err();
+            assert_eq!(err.code, "browser_baseline_not_found");
+        }
     }
 }

@@ -36,6 +36,10 @@ use crate::error::{BrowserError, BrowserResult};
 pub const BROWSER_START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long to wait for a graceful exit before the process group is killed.
 pub const BROWSER_TERMINATE_GRACE: Duration = Duration::from_secs(3);
+/// Bounded wait when force-killing and reaping a failed browser startup child.
+const BROWSER_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Upper bound on reading Chromium's `DevToolsActivePort` endpoint file.
+const MAX_DEVTOOLS_ACTIVE_PORT_BYTES: usize = 64 * 1024;
 /// Extra flags the runtime always passes.
 pub const BROWSER_BASE_FLAGS: &[&str] = &[
     "--no-first-run",
@@ -280,22 +284,31 @@ async fn launch_with_pipe(config: &BrowserLaunchConfig) -> BrowserResult<Browser
     drop(child_write);
 
     let pid = child.id();
-    parent_write.set_nonblocking(true).map_err(|error| {
-        BrowserError::process("browser_pipe_failed", "failed to configure the CDP pipe")
-            .with_diagnostic("error", error.to_string())
-    })?;
-    parent_read.set_nonblocking(true).map_err(|error| {
-        BrowserError::process("browser_pipe_failed", "failed to configure the CDP pipe")
-            .with_diagnostic("error", error.to_string())
-    })?;
-    let writer = tokio::net::UnixStream::from_std(parent_write).map_err(|error| {
-        BrowserError::process("browser_pipe_failed", "failed to adopt the CDP pipe")
-            .with_diagnostic("error", error.to_string())
-    })?;
-    let reader = tokio::net::UnixStream::from_std(parent_read).map_err(|error| {
-        BrowserError::process("browser_pipe_failed", "failed to adopt the CDP pipe")
-            .with_diagnostic("error", error.to_string())
-    })?;
+    let (writer, reader) = match (|| {
+        parent_write.set_nonblocking(true).map_err(|error| {
+            BrowserError::process("browser_pipe_failed", "failed to configure the CDP pipe")
+                .with_diagnostic("error", error.to_string())
+        })?;
+        parent_read.set_nonblocking(true).map_err(|error| {
+            BrowserError::process("browser_pipe_failed", "failed to configure the CDP pipe")
+                .with_diagnostic("error", error.to_string())
+        })?;
+        let writer = tokio::net::UnixStream::from_std(parent_write).map_err(|error| {
+            BrowserError::process("browser_pipe_failed", "failed to adopt the CDP pipe")
+                .with_diagnostic("error", error.to_string())
+        })?;
+        let reader = tokio::net::UnixStream::from_std(parent_read).map_err(|error| {
+            BrowserError::process("browser_pipe_failed", "failed to adopt the CDP pipe")
+                .with_diagnostic("error", error.to_string())
+        })?;
+        Ok((writer, reader))
+    })() {
+        Ok(pipes) => pipes,
+        Err(error) => {
+            kill_and_reap_browser_child(child).await;
+            return Err(error);
+        }
+    };
 
     let connection = Arc::new(CdpConnection::from_pipe(writer, reader));
 
@@ -317,6 +330,13 @@ async fn launch_with_pipe(_config: &BrowserLaunchConfig) -> BrowserResult<Browse
 }
 
 async fn launch_with_port(config: &BrowserLaunchConfig) -> BrowserResult<BrowserProcess> {
+    launch_with_port_with_timeout(config, BROWSER_START_TIMEOUT).await
+}
+
+async fn launch_with_port_with_timeout(
+    config: &BrowserLaunchConfig,
+    start_timeout: Duration,
+) -> BrowserResult<BrowserProcess> {
     // The endpoint is not in the command line — port 0 lets the OS pick one —
     // so it is read back from the profile directory. A browser that was killed
     // rather than closed leaves the previous run's file there, and a read of
@@ -353,19 +373,20 @@ async fn launch_with_port(config: &BrowserLaunchConfig) -> BrowserResult<Browser
     let child = spawn_grouped(command, &config.installation.label).await?;
     let pid = child.id();
 
-    let deadline = tokio::time::Instant::now() + BROWSER_START_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + start_timeout;
     let endpoint = loop {
         if tokio::time::Instant::now() >= deadline {
-            let mut child = child;
-            let _ = child.start_kill();
+            kill_and_reap_browser_child(child).await;
             return Err(BrowserError::timeout(
                 "browser_start_timeout",
                 "the browser did not publish its debugging endpoint in time",
             ));
         }
-        if let Ok(metadata) = tokio::fs::metadata(&active_port).await
-            && written_since(&metadata, launched_at)
-            && let Ok(contents) = tokio::fs::read_to_string(&active_port).await
+        let active_port_path = active_port.clone();
+        if let Ok(Some(contents)) = tokio::task::spawn_blocking(move || {
+            read_devtools_active_port_if_fresh(&active_port_path, launched_at)
+        })
+        .await
             && let Some((port, Some(path))) = crate::cdp::parse_devtools_active_port(&contents)
         {
             break (port, path);
@@ -374,7 +395,13 @@ async fn launch_with_port(config: &BrowserLaunchConfig) -> BrowserResult<Browser
     };
 
     let url = format!("ws://127.0.0.1:{}{}", endpoint.0, endpoint.1);
-    let (sink, read) = crate::cdp::connect_websocket(&url).await?;
+    let (sink, read) = match crate::cdp::connect_websocket(&url).await {
+        Ok(parts) => parts,
+        Err(error) => {
+            kill_and_reap_browser_child(child).await;
+            return Err(error);
+        }
+    };
 
     Ok(BrowserProcess {
         child,
@@ -382,6 +409,11 @@ async fn launch_with_port(config: &BrowserLaunchConfig) -> BrowserResult<Browser
         user_data_dir: config.user_data_dir.clone(),
         pid,
     })
+}
+
+async fn kill_and_reap_browser_child(mut child: AsyncGroupChild) {
+    let _ = tokio::time::timeout(BROWSER_REAP_TIMEOUT, child.kill()).await;
+    let _ = tokio::time::timeout(BROWSER_REAP_TIMEOUT, child.wait()).await;
 }
 
 /// True when a file was written at or after `since`.
@@ -396,7 +428,51 @@ fn written_since(metadata: &std::fs::Metadata, since: SystemTime) -> bool {
         .unwrap_or(false)
 }
 
+fn read_devtools_active_port_if_fresh(path: &Path, launched_at: SystemTime) -> Option<String> {
+    use std::io::Read as _;
+
+    let lstat = std::fs::symlink_metadata(path).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+
+    let file = options.open(path).ok()?;
+    let fstat = file.metadata().ok()?;
+    if !fstat.is_file() || !written_since(&fstat, launched_at) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    if fstat.len() > MAX_DEVTOOLS_ACTIVE_PORT_BYTES as u64 {
+        return None;
+    }
+
+    let capacity = usize::try_from(fstat.len()).unwrap_or(0).min(4096);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((MAX_DEVTOOLS_ACTIVE_PORT_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_DEVTOOLS_ACTIVE_PORT_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 async fn spawn_grouped(mut command: Command, label: &str) -> BrowserResult<AsyncGroupChild> {
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(command.as_std_mut());
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let tokio_handle = tokio::runtime::Handle::try_current().ok();
 
@@ -760,5 +836,250 @@ mod tests {
                 && body.contains("attach_parent_death_signal"),
             "spawn_grouped must attach Linux PR_SET_PDEATHSIG on the shared spawner thread"
         );
+        assert!(
+            body.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(command.as_std_mut())"
+            ),
+            "spawn_grouped must sanitize inherited AppImage environment before launching external host browsers"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_sanitization_strips_mount_loader_vars_from_browser_command() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+
+        let app_dir = Path::new("/tmp/.mount_vibex-test");
+        let inherited = BTreeMap::from([
+            (
+                "LD_LIBRARY_PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/lib:/usr/local/lib"),
+            ),
+            (
+                "QT_PLUGIN_PATH",
+                OsString::from("/tmp/.mount_vibex-test/usr/plugins"),
+            ),
+            (
+                "XDG_DATA_DIRS",
+                OsString::from("/tmp/.mount_vibex-test/usr/share:/usr/share"),
+            ),
+            ("APPDIR", OsString::from("/tmp/.mount_vibex-test")),
+            ("APPIMAGE", OsString::from("/opt/Vibex.AppImage")),
+        ]);
+        let mut command = Command::new("/usr/bin/google-chrome");
+        vibex_core::process_environment::sanitize_appimage_environment(
+            command.as_std_mut(),
+            app_dir,
+            |key| inherited.get(key).cloned(),
+        );
+
+        let envs = command
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/usr/local/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("QT_PLUGIN_PATH")), Some(&None));
+        assert_eq!(
+            envs.get(OsStr::new("XDG_DATA_DIRS")),
+            Some(&Some(OsString::from("/usr/share")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+    }
+
+    #[cfg(unix)]
+    fn write_fake_browser_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::write(path, body).expect("write fake browser script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake browser script");
+    }
+
+    #[cfg(unix)]
+    async fn assert_pid_reaped_and_group_empty(pid: u32) {
+        // SAFETY: `waitpid` with `WNOHANG` on a child PID checks whether our
+        // process still has an unreaped zombie; `ECHILD` proves it was already
+        // reaped by `kill_and_reap_browser_child`.
+        let mut status = 0;
+        let wait_result = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        assert_eq!(
+            wait_result, -1,
+            "child pid {pid} must already be reaped rather than left as a zombie"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD),
+            "expected ECHILD after child pid {pid} was reaped"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while process_group_has_members(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_group_has_members(pid),
+            "process group {pid} must have no surviving members"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_with_port_reaps_killed_browser_group_on_startup_timeout() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let profile_dir = dir.path().join("profile");
+        std::fs::create_dir_all(&profile_dir).expect("create profile dir");
+        let script = dir.path().join("fake-browser.sh");
+        write_fake_browser_script(
+            &script,
+            "#!/bin/sh\n\
+             dir=\"${1#--user-data-dir=}\"\n\
+             printf '%s\\n' \"$$\" > \"$dir/browser.pid\"\n\
+             sleep 30 &\n\
+             wait\n",
+        );
+
+        let config = BrowserLaunchConfig::new(
+            BrowserInstallation {
+                id: "fake-chrome".to_string(),
+                label: "Fake Chrome".to_string(),
+                executable: script.to_string_lossy().into_owned(),
+                version: None,
+            },
+            &profile_dir,
+            CdpTransportKind::WebSocket,
+        );
+
+        let error = launch_with_port_with_timeout(&config, Duration::from_millis(600))
+            .await
+            .expect_err("fake browser never writes DevToolsActivePort");
+        assert_eq!(error.code, "browser_start_timeout");
+
+        let pid: u32 = std::fs::read_to_string(profile_dir.join("browser.pid"))
+            .expect("fake browser should have recorded its pid before timeout")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert_pid_reaped_and_group_empty(pid).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_with_port_reaps_killed_browser_group_on_websocket_connect_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let profile_dir = dir.path().join("profile");
+        std::fs::create_dir_all(&profile_dir).expect("create profile dir");
+
+        // Reserve and immediately release an ephemeral loopback port so the
+        // WebSocket handshake receives connection refused.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind port");
+            listener.local_addr().expect("local addr").port()
+        };
+
+        let script = dir.path().join("fake-browser-ws-fail.sh");
+        write_fake_browser_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 dir=\"${{1#--user-data-dir=}}\"\n\
+                 printf '%s\\n' \"$$\" > \"$dir/browser.pid\"\n\
+                 sleep 1\n\
+                 printf '{closed_port}\\n/devtools/browser/test\\n' > \"$dir/DevToolsActivePort\"\n\
+                 sleep 30 &\n\
+                 wait\n"
+            ),
+        );
+
+        let config = BrowserLaunchConfig::new(
+            BrowserInstallation {
+                id: "fake-chrome".to_string(),
+                label: "Fake Chrome".to_string(),
+                executable: script.to_string_lossy().into_owned(),
+                version: None,
+            },
+            &profile_dir,
+            CdpTransportKind::WebSocket,
+        );
+
+        let error = launch_with_port_with_timeout(&config, Duration::from_secs(5))
+            .await
+            .expect_err("connecting to a closed debugging port must fail");
+        assert_ne!(
+            error.code, "browser_start_timeout",
+            "expected websocket connect failure rather than startup timeout"
+        );
+
+        let pid: u32 = std::fs::read_to_string(profile_dir.join("browser.pid"))
+            .expect("fake browser should have recorded its pid")
+            .trim()
+            .parse()
+            .expect("numeric pid");
+        assert_pid_reaped_and_group_empty(pid).await;
+    }
+
+    #[test]
+    fn read_devtools_active_port_rejects_symlinks_non_regular_stale_and_oversized() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let launched_at = SystemTime::now() - Duration::from_secs(5);
+        let port_file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&port_file, "9222\n/devtools/browser/abc\n").expect("write active port");
+
+        assert_eq!(
+            read_devtools_active_port_if_fresh(&port_file, launched_at).as_deref(),
+            Some("9222\n/devtools/browser/abc\n")
+        );
+        assert!(
+            read_devtools_active_port_if_fresh(
+                &port_file,
+                SystemTime::now() + Duration::from_secs(60)
+            )
+            .is_none(),
+            "stale DevToolsActivePort must be ignored"
+        );
+
+        let oversized = dir.path().join("DevToolsActivePort.oversize");
+        std::fs::write(&oversized, vec![b'1'; MAX_DEVTOOLS_ACTIVE_PORT_BYTES + 1])
+            .expect("write oversize");
+        assert!(
+            read_devtools_active_port_if_fresh(&oversized, launched_at).is_none(),
+            "oversized DevToolsActivePort must be rejected"
+        );
+
+        let invalid_utf8 = dir.path().join("DevToolsActivePort.bin");
+        std::fs::write(&invalid_utf8, [0xff, 0xfe, 0x00]).expect("write invalid utf8");
+        assert!(read_devtools_active_port_if_fresh(&invalid_utf8, launched_at).is_none());
+
+        let subdir = dir.path().join("DevToolsActivePort.dir");
+        std::fs::create_dir(&subdir).expect("mkdir");
+        assert!(read_devtools_active_port_if_fresh(&subdir, launched_at).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let link = dir.path().join("DevToolsActivePort.link");
+            symlink(&port_file, &link).expect("symlink");
+            assert!(
+                read_devtools_active_port_if_fresh(&link, launched_at).is_none(),
+                "symlinked DevToolsActivePort must be rejected"
+            );
+
+            let fifo = dir.path().join("DevToolsActivePort.fifo");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo should succeed");
+            assert!(
+                read_devtools_active_port_if_fresh(&fifo, launched_at).is_none(),
+                "FIFO DevToolsActivePort must be rejected without blocking"
+            );
+        }
     }
 }

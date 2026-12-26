@@ -257,7 +257,8 @@ impl AgentAuthContextService {
             || metadata.plan_label.is_some()
             || metadata.plan_tier.is_some()
             || metadata.account_email.is_some()
-            || metadata.sign_in_expires_at_ms.is_some();
+            || metadata.sign_in_expires_at_ms.is_some()
+            || metadata.clear_sign_in_expires_at;
         if !detection.authenticated && !has_metadata {
             return Ok(None);
         }
@@ -1478,12 +1479,10 @@ impl AgentAuthContextService {
         &self,
         auth_context_id: &AgentAuthContextId,
     ) -> VibexResult<Arc<tokio::sync::Mutex<()>>> {
-        let mut locks = self.operation_locks.lock().map_err(|_| {
-            VibexError::process(
-                "agent_auth_context_operation_lock_failed",
-                "Agent authentication operation lock is unavailable",
-            )
-        })?;
+        let mut locks = self
+            .operation_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok(locks
             .entry(auth_context_id.clone())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -2394,5 +2393,50 @@ mod tests {
             .expect("recovery must broadcast context change");
         assert_eq!(event.agent_id, opencode);
         assert_eq!(event.auth_context_id, recovered.id);
+    }
+
+    #[test]
+    fn operation_lock_recovers_from_poisoned_operation_locks_mutex() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("vibex.db");
+        let mut conn = open_database(&db_path).expect("open db");
+        apply_migrations(&mut conn).expect("migrations");
+        drop(conn);
+
+        let provider_config = ProviderConfigService::new(&db_path);
+        let acp_runtime = Arc::new(AcpRuntimeClient::new(provider_config.clone()));
+        let manager = Arc::new(AgentManager::new(&db_path).expect("manager"));
+        let auth_catalog = Arc::new(AgentAuthCatalogService::new(
+            manager.clone(),
+            provider_config.clone(),
+        ));
+        let service = AgentAuthContextService::new(
+            db_path,
+            manager,
+            acp_runtime,
+            Arc::new(vibex_agent_acp::DisabledAcpTerminalHost),
+            auth_catalog,
+            provider_config,
+        )
+        .expect("auth context service");
+
+        let _ = std::thread::spawn({
+            let locks = Arc::clone(&service.operation_locks);
+            move || {
+                let _guard = locks.lock().unwrap();
+                panic!("intentional operation_locks poison");
+            }
+        })
+        .join();
+        assert!(service.operation_locks.is_poisoned());
+
+        let context_id = AgentAuthContextId::new();
+        let first = service
+            .operation_lock(&context_id)
+            .expect("operation_lock must recover from poisoned mutex");
+        let second = service
+            .operation_lock(&context_id)
+            .expect("subsequent operation_lock must reuse entry");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 }

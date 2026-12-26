@@ -2320,11 +2320,13 @@ pub(crate) fn local_browser_surface_transport(
 pub(crate) fn remote_browser_surface_transport(
     backend: Arc<dyn vibex_backend::BrowserBackend>,
     runtime: tokio::runtime::Handle,
+    live_panel_supported: bool,
 ) -> BrowserSurfaceTransport {
     BrowserSurfaceTransport {
-        transport: Arc::new(crate::browser_transport::RemoteBrowserTransport::new(
-            backend, runtime,
-        )),
+        transport: Arc::new(
+            crate::browser_transport::RemoteBrowserTransport::new(backend, runtime)
+                .with_live_panel_supported(live_panel_supported),
+        ),
     }
 }
 
@@ -5236,12 +5238,7 @@ impl CodeWorkbench {
     pub(crate) fn browser_panel_is_degraded(&self) -> bool {
         self.browser_transport
             .as_ref()
-            .and_then(|transport| {
-                transport
-                    .as_any()
-                    .downcast_ref::<crate::browser_transport::RemoteBrowserTransport>()
-            })
-            .is_some()
+            .is_some_and(|transport| !transport.supports_live_panel())
     }
 
     /// Applies the browser preferences the settings own.
@@ -11199,7 +11196,6 @@ impl CodeWorkbench {
         } else {
             format!("{base_dir_rel}/assets")
         };
-        let assets_dir_abs = workspace_root.join(&assets_dir_rel);
 
         let mut insertions = Vec::<String>::new();
         let mut cached_images = Vec::<(String, String, Arc<Image>)>::new();
@@ -11213,9 +11209,13 @@ impl CodeWorkbench {
                     }
                     let ext = image.format().extension();
                     let filename = pasted_markdown_image_filename(bytes, ext);
-                    let disk_path = assets_dir_abs.join(&filename);
-                    if std::fs::create_dir_all(&assets_dir_abs).is_err()
-                        || std::fs::write(&disk_path, bytes).is_err()
+                    if write_pasted_markdown_asset_atomic(
+                        &workspace_root,
+                        &assets_dir_rel,
+                        &filename,
+                        bytes,
+                    )
+                    .is_err()
                     {
                         continue;
                     }
@@ -11234,16 +11234,12 @@ impl CodeWorkbench {
                         else {
                             continue;
                         };
-                        let Ok(meta) = std::fs::metadata(src_path) else {
+                        let Some(bytes) =
+                            read_regular_image_file_bounded(src_path, IMAGE_SOURCE_MAX_BYTES)
+                        else {
                             continue;
                         };
-                        if !meta.is_file() || meta.len() as usize > IMAGE_SOURCE_MAX_BYTES {
-                            continue;
-                        }
-                        let Ok(bytes) = std::fs::read(src_path) else {
-                            continue;
-                        };
-                        if bytes.is_empty() || bytes.len() > IMAGE_SOURCE_MAX_BYTES {
+                        if bytes.is_empty() {
                             continue;
                         }
                         let alt = src_path
@@ -11267,9 +11263,13 @@ impl CodeWorkbench {
                         } else {
                             let ext = format.extension();
                             let filename = pasted_markdown_image_filename(&bytes, ext);
-                            let disk_path = assets_dir_abs.join(&filename);
-                            if std::fs::create_dir_all(&assets_dir_abs).is_err()
-                                || std::fs::write(&disk_path, &bytes).is_err()
+                            if write_pasted_markdown_asset_atomic(
+                                &workspace_root,
+                                &assets_dir_rel,
+                                &filename,
+                                &bytes,
+                            )
+                            .is_err()
                             {
                                 continue;
                             }
@@ -11883,21 +11883,11 @@ impl CodeWorkbench {
                     } else {
                         parent_dir.join(&asset_path)
                     };
-                    let Ok(metadata) = std::fs::metadata(&candidate) else {
+                    let max_bytes = IMAGE_SOURCE_MAX_BYTES
+                        .min(MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES.saturating_sub(total_bytes));
+                    let Some(bytes) = read_regular_image_file_bounded(&candidate, max_bytes) else {
                         continue;
                     };
-                    if metadata.len() as usize > IMAGE_SOURCE_MAX_BYTES {
-                        continue;
-                    }
-                    let Ok(bytes) = std::fs::read(&candidate) else {
-                        continue;
-                    };
-                    if bytes.len() > IMAGE_SOURCE_MAX_BYTES
-                        || total_bytes.saturating_add(bytes.len())
-                            > MARKDOWN_LOCAL_IMAGE_TOTAL_BYTES
-                    {
-                        continue;
-                    }
                     total_bytes = total_bytes.saturating_add(bytes.len());
                     resolved.push((source, asset_path, mime.to_string(), bytes));
                 }
@@ -13803,70 +13793,106 @@ impl CodeWorkbench {
         if sources.is_empty() {
             return;
         }
-        let Some(root) = self
+        let local_root = self
             .workspace
             .as_ref()
             .filter(|w| self.is_local_authority && w.root.is_dir())
             .map(|w| w.root.clone())
-            .or_else(|| self.local_workspace_root.clone())
+            .or_else(|| self.local_workspace_root.clone());
+        if let Some(root) = local_root {
+            let target_root = if target_dir.is_empty() {
+                root
+            } else {
+                root.join(&target_dir)
+            };
+            let count = sources.len();
+            let expand_target = target_dir.clone();
+            self.pending_note = Some(format!(
+                "{} ({count})",
+                locale::text("Importing files", "正在导入文件", "正在匯入檔案")
+            ));
+            self.start_file_mutation_with_apply(
+                FileMutationKind::Copy,
+                target_dir,
+                None,
+                move || async move {
+                    for src in sources {
+                        let Some(name) = src.file_name() else {
+                            continue;
+                        };
+                        let mut dst = target_root.join(name);
+                        if dst == src || dst.starts_with(&src) {
+                            continue;
+                        }
+                        if dst.exists() {
+                            let base = name.to_string_lossy();
+                            let (stem, ext) = match base.rfind('.') {
+                                Some(i) if i > 0 => (&base[..i], Some(&base[i..])),
+                                _ => (base.as_ref(), None),
+                            };
+                            for idx in 1..=999 {
+                                let alt = match ext {
+                                    Some(ext) => format!("{stem} ({idx}){ext}"),
+                                    None => format!("{stem} ({idx})"),
+                                };
+                                let candidate = target_root.join(alt);
+                                if !candidate.exists() {
+                                    dst = candidate;
+                                    break;
+                                }
+                            }
+                        }
+                        copy_external_fs_entry(&src, &dst)
+                            .map_err(|err| BackendError::failed("import_failed", err))?;
+                    }
+                    Ok(())
+                },
+                move |this, _cx| {
+                    if !expand_target.is_empty() {
+                        this.file_tree.expand_directory(&expand_target);
+                    }
+                },
+                cx,
+            );
+            return;
+        }
+
+        // Remote workspace upload via chunked `FileBackend::write_file_bytes`.
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
         else {
+            return;
+        };
+        if !backend
+            .capabilities()
+            .file
+            .supports(vibex_backend::BackendOperation::FileWriteBytes)
+        {
             self.pending_error = Some(
                 locale::text(
-                    "Drag-and-drop import is only supported for local workspaces",
-                    "拖拽导入仅支持本地工作区",
-                    "拖曳匯入僅支援本機工作區",
+                    "This remote runtime does not support uploading dropped files yet.",
+                    "当前远程运行时暂不支持拖拽上传文件，请升级远程运行时。",
+                    "目前遠端執行階段暫不支援拖曳上傳檔案，請升級遠端執行階段。",
                 )
                 .to_string(),
             );
             cx.notify();
             return;
-        };
-        let target_root = if target_dir.is_empty() {
-            root
-        } else {
-            root.join(&target_dir)
-        };
+        }
+        let workspace_id = workspace.id.clone();
         let count = sources.len();
         let expand_target = target_dir.clone();
+        let upload_dir = target_dir.clone();
         self.pending_note = Some(format!(
             "{} ({count})",
-            locale::text("Importing files", "正在导入文件", "正在匯入檔案")
+            locale::text("Uploading files", "正在上传文件", "正在上傳檔案")
         ));
         self.start_file_mutation_with_apply(
             FileMutationKind::Copy,
             target_dir,
             None,
             move || async move {
-                for src in sources {
-                    let Some(name) = src.file_name() else {
-                        continue;
-                    };
-                    let mut dst = target_root.join(name);
-                    if dst == src || dst.starts_with(&src) {
-                        continue;
-                    }
-                    if dst.exists() {
-                        let base = name.to_string_lossy();
-                        let (stem, ext) = match base.rfind('.') {
-                            Some(i) if i > 0 => (&base[..i], Some(&base[i..])),
-                            _ => (base.as_ref(), None),
-                        };
-                        for idx in 1..=999 {
-                            let alt = match ext {
-                                Some(ext) => format!("{stem} ({idx}){ext}"),
-                                None => format!("{stem} ({idx})"),
-                            };
-                            let candidate = target_root.join(alt);
-                            if !candidate.exists() {
-                                dst = candidate;
-                                break;
-                            }
-                        }
-                    }
-                    copy_external_fs_entry(&src, &dst)
-                        .map_err(|err| BackendError::failed("import_failed", err))?;
-                }
-                Ok(())
+                upload_external_paths_to_backend(&backend, &workspace_id, &upload_dir, sources)
+                    .await
             },
             move |this, _cx| {
                 if !expand_target.is_empty() {
@@ -16753,7 +16779,14 @@ impl CodeWorkbench {
             .as_ref()
             .and_then(WeakEntity::upgrade)
             .map(|parent| parent.read(cx).helper_ai_preferences().clone());
-        let run = match commit_assist_run(preferences.as_ref(), self.is_local_authority) {
+        let helper_ai_supported = self.is_local_authority
+            || self.backend.as_ref().is_some_and(|backend| {
+                backend
+                    .capabilities()
+                    .management
+                    .supports(vibex_backend::BackendOperation::ManagementHelperAi)
+            });
+        let run = match commit_assist_run(preferences.as_ref(), helper_ai_supported) {
             Ok(run) => run,
             Err(blocked) => {
                 self.commit_assist = blocked.notice();
@@ -23076,15 +23109,6 @@ impl CodeWorkbench {
     }
 
     fn save_edited_image(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(root) = self
-            .workspace
-            .as_ref()
-            .filter(|w| self.is_local_authority && w.root.is_dir())
-            .map(|w| w.root.clone())
-            .or_else(|| self.local_workspace_root.clone())
-        else {
-            return;
-        };
         let Some(rgba) = self
             .image_viewer_states
             .get(&path)
@@ -23093,22 +23117,92 @@ impl CodeWorkbench {
         else {
             return;
         };
-        let target = root.join(&path);
+        let local_root = self
+            .workspace
+            .as_ref()
+            .filter(|w| self.is_local_authority && w.root.is_dir())
+            .map(|w| w.root.clone())
+            .or_else(|| self.local_workspace_root.clone());
         let save_path = path.clone();
-        let runner =
-            cx.background_spawn(async move { rgba.save(&target).map_err(|err| err.to_string()) });
+        if let Some(root) = local_root {
+            let target = root.join(&path);
+            let runner = cx
+                .background_spawn(async move { rgba.save(&target).map_err(|err| err.to_string()) });
+            let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
+                let result = runner.await;
+                let _ = entity.update_in(cx, |this, window, cx| {
+                    this.file_tasks.remove(&format!("img-save:{save_path}"));
+                    match result {
+                        Ok(()) => {
+                            this.pending_note = Some(format!("Saved {save_path}"));
+                            this.image_viewer_states.remove(&save_path);
+                            this.load_image(save_path, window, cx);
+                        }
+                        Err(err) => {
+                            this.pending_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+            self.file_tasks.insert(format!("img-save:{path}"), task);
+            return;
+        }
+
+        let (Some(backend), Some(workspace)) = (self.backend.clone(), self.workspace.clone())
+        else {
+            return;
+        };
+        if !backend
+            .capabilities()
+            .file
+            .supports(vibex_backend::BackendOperation::FileWriteBytes)
+        {
+            self.pending_error = Some(
+                locale::text(
+                    "This remote runtime does not support saving edited images yet.",
+                    "当前远程运行时暂不支持保存编辑后的图片，请升级远程运行时。",
+                    "目前遠端執行階段暫不支援儲存編輯後的圖片，請升級遠端執行階段。",
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let workspace_id = workspace.id.clone();
+        let rel_path = path.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            let format =
+                image::ImageFormat::from_path(&rel_path).unwrap_or(image::ImageFormat::Png);
+            let encoded = tokio::task::spawn_blocking(move || {
+                let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+                image::DynamicImage::ImageRgba8(rgba)
+                    .write_to(&mut cursor, format)
+                    .map_err(|err| err.to_string())?;
+                Ok::<Vec<u8>, String>(cursor.into_inner())
+            })
+            .await
+            .map_err(|err| err.to_string())??;
+            write_bytes_chunked(&backend, &workspace_id, &rel_path, &encoded, true)
+                .await
+                .map_err(|err| err.message)
+        });
         let task = cx.spawn_in(window, async move |entity: WeakEntity<Self>, cx| {
             let result = runner.await;
             let _ = entity.update_in(cx, |this, window, cx| {
                 this.file_tasks.remove(&format!("img-save:{save_path}"));
                 match result {
-                    Ok(()) => {
+                    Ok(Ok(())) => {
                         this.pending_note = Some(format!("Saved {save_path}"));
                         this.image_viewer_states.remove(&save_path);
                         this.load_image(save_path, window, cx);
                     }
-                    Err(err) => {
+                    Ok(Err(err)) => {
                         this.pending_error = Some(err);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.pending_error = Some(err.to_string());
                         cx.notify();
                     }
                 }
@@ -37004,6 +37098,41 @@ fn local_external_path(path: &str) -> Result<PathBuf, BackendError> {
     })
 }
 
+/// Opens an image file once with `O_NONBLOCK` on Unix (so FIFOs never block
+/// `open()`, while symlinks to regular image files still resolve), verifies it
+/// is a regular file within `max_bytes`, and reads via `.take(max_bytes + 1)`.
+fn read_regular_image_file_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+
+    let initial_cap = (meta.len() as usize).min(max_bytes).min(256 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
 fn read_local_file_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, BackendError> {
     let file = std::fs::File::open(path).map_err(|error| {
         BackendError::failed(
@@ -37673,6 +37802,160 @@ fn pasted_markdown_image_filename(bytes: &[u8], ext: &str) -> String {
     let short_hash = format!("{:02x}{:02x}{:02x}", digest[0], digest[1], digest[2]);
     let ext = if ext.is_empty() { "png" } else { ext };
     format!("pasted-{millis}-{short_hash}.{ext}")
+}
+
+fn write_pasted_markdown_asset_atomic(
+    workspace_root: &Path,
+    assets_dir_rel: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> std::io::Result<PathBuf> {
+    use std::io::Write as _;
+    use std::path::Component;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PASTED_ASSET_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    const MAX_PASTED_ASSET_TEMP_ATTEMPTS: usize = 64;
+
+    let mut filename_components = Path::new(filename).components();
+    if !matches!(filename_components.next(), Some(Component::Normal(_)))
+        || filename_components.next().is_some()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pasted markdown asset filename must be a single path component",
+        ));
+    }
+
+    let mut current = workspace_root.to_path_buf();
+    let mut saw_normal_component = false;
+    for component in Path::new(assets_dir_rel).components() {
+        match component {
+            Component::CurDir => continue,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "pasted markdown asset directory must stay relative to workspace root",
+                ));
+            }
+            Component::Normal(part) => {
+                saw_normal_component = true;
+                current.push(part);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "refusing symlink or non-directory component in pasted markdown assets path",
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&current) {
+                            Ok(()) => {}
+                            Err(create_err)
+                                if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(create_err) => return Err(create_err),
+                        }
+                        let meta = std::fs::symlink_metadata(&current)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "refusing symlink or non-directory component in pasted markdown assets path",
+                            ));
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    if !saw_normal_component {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "pasted markdown asset directory must not be empty",
+        ));
+    }
+
+    let disk_path = current.join(filename);
+    match std::fs::symlink_metadata(&disk_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlink or non-regular pasted markdown asset target",
+                ));
+            }
+            if meta.len() == bytes.len() as u64 {
+                return Ok(disk_path);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let pid = std::process::id();
+    let mut created_temp = None;
+    for _ in 0..MAX_PASTED_ASSET_TEMP_ATTEMPTS {
+        let seq = PASTED_ASSET_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = current.join(format!(".{filename}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created_temp = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((tmp_path, mut file)) = created_temp else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary pasted markdown asset file",
+        ));
+    };
+
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(&disk_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink or non-regular pasted markdown asset target",
+        ));
+    }
+
+    let rename_result = match std::fs::rename(&tmp_path, &disk_path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(&disk_path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file()) =>
+        {
+            std::fs::remove_file(&disk_path).and_then(|()| std::fs::rename(&tmp_path, &disk_path))
+        }
+        Err(error) => Err(error),
+    };
+    if let Err(error) = rename_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(disk_path)
 }
 
 fn relative_markdown_asset_path(base_dir: &str, target_rel: &str) -> String {
@@ -39363,6 +39646,162 @@ fn format_file_modified_time(modified_ms: i64) -> Option<String> {
         }
     };
     Some(text)
+}
+
+async fn write_bytes_chunked(
+    backend: &BackendFacade,
+    workspace_id: &WorkspaceId,
+    relative_path: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), BackendError> {
+    use base64::Engine as _;
+    let chunk_size = vibex_core::FILE_WRITE_BYTES_MAX_CHUNK_BYTES;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > vibex_core::FILE_WRITE_BYTES_MAX_TOTAL_BYTES
+    {
+        return Err(BackendError::failed(
+            "file_write_bytes_limit_exceeded",
+            "file exceeds the 64 MiB remote upload limit",
+        ));
+    }
+    if bytes.is_empty() {
+        backend
+            .file()
+            .write_file_bytes(MutationRequest::new(vibex_core::FileWriteBytesRequest {
+                workspace_id: workspace_id.clone(),
+                path: relative_path.to_string(),
+                bytes_base64: String::new(),
+                offset: 0,
+                truncate: true,
+                create_if_missing: true,
+                overwrite,
+            }))
+            .await?;
+        return Ok(());
+    }
+    let mut offset = 0_u64;
+    for chunk in bytes.chunks(chunk_size) {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
+        backend
+            .file()
+            .write_file_bytes(MutationRequest::new(vibex_core::FileWriteBytesRequest {
+                workspace_id: workspace_id.clone(),
+                path: relative_path.to_string(),
+                bytes_base64: encoded,
+                offset,
+                truncate: offset == 0,
+                create_if_missing: true,
+                overwrite: if offset == 0 { overwrite } else { true },
+            }))
+            .await?;
+        offset = offset.saturating_add(chunk.len() as u64);
+    }
+    Ok(())
+}
+
+async fn upload_external_paths_to_backend(
+    backend: &BackendFacade,
+    workspace_id: &WorkspaceId,
+    target_dir: &str,
+    sources: Vec<PathBuf>,
+) -> Result<(), BackendError> {
+    const MAX_FILES: usize = 256;
+    const MAX_DEPTH: usize = 16;
+
+    enum UploadEntry {
+        Dir(String),
+        File { local: PathBuf, rel: String },
+    }
+
+    let target_dir_owned = target_dir.to_string();
+    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<UploadEntry>, String> {
+        let mut out = Vec::new();
+        let mut file_count = 0_usize;
+
+        fn collect(
+            src: &Path,
+            rel_base: &str,
+            depth: usize,
+            file_count: &mut usize,
+            out: &mut Vec<UploadEntry>,
+        ) -> Result<(), String> {
+            if depth > MAX_DEPTH {
+                return Err("directory nesting depth exceeds limit (16)".to_string());
+            }
+            let meta = std::fs::symlink_metadata(src).map_err(|err| err.to_string())?;
+            if meta.file_type().is_symlink() {
+                return Ok(());
+            }
+            if meta.is_dir() {
+                out.push(UploadEntry::Dir(rel_base.to_string()));
+                let read_dir = std::fs::read_dir(src).map_err(|err| err.to_string())?;
+                for entry in read_dir {
+                    let entry = entry.map_err(|err| err.to_string())?;
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name == ".git" {
+                        continue;
+                    }
+                    let child_rel = join_relative_path(rel_base, &name);
+                    collect(&entry.path(), &child_rel, depth + 1, file_count, out)?;
+                }
+            } else if meta.is_file() {
+                *file_count += 1;
+                if *file_count > MAX_FILES {
+                    return Err(format!(
+                        "remote drop upload supports at most {MAX_FILES} files at once"
+                    ));
+                }
+                if meta.len() > vibex_core::FILE_WRITE_BYTES_MAX_TOTAL_BYTES {
+                    return Err(format!(
+                        "file '{}' exceeds the 64 MiB upload limit",
+                        src.display()
+                    ));
+                }
+                out.push(UploadEntry::File {
+                    local: src.to_path_buf(),
+                    rel: rel_base.to_string(),
+                });
+            }
+            Ok(())
+        }
+
+        for src in sources {
+            let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                continue;
+            };
+            let rel = join_relative_path(&target_dir_owned, &name);
+            collect(&src, &rel, 0, &mut file_count, &mut out)?;
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|err| BackendError::failed("upload_walk_failed", err.to_string()))?
+    .map_err(|err| BackendError::failed("upload_walk_failed", err))?;
+
+    for entry in entries {
+        match entry {
+            UploadEntry::Dir(rel_dir) => {
+                backend
+                    .file()
+                    .create_directory(MutationRequest::new(FileMutationRequest {
+                        workspace_id: workspace_id.clone(),
+                        path: rel_dir,
+                        new_path: None,
+                        recursive: true,
+                        overwrite: true,
+                    }))
+                    .await?;
+            }
+            UploadEntry::File { local, rel } => {
+                let bytes = tokio::task::spawn_blocking(move || std::fs::read(&local))
+                    .await
+                    .map_err(|err| BackendError::failed("upload_read_failed", err.to_string()))?
+                    .map_err(|err| BackendError::failed("upload_read_failed", err.to_string()))?;
+                write_bytes_chunked(backend, workspace_id, &rel, &bytes, true).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn copy_external_fs_entry(src: &Path, dst: &Path) -> Result<(), String> {
@@ -46189,5 +46628,168 @@ mod tests {
         let dir_menus = snapshot.matching_file_menus("api", true);
         assert_eq!(dir_menus.len(), 1);
         assert_eq!(dir_menus[0].command_id, "inspect");
+    }
+
+    #[test]
+    fn write_pasted_markdown_asset_atomic_confines_symlinks_and_preserves_existing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Normal write creates nested directories and writes atomically.
+        let payload = b"\x89PNG\r\n\x1a\nfake-image";
+        let written = write_pasted_markdown_asset_atomic(
+            &workspace,
+            "docs/assets",
+            "pasted-1-abc123.png",
+            payload,
+        )
+        .expect("normal paste write");
+        assert_eq!(written, workspace.join("docs/assets/pasted-1-abc123.png"));
+        assert_eq!(std::fs::read(&written).unwrap(), payload);
+        assert!(
+            std::fs::read_dir(workspace.join("docs/assets"))
+                .unwrap()
+                .all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .contains(".tmp.")
+                })
+        );
+
+        // 2. Existing content-addressed regular file of matching length is preserved without rewrite.
+        let same_len_marker = vec![b'M'; payload.len()];
+        let existing_path = workspace.join("docs/assets/pasted-same-len.png");
+        std::fs::write(&existing_path, &same_len_marker).unwrap();
+        let preserved = write_pasted_markdown_asset_atomic(
+            &workspace,
+            "docs/assets",
+            "pasted-same-len.png",
+            payload,
+        )
+        .expect("idempotent existing file");
+        assert_eq!(preserved, existing_path);
+        assert_eq!(std::fs::read(&existing_path).unwrap(), same_len_marker);
+
+        // 3. Traversal / non-relative paths and multi-component filenames are rejected.
+        for bad_dir in ["../outside", "/etc", ""] {
+            assert_eq!(
+                write_pasted_markdown_asset_atomic(&workspace, bad_dir, "img.png", payload)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        for bad_name in ["../escape.png", "sub/img.png", ""] {
+            assert_eq!(
+                write_pasted_markdown_asset_atomic(&workspace, "docs/assets", bad_name, payload)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+
+        // 4. Symlinked assets directory and symlinked target file are rejected without
+        // touching anything outside workspace_root.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlinked_assets_parent = workspace.join("linked_doc");
+            std::fs::create_dir_all(&symlinked_assets_parent).unwrap();
+            symlink(&outside, symlinked_assets_parent.join("assets")).unwrap();
+            let err = write_pasted_markdown_asset_atomic(
+                &workspace,
+                "linked_doc/assets",
+                "escape.png",
+                payload,
+            )
+            .expect_err("symlinked assets directory must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(!outside.join("escape.png").exists());
+
+            let outside_victim = outside.join("victim.png");
+            std::fs::write(&outside_victim, b"untouched").unwrap();
+            symlink(
+                &outside_victim,
+                workspace.join("docs/assets/linked-target.png"),
+            )
+            .unwrap();
+            let err = write_pasted_markdown_asset_atomic(
+                &workspace,
+                "docs/assets",
+                "linked-target.png",
+                payload,
+            )
+            .expect_err("symlinked target file must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(&outside_victim).unwrap(), b"untouched");
+        }
+    }
+
+    #[test]
+    fn read_regular_image_file_bounded_handles_caps_symlinks_dirs_and_fifos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let payload = b"\x89PNG\r\n\x1a\nsample-image-data";
+        let image_path = dir.path().join("sample.png");
+        std::fs::write(&image_path, payload).expect("write image");
+
+        // Exact cap passes and cap - 1 rejects.
+        assert_eq!(
+            read_regular_image_file_bounded(&image_path, payload.len()).as_deref(),
+            Some(payload.as_slice())
+        );
+        assert!(read_regular_image_file_bounded(&image_path, payload.len() - 1).is_none());
+
+        // Empty regular file is allowed by helper (ExternalPaths skips empty separately).
+        let empty_path = dir.path().join("empty.png");
+        std::fs::write(&empty_path, b"").expect("write empty");
+        assert_eq!(
+            read_regular_image_file_bounded(&empty_path, IMAGE_SOURCE_MAX_BYTES).as_deref(),
+            Some(&[][..])
+        );
+
+        // Oversized regular file (> IMAGE_SOURCE_MAX_BYTES) is rejected without reading unbounded bytes.
+        let oversized = dir.path().join("oversized.png");
+        let file = std::fs::File::create(&oversized).expect("create oversized");
+        file.set_len((IMAGE_SOURCE_MAX_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(file);
+        assert!(read_regular_image_file_bounded(&oversized, IMAGE_SOURCE_MAX_BYTES).is_none());
+
+        // Directory is rejected.
+        let subdir = dir.path().join("subdir.png");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        assert!(read_regular_image_file_bounded(&subdir, IMAGE_SOURCE_MAX_BYTES).is_none());
+
+        // Symlinks to regular image files are allowed.
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("linked.png");
+            std::os::unix::fs::symlink(&image_path, &link_path).expect("create symlink");
+            assert_eq!(
+                read_regular_image_file_bounded(&link_path, IMAGE_SOURCE_MAX_BYTES).as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+
+        // FIFO never blocks and returns None immediately.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("image.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                read_regular_image_file_bounded(&fifo, IMAGE_SOURCE_MAX_BYTES).is_none(),
+                "FIFO must return None immediately without blocking"
+            );
+        }
     }
 }

@@ -30,6 +30,16 @@ const MAX_DIAGNOSTICS: usize = 64;
 const MAX_TITLE_CHARS: usize = 240;
 const MAX_TEXT_CHARS: usize = 100_000;
 const MAX_TOOL_SUMMARY_CHARS: usize = 4_000;
+const MAX_SUMMARY_CACHE_ENTRIES: usize = 16_384;
+const MAX_LOCATOR_CACHE_ENTRIES: usize = 32_768;
+const MAX_JSONL_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JSON_DOCUMENT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_GEMINI_PROJECT_ROOT_BYTES: usize = 16 * 1024;
+const MAX_KIMI_LOG_SCAN_BYTES: usize = 4 * 1024 * 1024;
+const MAX_KIMI_LOG_LINE_BYTES: usize = 64 * 1024;
+const MAX_DEEPSEEK_EVENTS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DEEPSEEK_ATTACHMENT_BYTES: usize = 8 * 1024 * 1024;
+const DEEPSEEK_ZSTD_WINDOW_LOG_MAX: u32 = 25;
 
 #[derive(Debug, Clone)]
 pub struct LocalHistorySourceRoot {
@@ -118,14 +128,118 @@ struct ScanBatch {
     diagnostics: Vec<LocalHistoryScanDiagnostic>,
 }
 
-fn summary_cache() -> &'static Mutex<HashMap<SummaryCacheKey, CachedSummary>> {
-    static CACHE: OnceLock<Mutex<HashMap<SummaryCacheKey, CachedSummary>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-fn locator_cache() -> &'static Mutex<HashMap<LocatorKey, LocalHistoryLocator>> {
-    static CACHE: OnceLock<Mutex<HashMap<LocatorKey, LocalHistoryLocator>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Fixed-capacity LRU cache with O(1) lookup, refresh, and incremental tail eviction.
+struct BoundedLruCache<K, V> {
+    max_entries: usize,
+    nodes: Vec<LruNode<K, V>>,
+    index: HashMap<K, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedLruCache<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            nodes: Vec::new(),
+            index: HashMap::new(),
+            head: None,
+            tail: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &K) -> bool {
+        self.index.contains_key(key)
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if let Some(prev_idx) = prev {
+            self.nodes[prev_idx].next = next;
+        }
+        if let Some(next_idx) = next {
+            self.nodes[next_idx].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = None;
+        self.nodes[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.nodes[old_head].prev = Some(idx);
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let &idx = self.index.get(key)?;
+        self.move_to_front(idx);
+        Some(&self.nodes[idx].value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.max_entries == 0 {
+            return;
+        }
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].value = value;
+            self.move_to_front(idx);
+            return;
+        }
+        if self.nodes.len() < self.max_entries {
+            let idx = self.nodes.len();
+            let old_head = self.head;
+            self.nodes.push(LruNode {
+                key: key.clone(),
+                value,
+                prev: None,
+                next: old_head,
+            });
+            if let Some(head_idx) = old_head {
+                self.nodes[head_idx].prev = Some(idx);
+            } else {
+                self.tail = Some(idx);
+            }
+            self.head = Some(idx);
+            self.index.insert(key, idx);
+        } else if let Some(evict_idx) = self.tail {
+            let old_key = std::mem::replace(&mut self.nodes[evict_idx].key, key.clone());
+            self.nodes[evict_idx].value = value;
+            self.index.remove(&old_key);
+            self.index.insert(key, evict_idx);
+            self.move_to_front(evict_idx);
+        }
+    }
+}
+
+fn summary_cache() -> &'static Mutex<BoundedLruCache<SummaryCacheKey, CachedSummary>> {
+    static CACHE: OnceLock<Mutex<BoundedLruCache<SummaryCacheKey, CachedSummary>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLruCache::new(MAX_SUMMARY_CACHE_ENTRIES)))
+}
+
+fn locator_cache() -> &'static Mutex<BoundedLruCache<LocatorKey, LocalHistoryLocator>> {
+    static CACHE: OnceLock<Mutex<BoundedLruCache<LocatorKey, LocalHistoryLocator>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BoundedLruCache::new(MAX_LOCATOR_CACHE_ENTRIES)))
 }
 
 fn fingerprint(path: &Path) -> Option<Fingerprint> {
@@ -167,7 +281,7 @@ fn cached_file_summary(
     };
     let before = fingerprint(path);
     if let Some(before) = before
-        && let Ok(cache) = summary_cache().lock()
+        && let Ok(mut cache) = summary_cache().lock()
         && let Some(cached) = cache
             .get(&key)
             .filter(|cached| cached.fingerprint == before)
@@ -569,20 +683,290 @@ fn is_jsonl(path: &Path) -> bool {
     path.extension().and_then(|extension| extension.to_str()) == Some("jsonl")
 }
 
-fn for_each_jsonl(path: &Path, mut visit: impl FnMut(Value)) -> Result<(), String> {
+fn for_each_jsonl(path: &Path, visit: impl FnMut(Value)) -> Result<(), String> {
     let file = File::open(path).map_err(|error| error.to_string())?;
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|error| error.to_string())?;
-        if let Ok(value) = serde_json::from_str::<Value>(&line) {
-            visit(value);
+    for_each_jsonl_bounded(BufReader::new(file), MAX_JSONL_LINE_BYTES, visit)
+}
+
+fn for_each_jsonl_bounded<R: BufRead>(
+    mut reader: R,
+    max_line_bytes: usize,
+    mut visit: impl FnMut(Value),
+) -> Result<(), String> {
+    const RETAINED_BUF_CAP: usize = 64 * 1024;
+    let mut line_buf = Vec::new();
+    let mut discarding = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        if available.is_empty() {
+            if !discarding && !line_buf.is_empty() {
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+                if let Ok(value) = serde_json::from_slice::<Value>(&line_buf) {
+                    visit(value);
+                }
+            }
+            break;
         }
+
+        let mut offset = 0;
+        while offset < available.len() {
+            let remaining = &available[offset..];
+            let (chunk, found_newline) = match remaining.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => (&remaining[..pos], true),
+                None => (remaining, false),
+            };
+            let advance = if found_newline {
+                chunk.len() + 1
+            } else {
+                chunk.len()
+            };
+
+            if !discarding {
+                let content = if found_newline && chunk.ends_with(b"\r") {
+                    &chunk[..chunk.len() - 1]
+                } else {
+                    chunk
+                };
+                if line_buf.len().saturating_add(content.len()) > max_line_bytes {
+                    discarding = true;
+                    line_buf.clear();
+                    if line_buf.capacity() > RETAINED_BUF_CAP {
+                        line_buf.shrink_to(RETAINED_BUF_CAP);
+                    }
+                } else {
+                    line_buf.extend_from_slice(content);
+                }
+            }
+
+            if found_newline {
+                if !discarding {
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    if !line_buf.is_empty()
+                        && let Ok(value) = serde_json::from_slice::<Value>(&line_buf)
+                    {
+                        visit(value);
+                    }
+                }
+                line_buf.clear();
+                discarding = false;
+            }
+
+            offset += advance;
+        }
+
+        let consumed = available.len();
+        reader.consume(consumed);
     }
+
     Ok(())
 }
 
 fn json_file(path: &Path) -> Result<Value, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = read_regular_file_bytes_bounded(path, MAX_JSON_DOCUMENT_BYTES, false)?;
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+const fn unix_o_nonblock_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        0x0800
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "arm",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "s390x",
+                target_arch = "loongarch64"
+            )
+        )
+    )))]
+    {
+        0
+    }
+}
+
+fn open_regular_file_nonblocking(
+    path: &Path,
+    follow_symlinks: bool,
+) -> Result<(File, fs::Metadata), String> {
+    let pre_meta = if follow_symlinks {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    }
+    .map_err(|error| error.to_string())?;
+    if (!follow_symlinks && pre_meta.file_type().is_symlink()) || !pre_meta.file_type().is_file() {
+        return Err(format!(
+            "refusing symlink or non-regular file: {}",
+            path.display()
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = unix_o_nonblock_flag();
+        if !follow_symlinks {
+            flags |= unix_o_nofollow_flag();
+        }
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    let file = options.open(path).map_err(|error| error.to_string())?;
+    let opened_meta = file.metadata().map_err(|error| error.to_string())?;
+    if !opened_meta.file_type().is_file() {
+        return Err(format!("path is not a regular file: {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(format!("file changed while opening: {}", path.display()));
+        }
+    }
+    Ok((file, opened_meta))
+}
+
+fn read_regular_file_bytes_bounded(
+    path: &Path,
+    max_bytes: usize,
+    follow_symlinks: bool,
+) -> Result<Vec<u8>, String> {
+    let (file, meta) = open_regular_file_nonblocking(path, follow_symlinks)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    let initial_cap = usize::try_from(meta.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
+fn read_regular_file_to_string_bounded(
+    path: &Path,
+    max_bytes: usize,
+    follow_symlinks: bool,
+) -> Result<String, String> {
+    let bytes = read_regular_file_bytes_bounded(path, max_bytes, follow_symlinks)?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 fn string_field(value: &Value, key: &str) -> Option<String> {
@@ -1468,7 +1852,11 @@ fn scan_gemini_with_source(root: &LocalHistorySourceRoot, source: LocalHistorySo
 }
 
 fn parse_gemini_document(path: &Path) -> Result<Value, String> {
-    let raw = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    parse_gemini_document_with_limit(path, MAX_JSON_DOCUMENT_BYTES)
+}
+
+fn parse_gemini_document_with_limit(path: &Path, max_bytes: usize) -> Result<Value, String> {
+    let raw = read_regular_file_to_string_bounded(path, max_bytes, false)?;
     if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
         return serde_json::from_str(&raw).map_err(|error| error.to_string());
     }
@@ -1528,7 +1916,9 @@ fn gemini_workspace(root: &Path, alias_dir: &Path) -> Option<String> {
         root.join("tmp").join(alias).join(".project_root"),
         root.join("history").join(alias).join(".project_root"),
     ] {
-        if let Ok(value) = fs::read_to_string(candidate) {
+        if let Ok(value) =
+            read_regular_file_to_string_bounded(&candidate, MAX_GEMINI_PROJECT_ROOT_BYTES, false)
+        {
             let value = value.trim();
             if !value.is_empty() {
                 return Some(value.to_string());
@@ -3145,14 +3535,111 @@ fn read_kimi_state_title(session_dir: &Path) -> Option<String> {
     string_field(&value, "title").filter(|title| title != "New Session")
 }
 
-fn read_kimi_session_log_model(session_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(session_dir.join("logs").join("kimi-code.log")).ok()?;
-    raw.lines()
-        .filter(|line| line.contains("llm config"))
-        .flat_map(|line| line.split_whitespace())
+fn extract_kimi_log_model_from_line(line: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(line).ok()?;
+    if !text.contains("llm config") {
+        return None;
+    }
+    text.split_whitespace()
         .find_map(|token| token.strip_prefix("model=").map(str::trim))
         .filter(|model| !model.is_empty())
         .map(ToOwned::to_owned)
+}
+
+fn scan_kimi_log_model_bounded<R: BufRead>(
+    mut reader: R,
+    max_scan_bytes: usize,
+    max_line_bytes: usize,
+) -> Option<String> {
+    let mut line_buf = Vec::new();
+    let mut discarding = false;
+    let mut scanned_bytes = 0usize;
+
+    while scanned_bytes < max_scan_bytes {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if available.is_empty() {
+            if !discarding && !line_buf.is_empty() {
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+                return extract_kimi_log_model_from_line(&line_buf);
+            }
+            return None;
+        }
+
+        let remaining_budget = max_scan_bytes - scanned_bytes;
+        let window_len = available.len().min(remaining_budget);
+        let window = &available[..window_len];
+        let mut offset = 0usize;
+        let mut found_model = None;
+
+        while offset < window.len() {
+            let remaining = &window[offset..];
+            let (chunk, found_newline) = match remaining.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => (&remaining[..pos], true),
+                None => (remaining, false),
+            };
+            let advance = if found_newline {
+                chunk.len() + 1
+            } else {
+                chunk.len()
+            };
+
+            if !discarding {
+                let content = if found_newline && chunk.ends_with(b"\r") {
+                    &chunk[..chunk.len() - 1]
+                } else {
+                    chunk
+                };
+                if line_buf.len().saturating_add(content.len()) > max_line_bytes {
+                    discarding = true;
+                    line_buf.clear();
+                } else {
+                    line_buf.extend_from_slice(content);
+                }
+            }
+
+            if found_newline {
+                if !discarding && !line_buf.is_empty() {
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    if let Some(model) = extract_kimi_log_model_from_line(&line_buf) {
+                        found_model = Some(model);
+                        offset += advance;
+                        break;
+                    }
+                }
+                line_buf.clear();
+                discarding = false;
+            }
+
+            offset += advance;
+        }
+
+        scanned_bytes = scanned_bytes.saturating_add(offset);
+        reader.consume(offset);
+
+        if found_model.is_some() {
+            return found_model;
+        }
+    }
+
+    None
+}
+
+fn read_kimi_session_log_model(session_dir: &Path) -> Option<String> {
+    let log_path = session_dir.join("logs").join("kimi-code.log");
+    let (file, _) = open_regular_file_nonblocking(&log_path, false).ok()?;
+    scan_kimi_log_model_bounded(
+        BufReader::new(file),
+        MAX_KIMI_LOG_SCAN_BYTES,
+        MAX_KIMI_LOG_LINE_BYTES,
+    )
 }
 
 fn parse_kimi_timeline(path: &Path) -> VibexResult<Vec<LocalHistoryTimelineEntry>> {
@@ -3730,35 +4217,143 @@ fn deepseek_user_content_from_event(
     deepseek_user_content(content, attachments)
 }
 
+fn parse_deepseek_event_line(line: &[u8]) -> Option<Value> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+        return None;
+    }
+    match std::str::from_utf8(line) {
+        Ok(text) => serde_json::from_str::<Value>(text).ok(),
+        Err(_) => {
+            let text = String::from_utf8_lossy(line);
+            serde_json::from_str::<Value>(&text).ok()
+        }
+    }
+}
+
+fn read_deepseek_events_bounded<R: Read>(
+    mut reader: R,
+    allow_torn_tail: bool,
+    max_total_bytes: usize,
+    max_line_bytes: usize,
+) -> Result<Vec<Value>, String> {
+    const READ_CHUNK_BYTES: usize = 32 * 1024;
+    const RETAINED_BUF_CAP: usize = 64 * 1024;
+
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    let mut line_buf = Vec::new();
+    let mut events = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut discarding = false;
+    let mut hit_budget = false;
+
+    loop {
+        let remaining_budget = max_total_bytes.saturating_sub(total_bytes);
+        if remaining_budget == 0 {
+            hit_budget = true;
+            break;
+        }
+        let to_read = remaining_budget.min(chunk.len());
+        let read = match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                if allow_torn_tail && total_bytes > 0 {
+                    // A torn tail frame corrupts the last partial line it
+                    // touches; keep only the lines the decoder completed
+                    // before the error.
+                    return Ok(events);
+                }
+                return Err(error.to_string());
+            }
+        };
+        total_bytes = total_bytes.saturating_add(read);
+
+        let mut offset = 0usize;
+        while offset < read {
+            let slice = &chunk[offset..read];
+            let (part, found_newline) = match slice.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => (&slice[..pos], true),
+                None => (slice, false),
+            };
+            let advance = if found_newline {
+                part.len() + 1
+            } else {
+                part.len()
+            };
+
+            if !discarding {
+                let content = if found_newline {
+                    part.strip_suffix(b"\r").unwrap_or(part)
+                } else {
+                    part
+                };
+                if line_buf.len().saturating_add(content.len()) > max_line_bytes {
+                    discarding = true;
+                    line_buf.clear();
+                    if line_buf.capacity() > RETAINED_BUF_CAP {
+                        line_buf.shrink_to(RETAINED_BUF_CAP);
+                    }
+                } else {
+                    line_buf.extend_from_slice(content);
+                }
+            }
+
+            if found_newline {
+                if !discarding && let Some(value) = parse_deepseek_event_line(&line_buf) {
+                    events.push(value);
+                }
+                line_buf.clear();
+                if line_buf.capacity() > RETAINED_BUF_CAP {
+                    line_buf.shrink_to(RETAINED_BUF_CAP);
+                }
+                discarding = false;
+            }
+
+            offset += advance;
+        }
+    }
+
+    if !hit_budget
+        && !discarding
+        && let Some(value) = parse_deepseek_event_line(&line_buf)
+    {
+        events.push(value);
+    }
+
+    Ok(events)
+}
+
 fn deepseek_events(path: &Path) -> Result<Vec<Value>, String> {
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let text = if path.extension().and_then(|extension| extension.to_str()) == Some("zstd") {
-        let mut decoder = zstd::stream::read::Decoder::with_buffer(bytes.as_slice())
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    if !file
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .is_file()
+    {
+        return Err("deepseek events path is not a regular file".to_string());
+    }
+    if path.extension().and_then(|extension| extension.to_str()) == Some("zstd") {
+        let mut decoder = zstd::stream::read::Decoder::new(BufReader::new(file))
             .map_err(|error| error.to_string())?;
-        let mut decoded = Vec::new();
-        let decode_result = decoder.read_to_end(&mut decoded);
-        if decoded.is_empty() && decode_result.is_err() {
-            return Err(decode_result
-                .expect_err("zstd result is an error")
-                .to_string());
-        }
-        let text = String::from_utf8_lossy(&decoded).into_owned();
-        match decode_result {
-            Ok(_) => text,
-            // A torn tail frame corrupts the last partial line it touches;
-            // keep only the lines the decoder completed before the error.
-            Err(_) => match text.rfind('\n') {
-                Some(index) => text[..=index].to_string(),
-                None => String::new(),
-            },
-        }
+        decoder
+            .window_log_max(DEEPSEEK_ZSTD_WINDOW_LOG_MAX)
+            .map_err(|error| error.to_string())?;
+        read_deepseek_events_bounded(
+            decoder,
+            true,
+            MAX_DEEPSEEK_EVENTS_BYTES,
+            MAX_JSONL_LINE_BYTES,
+        )
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
-    };
-    Ok(text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect())
+        read_deepseek_events_bounded(
+            BufReader::new(file),
+            false,
+            MAX_DEEPSEEK_EVENTS_BYTES,
+            MAX_JSONL_LINE_BYTES,
+        )
+    }
 }
 
 fn deepseek_image_attachment(
@@ -3782,11 +4377,9 @@ fn deepseek_image_attachment(
         .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         let object = root.join("objects").join(&hex[..2]).join(hex);
-        if let Ok(metadata) = fs::metadata(&object)
-            && metadata.len() > 0
-            && metadata.len() <= 8 * 1024 * 1024
-            && let Ok(bytes) = fs::read(object)
-            && bytes.len() <= 8 * 1024 * 1024
+        if let Ok(bytes) =
+            read_regular_file_bytes_bounded(&object, MAX_DEEPSEEK_ATTACHMENT_BYTES, false)
+            && !bytes.is_empty()
         {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
             uri = Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
@@ -6034,7 +6627,7 @@ pub fn materialize_local_history_from(
     let locator = locator_cache()
         .lock()
         .ok()
-        .and_then(|cache| cache.get(&key).cloned())
+        .and_then(|mut cache| cache.get(&key).cloned())
         .or_else(|| {
             // This path is used only when a caller did not come from the
             // picker. It still runs the source-specific scanner and never falls
@@ -7968,6 +8561,148 @@ mod tests {
     }
 
     #[test]
+    fn deepseek_events_reads_plain_jsonl_including_final_line_without_newline_and_valid_zstd() {
+        let temp = tempfile::tempdir().unwrap();
+        let plain_path = temp.path().join("session.jsonl");
+        let plain_content = "{\"seq\":1}\nnot-json\n{\"seq\":2}";
+        fs::write(&plain_path, plain_content).unwrap();
+
+        let plain_events = deepseek_events(&plain_path).unwrap();
+        assert_eq!(plain_events.len(), 2);
+        assert_eq!(plain_events[0]["seq"], 1);
+        assert_eq!(plain_events[1]["seq"], 2);
+
+        let zstd_path = temp.path().join("session.jsonl.zstd");
+        let encoded = zstd::stream::encode_all(plain_content.as_bytes(), 0).unwrap();
+        fs::write(&zstd_path, encoded).unwrap();
+
+        let zstd_events = deepseek_events(&zstd_path).unwrap();
+        assert_eq!(zstd_events, plain_events);
+
+        // Directories (non-regular files) are rejected cleanly.
+        assert!(deepseek_events(temp.path()).is_err());
+    }
+
+    #[test]
+    fn deepseek_events_zstd_torn_tail_recovery_and_zero_byte_failure() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Valid prefix with completed lines + unterminated partial line + torn second frame:
+        //    must keep completed newline-terminated lines and drop the partial line.
+        let prefix = "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}";
+        let first = zstd::stream::encode_all(prefix.as_bytes(), 0).unwrap();
+        let second = zstd::stream::encode_all(b"{\"seq\":4}\n".as_slice(), 0).unwrap();
+        let mut torn_with_lines = first;
+        torn_with_lines.extend_from_slice(&second[..second.len() / 2]);
+        let torn_path = temp.path().join("torn-with-lines.jsonl.zstd");
+        fs::write(&torn_path, torn_with_lines).unwrap();
+
+        let recovered = deepseek_events(&torn_path).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert_eq!(recovered[0]["seq"], 1);
+        assert_eq!(recovered[1]["seq"], 2);
+
+        // 2. Decoded bytes before torn tail with NO newline at all -> Ok(vec![]).
+        let no_newline_first = zstd::stream::encode_all(b"{\"seq\":1}".as_slice(), 0).unwrap();
+        let mut torn_no_newline = no_newline_first;
+        torn_no_newline.extend_from_slice(&second[..second.len() / 2]);
+        let torn_no_nl_path = temp.path().join("torn-no-nl.jsonl.zstd");
+        fs::write(&torn_no_nl_path, torn_no_newline).unwrap();
+
+        let empty_recovered = deepseek_events(&torn_no_nl_path).unwrap();
+        assert!(empty_recovered.is_empty());
+
+        // 3. First frame itself fails with zero decoded bytes -> Err(...).
+        let corrupt_path = temp.path().join("corrupt.jsonl.zstd");
+        fs::write(&corrupt_path, b"not-a-valid-zstd-frame").unwrap();
+        assert!(deepseek_events(&corrupt_path).is_err());
+    }
+
+    #[test]
+    fn deepseek_events_rejects_zstd_window_log_above_25() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("huge-window.jsonl.zstd");
+
+        // Hand-crafted minimal valid RFC 8878 zstd frame with Window_Descriptor
+        // set to windowLog = 26 (64 MiB > 32 MiB cap at windowLog 25) and one
+        // tiny raw block containing `{"a":1}\n`.
+        let payload = b"{\"a\":1}\n";
+        let block_header = ((payload.len() as u32) << 3) | 1; // Last_Block=1, Raw_Block=0
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0xFD2F_B528u32.to_le_bytes()); // zstd magic
+        frame.push(0x00); // FHD: Single_Segment_Flag=0 (Window_Descriptor follows)
+        frame.push((26 - 10) << 3); // Window_Descriptor: exponent=16 => windowLog=26 (64 MiB)
+        frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+        frame.extend_from_slice(payload);
+        fs::write(&path, &frame).unwrap();
+
+        // Sanity-check that the frame itself is valid zstd when windowLog=26 is permitted.
+        let mut permissive = zstd::stream::read::Decoder::with_buffer(frame.as_slice()).unwrap();
+        permissive.window_log_max(26).unwrap();
+        let mut decoded = Vec::new();
+        permissive.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, payload);
+
+        // `deepseek_events` enforces `.window_log_max(25)` and rejects the frame.
+        assert!(deepseek_events(&path).is_err());
+    }
+
+    #[test]
+    fn deepseek_events_enforces_line_and_total_byte_caps_without_oom() {
+        // 1. Small-budget unit check covering oversized line draining, budget
+        //    accounting for discarded bytes, and clean cutoff without parsing
+        //    truncated lines at the cap boundary.
+        let input = format!(
+            "{{\"seq\":1}}\n{{\"pad\":\"{}\"}}\n{{\"seq\":2}}\n{{\"pad\":\"{}\"}}\n{{\"seq\":3}}\n",
+            "x".repeat(80),
+            "y".repeat(200),
+        );
+        let events = read_deepseek_events_bounded(input.as_bytes(), false, 180, 64).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[1]["seq"], 2);
+
+        // 2. End-to-end streaming check on a real `.jsonl.zstd` file whose
+        //    decompressed stream exceeds both the 16 MiB line cap and the
+        //    64 MiB total cap while compressing down to a few KiB on disk.
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("huge.jsonl.zstd");
+        {
+            use std::io::Write as _;
+            let file = File::create(&path).unwrap();
+            let mut encoder = zstd::stream::write::Encoder::new(file, 1).unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+
+            encoder.write_all(b"{\"seq\":1}\n").unwrap();
+            // One 17 MiB oversized line (> 16 MiB per-line cap) that must be
+            // drained and skipped while still counting toward the 64 MiB cap.
+            encoder.write_all(b"{\"pad\":\"").unwrap();
+            for _ in 0..272 {
+                encoder.write_all(&chunk).unwrap();
+            }
+            encoder.write_all(b"\"}\n").unwrap();
+            // Valid line after the oversized line, still well inside 64 MiB.
+            encoder.write_all(b"{\"seq\":2}\n").unwrap();
+            // Push past the 64 MiB total decompressed budget with 3 more 17 MiB lines.
+            for _ in 0..3 {
+                encoder.write_all(b"{\"pad\":\"").unwrap();
+                for _ in 0..272 {
+                    encoder.write_all(&chunk).unwrap();
+                }
+                encoder.write_all(b"\"}\n").unwrap();
+            }
+            // Sentinel past the 64 MiB cap that must never be reached.
+            encoder.write_all(b"{\"seq\":999}\n").unwrap();
+            encoder.finish().unwrap();
+        }
+
+        let events = deepseek_events(&path).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["seq"], 1);
+        assert_eq!(events[1]["seq"], 2);
+    }
+
+    #[test]
     fn deepseek_null_compaction_error_is_a_successful_marker() {
         let temp = tempfile::tempdir().unwrap();
         let session_dir = temp.path().join("bucket").join("deepseek-compaction");
@@ -8565,6 +9300,355 @@ mod tests {
                     "expected 2 timeline entries for {:?}",
                     item.summary.key
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_lru_cache_evicts_least_recently_used_and_retains_hot_entries() {
+        let mut cache = BoundedLruCache::new(3);
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        cache.insert("c", 3);
+        assert_eq!(cache.len(), 3);
+
+        // Touching "a" makes it the most recently used, so "b" is now LRU.
+        assert_eq!(cache.get(&"a"), Some(&1));
+        cache.insert("d", 4);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains_key(&"a"));
+        assert!(!cache.contains_key(&"b"));
+        assert!(cache.contains_key(&"c"));
+        assert!(cache.contains_key(&"d"));
+
+        // Re-inserting "c" refreshes its recency and updates its value, making "a" LRU.
+        cache.insert("c", 30);
+        assert_eq!(cache.get(&"c"), Some(&30));
+        cache.insert("e", 5);
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains_key(&"a"));
+        assert!(cache.contains_key(&"c"));
+        assert!(cache.contains_key(&"d"));
+        assert!(cache.contains_key(&"e"));
+
+        // Capacity 1 replaces cleanly without corrupting head/tail links.
+        let mut single = BoundedLruCache::new(1);
+        single.insert("x", 10);
+        single.insert("y", 20);
+        assert_eq!(single.len(), 1);
+        assert!(!single.contains_key(&"x"));
+        assert_eq!(single.get(&"y"), Some(&20));
+    }
+
+    #[test]
+    fn for_each_jsonl_bounded_skips_oversized_lines_and_parses_surrounding_records() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(br#"{"seq":1,"text":"before"}"#);
+        payload.push(b'\n');
+        // Oversized valid JSON line exceeding the 128-byte cap across many BufReader chunks.
+        payload.extend_from_slice(br#"{"seq":99,"blob":""#);
+        payload.extend(std::iter::repeat_n(b'x', 4_096));
+        payload.extend_from_slice(br#""}"#);
+        payload.push(b'\n');
+        // Valid CRLF line immediately after the oversized line.
+        payload.extend_from_slice(br#"{"seq":2,"text":"after-crlf"}"#);
+        payload.extend_from_slice(b"\r\n");
+        // Oversized binary/non-UTF-8 line must also drain safely without erroring.
+        payload.extend(std::iter::repeat_n(0xFFu8, 1_024));
+        payload.push(b'\n');
+        // Final valid line at EOF with no trailing newline.
+        payload.extend_from_slice(br#"{"seq":3,"text":"eof"}"#);
+
+        let reader = BufReader::with_capacity(32, std::io::Cursor::new(payload));
+        let mut seqs = Vec::new();
+        for_each_jsonl_bounded(reader, 128, |value| {
+            if let Some(seq) = value.get("seq").and_then(Value::as_i64) {
+                seqs.push(seq);
+            }
+        })
+        .expect("bounded JSONL reader succeeds");
+        assert_eq!(seqs, vec![1, 2, 3]);
+
+        // An oversized line with no trailing newline at EOF is discarded cleanly.
+        let mut eof_oversized = Vec::new();
+        eof_oversized.extend_from_slice(br#"{"seq":10}"#);
+        eof_oversized.push(b'\n');
+        eof_oversized.extend(std::iter::repeat_n(b'a', 512));
+        let mut eof_seqs = Vec::new();
+        for_each_jsonl_bounded(
+            BufReader::with_capacity(16, std::io::Cursor::new(eof_oversized)),
+            64,
+            |value| {
+                if let Some(seq) = value.get("seq").and_then(Value::as_i64) {
+                    eof_seqs.push(seq);
+                }
+            },
+        )
+        .expect("oversized EOF line does not error");
+        assert_eq!(eof_seqs, vec![10]);
+    }
+
+    #[test]
+    fn read_kimi_session_log_model_streams_bounded_and_rejects_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log_path = logs.join("kimi-code.log");
+
+        // Early extraction after an overlong (> 64 KiB) line and an empty `model=` entry.
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"2026-01-01 INFO boot ");
+        payload.extend(std::iter::repeat_n(b'x', MAX_KIMI_LOG_LINE_BYTES + 2_048));
+        payload.push(b'\n');
+        payload.extend_from_slice(b"2026-01-01 INFO llm config model=   \n");
+        payload
+            .extend_from_slice(b"2026-01-01 INFO llm config model=kimi-k2-thinking temp=0.2\r\n");
+        payload.extend_from_slice(b"2026-01-01 INFO llm config model=should-not-override\n");
+        fs::write(&log_path, &payload).unwrap();
+        assert_eq!(
+            read_kimi_session_log_model(dir.path()).as_deref(),
+            Some("kimi-k2-thinking")
+        );
+
+        // Stops cleanly once past the 4 MiB scan cap without scanning the rest of the file.
+        let mut capped_payload = Vec::with_capacity(MAX_KIMI_LOG_SCAN_BYTES + 128);
+        let filler_line = b"2026-01-01 INFO heartbeat 0123456789abcdef0123456789abcdef\n";
+        while capped_payload.len() <= MAX_KIMI_LOG_SCAN_BYTES {
+            capped_payload.extend_from_slice(filler_line);
+        }
+        capped_payload.extend_from_slice(b"2026-01-01 INFO llm config model=past-4mib-cap\n");
+        fs::write(&log_path, &capped_payload).unwrap();
+        assert_eq!(read_kimi_session_log_model(dir.path()), None);
+
+        // Directory at log path is rejected.
+        fs::remove_file(&log_path).unwrap();
+        fs::create_dir(&log_path).unwrap();
+        assert_eq!(read_kimi_session_log_model(dir.path()), None);
+        fs::remove_dir(&log_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            assert_ne!(unix_o_nofollow_flag(), 0);
+            assert_ne!(unix_o_nonblock_flag(), 0);
+
+            // Symlinked log file must be rejected.
+            let outside = dir.path().join("outside.log");
+            fs::write(
+                &outside,
+                "2026-01-01 INFO llm config model=symlink-target\n",
+            )
+            .unwrap();
+            symlink(&outside, &log_path).unwrap();
+            assert_eq!(read_kimi_session_log_model(dir.path()), None);
+            fs::remove_file(&log_path).unwrap();
+
+            // FIFO at log path must be rejected immediately without blocking.
+            if std::process::Command::new("mkfifo")
+                .arg(&log_path)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert_eq!(read_kimi_session_log_model(dir.path()), None);
+                fs::remove_file(&log_path).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_document_and_workspace_reject_oversized_dirs_symlinks_and_fifos() {
+        let root = tempfile::tempdir().unwrap();
+        let alias_dir = root.path().join("tmp").join("proj-a");
+        let chats = alias_dir.join("chats");
+        fs::create_dir_all(&chats).unwrap();
+
+        // Valid JSON and JSONL Gemini transcripts still parse cleanly.
+        let valid_json = chats.join("session-1.json");
+        fs::write(
+            &valid_json,
+            r#"{"sessionId":"s1","messages":[{"id":"m1","type":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        let parsed_json = parse_gemini_document(&valid_json).expect("valid gemini json");
+        assert_eq!(parsed_json["sessionId"], "s1");
+
+        let valid_jsonl = chats.join("session-2.jsonl");
+        fs::write(
+            &valid_jsonl,
+            "{\"sessionId\":\"s2\"}\n{\"id\":\"m1\",\"type\":\"user\",\"content\":\"hello\"}\n",
+        )
+        .unwrap();
+        let parsed_jsonl = parse_gemini_document(&valid_jsonl).expect("valid gemini jsonl");
+        assert_eq!(parsed_jsonl["sessionId"], "s2");
+        assert_eq!(parsed_jsonl["messages"].as_array().unwrap().len(), 1);
+
+        // Directory and oversized files are rejected by parse_gemini_document.
+        let dir_as_doc = chats.join("session-dir.json");
+        fs::create_dir(&dir_as_doc).unwrap();
+        assert!(parse_gemini_document(&dir_as_doc).is_err());
+
+        let oversized_doc = chats.join("session-huge.json");
+        fs::File::create(&oversized_doc)
+            .unwrap()
+            .set_len(MAX_JSON_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(parse_gemini_document(&oversized_doc).is_err());
+        assert!(parse_gemini_document_with_limit(&valid_jsonl, 16).is_err());
+
+        // Valid .project_root resolves workspace; oversized or directory .project_root is ignored.
+        let project_root = alias_dir.join(".project_root");
+        fs::write(&project_root, "/workspace/demo\n").unwrap();
+        assert_eq!(
+            gemini_workspace(root.path(), &alias_dir).as_deref(),
+            Some("/workspace/demo")
+        );
+
+        fs::write(&project_root, "x".repeat(MAX_GEMINI_PROJECT_ROOT_BYTES + 1)).unwrap();
+        assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+
+        fs::remove_file(&project_root).unwrap();
+        fs::create_dir(&project_root).unwrap();
+        assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+        fs::remove_dir(&project_root).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinks are rejected for both parse_gemini_document and .project_root.
+            let linked_doc = chats.join("session-link.json");
+            symlink(&valid_json, &linked_doc).unwrap();
+            assert!(parse_gemini_document(&linked_doc).is_err());
+
+            let outside_root = root.path().join("outside-project-root");
+            fs::write(&outside_root, "/workspace/leaked\n").unwrap();
+            symlink(&outside_root, &project_root).unwrap();
+            assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+            fs::remove_file(&project_root).unwrap();
+
+            // FIFOs are rejected immediately without blocking.
+            let fifo_doc = chats.join("session-fifo.json");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo_doc)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert!(parse_gemini_document(&fifo_doc).is_err());
+            }
+            if std::process::Command::new("mkfifo")
+                .arg(&project_root)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert_eq!(gemini_workspace(root.path(), &alias_dir), None);
+            }
+        }
+    }
+
+    #[test]
+    fn json_file_and_deepseek_attachment_reject_oversize_directories_symlinks_and_fifos() {
+        let root = tempfile::tempdir().unwrap();
+
+        // 1. read_regular_file_bytes_bounded exact-limit check.
+        let exact = root.path().join("exact.bin");
+        fs::write(&exact, vec![b'k'; 32]).unwrap();
+        assert_eq!(
+            read_regular_file_bytes_bounded(&exact, 32, false).unwrap(),
+            vec![b'k'; 32]
+        );
+        assert!(read_regular_file_bytes_bounded(&exact, 31, false).is_err());
+
+        // 2. json_file: valid regular file, oversized (> 32 MiB), directory, symlink, FIFO.
+        let valid_json = root.path().join("valid.json");
+        fs::write(&valid_json, br#"{"ok":true,"count":7}"#).unwrap();
+        let parsed = json_file(&valid_json).expect("valid json_file");
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["count"], 7);
+
+        let oversized_json = root.path().join("oversized.json");
+        fs::File::create(&oversized_json)
+            .unwrap()
+            .set_len(MAX_JSON_DOCUMENT_BYTES as u64 + 1)
+            .unwrap();
+        assert!(json_file(&oversized_json).is_err());
+
+        let dir_json = root.path().join("dir.json");
+        fs::create_dir(&dir_json).unwrap();
+        assert!(json_file(&dir_json).is_err());
+
+        // 3. DeepSeek attachment object reader: valid, empty, oversized (> 8 MiB), dir, symlink, FIFO.
+        let attachments_root = root.path().join("attachments");
+        let hex = "a".repeat(64);
+        let object_dir = attachments_root.join("objects").join(&hex[..2]);
+        fs::create_dir_all(&object_dir).unwrap();
+        let object_path = object_dir.join(&hex);
+        let item = serde_json::json!({
+            "type": "image",
+            "attachment": {
+                "attachmentId": format!("sha256:{hex}"),
+                "mediaType": "image/png",
+                "name": "shot.png"
+            }
+        });
+
+        fs::write(&object_path, b"png-bytes").unwrap();
+        let loaded = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(
+            loaded.uri.as_deref(),
+            Some("data:image/png;base64,cG5nLWJ5dGVz")
+        );
+
+        fs::write(&object_path, b"").unwrap();
+        let empty = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(empty.uri, None);
+
+        fs::File::create(&object_path)
+            .unwrap()
+            .set_len(MAX_DEEPSEEK_ATTACHMENT_BYTES as u64 + 1)
+            .unwrap();
+        let oversized = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(oversized.uri, None);
+        fs::remove_file(&object_path).unwrap();
+
+        fs::create_dir(&object_path).unwrap();
+        let dir_attachment = deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+        assert_eq!(dir_attachment.uri, None);
+        fs::remove_dir(&object_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let linked_json = root.path().join("link.json");
+            symlink(&valid_json, &linked_json).unwrap();
+            assert!(json_file(&linked_json).is_err());
+
+            let outside_object = root.path().join("outside.png");
+            fs::write(&outside_object, b"secret-png").unwrap();
+            symlink(&outside_object, &object_path).unwrap();
+            let linked_attachment =
+                deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+            assert_eq!(linked_attachment.uri, None);
+            fs::remove_file(&object_path).unwrap();
+
+            let fifo_json = root.path().join("fifo.json");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo_json)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                assert!(json_file(&fifo_json).is_err());
+            }
+
+            if std::process::Command::new("mkfifo")
+                .arg(&object_path)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                let fifo_attachment =
+                    deepseek_image_attachment(&item, Some(&attachments_root)).unwrap();
+                assert_eq!(fifo_attachment.uri, None);
             }
         }
     }

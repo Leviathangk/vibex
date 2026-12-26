@@ -14,9 +14,22 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { createReadStream, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  createReadStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { createServer } from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -28,6 +41,8 @@ const ARCHITECTURES = {
 const REPOSITORY = "vibex-ai/vibex";
 const DEFAULT_BRANCH = "main";
 const DEFAULT_FETCH_TIMEOUT_MS = 120_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
 // The bot identity that authors the bump and also has to be available to a
 // rebase, which runs `git commit` internally without the env the commit below
 // passes.
@@ -51,6 +66,41 @@ function gitIdentityArgs() {
 
 function fail(message) {
   throw new Error(message);
+}
+
+let atomicWriteCounter = 0;
+
+function writeFileAtomically(targetPath, content) {
+  const dir = dirname(targetPath);
+  const base = basename(targetPath);
+  mkdirSync(dir, { recursive: true });
+  const writeOptions =
+    typeof content === "string" ? { encoding: "utf8", flag: "wx" } : { flag: "wx" };
+  let tempPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = atomicWriteCounter++;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${seq}`);
+    try {
+      writeFileSync(candidate, content, writeOptions);
+      tempPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tempPath) {
+    fail(`could not allocate unique temporary file for ${targetPath}`);
+  }
+  try {
+    renameSync(tempPath, targetPath);
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+    throw error;
+  }
 }
 
 function parseArguments(argv) {
@@ -123,45 +173,110 @@ function releaseAsset(version, arch) {
   return `vibex-${version}-linux-${arch}-deb.deb`;
 }
 
+function toBufferChunk(chunk) {
+  if (Buffer.isBuffer(chunk)) return chunk;
+  if (typeof chunk === "string") return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  return Buffer.from(chunk);
+}
+
+async function assertNoHttpsDowngrade(requestUrl, response) {
+  const reqUrl = String(requestUrl);
+  const resUrl = typeof response?.url === "string" ? response.url : "";
+  if (
+    reqUrl.toLowerCase().startsWith("https://") &&
+    resUrl &&
+    !resUrl.toLowerCase().startsWith("https://")
+  ) {
+    await response.body?.cancel?.().catch(() => {});
+    fail(`${requestUrl} redirected to non-HTTPS URL: ${resUrl}`);
+  }
+}
+
 export async function sha256Url(
   url,
-  { timeoutMs = DEFAULT_FETCH_TIMEOUT_MS, fetchImpl = fetch } = {}
+  {
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    fetchImpl = fetch,
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES
+  } = {}
 ) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    fail(`invalid maxBytes ceiling: ${maxBytes}`);
+  }
   const response = await fetchImpl(url, {
     redirect: "follow",
     signal: AbortSignal.timeout(timeoutMs)
   });
+  await assertNoHttpsDowngrade(url, response);
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    await response.body?.cancel?.().catch(() => {});
     fail(`cannot download ${url}: ${response.status} ${response.statusText}`);
   }
-  const contentLengthHeader = response.headers?.get("content-length");
-  const contentEncoding = response.headers?.get("content-encoding")?.trim().toLowerCase() ?? "";
+  const contentLengthHeader = response.headers?.get?.("content-length");
+  const contentEncoding = response.headers?.get?.("content-encoding")?.trim().toLowerCase() ?? "";
   let expectedBytes = null;
   if (contentLengthHeader !== null && contentLengthHeader !== undefined && contentLengthHeader !== "") {
     const trimmed = contentLengthHeader.trim();
     if (!/^\d+$/u.test(trimmed)) {
-      await response.body?.cancel().catch(() => {});
+      await response.body?.cancel?.().catch(() => {});
       fail(`${url} sent an invalid Content-Length header: ${contentLengthHeader}`);
     }
     expectedBytes = Number.parseInt(trimmed, 10);
     if (!Number.isSafeInteger(expectedBytes)) {
-      await response.body?.cancel().catch(() => {});
+      await response.body?.cancel?.().catch(() => {});
       fail(`${url} sent an out-of-range Content-Length header: ${contentLengthHeader}`);
+    }
+    if (expectedBytes > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      fail(`${url} Content-Length ${expectedBytes} exceeds maximum allowed ${maxBytes} bytes`);
     }
   }
 
   const hash = createHash("sha256");
   let bytes = 0;
   if (response.body) {
-    for await (const chunk of response.body) {
-      const data = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-      bytes += data.byteLength;
-      hash.update(data);
+    if (typeof response.body.getReader === "function") {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const data = toBufferChunk(value);
+          bytes += data.byteLength;
+          if (bytes > maxBytes) {
+            await reader.cancel().catch(() => {});
+            fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+          }
+          hash.update(data);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      let exceeded = false;
+      for await (const chunk of response.body) {
+        const data = toBufferChunk(chunk);
+        bytes += data.byteLength;
+        if (bytes > maxBytes) {
+          exceeded = true;
+          break;
+        }
+        hash.update(data);
+      }
+      if (exceeded) {
+        await response.body.cancel?.().catch(() => {});
+        fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+      }
     }
   } else {
     const buffer = Buffer.from(await response.arrayBuffer());
     bytes = buffer.byteLength;
+    if (bytes > maxBytes) {
+      fail(`${url} body exceeded maximum allowed ${maxBytes} bytes`);
+    }
     hash.update(buffer);
   }
 
@@ -177,7 +292,12 @@ export async function sha256Url(
 }
 
 function run(command, args, options = {}) {
-  return execFileSync(command, args, { encoding: "utf8", stdio: "pipe", ...options }).trim();
+  return execFileSync(command, args, {
+    encoding: "utf8",
+    stdio: "pipe",
+    timeout: DEFAULT_COMMAND_TIMEOUT_MS,
+    ...options
+  }).trim();
 }
 
 // The flake keeps the version in one `let` binding whose comment names this
@@ -383,10 +503,140 @@ async function runSelfTest() {
     });
     assert.equal(decoded.sha256, expectedSri);
     assert.equal(decoded.bytes, fullPayload.byteLength);
+
+    // Verify maxBytes Content-Length pre-check rejects and cancels response.body.
+    let clCancelled = false;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/too-large.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 16,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                cancel() {
+                  clCancelled = true;
+                }
+              }),
+              { status: 200, headers: { "content-length": "32" } }
+            )
+        }),
+      /Content-Length 32 exceeds maximum allowed 16 bytes/u
+    );
+    assert.equal(clCancelled, true, "oversized Content-Length must cancel response.body");
+
+    // Verify chunked streaming overflow rejects and cancels response.body immediately.
+    let streamCancelled = false;
+    let pullCount = 0;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/stream-overflow.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 12,
+          fetchImpl: async () =>
+            new Response(
+              new ReadableStream({
+                pull(controller) {
+                  pullCount += 1;
+                  controller.enqueue(new Uint8Array(8).fill(0x61));
+                },
+                cancel() {
+                  streamCancelled = true;
+                }
+              }),
+              { status: 200 }
+            )
+        }),
+      /exceeded maximum allowed 12 bytes/u
+    );
+    assert.equal(streamCancelled, true, "streaming overflow must cancel response.body");
+    assert.ok(pullCount <= 3, `expected early stream cancellation, got ${pullCount} pulls`);
+
+    // Verify fallback !response.body enforces maxBytes.
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/fallback-overflow.deb", {
+          timeoutMs: 5_000,
+          maxBytes: 4,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            headers: new Headers(),
+            body: null,
+            arrayBuffer: async () => fullPayload
+          })
+        }),
+      /exceeded maximum allowed 4 bytes/u
+    );
+
+    // Verify HTTPS -> HTTP redirect downgrade rejection cancels response.body.
+    let downgradeCancelled = false;
+    await assert.rejects(
+      () =>
+        sha256Url("https://example.invalid/asset.deb", {
+          timeoutMs: 5_000,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            statusText: "OK",
+            url: "http://example.invalid/asset.deb",
+            headers: new Headers(),
+            body: new ReadableStream({
+              cancel() {
+                downgradeCancelled = true;
+              }
+            })
+          })
+        }),
+      /non-HTTPS URL/u
+    );
+    assert.equal(downgradeCancelled, true, "HTTPS downgrade must cancel response.body");
   } finally {
     server.closeAllConnections?.();
     await new Promise((resolveClose) => server.close(resolveClose));
   }
+
+  // Verify atomic file writes replace symlinks without traversing them and leave no temp files on failure.
+  const tmpBase = process.env.TMPDIR?.trim() || join(homedir(), "tmp");
+  mkdirSync(tmpBase, { recursive: true });
+  const tmpDir = mkdtempSync(join(tmpBase, "vibex-nix-selftest-"));
+  try {
+    const flakeTarget = join(tmpDir, "flake.nix");
+    writeFileAtomically(flakeTarget, 'version = "1.0.0";\n');
+    assert.equal(readFileSync(flakeTarget, "utf8"), 'version = "1.0.0";\n');
+
+    const lockTarget = join(tmpDir, "flake.lock");
+    writeFileAtomically(lockTarget, Buffer.from('{"version":7}\n'));
+    assert.equal(readFileSync(lockTarget, "utf8"), '{"version":7}\n');
+
+    if (process.platform !== "win32") {
+      const victim = join(tmpDir, "victim.txt");
+      writeFileSync(victim, "untouched", "utf8");
+      const linkPath = join(tmpDir, "linked-flake.nix");
+      symlinkSync(victim, linkPath);
+      writeFileAtomically(linkPath, 'version = "2.0.0";\n');
+      assert.equal(readFileSync(victim, "utf8"), "untouched");
+      assert.equal(lstatSync(linkPath).isSymbolicLink(), false);
+      assert.equal(readFileSync(linkPath, "utf8"), 'version = "2.0.0";\n');
+    }
+
+    const dirTarget = join(tmpDir, "blocked-dir");
+    mkdirSync(dirTarget);
+    assert.throws(() => writeFileAtomically(dirTarget, "blocked"));
+    assert.deepEqual(
+      readdirSync(tmpDir).filter((name) => name.includes(".tmp.")),
+      []
+    );
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Verify subprocess runner enforces timeouts.
+  assert.throws(
+    () => run(process.execPath, ["-e", "setTimeout(() => {}, 5_000)"], { timeout: 100 }),
+    (error) => error?.code === "ETIMEDOUT"
+  );
 
   console.log("publish-nix self-test passed");
 }
@@ -445,7 +695,7 @@ async function main() {
   for (const [system, hash] of Object.entries(hashes)) {
     source = withHash(source, system, hash);
   }
-  writeFileSync(flakePath, source);
+  writeFileAtomically(flakePath, source);
   console.log(`rewrote ${args.flake} for ${version}`);
 
   const filesToStage = [args.flake];
@@ -453,7 +703,7 @@ async function main() {
     const sourceLock = join(dirname(templatePath), "flake.lock");
     const targetLock = join(dirname(flakePath), "flake.lock");
     if (existsSync(sourceLock) && !existsSync(targetLock)) {
-      writeFileSync(targetLock, readFileSync(sourceLock));
+      writeFileAtomically(targetLock, readFileSync(sourceLock));
     }
     if (existsSync(targetLock)) {
       filesToStage.push("flake.lock");

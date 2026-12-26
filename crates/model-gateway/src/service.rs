@@ -361,11 +361,161 @@ pub type GatewayEventSink = Arc<dyn Fn(vibex_core::GatewayEvent) + Send + Sync>;
 /// The listener's own state, readable by the Config Center.
 pub type GatewayRuntime = Arc<RwLock<ModelGatewayRuntimeState>>;
 
+/// Maximum number of distinct custom-configured `reqwest::Client` instances
+/// kept in memory for per-Key proxy and per-Provider TLS/timeout overrides.
+const MAX_CUSTOM_HTTP_CLIENTS: usize = 32;
+/// Maximum number of same-origin HTTP redirect hops followed for upstream
+/// provider requests.
+const MAX_GATEWAY_UPSTREAM_REDIRECTS: usize = 5;
+
+fn is_same_origin_http_url(origin: &url::Url, target: &url::Url) -> bool {
+    if !matches!(origin.scheme(), "http" | "https") || !matches!(target.scheme(), "http" | "https")
+    {
+        return false;
+    }
+    let (Some(origin_host), Some(target_host)) = (origin.host_str(), target.host_str()) else {
+        return false;
+    };
+    origin.scheme() == target.scheme()
+        && origin_host.eq_ignore_ascii_case(target_host)
+        && origin.port_or_known_default() == target.port_or_known_default()
+}
+
+fn gateway_redirect_allowed(previous: &[url::Url], target: &url::Url) -> Result<(), &'static str> {
+    // `previous` includes the initial request URL, so `previous.len()` equals
+    // the 1-based redirect hop count (1..=MAX_GATEWAY_UPSTREAM_REDIRECTS are allowed).
+    if previous.len() > MAX_GATEWAY_UPSTREAM_REDIRECTS {
+        return Err("too many upstream redirects");
+    }
+    let (Some(origin), Some(prev)) = (previous.first(), previous.last()) else {
+        return Err("cross-origin upstream redirect refused");
+    };
+    if is_same_origin_http_url(origin, target) && is_same_origin_http_url(prev, target) {
+        Ok(())
+    } else {
+        Err("cross-origin upstream redirect refused")
+    }
+}
+
+fn gateway_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match gateway_redirect_allowed(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+/// Cache key for custom `reqwest::Client` instances built by
+/// [`ModelGatewayService::client_for_key`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CustomClientKey {
+    proxy: Option<String>,
+    tls_accept_invalid: bool,
+    connect_timeout_ms: Option<u64>,
+    request_timeout_ms: Option<u64>,
+}
+
+/// Bounded LRU cache of custom `reqwest::Client` instances.
+///
+/// Entries sit least-recently-used at the front and most-recently-used at the
+/// back so cache hits promote their entry and misses beyond capacity evict the
+/// oldest unused client.
+#[derive(Debug)]
+struct BoundedCustomClientCache {
+    capacity: usize,
+    entries: VecDeque<(CustomClientKey, reqwest::Client)>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl BoundedCustomClientCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::with_capacity(capacity),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &CustomClientKey) -> Option<reqwest::Client> {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(existing, _)| existing == key)
+        else {
+            #[cfg(test)]
+            {
+                self.misses += 1;
+            }
+            return None;
+        };
+        #[cfg(test)]
+        {
+            self.hits += 1;
+        }
+        if pos + 1 < self.entries.len()
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
+        }
+        self.entries.back().map(|(_, client)| client.clone())
+    }
+
+    fn insert_or_get(&mut self, key: CustomClientKey, client: reqwest::Client) -> reqwest::Client {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(existing, _)| existing == &key)
+        {
+            if pos + 1 < self.entries.len()
+                && let Some(entry) = self.entries.remove(pos)
+            {
+                self.entries.push_back(entry);
+            }
+            if let Some((_, existing_client)) = self.entries.back() {
+                return existing_client.clone();
+            }
+        }
+        if self.capacity == 0 {
+            return client;
+        }
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, client.clone()));
+        client
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &CustomClientKey) -> bool {
+        self.entries.iter().any(|(existing, _)| existing == key)
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
+    }
+}
+
 /// The gateway service.
 pub struct ModelGatewayService {
     db_path: std::path::PathBuf,
     config: ProviderConfigService,
     client: reqwest::Client,
+    /// Bounded LRU cache of custom per-Key/per-Provider HTTP clients so
+    /// per-Key proxies and TLS/timeout overrides still pool connections.
+    custom_clients: Mutex<BoundedCustomClientCache>,
     limits: GatewayLimits,
     runtime: GatewayRuntime,
     rotation: AtomicU64,
@@ -493,6 +643,7 @@ impl ModelGatewayService {
         let mut builder = reqwest::Client::builder()
             .connect_timeout(limits.connect_timeout)
             .timeout(std::time::Duration::from_secs(600))
+            .redirect(gateway_redirect_policy())
             .user_agent("vibex-model-gateway/1");
         if let Some(proxy) = limits.proxy_url.as_deref() {
             match reqwest::Proxy::all(proxy) {
@@ -508,6 +659,7 @@ impl ModelGatewayService {
             db_path: db_path.into(),
             config,
             client,
+            custom_clients: Mutex::new(BoundedCustomClientCache::new(MAX_CUSTOM_HTTP_CLIENTS)),
             limits,
             runtime: Arc::new(RwLock::new(ModelGatewayRuntimeState::default())),
             rotation: AtomicU64::new(0),
@@ -532,8 +684,8 @@ impl ModelGatewayService {
     pub fn runtime_state(&self) -> ModelGatewayRuntimeState {
         self.runtime
             .read()
-            .map(|state| state.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// The base URL an Agent should point at, when the service is running.
@@ -755,24 +907,32 @@ impl ModelGatewayService {
     }
 
     pub(crate) fn cached_snapshot(&self) -> GatewayResult<GatewaySnapshot> {
-        if let Ok(guard) = self.snapshot.read()
-            && let Some((snapshot, read_at)) = guard.as_ref()
-            && read_at.elapsed() < self.limits.refresh_interval
         {
-            return Ok(snapshot.clone());
+            let guard = self
+                .snapshot
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((snapshot, read_at)) = guard.as_ref()
+                && read_at.elapsed() < self.limits.refresh_interval
+            {
+                return Ok(snapshot.clone());
+            }
         }
         let snapshot = self.read_snapshot()?;
-        if let Ok(mut guard) = self.snapshot.write() {
-            *guard = Some((snapshot.clone(), std::time::Instant::now()));
-        }
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((snapshot.clone(), std::time::Instant::now()));
         Ok(snapshot)
     }
 
     /// Invalidates the cached snapshot after a settings mutation.
     pub fn invalidate_snapshot(&self) {
-        if let Ok(mut guard) = self.snapshot.write() {
-            *guard = None;
-        }
+        *self
+            .snapshot
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     /// Applies a settings change to the running listener.
@@ -809,7 +969,11 @@ impl ModelGatewayService {
     /// Stops the listener but leaves the service usable, so it can be started
     /// again without rebuilding it.
     async fn stop_listener(&self) {
-        let handle = self.listener.lock().ok().and_then(|mut guard| guard.take());
+        let handle = self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if let Some(handle) = handle {
             handle.task.abort();
             let _ = handle.task.await;
@@ -836,9 +1000,10 @@ impl ModelGatewayService {
     }
 
     async fn start_inner(self: &Arc<Self>) -> GatewayResult<ModelGatewayRuntimeState> {
-        if let Ok(mut shutting_down) = self.shutting_down.write() {
-            *shutting_down = false;
-        }
+        *self
+            .shutting_down
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
         let settings = self.settings()?;
         if !settings.policy.enabled {
             let state = ModelGatewayRuntimeState {
@@ -887,9 +1052,10 @@ impl ModelGatewayService {
                 );
             }
         });
-        if let Ok(mut guard) = self.listener.lock() {
-            *guard = Some(ListenerHandle { task, port });
-        }
+        *self
+            .listener
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ListenerHandle { task, port });
         let state = ModelGatewayRuntimeState::running(port, snapshot.groups.len());
         self.publish(state.clone());
         self.prune_ledgers();
@@ -928,9 +1094,10 @@ impl ModelGatewayService {
     /// The runtime owns the event bus, so the gateway is handed a way to send
     /// rather than a bus of its own: one listener, one place events originate.
     pub fn set_event_sink(&self, sink: GatewayEventSink) {
-        if let Ok(mut guard) = self.events.write() {
-            *guard = Some(sink);
-        }
+        *self
+            .events
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 
     /// The requests being served right now.
@@ -940,14 +1107,18 @@ impl ModelGatewayService {
     pub fn inflight_requests(&self) -> Vec<vibex_core::GatewayInflight> {
         self.inflight
             .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Records that a request started, or moved to another member.
     pub(crate) fn note_inflight(&self, inflight: vibex_core::GatewayInflight) {
         let request_id = inflight.request_id.clone();
-        if let Ok(mut guard) = self.inflight.write() {
+        {
+            let mut guard = self
+                .inflight
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.retain(|existing| existing.request_id != request_id);
             guard.push(inflight.clone());
             // Keep the newest `MAX_INFLIGHT`; a graph that cannot draw them all
@@ -962,9 +1133,10 @@ impl ModelGatewayService {
     /// Records the first token of a request, which ends its deadline.
     pub(crate) fn note_first_token(&self, request_id: &RequestId, at_ms: i64) {
         let updated = {
-            let Ok(mut guard) = self.inflight.write() else {
-                return;
-            };
+            let mut guard = self
+                .inflight
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(entry) = guard
                 .iter_mut()
                 .find(|entry| &entry.request_id == request_id)
@@ -991,9 +1163,10 @@ impl ModelGatewayService {
         request_id: &RequestId,
         outcome: vibex_core::GatewayRequestOutcome,
     ) {
-        if let Ok(mut guard) = self.inflight.write() {
-            guard.retain(|entry| &entry.request_id != request_id);
-        }
+        self.inflight
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|entry| &entry.request_id != request_id);
         self.publish_event(vibex_core::GatewayEvent::Ended {
             request_id: request_id.clone(),
             outcome,
@@ -1001,7 +1174,11 @@ impl ModelGatewayService {
     }
 
     fn publish_event(&self, event: vibex_core::GatewayEvent) {
-        let sink = self.events.read().ok().and_then(|guard| guard.clone());
+        let sink = self
+            .events
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         if let Some(sink) = sink {
             sink(event);
         }
@@ -1021,24 +1198,25 @@ impl ModelGatewayService {
         &self,
         prompt: vibex_core::GatewayFailoverPrompt,
     ) -> Option<vibex_core::GatewayFailoverAnswer> {
+        let prompt_id = prompt.id.as_str().to_string();
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        if let Ok(mut asks) = self.failover_asks.lock() {
-            asks.insert(prompt.id.as_str().to_string(), sender);
-        } else {
-            return None;
-        }
+        self.failover_asks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(prompt_id.clone(), sender);
+        let mut guard = FailoverAskGuard {
+            service: self,
+            prompt_id,
+            armed: true,
+        };
         // Registered before the event is published: a client that answers the
         // instant it draws the prompt must find the sender already waiting.
         if self
             .events
             .read()
-            .ok()
-            .and_then(|guard| guard.clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_none()
         {
-            if let Ok(mut asks) = self.failover_asks.lock() {
-                asks.remove(prompt.id.as_str());
-            }
             return None;
         }
         self.publish_event(vibex_core::GatewayEvent::FailoverAsked(prompt.clone()));
@@ -1046,16 +1224,15 @@ impl ModelGatewayService {
             u64::try_from(prompt.remaining_ms(vibex_core::unix_timestamp_ms())).unwrap_or(0),
         );
         let answer = match tokio::time::timeout(window, receiver).await {
-            Ok(Ok(answer)) => answer,
+            Ok(Ok(answer)) => {
+                guard.armed = false;
+                answer
+            }
             // The window closed, or the sender was dropped because the client
             // went away. Both mean nobody overrode the default.
-            Ok(Err(_)) | Err(_) => {
-                if let Ok(mut asks) = self.failover_asks.lock() {
-                    asks.remove(prompt.id.as_str());
-                }
-                vibex_core::GatewayFailoverAnswer::Switch
-            }
+            Ok(Err(_)) | Err(_) => vibex_core::GatewayFailoverAnswer::Switch,
         };
+        drop(guard);
         self.publish_event(vibex_core::GatewayEvent::FailoverSettled {
             prompt_id: prompt.id.clone(),
             answer,
@@ -1076,8 +1253,8 @@ impl ModelGatewayService {
         let sender = self
             .failover_asks
             .lock()
-            .ok()
-            .and_then(|mut asks| asks.remove(prompt_id.as_str()));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(prompt_id.as_str());
         match sender {
             Some(sender) => sender.send(answer).is_ok(),
             None => false,
@@ -1093,12 +1270,9 @@ impl ModelGatewayService {
     pub fn group_is_degraded(&self, group_id: &str) -> bool {
         self.breakers
             .lock()
-            .map(|breakers| {
-                breakers
-                    .get(group_id)
-                    .is_some_and(RouteBreaker::is_degraded)
-            })
-            .unwrap_or(false)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(group_id)
+            .is_some_and(RouteBreaker::is_degraded)
     }
 
     /// Decides whether this request may consult an upstream, and claims the
@@ -1113,11 +1287,10 @@ impl ModelGatewayService {
     /// Returns `true` when this request claimed a probe slot and must release
     /// it with [`Self::finish_attempt`], including on every error path.
     pub(crate) fn begin_attempt(&self, group_id: &str) -> GatewayResult<bool> {
-        let Ok(mut breakers) = self.breakers.lock() else {
-            return Err(GatewayError::Internal(
-                "the gateway breaker state is poisoned".to_string(),
-            ));
-        };
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let breaker = breakers.entry(group_id.to_string()).or_default();
         if !breaker.is_degraded() {
             return Ok(false);
@@ -1134,9 +1307,11 @@ impl ModelGatewayService {
         if !probe {
             return;
         }
-        if let Ok(mut breakers) = self.breakers.lock()
-            && let Some(breaker) = breakers.get_mut(group_id)
-        {
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(breaker) = breakers.get_mut(group_id) {
             breaker.probe_in_flight = false;
         }
     }
@@ -1149,9 +1324,10 @@ impl ModelGatewayService {
     /// Records one upstream success for a group, clearing its failure count
     /// and its degraded state.
     pub fn note_success(&self, group_id: &str) {
-        let Ok(mut breakers) = self.breakers.lock() else {
-            return;
-        };
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let breaker = breakers.entry(group_id.to_string()).or_default();
         breaker.consecutive_failures = 0;
         breaker.last_failure_at_ms = 0;
@@ -1178,9 +1354,10 @@ impl ModelGatewayService {
     /// consulted.
     pub fn note_failure(&self, group_id: &str) {
         let now = vibex_core::unix_timestamp_ms();
-        let Ok(mut breakers) = self.breakers.lock() else {
-            return;
-        };
+        let mut breakers = self
+            .breakers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let breaker = breakers.entry(group_id.to_string()).or_default();
         // A failure older than the memory window starts a fresh count rather
         // than adding to a tally from an unrelated outage.
@@ -1231,25 +1408,28 @@ impl ModelGatewayService {
     }
 
     pub fn publish(&self, mut state: ModelGatewayRuntimeState) {
-        if let Ok(mut guard) = self.runtime.write() {
-            // A state transition that does not carry a start time keeps the one
-            // the listener already had: a degraded gateway is still the same
-            // uptime, and reporting "up since now" on every transition would
-            // make the number meaningless.
-            if state.started_at_ms.is_none() && state.status.is_listening() {
-                state.started_at_ms = guard
-                    .started_at_ms
-                    .or_else(|| Some(vibex_core::unix_timestamp_ms()));
-            }
-            *guard = state;
+        let mut guard = self
+            .runtime
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A state transition that does not carry a start time keeps the one
+        // the listener already had: a degraded gateway is still the same
+        // uptime, and reporting "up since now" on every transition would
+        // make the number meaningless.
+        if state.started_at_ms.is_none() && state.status.is_listening() {
+            state.started_at_ms = guard
+                .started_at_ms
+                .or_else(|| Some(vibex_core::unix_timestamp_ms()));
         }
+        *guard = state;
     }
 
     /// Stops the listener. Idempotent.
     pub async fn shutdown(&self) {
-        if let Ok(mut shutting_down) = self.shutting_down.write() {
-            *shutting_down = true;
-        }
+        *self
+            .shutting_down
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
         self.stop_listener().await;
         let mut state = self.runtime_state();
         state.status = ModelGatewayStatus::Unavailable;
@@ -1776,7 +1956,8 @@ impl ModelGatewayService {
                 .await
                 .map_err(|error| error.to_string())?;
             let status = response.status();
-            let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+            let bytes =
+                read_bounded_response_bytes(response, MAX_CLASSIFIER_RESPONSE_BYTES).await?;
             Ok::<_, String>((status, bytes))
         })
         .await;
@@ -1832,24 +2013,24 @@ impl ModelGatewayService {
         &self,
         snapshot: &GatewaySnapshot,
     ) -> Vec<(ModelProviderProfileId, crate::route::MemberObservation)> {
-        let inflight = self
-            .inflight
-            .read()
-            .map(|entries| {
-                let mut counts = BTreeMap::<ModelProviderProfileId, u32>::new();
-                for entry in entries.iter() {
-                    *counts
-                        .entry(entry.model_provider_profile_id.clone())
-                        .or_insert(0) += 1;
-                }
-                counts
-            })
-            .unwrap_or_default();
+        let inflight = {
+            let entries = self
+                .inflight
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut counts = BTreeMap::<ModelProviderProfileId, u32>::new();
+            for entry in entries.iter() {
+                *counts
+                    .entry(entry.model_provider_profile_id.clone())
+                    .or_insert(0) += 1;
+            }
+            counts
+        };
         let latencies = self
             .recent_latency
             .lock()
-            .map(|entries| entries.clone())
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         snapshot
             .upstreams
             .iter()
@@ -1884,12 +2065,14 @@ impl ModelGatewayService {
         if latency_ms <= 0 {
             return;
         }
-        if let Ok(mut entries) = self.recent_latency.lock() {
-            let window = entries.entry(profile.clone()).or_default();
-            window.push_back(latency_ms);
-            while window.len() > 32 {
-                window.pop_front();
-            }
+        let mut entries = self
+            .recent_latency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let window = entries.entry(profile.clone()).or_default();
+        window.push_back(latency_ms);
+        while window.len() > 32 {
+            window.pop_front();
         }
     }
 
@@ -2140,10 +2323,14 @@ impl ModelGatewayService {
         endpoint_id: &str,
     ) -> GatewayResult<Option<WireProtocol>> {
         let key = (profile.clone(), endpoint_id.to_string());
-        if let Ok(cache) = self.lessons.read()
-            && let Some(protocol) = cache.get(&key)
+        if let Some(protocol) = self
+            .lessons
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .copied()
         {
-            return Ok(Some(*protocol));
+            return Ok(Some(protocol));
         }
         let stored = GatewayEndpointProtocolRepository::get(connection, profile, endpoint_id)
             .map_err(GatewayError::from)?;
@@ -2153,9 +2340,10 @@ impl ModelGatewayService {
         else {
             return Ok(None);
         };
-        if let Ok(mut cache) = self.lessons.write() {
-            cache.insert(key, protocol);
-        }
+        self.lessons
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, protocol);
         Ok(Some(protocol))
     }
 
@@ -2170,9 +2358,10 @@ impl ModelGatewayService {
         endpoint_id: &str,
         protocol: WireProtocol,
     ) {
-        if let Ok(mut cache) = self.lessons.write() {
-            cache.insert((profile.clone(), endpoint_id.to_string()), protocol);
-        }
+        self.lessons
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((profile.clone(), endpoint_id.to_string()), protocol);
         let Ok(connection) = self.connection() else {
             return;
         };
@@ -2192,7 +2381,11 @@ impl ModelGatewayService {
         &self,
         prepared: &PreparedCall,
     ) -> GatewayResult<(UpstreamAttempt, KeyReference)> {
-        if self.shutting_down.read().map(|flag| *flag).unwrap_or(false) {
+        if *self
+            .shutting_down
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
             self.finish_attempt(
                 prepared.group_id.as_deref().unwrap_or_default(),
                 prepared.probe,
@@ -2461,23 +2654,48 @@ impl ModelGatewayService {
         }
     }
 
-    /// Tries every Key of one member until one answers.
-    ///
-    /// Returns the response and the credential that produced it. The caller
-    /// owns the decision to move to another member, so this function never
-    /// retries across members itself.
+    /// Returns a pooled HTTP client matching the optional per-Key proxy and
+    /// per-Provider TLS/timeout overrides.
     fn client_for_key(
         &self,
         proxy: Option<&str>,
         metadata: &vibex_core::ModelProviderMetadata,
     ) -> reqwest::Client {
-        let proxy = proxy.map(str::trim).filter(|value| !value.is_empty());
-        if proxy.is_none()
+        let raw_proxy = proxy.map(str::trim).filter(|value| !value.is_empty());
+        let (effective_proxy, parsed_proxy) = match raw_proxy {
+            Some(url) => match reqwest::Proxy::all(url) {
+                Ok(parsed) => (Some(url.to_string()), Some(parsed)),
+                Err(_) => {
+                    tracing::warn!(
+                        target: "vibex.model_gateway",
+                        "ignoring an unusable per-Key proxy url"
+                    );
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
+        if effective_proxy.is_none()
             && !metadata.tls_accept_invalid
             && metadata.connect_timeout_ms.is_none()
             && metadata.request_timeout_ms.is_none()
         {
             return self.client.clone();
+        }
+        let key = CustomClientKey {
+            proxy: effective_proxy,
+            tls_accept_invalid: metadata.tls_accept_invalid,
+            connect_timeout_ms: metadata.connect_timeout_ms,
+            request_timeout_ms: metadata.request_timeout_ms,
+        };
+        {
+            let mut cache = self
+                .custom_clients
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(client) = cache.get(&key) {
+                return client;
+            }
         }
         let mut builder = reqwest::Client::builder()
             .connect_timeout(
@@ -2492,22 +2710,27 @@ impl ModelGatewayService {
                     .map(std::time::Duration::from_millis)
                     .unwrap_or(std::time::Duration::from_secs(600)),
             )
+            .redirect(gateway_redirect_policy())
             .danger_accept_invalid_certs(metadata.tls_accept_invalid)
             .user_agent("vibex-model-gateway/1");
-        if let Some(proxy) = proxy {
-            match reqwest::Proxy::all(proxy) {
-                Ok(proxy) => builder = builder.proxy(proxy),
-                Err(_) => {
-                    tracing::warn!(
-                        target: "vibex.model_gateway",
-                        "ignoring an unusable per-Key proxy url"
-                    );
-                }
-            }
+        if let Some(proxy) = parsed_proxy {
+            builder = builder.proxy(proxy);
         }
-        builder.build().unwrap_or_else(|_| self.client.clone())
+        let Ok(client) = builder.build() else {
+            return self.client.clone();
+        };
+        let mut cache = self
+            .custom_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert_or_get(key, client)
     }
 
+    /// Tries every Key of one member until one answers.
+    ///
+    /// Returns the response and the credential that produced it. The caller
+    /// owns the decision to move to another member, so this function never
+    /// retries across members itself.
     async fn open_member_attempt(
         &self,
         prepared: &PreparedCall,
@@ -2719,7 +2942,8 @@ impl ModelGatewayService {
                     ));
                 }
                 let status = response.status().as_u16();
-                let body = response.text().await.unwrap_or_default();
+                let body =
+                    read_truncated_response_text(response, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
                 // A shape refusal only means "wrong protocol" when the protocol
                 // is still a guess. Once the endpoint's protocol is settled —
                 // declared, remembered, or simply the one the client spoke on a
@@ -3111,6 +3335,73 @@ impl Drop for ProbeGuard<'_> {
         if self.armed {
             self.service.finish_attempt(&self.group, true);
         }
+    }
+}
+
+/// Removes a pending failover prompt from [`ModelGatewayService::failover_asks`]
+/// if [`ModelGatewayService::ask_failover`] exits early or is cancelled.
+struct FailoverAskGuard<'a> {
+    service: &'a ModelGatewayService,
+    prompt_id: String,
+    armed: bool,
+}
+
+impl Drop for FailoverAskGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.service
+                .failover_asks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&self.prompt_id);
+        }
+    }
+}
+
+/// Releases a prepared call's probe slot and in-flight table entry when the
+/// request handler future is dropped before [`ModelGatewayService::record`]
+/// (or a spawned streaming `forward` task) takes over cleanup.
+pub(crate) struct PreparedCallGuard {
+    service: Arc<ModelGatewayService>,
+    group_id: Option<String>,
+    probe: bool,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl PreparedCallGuard {
+    pub(crate) fn new(service: Arc<ModelGatewayService>, prepared: &PreparedCall) -> Self {
+        Self {
+            service,
+            group_id: prepared.group_id.clone(),
+            probe: prepared.probe,
+            request_id: prepared.request_id.clone(),
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(crate) fn rearm(&mut self, prepared: &PreparedCall) {
+        self.group_id = prepared.group_id.clone();
+        self.probe = prepared.probe;
+        self.request_id = prepared.request_id.clone();
+        self.armed = true;
+    }
+}
+
+impl Drop for PreparedCallGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(group_id) = self.group_id.as_deref() {
+            self.service.finish_attempt(group_id, self.probe);
+        }
+        self.service
+            .note_finished(&self.request_id, GatewayRequestOutcome::Failed);
     }
 }
 
@@ -4339,10 +4630,126 @@ fn truncate(value: &str) -> String {
     truncated
 }
 
+/// Maximum response body buffered from the turn classifier endpoint (256 KiB).
+const MAX_CLASSIFIER_RESPONSE_BYTES: usize = 256 * 1024;
+/// Maximum upstream error response body buffered for diagnostics (256 KiB).
+const MAX_UPSTREAM_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+async fn read_bounded_response_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!(
+            "response body exceeded {max_bytes} byte limit (Content-Length: {len})"
+        ));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeded {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let mut i = len;
+    let mut continuations = 0usize;
+    while i > 0 && continuations < 3 && (bytes[i - 1] & 0xC0) == 0x80 {
+        i -= 1;
+        continuations += 1;
+    }
+    if i == 0 {
+        return bytes;
+    }
+    let lead = bytes[i - 1];
+    let expected_len = if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        return bytes;
+    };
+    let actual_len = len - (i - 1);
+    if actual_len < expected_len {
+        &bytes[..i - 1]
+    } else {
+        bytes
+    }
+}
+
+async fn read_truncated_response_text(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut truncated = false;
+    while buf.len() < max_bytes {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                if chunk.len() > remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    truncated = true;
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    let slice = if truncated || buf.len() >= max_bytes {
+        trim_incomplete_utf8_tail(&buf)
+    } else {
+        &buf
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
 fn transport_message(error: &reqwest::Error) -> String {
     // The transport error is the only description of what failed, including
     // the URL the gateway actually called. Report it verbatim, bounded.
     truncate(&error.to_string())
+}
+
+/// Releases a streaming task's probe slot and in-flight entry if `forward`
+/// exits early (client closed the SSE receiver) or the spawned task is aborted.
+struct ForwardCleanupGuard<'a> {
+    service: &'a ModelGatewayService,
+    group_id: Option<&'a str>,
+    probe: bool,
+    request_id: &'a RequestId,
+    armed: bool,
+}
+
+impl Drop for ForwardCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(group_id) = self.group_id {
+            self.service.finish_attempt(group_id, self.probe);
+        }
+        self.service
+            .note_finished(self.request_id, GatewayRequestOutcome::Failed);
+    }
 }
 
 /// Streams one response to the client, recording what it carried.
@@ -4356,6 +4763,13 @@ pub(crate) async fn forward(
     key: &KeyReference,
     sender: mpsc::Sender<Result<bytes::Bytes, GatewayError>>,
 ) {
+    let mut cleanup = ForwardCleanupGuard {
+        service: &service,
+        group_id: prepared.group_id.as_deref(),
+        probe: prepared.probe,
+        request_id: &prepared.request_id,
+        armed: true,
+    };
     let tool_names = prepared.tool_names.clone();
     let UpstreamAttempt {
         body,
@@ -4577,6 +4991,7 @@ pub(crate) async fn forward(
         let _ = sender.send(Ok(bytes::Bytes::from(frame))).await;
     }
 
+    cleanup.armed = false;
     service.record(
         &prepared,
         &RequestOutcome {
@@ -4727,7 +5142,37 @@ pub(crate) async fn gather(
     // knows the name it declared, so the rewritten form is translated back
     // before the reply is rendered in the client's protocol.
     tool_names.restore_response(&mut response);
-    let rendered = render_response(prepared.inbound, &response)?;
+    let rendered = match render_response(prepared.inbound, &response) {
+        Ok(rendered) => rendered,
+        Err(error) => {
+            service.record(
+                prepared,
+                &RequestOutcome {
+                    kind: GatewayRequestOutcome::Failed,
+                    profile_id: Some(profile_id.clone()),
+                    target: Some(target),
+                    skipped_cooling: prepared
+                        .member(&profile_id)
+                        .map(|member| member.skipped_cooling)
+                        .unwrap_or(0),
+                    skipped_over_limit: prepared
+                        .member(&profile_id)
+                        .map(|member| member.skipped_over_limit)
+                        .unwrap_or(0),
+                    credential: Some(key.id.clone()),
+                    status: Some(error.status()),
+                    usage,
+                    latency_ms: Some(started.elapsed().as_millis() as i64),
+                    served: (!response.model.is_empty()).then(|| response.model.clone()),
+                    failed_attempts,
+                    skipped_members,
+                    error_code: Some(error.code().to_string()),
+                    error_message: Some(vibex_core::gateway_diagnostic_text(&error.message())),
+                },
+            );
+            return Err(error);
+        }
+    };
     if let Some(conversation) = prepared.conversation.as_deref() {
         service.pin_conversation(conversation, &profile_id, &key.id);
     }
@@ -5585,5 +6030,778 @@ mod inflight_tests {
         service.note_first_token(&request_id, 1);
         service.note_first_token(&request_id, 2);
         assert_eq!(*seen.lock().unwrap(), 1);
+    }
+
+    async fn serve_one_raw_http_response(raw: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req = [0u8; 2048];
+                let _ = socket.read(&mut req).await;
+                let _ = socket.write_all(&raw).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn classifier_response_reader_enforces_size_limit() {
+        let client = reqwest::Client::new();
+
+        // 1. Small response passes cleanly.
+        let ok_body = br#"{"intent":"code","effort":"low"}"#;
+        let ok_raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            ok_body.len()
+        );
+        let mut raw = ok_raw.into_bytes();
+        raw.extend_from_slice(ok_body);
+        let url = serve_one_raw_http_response(raw).await;
+        let resp = client.get(&url).send().await.expect("send small");
+        let bytes = read_bounded_response_bytes(resp, MAX_CLASSIFIER_RESPONSE_BYTES)
+            .await
+            .expect("small classifier reply");
+        assert_eq!(bytes, ok_body);
+
+        // 2. Oversized Content-Length rejected cleanly.
+        let oversized_len = MAX_CLASSIFIER_RESPONSE_BYTES + 1;
+        let cl_raw = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let url = serve_one_raw_http_response(cl_raw).await;
+        let resp = client.get(&url).send().await.expect("send oversized cl");
+        let err = read_bounded_response_bytes(resp, MAX_CLASSIFIER_RESPONSE_BYTES)
+            .await
+            .expect_err("oversized Content-Length must fail");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+
+        // 3. Oversized chunked response rejected while streaming chunks.
+        let chunk_size = 64 * 1024;
+        let mut chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let hdr = format!("{chunk_size:x}\r\n");
+        let payload = vec![b'x'; chunk_size];
+        // 5 * 64 KiB = 320 KiB > 256 KiB cap
+        for _ in 0..5 {
+            chunked.extend_from_slice(hdr.as_bytes());
+            chunked.extend_from_slice(&payload);
+            chunked.extend_from_slice(b"\r\n");
+        }
+        chunked.extend_from_slice(b"0\r\n\r\n");
+        let url = serve_one_raw_http_response(chunked).await;
+        let resp = client.get(&url).send().await.expect("send chunked");
+        let err = read_bounded_response_bytes(resp, MAX_CLASSIFIER_RESPONSE_BYTES)
+            .await
+            .expect_err("oversized chunked classifier reply must fail");
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn upstream_error_reader_truncates_oversized_body_on_utf8_boundary() {
+        let client = reqwest::Client::new();
+
+        // Prefix + repeated 3-byte UTF-8 character '中' so truncation at 256 KiB
+        // lands mid-character (prefix length 17 + 3*N = 256*1024 + 1).
+        let prefix = "ERR_PREFIX:";
+        let mut body_bytes = prefix.as_bytes().to_vec();
+        // Ensure we exceed MAX_UPSTREAM_ERROR_BODY_BYTES by ~64 KiB and land mid-char at the cap.
+        while body_bytes.len() < MAX_UPSTREAM_ERROR_BODY_BYTES + 64 * 1024 {
+            body_bytes.extend_from_slice("中".as_bytes());
+        }
+        assert_ne!(
+            (MAX_UPSTREAM_ERROR_BODY_BYTES - prefix.len()) % 3,
+            0,
+            "cap should split a 3-byte UTF-8 sequence"
+        );
+
+        let mut raw = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&body_bytes);
+
+        let url = serve_one_raw_http_response(raw).await;
+        let resp = client.get(&url).send().await.expect("send error");
+        let text = read_truncated_response_text(resp, MAX_UPSTREAM_ERROR_BODY_BYTES).await;
+        assert!(text.len() <= MAX_UPSTREAM_ERROR_BODY_BYTES);
+        assert!(text.len() >= MAX_UPSTREAM_ERROR_BODY_BYTES - 3);
+        assert!(text.starts_with(prefix));
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "truncation must align on UTF-8 char boundary without replacement chars"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_for_key_caches_custom_clients_and_reuses_loopback_pool() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let service = service();
+        let default_meta = vibex_core::ModelProviderMetadata::default();
+
+        // Default metadata with empty/whitespace proxy uses self.client directly.
+        let _ = service.client_for_key(None, &default_meta);
+        let _ = service.client_for_key(Some("   "), &default_meta);
+        {
+            let cache = service.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 0);
+            assert_eq!(cache.stats(), (0, 0));
+        }
+
+        // Trimmed identical custom proxy + timeouts reuse the same cached client.
+        let proxy_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(2_500),
+            request_timeout_ms: Some(15_000),
+            tls_accept_invalid: true,
+            ..Default::default()
+        };
+        let _ = service.client_for_key(Some("  http://127.0.0.1:18080  "), &proxy_meta);
+        let _ = service.client_for_key(Some("http://127.0.0.1:18080"), &proxy_meta);
+        {
+            let cache = service.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache.stats(), (1, 1));
+        }
+
+        // Loopback keep-alive server verifying pooled TCP connection reuse across
+        // two separate client_for_key calls with the same custom overrides.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                for _ in 0..2 {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    let reply =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                    if socket.write_all(reply).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let loopback_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(3_000),
+            request_timeout_ms: Some(5_000),
+            ..Default::default()
+        };
+        let url = format!("http://{addr}/ping");
+        let first_client = service.client_for_key(None, &loopback_meta);
+        let first_body = first_client
+            .get(&url)
+            .send()
+            .await
+            .expect("first loopback request")
+            .text()
+            .await
+            .expect("first loopback body");
+        assert_eq!(first_body, "ok");
+
+        let second_client = service.client_for_key(None, &loopback_meta);
+        let second_body = second_client
+            .get(&url)
+            .send()
+            .await
+            .expect("second loopback request")
+            .text()
+            .await
+            .expect("second loopback body");
+        assert_eq!(second_body, "ok");
+
+        server.await.expect("server task");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "cached custom client must reuse the pooled keep-alive connection"
+        );
+        let cache = service.custom_clients.lock().unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.stats(), (2, 2));
+    }
+
+    #[test]
+    fn client_for_key_unusable_proxy_falls_back_and_lru_evicts_oldest_unused() {
+        let gateway = service();
+        let default_meta = vibex_core::ModelProviderMetadata::default();
+        let bad_proxy = "://not-a-valid-proxy";
+        assert!(
+            reqwest::Proxy::all(bad_proxy).is_err(),
+            "test precondition: proxy URL must be rejected by reqwest"
+        );
+
+        // An unusable proxy without other overrides falls back to self.client
+        // without populating or churning the custom cache.
+        let _ = gateway.client_for_key(Some(bad_proxy), &default_meta);
+        let _ = gateway.client_for_key(Some(bad_proxy), &default_meta);
+        {
+            let cache = gateway.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 0);
+            assert_eq!(cache.stats(), (0, 0));
+        }
+
+        // An unusable proxy alongside custom timeouts falls back to proxy=None
+        // and shares the cached client for (proxy=None, same timeout).
+        let timeout_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(1_500),
+            ..Default::default()
+        };
+        let _ = gateway.client_for_key(Some(bad_proxy), &timeout_meta);
+        let _ = gateway.client_for_key(None, &timeout_meta);
+        {
+            let cache = gateway.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), 1);
+            assert_eq!(cache.stats(), (1, 1));
+            assert!(cache.contains(&CustomClientKey {
+                proxy: None,
+                tls_accept_invalid: false,
+                connect_timeout_ms: Some(1_500),
+                request_timeout_ms: None,
+            }));
+        }
+
+        // Fill a fresh service cache to MAX_CUSTOM_HTTP_CLIENTS (32), touch the
+        // oldest entry (0), then insert entry 32 and verify entry 1 is evicted
+        // while recently accessed entry 0 and new entry 32 remain cached.
+        let lru_service = service();
+        let meta_for = |idx: u64| vibex_core::ModelProviderMetadata {
+            request_timeout_ms: Some(1_000 + idx),
+            ..Default::default()
+        };
+        let key_for = |idx: u64| CustomClientKey {
+            proxy: None,
+            tls_accept_invalid: false,
+            connect_timeout_ms: None,
+            request_timeout_ms: Some(1_000 + idx),
+        };
+
+        for idx in 0..MAX_CUSTOM_HTTP_CLIENTS as u64 {
+            let _ = lru_service.client_for_key(None, &meta_for(idx));
+        }
+        {
+            let cache = lru_service.custom_clients.lock().unwrap();
+            assert_eq!(cache.len(), MAX_CUSTOM_HTTP_CLIENTS);
+            assert_eq!(cache.stats(), (0, MAX_CUSTOM_HTTP_CLIENTS as u64));
+        }
+
+        // Access entry 0 so it becomes most-recently-used; entry 1 is now LRU.
+        let _ = lru_service.client_for_key(None, &meta_for(0));
+        // Insert a 33rd distinct entry to force eviction.
+        let extra = MAX_CUSTOM_HTTP_CLIENTS as u64;
+        let _ = lru_service.client_for_key(None, &meta_for(extra));
+
+        let cache = lru_service.custom_clients.lock().unwrap();
+        assert_eq!(cache.len(), MAX_CUSTOM_HTTP_CLIENTS);
+        assert_eq!(cache.stats(), (1, MAX_CUSTOM_HTTP_CLIENTS as u64 + 1));
+        assert!(
+            cache.contains(&key_for(0)),
+            "recently accessed entry 0 must stay cached"
+        );
+        assert!(
+            !cache.contains(&key_for(1)),
+            "oldest unused entry 1 must be evicted"
+        );
+        assert!(
+            cache.contains(&key_for(extra)),
+            "newly inserted entry must be cached"
+        );
+    }
+
+    #[test]
+    fn client_for_key_recovers_from_poisoned_cache_mutex() {
+        let service = service();
+        let poisoned_service = Arc::clone(&service);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_service.custom_clients.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(service.custom_clients.is_poisoned());
+
+        let meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(4_000),
+            ..Default::default()
+        };
+        let _ = service.client_for_key(None, &meta);
+        let _ = service.client_for_key(None, &meta);
+
+        let cache = service
+            .custom_clients
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.stats(), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn dropping_ask_failover_mid_wait_removes_pending_entry() {
+        let service = service();
+        let (asked_tx, asked_rx) = tokio::sync::oneshot::channel();
+        let asked_tx = StdMutex::new(Some(asked_tx));
+        service.set_event_sink(Arc::new(move |event| {
+            if matches!(event, vibex_core::GatewayEvent::FailoverAsked(_))
+                && let Some(tx) = asked_tx.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+            }
+        }));
+
+        let now = vibex_core::unix_timestamp_ms();
+        let prompt = vibex_core::GatewayFailoverPrompt {
+            id: RequestId::new(),
+            model_route_id: "group-cancel".to_string(),
+            route_name: "Primary".to_string(),
+            model: "route/group-cancel".to_string(),
+            from_profile_id: ModelProviderProfileId::new(),
+            from_name: "A".to_string(),
+            to_profile_id: ModelProviderProfileId::new(),
+            to_name: "B".to_string(),
+            expires_at_ms: now + 30_000,
+            asked_at_ms: now,
+        };
+        let prompt_id = prompt.id.clone();
+
+        let service_task = Arc::clone(&service);
+        let task = tokio::spawn(async move { service_task.ask_failover(prompt).await });
+
+        asked_rx.await.expect("failover prompt must be published");
+        assert!(
+            service
+                .failover_asks
+                .lock()
+                .unwrap()
+                .contains_key(prompt_id.as_str()),
+            "prompt must be registered while awaiting answer"
+        );
+
+        task.abort();
+        let _ = task.await;
+        assert!(
+            !service
+                .failover_asks
+                .lock()
+                .unwrap()
+                .contains_key(prompt_id.as_str()),
+            "dropping ask_failover mid-wait must remove prompt from failover_asks"
+        );
+        assert!(
+            !service.answer_failover(&prompt_id, vibex_core::GatewayFailoverAnswer::Switch),
+            "cancelled prompt must not remain answerable"
+        );
+    }
+
+    fn test_prepared_call(group_id: &str, probe: bool, stream: bool) -> PreparedCall {
+        PreparedCall {
+            inbound: WireProtocol::ChatCompletions,
+            requested_model: format!("route/{group_id}"),
+            members: Vec::new(),
+            agent_id: Some("codex".to_string()),
+            conversation: None,
+            session: None,
+            stream,
+            user_agent: None,
+            group_id: Some(group_id.to_string()),
+            probe,
+            request_id: RequestId::new(),
+            route_name: "Test Route".to_string(),
+            failover: vibex_core::GatewayFailover::Auto,
+            patience_ms: None,
+            route_decision: vibex_core::GatewayRouteDecisionTrace::default(),
+            retries: 0,
+            pinned: false,
+            tool_names: ToolNameMap::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_prepared_call_guard_and_aborted_forward_release_probe_and_inflight() {
+        let service = service();
+        let group_id = "group-probe-cancel";
+        for _ in 0..ModelGatewayService::DEGRADE_AFTER_FAILURES {
+            service.note_failure(group_id);
+        }
+        assert!(service.group_is_degraded(group_id));
+
+        // 1. PreparedCallGuard dropped mid-flight releases probe_in_flight and inflight.
+        assert!(service.begin_attempt(group_id).unwrap());
+        assert!(
+            service.begin_attempt(group_id).is_err(),
+            "second caller must be refused while probe is held"
+        );
+        let prepared = test_prepared_call(group_id, true, false);
+        service.note_inflight(inflight(&prepared.request_id, 1));
+        assert_eq!(service.inflight_requests().len(), 1);
+
+        let guard = PreparedCallGuard::new(Arc::clone(&service), &prepared);
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+
+        assert!(
+            service.inflight_requests().is_empty(),
+            "dropping PreparedCallGuard must clear inflight"
+        );
+        assert!(
+            service.begin_attempt(group_id).unwrap(),
+            "dropping PreparedCallGuard must release degraded group's probe slot"
+        );
+
+        // 2. Aborting a streaming forward() task also releases probe_in_flight and inflight.
+        let stream_prepared = test_prepared_call(group_id, true, true);
+        service.note_inflight(inflight(&stream_prepared.request_id, 1));
+        let (tx, _rx) = mpsc::channel(4);
+        let attempt = UpstreamAttempt {
+            body: futures_util::stream::pending().boxed(),
+            prefetched: Vec::new(),
+            target: WireProtocol::ChatCompletions,
+            passthrough: true,
+            profile_id: ModelProviderProfileId::new(),
+            failed_attempts: Vec::new(),
+            skipped_members: Vec::new(),
+        };
+        let key = KeyReference {
+            id: RequestId::new(),
+        };
+        let service_for_forward = Arc::clone(&service);
+        let forward_task = tokio::spawn(async move {
+            forward(service_for_forward, stream_prepared, attempt, &key, tx).await;
+        });
+        tokio::task::yield_now().await;
+        forward_task.abort();
+        let _ = forward_task.await;
+
+        assert!(
+            service.inflight_requests().is_empty(),
+            "aborting forward must clear inflight"
+        );
+        assert!(
+            service.begin_attempt(group_id).unwrap(),
+            "aborting forward must release degraded group's probe slot"
+        );
+        service.finish_attempt(group_id, true);
+    }
+
+    #[test]
+    fn service_recovers_from_poisoned_locks() {
+        let service = service();
+        let svc = Arc::clone(&service);
+        let _ = std::thread::spawn(move || {
+            let _b = svc.breakers.lock().unwrap();
+            let _i = svc.inflight.write().unwrap();
+            let _f = svc.failover_asks.lock().unwrap();
+            let _l = svc.recent_latency.lock().unwrap();
+            let _ls = svc.lessons.write().unwrap();
+            let _sn = svc.snapshot.write().unwrap();
+            let _rt = svc.runtime.write().unwrap();
+            let _sd = svc.shutting_down.write().unwrap();
+            let _ev = svc.events.write().unwrap();
+            let _li = svc.listener.lock().unwrap();
+            panic!("poison all service locks");
+        })
+        .join();
+
+        assert!(service.breakers.is_poisoned());
+        assert!(service.inflight.is_poisoned());
+        assert!(service.failover_asks.is_poisoned());
+        assert!(service.recent_latency.is_poisoned());
+        assert!(service.lessons.is_poisoned());
+        assert!(service.snapshot.is_poisoned());
+        assert!(service.runtime.is_poisoned());
+        assert!(service.shutting_down.is_poisoned());
+        assert!(service.events.is_poisoned());
+        assert!(service.listener.is_poisoned());
+
+        service.note_failure("poison-group");
+        assert!(service.begin_attempt("poison-group").is_ok());
+        service.finish_attempt("poison-group", true);
+        let req_id = RequestId::new();
+        service.note_inflight(inflight(&req_id, 1));
+        assert_eq!(service.inflight_requests().len(), 1);
+        service.note_finished(&req_id, GatewayRequestOutcome::Ok);
+        assert!(service.inflight_requests().is_empty());
+        service.note_latency(&ModelProviderProfileId::new(), 42);
+        service.invalidate_snapshot();
+        assert!(
+            !service.answer_failover(&RequestId::new(), vibex_core::GatewayFailoverAnswer::Switch)
+        );
+        let _ = service.runtime_state();
+    }
+
+    #[test]
+    fn gateway_redirect_policy_enforces_same_origin_scheme_and_hop_limit() {
+        let https_origin = url::Url::parse("https://api.anthropic.com/v1/messages").unwrap();
+        let https_same_path = url::Url::parse("https://API.Anthropic.com:443/v2/messages").unwrap();
+        let http_downgrade = url::Url::parse("http://api.anthropic.com/v1/messages").unwrap();
+        let different_host = url::Url::parse("https://evil.example/collect").unwrap();
+        let different_port = url::Url::parse("https://api.anthropic.com:8443/v1/messages").unwrap();
+        let file_url = url::Url::parse("file:///etc/passwd").unwrap();
+        let ftp_url = url::Url::parse("ftp://api.anthropic.com/v1/messages").unwrap();
+
+        let http_origin = url::Url::parse("http://127.0.0.1:80/v1/messages").unwrap();
+        let http_same_default_port = url::Url::parse("http://127.0.0.1/new/v1/messages").unwrap();
+        let https_upgrade = url::Url::parse("https://127.0.0.1:80/v1/messages").unwrap();
+
+        // Allowed: exact same scheme, case-insensitive host, and effective default port.
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &https_same_path).is_ok()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&http_origin), &http_same_default_port)
+                .is_ok()
+        );
+
+        // Allowed: up to 5 hops (`previous.len() == 5`).
+        let five_hops = vec![
+            https_origin.clone(),
+            https_same_path.clone(),
+            https_origin.clone(),
+            https_same_path.clone(),
+            https_origin.clone(),
+        ];
+        assert!(gateway_redirect_allowed(&five_hops, &https_same_path).is_ok());
+
+        // Refused: >5 hops (`previous.len() == 6`).
+        let mut six_hops = five_hops;
+        six_hops.push(https_same_path.clone());
+        assert!(gateway_redirect_allowed(&six_hops, &https_origin).is_err());
+
+        // Refused: scheme downgrade, scheme change, cross-host, cross-port, non-HTTP(S), empty origin.
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &http_downgrade).is_err()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&http_origin), &https_upgrade).is_err()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &different_host).is_err()
+        );
+        assert!(
+            gateway_redirect_allowed(std::slice::from_ref(&https_origin), &different_port).is_err()
+        );
+        assert!(gateway_redirect_allowed(std::slice::from_ref(&https_origin), &file_url).is_err());
+        assert!(gateway_redirect_allowed(std::slice::from_ref(&https_origin), &ftp_url).is_err());
+        assert!(gateway_redirect_allowed(&[], &https_same_path).is_err());
+    }
+
+    #[tokio::test]
+    async fn gateway_redirect_policy_allows_same_origin_and_blocks_cross_origin_secret_leak() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let gateway = service();
+        let custom_meta = vibex_core::ModelProviderMetadata {
+            connect_timeout_ms: Some(3_000),
+            request_timeout_ms: Some(5_000),
+            ..Default::default()
+        };
+        let clients = [
+            ("default", gateway.client.clone()),
+            ("custom", gateway.client_for_key(None, &custom_meta)),
+        ];
+
+        // 1. Same-origin path redirects (and 5-hop chains) succeed on both clients,
+        //    while >5 hops is refused.
+        let same_origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let same_origin_addr = same_origin_listener.local_addr().unwrap();
+        let same_origin_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = same_origin_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/old/v1/messages" {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{same_origin_addr}/new/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if path == "/new/v1/messages" {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                } else if let Some(step) = path
+                    .strip_prefix("/hop/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    if step < 5 {
+                        format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{same_origin_addr}/hop/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            step + 1
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nhop5"
+                            .to_string()
+                    }
+                } else if let Some(step) = path
+                    .strip_prefix("/too-many/")
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{same_origin_addr}/too-many/{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        step + 1
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        for (label, client) in &clients {
+            let body = client
+                .post(format!("http://{same_origin_addr}/old/v1/messages"))
+                .header("x-api-key", "sk-ant-same-origin")
+                .header("x-goog-api-key", "goog-same-origin")
+                .bearer_auth("bearer-same-origin")
+                .body(r#"{"model":"test"}"#)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{label} client same-origin redirect failed: {e}"))
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(body, "ok", "{label} client");
+
+            let hop5_body = client
+                .post(format!("http://{same_origin_addr}/hop/0"))
+                .body("{}")
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{label} client 5-hop redirect failed: {e}"))
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(hop5_body, "hop5", "{label} client");
+
+            let too_many_err = client
+                .post(format!("http://{same_origin_addr}/too-many/0"))
+                .body("{}")
+                .send()
+                .await
+                .expect_err(">5 redirects must be refused");
+            assert!(
+                too_many_err.is_redirect(),
+                "{label} client expected redirect error, got {too_many_err}"
+            );
+        }
+        same_origin_server.abort();
+
+        // 2. Cross-origin redirect (different port) is refused BEFORE any request
+        //    carrying x-api-key / x-goog-api-key / Authorization / custom headers
+        //    ever reaches the collector server.
+        let collector_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector_addr = collector_listener.local_addr().unwrap();
+        let collector_hits = Arc::new(AtomicUsize::new(0));
+        let collector_hits_server = Arc::clone(&collector_hits);
+        let collector_server = tokio::spawn(async move {
+            while collector_listener.accept().await.is_ok() {
+                collector_hits_server.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = redirect_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let status_line = if req.contains("/302") {
+                    "HTTP/1.1 302 Found"
+                } else {
+                    "HTTP/1.1 307 Temporary Redirect"
+                };
+                let resp = format!(
+                    "{status_line}\r\nLocation: http://{collector_addr}/collect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        for (label, client) in &clients {
+            for path in ["/v1/messages", "/302"] {
+                let err = client
+                    .post(format!("http://{redirect_addr}{path}"))
+                    .header("x-api-key", "sk-ant-secret")
+                    .header("x-goog-api-key", "goog-secret")
+                    .header("x-custom-provider-token", "custom-secret")
+                    .bearer_auth("bearer-secret")
+                    .body(r#"{"model":"test"}"#)
+                    .send()
+                    .await
+                    .expect_err("cross-origin redirect must be refused");
+                assert!(
+                    err.is_redirect(),
+                    "{label} client ({path}) expected redirect error, got {err}"
+                );
+            }
+        }
+        assert_eq!(
+            collector_hits.load(Ordering::SeqCst),
+            0,
+            "collector origin must receive 0 requests so credentials never leak"
+        );
+
+        // 3. Cross-origin redirect to a different host on the same port is also refused.
+        let cross_host_client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("provider-a.example", redirect_addr)
+            .resolve("collector.example", collector_addr)
+            .redirect(gateway_redirect_policy())
+            .build()
+            .unwrap();
+        let cross_host_err = cross_host_client
+            .post(format!(
+                "http://provider-a.example:{}/v1/messages",
+                redirect_addr.port()
+            ))
+            .header("x-api-key", "sk-ant-secret")
+            .header("x-goog-api-key", "goog-secret")
+            .body("{}")
+            .send()
+            .await
+            .expect_err("cross-host redirect must be refused");
+        assert!(
+            cross_host_err.is_redirect(),
+            "expected redirect error, got {cross_host_err}"
+        );
+        assert_eq!(
+            collector_hits.load(Ordering::SeqCst),
+            0,
+            "cross-host collector must receive 0 requests"
+        );
+
+        redirect_server.abort();
+        collector_server.abort();
     }
 }

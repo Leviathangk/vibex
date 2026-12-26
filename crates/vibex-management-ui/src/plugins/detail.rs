@@ -12,10 +12,10 @@ use vibex_core::{
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, UnderlineTabItem, accent_cta_btn, callout_banner, centered_stage,
-    danger_btn, empty_state, format_compact_number, ghost_btn, icons, kv_row,
+    danger_btn, empty_state, format_compact_number, ghost_btn, icon_btn, icons, kv_row,
     markdown_view_with_image_press, muted_pill, secondary_btn, secret_field, section_card,
     setting_row, skeleton_bar, status_badge, status_pill, text_field, toggle_switch, tonal_tile,
-    workbench_breadcrumb_bar, workbench_underline_tabs,
+    tonal_tooltip, workbench_breadcrumb_bar, workbench_underline_tabs,
 };
 
 use crate::{
@@ -26,8 +26,8 @@ use crate::{
     i18n,
     plugins::PluginsLocalState,
     shared::{
-        DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, STAGE_HORIZONTAL_PADDING,
-        detail_identity_plate_with_extras, resource_mark_slot,
+        DETAIL_STAGE_MAX_WIDTH, DetailSpecItem, MatrixAgentRow, STAGE_HORIZONTAL_PADDING,
+        agent_enablement_matrix_card, detail_identity_plate_with_extras, resource_mark_slot,
     },
 };
 
@@ -194,6 +194,7 @@ pub fn render_plugin_detail_workbench(
             bridge,
         ),
         PluginDetailTab::Settings => render_settings_tab(
+            snap,
             installed_detail.expect("settings tab requires installed detail"),
             plugins.is_local_authority,
             local,
@@ -217,6 +218,7 @@ pub fn render_plugin_detail_workbench(
             plugins.runtime_diagnostics.as_ref(),
             locale,
             theme,
+            bridge,
         ),
     };
 
@@ -271,8 +273,7 @@ fn render_identity_plate(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let plugin_id_str = manifest.id.as_str().to_string();
-    let icon_key = format!("plugin:{}", manifest.id.as_str());
-    let icon_uri = snap.market_icons.get(&icon_key).map(String::as_str);
+    let icon_uri = super::resolve_plugin_icon_uri(snap, manifest.id.as_str());
     let fallback_icon = if !manifest.contributes.themes.is_empty() {
         icons::palette()
     } else {
@@ -305,7 +306,42 @@ fn render_identity_plate(
     let this_uninstalling =
         super::is_plugin_action_busy(&snap.plugins, &plugin_id_str, "uninstall");
 
-    let mut header_actions: Vec<AnyElement> = Vec::new();
+    let is_fav = snap.plugins.favorite_plugin_ids.contains(&plugin_id_str);
+    let pid_fav = plugin_id_str.clone();
+    let b_fav = bridge.clone();
+    let mut header_actions: Vec<AnyElement> = vec![
+        view()
+            .tooltip(tonal_tooltip(
+                if is_fav {
+                    locale.tr("Remove from favorites", "取消收藏", "取消收藏")
+                } else {
+                    locale.tr("Favorite", "收藏", "收藏")
+                },
+                theme,
+            ))
+            .child(icon_btn(
+                if is_fav {
+                    icons::star_filled()
+                } else {
+                    icons::star()
+                },
+                30.0,
+                14.0,
+                if is_fav {
+                    theme.warning
+                } else {
+                    theme.fg_muted
+                },
+                false,
+                theme,
+                move || {
+                    b_fav.send(ManagementCommand::TogglePluginFavorite {
+                        plugin_id: pid_fav.clone(),
+                    });
+                },
+            ))
+            .into_element(),
+    ];
     if let Some(inst) = installed_detail.map(|d| &d.plugin) {
         if let Some(cand) = update_cand {
             let pid = plugin_id_str.clone();
@@ -371,6 +407,46 @@ fn render_identity_plate(
                     b_apply.send(ManagementCommand::ApplyPluginTheme {
                         plugin_id: pid_apply.clone(),
                     })
+                },
+            ));
+        }
+        let is_local_dev = matches!(
+            inst.source_kind,
+            vibex_core::PluginSourceKind::LocalDirectory | vibex_core::PluginSourceKind::AiAuthored
+        );
+        if is_local_dev
+            && snap.plugins.is_local_authority
+            && let Some(dir) = inst.source_uri.clone().filter(|d| !d.trim().is_empty())
+        {
+            let dir_reveal = dir.clone();
+            let b_reveal = bridge.clone();
+            header_actions.push(secondary_btn(
+                locale.tr("Reveal folder", "打开目录", "開啟資料夾"),
+                Some(icons::folder()),
+                any_busy,
+                false,
+                30.0,
+                theme,
+                move || {
+                    b_reveal.send(ManagementCommand::RevealLocalPluginFolder {
+                        directory: dir_reveal.clone(),
+                    });
+                },
+            ));
+            let pid_reload = plugin_id_str.clone();
+            let b_reload = bridge.clone();
+            header_actions.push(secondary_btn(
+                locale.tr("Reload now", "立即重载", "立即重載"),
+                Some(icons::refresh()),
+                any_busy,
+                false,
+                30.0,
+                theme,
+                move || {
+                    b_reload.send(ManagementCommand::ReloadLocalPlugin {
+                        plugin_id: pid_reload.clone(),
+                        directory: dir.clone(),
+                    });
                 },
             ));
         }
@@ -504,12 +580,8 @@ fn render_identity_plate(
     ];
     if let Some(m) = market_detail {
         specs.push(DetailSpecItem::text(
-            locale.tr("Popularity", "热度", "熱度"),
-            format!(
-                "★ {} · ↓ {}",
-                format_compact_number(m.entry.stars),
-                format_compact_number(m.entry.downloads)
-            ),
+            locale.tr("Downloads", "下载量", "下載量"),
+            format!("↓ {}", format_compact_number(m.entry.downloads)),
             false,
             theme,
         ));
@@ -984,6 +1056,63 @@ fn render_overview_tab(
             theme,
         ));
     }
+    if !manifest.publisher.trim().is_empty() && manifest.publisher != "local" {
+        let publisher_filter = manifest.publisher.clone();
+        let b_pub = bridge.clone();
+        link_rows.push(setting_row(
+            locale.tr("Publisher catalog", "发布者作品", "發佈者作品"),
+            Some(format!("@{}", manifest.publisher)),
+            ghost_btn(
+                locale.tr("View more", "查看全部", "檢視全部"),
+                Some(icons::search()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || {
+                    b_pub.send(ManagementCommand::FilterMarketByPublisher {
+                        publisher: publisher_filter.clone(),
+                    });
+                },
+            ),
+            false,
+            false,
+            theme,
+        ));
+    }
+    if market_detail.is_some()
+        || installed_detail
+            .is_some_and(|d| d.plugin.source_kind == vibex_core::PluginSourceKind::Marketplace)
+    {
+        let report_url = format!(
+            "https://github.com/vibex-ai/vibex-plugins/issues/new?title=Report+plugin:+{}",
+            manifest.id.as_str()
+        );
+        link_rows.push(setting_row(
+            locale.tr("Safety & abuse", "安全与举报", "安全與檢舉"),
+            Some(
+                locale
+                    .tr(
+                        "Report a malicious, broken, or infringing marketplace listing",
+                        "向官方安全团队举报可疑、恶意或违规的市场插件",
+                        "向官方安全團隊檢舉可疑、惡意或違規的市集外掛",
+                    )
+                    .to_string(),
+            ),
+            ghost_btn(
+                locale.tr("Report listing", "举报插件", "檢舉外掛"),
+                Some(icons::shield_alert()),
+                false,
+                false,
+                26.0,
+                theme,
+                move || local.external_link_confirm.set(Some(report_url.clone())),
+            ),
+            false,
+            false,
+            theme,
+        ));
+    }
     if !link_rows.is_empty() {
         col = col.child(section_card(
             Some(locale.tr("Links & verification", "链接与溯源", "連結與溯源")),
@@ -998,6 +1127,7 @@ fn render_overview_tab(
 }
 
 fn render_settings_tab(
+    snap: &ManagementSnapshot,
     detail: &PluginDetailResponse,
     is_local: bool,
     local: PluginsLocalState,
@@ -1112,34 +1242,68 @@ fn render_settings_tab(
             .as_ref()
             .and_then(|s| s.account_label.as_deref())
             .filter(|s| !s.trim().is_empty());
-        let subtitle = if !is_local {
-            locale.tr_fmt(
-                "Browser OAuth authorization for {provider} is only available on a local Vibex runtime. You can still configure an API token below.",
-                "{provider} 的浏览器 OAuth 授权仅支持本地 Vibex 运行时；你仍可在下方手动配置 API Token。",
-                "{provider} 的瀏覽器 OAuth 授權僅支援本機 Vibex 執行環境；你仍可在下方手動設定 API Token。",
-                &[("provider", oauth.provider_name.clone())],
-            )
-        } else if connected {
-            match account_label {
-                Some(label) => locale.tr_fmt(
+        let subtitle = if connected {
+            match (is_local, account_label) {
+                (true, Some(label)) => locale.tr_fmt(
                     "Connected as {label}. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
                     "已连接账号 {label}。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
                     "已連線帳號 {label}。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
                     &[("label", label.to_owned())],
                 ),
-                None => locale
+                (true, None) => locale
                     .tr(
                         "Connected. OAuth tokens are stored in your OS Keychain and injected only by the host proxy.",
                         "已连接。OAuth 令牌存储在系统密钥链中，仅由宿主代理注入请求头。",
                         "已連線。OAuth 權杖儲存在系統鑰匙圈中，僅由宿主代理注入請求標頭。",
                     )
                     .to_owned(),
+                (false, Some(label)) => locale.tr_fmt(
+                    "Connected as {label}. OAuth tokens are stored on the remote runtime host and injected only by the host proxy.",
+                    "已连接账号 {label}。OAuth 令牌保存在远程运行时宿主机，仅由宿主代理注入请求头。",
+                    "已連線帳號 {label}。OAuth 權杖儲存在遠端執行階段主機，僅由主機代理注入請求標頭。",
+                    &[("label", label.to_owned())],
+                ),
+                (false, None) => locale
+                    .tr(
+                        "Connected. OAuth tokens are stored on the remote runtime host and injected only by the host proxy.",
+                        "已连接。OAuth 令牌保存在远程运行时宿主机，仅由宿主代理注入请求头。",
+                        "已連線。OAuth 權杖儲存在遠端執行階段主機，僅由主機代理注入請求標頭。",
+                    )
+                    .to_owned(),
             }
-        } else {
+        } else if oauth.grant_flow == vibex_core::PluginOAuthGrantFlow::ClientCredentials {
+            locale.tr_fmt(
+                "Connect {provider} directly using the configured Client ID and Client Secret (OAuth 2.0 client_credentials).",
+                "使用已配置的 Client ID 与 Client Secret 直接获取 {provider} 访问令牌（OAuth 2.0 client_credentials）。",
+                "使用已設定的 Client ID 與 Client Secret 直接取得 {provider} 存取權杖（OAuth 2.0 client_credentials）。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else if oauth.grant_flow == vibex_core::PluginOAuthGrantFlow::DeviceCode {
+            locale.tr_fmt(
+                "Sign in to {provider} with a one-time device code in your browser (works on desktop and headless servers).",
+                "通过一次性设备码在浏览器中完成 {provider} 授权（同时支持桌面与无头服务端）。",
+                "透過一次性裝置碼在瀏覽器中完成 {provider} 授權（同時支援桌面與無頭伺服器）。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else if oauth.redirect_mode == vibex_core::PluginOAuthRedirectMode::CustomScheme {
+            locale.tr_fmt(
+                "Authorize {provider} in your browser using the vibex:// custom callback URL.",
+                "通过浏览器与 vibex:// 自定义协议回调完成 {provider} 授权。",
+                "透過瀏覽器與 vibex:// 自訂協定回呼完成 {provider} 授權。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else if is_local {
             locale.tr_fmt(
                 "Authorize {provider} via your browser (local loopback callback) or configure an API token below.",
                 "通过浏览器完成 {provider} 授权（本地回环回调），或在下方手动配置 API Token。",
                 "透過瀏覽器完成 {provider} 授權（本機迴圈回呼），或在下方手動設定 API Token。",
+                &[("provider", oauth.provider_name.clone())],
+            )
+        } else {
+            locale.tr_fmt(
+                "Authorize {provider} via your browser; tokens are exchanged and stored securely on the remote runtime host.",
+                "通过本机浏览器完成 {provider} 授权，令牌将直接交换并安全保存在远程运行时宿主机。",
+                "透過本機瀏覽器完成 {provider} 授權，權杖將直接交換並安全儲存在遠端執行階段主機。",
                 &[("provider", oauth.provider_name.clone())],
             )
         };
@@ -1161,7 +1325,7 @@ fn render_settings_tab(
                 .child(secondary_btn(
                     locale.tr("Disconnect", "断开连接", "中斷連線"),
                     None,
-                    !is_local,
+                    false,
                     false,
                     28.0,
                     theme,
@@ -1181,7 +1345,7 @@ fn render_settings_tab(
                     &[("provider", oauth.provider_name.clone())],
                 ),
                 Some(icons::check()),
-                !is_local,
+                false,
                 28.0,
                 theme,
                 move || {
@@ -1487,6 +1651,252 @@ fn render_settings_tab(
         ));
     }
 
+    // Scheduled polling triggers (`contributes.schedules`) with per-schedule enable switches.
+    if !plugin.manifest.contributes.schedules.is_empty() {
+        let mut schedule_rows: Vec<AnyElement> = Vec::new();
+        for sched in &plugin.manifest.contributes.schedules {
+            let setting_key = vibex_core::plugin_schedule_enabled_setting_key(&sched.id);
+            let enabled_now = detail
+                .settings
+                .iter()
+                .find(|s| s.setting_key == setting_key)
+                .and_then(|s| s.value.as_bool())
+                .unwrap_or(sched.enabled_by_default);
+            let pid_sched = pid.clone();
+            let b_sched = bridge.clone();
+            let subtitle = locale.tr_fmt(
+                "Runs tool `{tool}` every {secs}s",
+                "每 {secs} 秒调用工具 `{tool}`",
+                "每 {secs} 秒呼叫工具 `{tool}`",
+                &[
+                    ("tool", sched.tool_name.clone()),
+                    ("secs", sched.interval_secs.max(60).to_string()),
+                ],
+            );
+            let title = if sched.description.trim().is_empty() {
+                sched.id.clone()
+            } else {
+                sched.description.trim().to_owned()
+            };
+            schedule_rows.push(setting_row(
+                title,
+                Some(subtitle),
+                toggle_switch(enabled_now, false, theme, move || {
+                    let mut values = BTreeMap::new();
+                    values.insert(setting_key.clone(), Value::Bool(!enabled_now));
+                    b_sched.send(ManagementCommand::SavePluginSettings {
+                        plugin_id: pid_sched.clone(),
+                        values,
+                    });
+                }),
+                false,
+                false,
+                theme,
+            ));
+        }
+        col = col.child(section_card(
+            Some(locale.tr(
+                "Scheduled triggers",
+                "定时轮询触发器",
+                "定時輪詢觸發器",
+            )),
+            Some(locale.tr(
+                "Runs only while this plugin is enabled. Minimum interval is 60 seconds with automatic failure backoff.",
+                "仅在插件启用时运行；最小间隔 60 秒，失败时自动退避。",
+                "僅在外掛啟用時執行；最小間隔 60 秒，失敗時自動退避。",
+            )),
+            None,
+            schedule_rows,
+            theme,
+        ));
+    }
+
+    // Inbound webhooks (`contributes.webhooks`) summary with route path & secret readiness.
+    if !plugin.manifest.contributes.webhooks.is_empty() {
+        let mut webhook_rows: Vec<AnyElement> = Vec::new();
+        for hook in &plugin.manifest.contributes.webhooks {
+            let route_path = format!("/webhooks/plugins/{}/{}", plugin.slug, hook.id);
+            let secret_ready = detail
+                .secrets
+                .iter()
+                .any(|s| s.setting_key == hook.secret_setting && s.setup_state == "configured");
+            let auth_label = match hook.auth_kind {
+                vibex_core::PluginWebhookAuthKind::HmacSha256 => "HMAC-SHA256",
+                vibex_core::PluginWebhookAuthKind::BearerToken => "Bearer",
+                vibex_core::PluginWebhookAuthKind::StaticHeader => "Header",
+            };
+            let badge_color = if secret_ready {
+                theme.success
+            } else {
+                theme.warning
+            };
+            let badge_text = if secret_ready {
+                locale.tr("Secret ready", "签名密钥已就绪", "簽章金鑰已就緒")
+            } else {
+                locale.tr("Secret required", "需先配置签名密钥", "需先設定簽章金鑰")
+            };
+            let title = if hook.description.trim().is_empty() {
+                hook.id.clone()
+            } else {
+                hook.description.trim().to_owned()
+            };
+            let desc = format!(
+                "POST {route_path} · {auth_label} · secret: {}",
+                hook.secret_setting
+            );
+            webhook_rows.push(setting_row(
+                title,
+                Some(desc),
+                status_pill(badge_text, badge_color, true, theme).into_element(),
+                false,
+                false,
+                theme,
+            ));
+        }
+        col = col.child(section_card(
+            Some(locale.tr("Inbound webhooks", "入站 Webhook", "入站 Webhook")),
+            Some(locale.tr(
+                "Served on vibex-server when --webhook-bind is enabled. Payloads are signature-verified before reaching the plugin sandbox.",
+                "由开启 --webhook-bind 的 vibex-server 接收；所有请求先经宿主常量时间验签后再投递至插件沙箱。",
+                "由開啟 --webhook-bind 的 vibex-server 接收；所有請求先經主機常數時間驗簽後再投遞至外掛沙盒。",
+            )),
+            None,
+            webhook_rows,
+            theme,
+        ));
+    }
+
+    // Per-Agent enablement matrices for MCP servers & Skills projected by this plugin.
+    let owner_tag = format!("plugin:{}", plugin.plugin_id.as_str());
+    let owned_mcps: Vec<&vibex_core::McpServer> = snap
+        .mcp
+        .servers
+        .iter()
+        .filter(|s| s.tags.iter().any(|t| t == &owner_tag))
+        .collect();
+    let owned_skills: Vec<&vibex_core::Skill> = snap
+        .skills
+        .skills
+        .iter()
+        .filter(|s| s.tags.iter().any(|t| t == &owner_tag))
+        .collect();
+
+    if !owned_mcps.is_empty() || !owned_skills.is_empty() {
+        let added_agents: Vec<&crate::bridge::AgentTargetInfo> =
+            snap.agents.iter().filter(|a| a.added).collect();
+        let mcp_busy = snap.mcp.busy_action.is_some();
+        for server in owned_mcps {
+            let server_id = server.id.as_str().to_string();
+            let matrix_rows: Vec<MatrixAgentRow> = added_agents
+                .iter()
+                .map(|agent| {
+                    let entry = server
+                        .agent_matrix
+                        .iter()
+                        .find(|m| m.agent_id.as_str() == agent.id);
+                    MatrixAgentRow {
+                        agent_id: agent.id.clone(),
+                        display_name: agent.display_name.clone(),
+                        brand_identity: agent.brand_identity.clone(),
+                        enabled: entry.is_some_and(|e| e.enabled),
+                        source_kind: entry.map(|e| e.source_kind),
+                    }
+                })
+                .collect();
+            let id_one = server_id.clone();
+            let b_one = bridge.clone();
+            let id_all = server_id;
+            let b_all = bridge.clone();
+            col = col.child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        text(format!("MCP · {}", server.display_name))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_secondary),
+                    )
+                    .child(agent_enablement_matrix_card(
+                        matrix_rows,
+                        mcp_busy,
+                        locale,
+                        theme,
+                        move |agent_id, enabled| {
+                            b_one.send(ManagementCommand::SetMcpAgentEnabled {
+                                id: id_one.clone(),
+                                agent_id,
+                                enabled,
+                            });
+                        },
+                        move |enabled| {
+                            b_all.send(ManagementCommand::SetMcpAllAgentsEnabled {
+                                id: id_all.clone(),
+                                enabled,
+                            });
+                        },
+                    )),
+            );
+        }
+
+        let skill_busy = snap.skills.busy_action.is_some();
+        for skill in owned_skills {
+            let skill_id = skill.id.as_str().to_string();
+            let matrix_rows: Vec<MatrixAgentRow> = added_agents
+                .iter()
+                .map(|agent| {
+                    let entry = skill
+                        .agent_matrix
+                        .iter()
+                        .find(|m| m.agent_id.as_str() == agent.id);
+                    MatrixAgentRow {
+                        agent_id: agent.id.clone(),
+                        display_name: agent.display_name.clone(),
+                        brand_identity: agent.brand_identity.clone(),
+                        enabled: entry.is_some_and(|e| e.enabled),
+                        source_kind: entry.map(|e| e.source_kind),
+                    }
+                })
+                .collect();
+            let id_one = skill_id.clone();
+            let b_one = bridge.clone();
+            let id_all = skill_id;
+            let b_all = bridge.clone();
+            col = col.child(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        text(format!("Skill · {}", skill.display_name))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.fg_secondary),
+                    )
+                    .child(agent_enablement_matrix_card(
+                        matrix_rows,
+                        skill_busy,
+                        locale,
+                        theme,
+                        move |agent_id, enabled| {
+                            b_one.send(ManagementCommand::SetSkillAgentEnabled {
+                                id: id_one.clone(),
+                                agent_id,
+                                enabled,
+                            });
+                        },
+                        move |enabled| {
+                            b_all.send(ManagementCommand::SetSkillAllAgentsEnabled {
+                                id: id_all.clone(),
+                                enabled,
+                            });
+                        },
+                    )),
+            );
+        }
+    }
+
     col.into_element()
 }
 
@@ -1498,7 +1908,16 @@ fn render_permissions_tab(
     bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let keys = manifest.capabilities.canonical_keys();
-    if keys.is_empty() {
+    let has_stdio_mcp = manifest
+        .contributes
+        .mcp_servers
+        .iter()
+        .any(|s| s.transport.eq_ignore_ascii_case("stdio"));
+    let has_private_network = !manifest.capabilities.network.private_hosts.is_empty();
+    let has_event_triggers = !manifest.contributes.webhooks.is_empty()
+        || !manifest.contributes.schedules.is_empty()
+        || !manifest.contributes.im_channels.is_empty();
+    if keys.is_empty() && !has_stdio_mcp && !has_event_triggers {
         return empty_state(
             icons::shield_check(),
             locale.tr("No special permissions required", "无需特殊权限", "無需特殊權限"),
@@ -1555,6 +1974,36 @@ fn render_permissions_tab(
     }
 
     let mut col = view().w_full().flex_col().gap(px(14.0));
+    if has_stdio_mcp {
+        col = col.child(callout_banner(
+            icons::shield_alert(),
+            locale
+                .tr(
+                    "Local stdio MCP process: executes outside the QuickJS sandbox with scrubbed environment variables and OS sandboxing when available. Only enable trusted plugins.",
+                    "本地 stdio MCP 子进程：运行在 QuickJS 沙箱之外（宿主会剥离敏感环境变量并在支持平台上启用系统沙箱）。请仅对可信插件启用。",
+                    "本地 stdio MCP 子程序：執行於 QuickJS 沙盒之外（宿主會剝離敏感環境變數並在支援平台上啟用系統沙盒）。請僅對可信外掛啟用。",
+                )
+                .to_string(),
+            theme.warning,
+            None,
+            theme,
+        ));
+    }
+    if has_private_network {
+        col = col.child(callout_banner(
+            icons::shield_alert(),
+            locale
+                .tr(
+                    "Private / LAN network access: this plugin requests access to self-hosted or internal hosts. Cloud instance metadata endpoints remain blocked.",
+                    "内网 / 自托管网络访问：该插件申请访问内网或自托管主机。云元数据高危地址仍将被强制拦截。",
+                    "內網 / 自託管網路存取：該外掛申請存取內網或自託管主機。雲端中繼資料高危位址仍將被強制攔截。",
+                )
+                .to_string(),
+            theme.warning,
+            None,
+            theme,
+        ));
+    }
     if !read_rows.is_empty() {
         col = col.child(section_card(
             Some(locale.tr("Read", "只读权限", "唯讀權限")),
@@ -1801,13 +2250,100 @@ fn render_versions_tab(
     .into_element()
 }
 
+fn format_plugin_diagnostics_clipboard_text(
+    detail: &PluginDetailResponse,
+    runtime_diagnostics: Option<&PluginRuntimeDiagnosticsView>,
+) -> String {
+    let p = &detail.plugin;
+    let mut lines = vec![
+        format!("plugin_id: {}", p.plugin_id.as_str()),
+        format!("version: {}", p.installed_version),
+        format!("lifecycle_state: {:?}", p.lifecycle_state),
+        format!("source_kind: {:?}", p.source_kind),
+        format!("content_sha256: {}", p.active_content_sha256),
+    ];
+    if let Some(code) = p.last_error_code.as_deref() {
+        lines.push(format!(
+            "last_error: {code}: {}",
+            p.last_error_message.as_deref().unwrap_or_default()
+        ));
+    }
+    if let Some(rt) = runtime_diagnostics {
+        lines.push(format!(
+            "mounts: active={} total={}",
+            rt.active_mounts, rt.total_mounts
+        ));
+        lines.push(format!(
+            "rpc: allowed={} denied={}",
+            rt.rpc_allowed_count, rt.rpc_denied_count
+        ));
+        lines.push(format!(
+            "reloads: {} errors: {}",
+            rt.reload_count, rt.error_count
+        ));
+        if let Some(err) = rt.last_error.as_deref() {
+            lines.push(format!("last_sandbox_error: {err}"));
+        }
+        if !rt.recent_logs.is_empty() {
+            lines.push("--- recent_logs ---".to_owned());
+            for entry in rt.recent_logs.iter().rev().take(30) {
+                lines.push(format!(
+                    "[{}] ({}) {}: {}",
+                    entry.level, entry.source, entry.code, entry.message
+                ));
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 fn render_diagnostics_tab(
     detail: &PluginDetailResponse,
     runtime_diagnostics: Option<&PluginRuntimeDiagnosticsView>,
     locale: NshLocale,
     theme: NshTheme,
+    bridge: Arc<ManagementBridge>,
 ) -> AnyElement {
     let p: &InstalledPlugin = &detail.plugin;
+    let pid = p.plugin_id.as_str().to_string();
+    let copy_payload = format_plugin_diagnostics_clipboard_text(detail, runtime_diagnostics);
+    let has_logs = runtime_diagnostics.is_some_and(|rt| !rt.recent_logs.is_empty());
+    let pid_copy = pid.clone();
+    let b_copy = bridge.clone();
+    let pid_clear = pid;
+    let b_clear = bridge;
+    let diag_actions = view()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(secondary_btn(
+            locale.tr("Copy diagnostics", "复制诊断信息", "複製診斷資訊"),
+            Some(icons::copy()),
+            false,
+            false,
+            26.0,
+            theme,
+            move || {
+                b_copy.send(ManagementCommand::CopyPluginDiagnostics {
+                    plugin_id: pid_copy.clone(),
+                    payload: copy_payload.clone(),
+                });
+            },
+        ))
+        .child(ghost_btn(
+            locale.tr("Clear logs", "清空日志", "清除日誌"),
+            Some(icons::trash()),
+            false,
+            !has_logs,
+            26.0,
+            theme,
+            move || {
+                b_clear.send(ManagementCommand::ClearPluginDiagnostics {
+                    plugin_id: pid_clear.clone(),
+                });
+            },
+        ))
+        .into_element();
     let mut rows = vec![
         kv_row(
             locale.tr("Lifecycle state", "运行状态", "執行狀態"),
@@ -1911,7 +2447,7 @@ fn render_diagnostics_tab(
     let mut col = view().w_full().flex_col().gap(px(14.0)).child(section_card(
         Some(locale.tr("Runtime diagnostics", "运行时诊断", "執行階段診斷")),
         None,
-        None,
+        Some(diag_actions),
         rows,
         theme,
     ));

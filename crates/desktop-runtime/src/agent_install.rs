@@ -271,25 +271,27 @@ impl InstallProgressReporter {
         force: bool,
     ) {
         let now_instant = Instant::now();
-        if !force
-            && let Ok(guard) = self.last_emit.lock()
-            && let Some(prev) = *guard
         {
-            let same_phase = prev.stage == stage && prev.activity == activity;
-            let same_pct = prev.percent == percent;
-            let bytes_delta = match (downloaded_bytes, prev.downloaded_bytes) {
-                (Some(curr), Some(prev_bytes)) => curr.saturating_sub(prev_bytes),
-                _ => 0,
-            };
-            if same_phase
-                && same_pct
-                && bytes_delta < DOWNLOAD_PROGRESS_EMIT_MIN_BYTES
-                && now_instant.duration_since(prev.emitted_at) < DOWNLOAD_PROGRESS_EMIT_MIN_INTERVAL
-            {
-                return;
+            let mut guard = self
+                .last_emit
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !force && let Some(prev) = *guard {
+                let same_phase = prev.stage == stage && prev.activity == activity;
+                let same_pct = prev.percent == percent;
+                let bytes_delta = match (downloaded_bytes, prev.downloaded_bytes) {
+                    (Some(curr), Some(prev_bytes)) => curr.saturating_sub(prev_bytes),
+                    _ => 0,
+                };
+                if same_phase
+                    && same_pct
+                    && bytes_delta < DOWNLOAD_PROGRESS_EMIT_MIN_BYTES
+                    && now_instant.duration_since(prev.emitted_at)
+                        < DOWNLOAD_PROGRESS_EMIT_MIN_INTERVAL
+                {
+                    return;
+                }
             }
-        }
-        if let Ok(mut guard) = self.last_emit.lock() {
             *guard = Some(LastProgressEmit {
                 stage,
                 activity,
@@ -2405,7 +2407,7 @@ impl AgentInstallService {
         let _guard = self.acquire_operation("shared:registry".into()).await;
         let cache_path = self.root.join("registry/registry.json");
         let metadata_path = self.root.join("registry/metadata.json");
-        let cached = fs::read(&cache_path).ok();
+        let cached = read_registry_cache_bytes(&cache_path);
         let refreshed_while_waiting = force
             && cached.is_some()
             && registry_cache_fetched_at_ms(&metadata_path)
@@ -5955,6 +5957,8 @@ fn validate_canonical_npm_tarball_source(
     Ok(expected)
 }
 
+const MAX_NPM_PACKAGE_LOCK_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 fn verify_npm_lock(
     root: &Path,
     package: &str,
@@ -5962,7 +5966,11 @@ fn verify_npm_lock(
     integrity: &str,
     resolved: &str,
 ) -> VibexResult<()> {
-    let lock_bytes = fs::read(root.join("package-lock.json")).map_err(|error| {
+    let lock_bytes = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join("package-lock.json"),
+        MAX_NPM_PACKAGE_LOCK_FILE_BYTES,
+    )
+    .map_err(|error| {
         storage_error(
             "agent_npm_lock_missing",
             "npm did not produce a package lock",
@@ -6158,13 +6166,23 @@ fn managed_claude_sdk_binary(root: &Path) -> Option<String> {
         .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
+const MAX_INSTALL_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
+
 fn read_install_manifest(root: &Path) -> Option<InstallManifest> {
-    let bytes = fs::read(root.join("vibex-install.json")).ok()?;
+    let bytes = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join("vibex-install.json"),
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
 fn load_installed_agent(root: &Path, expected_fingerprint: &str) -> VibexResult<InstalledAgent> {
-    let bytes = fs::read(root.join("vibex-install.json")).map_err(|error| {
+    let bytes = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join("vibex-install.json"),
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .map_err(|error| {
         storage_error(
             "agent_install_manifest_missing",
             "managed Agent manifest could not be read",
@@ -6339,10 +6357,13 @@ fn managed_uvx_runtime_dependencies_are_current(
     let Some(root) = record.install_root.as_deref().map(Path::new) else {
         return false;
     };
-    fs::read(root.join("vibex-install.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<InstallManifest>(&bytes).ok())
-        .is_some_and(|manifest| manifest.runtime_dependencies == expected)
+    crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join("vibex-install.json"),
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<InstallManifest>(&bytes).ok())
+    .is_some_and(|manifest| manifest.runtime_dependencies == expected)
 }
 
 fn windows_npm_installation_is_current(record: &AgentManagedInstallationRecord) -> bool {
@@ -6360,12 +6381,18 @@ fn windows_npm_installation_is_current(record: &AgentManagedInstallationRecord) 
         .args
         .first()
         .is_some_and(|script| Path::new(script) == launcher.as_path());
-    let launcher_is_current = fs::read_to_string(&launcher)
-        .ok()
-        .is_some_and(|source| source.contains(NPM_WINDOWS_CHILD_PROCESS_HOOK_NAME));
-    let hook_is_current = fs::read(root.join(NPM_WINDOWS_CHILD_PROCESS_HOOK_NAME))
-        .ok()
-        .is_some_and(|source| source == NPM_WINDOWS_CHILD_PROCESS_HOOK_SOURCE.as_bytes());
+    let launcher_is_current = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        &launcher,
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .ok()
+    .is_some_and(|source| source.contains(NPM_WINDOWS_CHILD_PROCESS_HOOK_NAME));
+    let hook_is_current = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join(NPM_WINDOWS_CHILD_PROCESS_HOOK_NAME),
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .ok()
+    .is_some_and(|source| source == NPM_WINDOWS_CHILD_PROCESS_HOOK_SOURCE.as_bytes());
     launcher_is_active && launcher_is_current && hook_is_current
 }
 
@@ -6384,9 +6411,12 @@ fn windows_uvx_installation_is_current(record: &AgentManagedInstallationRecord) 
         .args
         .first()
         .is_some_and(|script| Path::new(script) == launcher.as_path());
-    let launcher_is_current = fs::read_to_string(&launcher)
-        .ok()
-        .is_some_and(|source| source.contains(UVX_WINDOWS_SUBPROCESS_HOOK_MARKER));
+    let launcher_is_current = crate::bounded_fs::read_regular_file_to_string_nofollow_bounded(
+        &launcher,
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .ok()
+    .is_some_and(|source| source.contains(UVX_WINDOWS_SUBPROCESS_HOOK_MARKER));
     launcher_is_active && launcher_is_current
 }
 
@@ -6399,10 +6429,13 @@ fn installation_files_are_usable(record: &AgentManagedInstallationRecord) -> boo
 }
 
 fn installed_distribution_kind(root: &Path) -> Option<AgentManagedDistributionKind> {
-    fs::read(root.join("vibex-install.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<InstallManifest>(&bytes).ok())
-        .map(|manifest| manifest.distribution_kind)
+    crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join("vibex-install.json"),
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<InstallManifest>(&bytes).ok())
+    .map(|manifest| manifest.distribution_kind)
 }
 
 fn record_matches_distribution(
@@ -6470,7 +6503,11 @@ fn release_version(value: &str) -> Option<semver::Version> {
 }
 
 fn read_manifest_runtime_version(root: &Path) -> Option<String> {
-    let bytes = fs::read(root.join("vibex-install.json")).ok()?;
+    let bytes = crate::bounded_fs::read_regular_file_nofollow_bounded(
+        &root.join("vibex-install.json"),
+        MAX_INSTALL_MANIFEST_FILE_BYTES,
+    )
+    .ok()?;
     let manifest = serde_json::from_slice::<InstallManifest>(&bytes).ok()?;
     manifest.runtime_version
 }
@@ -6824,6 +6861,38 @@ fn extract_tar_with_strip(
     destination: &Path,
     strip_components: usize,
 ) -> VibexResult<()> {
+    extract_tar_with_strip_and_limit(
+        reader,
+        destination,
+        strip_components,
+        ARCHIVE_MAX_UNPACKED_BYTES,
+    )
+}
+
+fn create_archive_output_file(path: &Path) -> io::Result<File> {
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to overwrite symlink at archive output path",
+        ));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
+}
+
+fn extract_tar_with_strip_and_limit(
+    reader: impl Read,
+    destination: &Path,
+    strip_components: usize,
+    max_unpacked_bytes: u64,
+) -> VibexResult<()> {
     // On Windows, archives such as DeepSeek Harness's standalone runtime carry
     // nested paths that exceed the legacy 260-character MAX_PATH ceiling.
     // Canonicalizing the destination directory yields an extended-length
@@ -6843,92 +6912,186 @@ fn extract_tar_with_strip(
     #[cfg(not(windows))]
     let destination = destination.to_path_buf();
 
-    let mut archive = tar::Archive::new(reader);
-    let entries = archive.entries().map_err(|error| {
-        storage_error(
-            "agent_archive_read_failed",
-            "Agent tar archive could not be read",
-            error,
-        )
-    })?;
-    let mut entry_count = 0_usize;
-    let mut unpacked_bytes = 0_u64;
-    for entry in entries {
-        let mut entry = entry.map_err(|error| {
+    let max_stream_bytes = max_unpacked_bytes
+        .saturating_mul(2)
+        .saturating_add(16 * 1024 * 1024);
+    let limited = reader.take(max_stream_bytes.saturating_add(1));
+    let mut archive = tar::Archive::new(limited);
+    let mut loop_error: Option<VibexError> = None;
+    {
+        let entries = archive.entries().map_err(|error| {
             storage_error(
-                "agent_archive_entry_invalid",
-                "Agent tar entry was invalid",
+                "agent_archive_read_failed",
+                "Agent tar archive could not be read",
                 error,
             )
         })?;
-        entry_count = entry_count.saturating_add(1);
-        check_archive_budget(entry_count, unpacked_bytes)?;
-        let relative = entry.path().map_err(|error| {
-            storage_error(
-                "agent_archive_path_invalid",
-                "Agent tar entry path was invalid",
-                error,
-            )
-        })?;
-        let kind = entry.header().entry_type();
-        let relative = match safe_relative_path(&relative.to_string_lossy(), "archive entry") {
-            Ok(relative) => relative,
-            // Release tarballs commonly begin with a `./` directory record. It has no
-            // destination-relative name, but is safe to ignore as a directory only.
-            Err(_error)
-                if kind.is_dir()
-                    && relative
-                        .components()
-                        .all(|component| matches!(component, Component::CurDir)) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let relative = if strip_components > 0 {
-            let stripped: PathBuf = relative.components().skip(strip_components).collect();
-            if stripped.as_os_str().is_empty() {
-                continue;
-            }
-            stripped
-        } else {
-            relative
-        };
-        let output = destination.join(relative);
-        if kind.is_dir() {
-            fs::create_dir_all(&output).map_err(|error| {
-                storage_error(
-                    "agent_archive_directory_failed",
-                    "Agent archive directory could not be created",
-                    error,
-                )
-            })?;
-        } else if kind.is_file() {
-            unpacked_bytes = unpacked_bytes.checked_add(entry.size()).ok_or_else(|| {
-                VibexError::validation(
-                    "agent_archive_unpacked_too_large",
-                    "Agent archive expanded beyond the allowed size",
-                )
-            })?;
-            check_archive_budget(entry_count, unpacked_bytes)?;
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
+        let mut entry_count = 0_usize;
+        let mut unpacked_bytes = 0_u64;
+        for entry in entries {
+            let mut entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    loop_error = Some(storage_error(
+                        "agent_archive_entry_invalid",
+                        "Agent tar entry was invalid",
+                        error,
+                    ));
+                    break;
+                }
+            };
+            entry_count = entry_count.saturating_add(1);
+            check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
+            let relative = match entry.path() {
+                Ok(path) => path,
+                Err(error) => {
+                    loop_error = Some(storage_error(
+                        "agent_archive_path_invalid",
+                        "Agent tar entry path was invalid",
+                        error,
+                    ));
+                    break;
+                }
+            };
+            let kind = entry.header().entry_type();
+            let relative = match safe_relative_path(&relative.to_string_lossy(), "archive entry") {
+                Ok(relative) => relative,
+                // Release tarballs commonly begin with a `./` directory record. It has no
+                // destination-relative name, but is safe to ignore as a directory only.
+                Err(_error)
+                    if kind.is_dir()
+                        && relative
+                            .components()
+                            .all(|component| matches!(component, Component::CurDir)) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let relative = if strip_components > 0 {
+                let stripped: PathBuf = relative.components().skip(strip_components).collect();
+                if stripped.as_os_str().is_empty() {
+                    continue;
+                }
+                stripped
+            } else {
+                relative
+            };
+            let output = destination.join(relative);
+            if kind.is_dir() {
+                fs::create_dir_all(&output).map_err(|error| {
                     storage_error(
                         "agent_archive_directory_failed",
                         "Agent archive directory could not be created",
                         error,
                     )
                 })?;
-            }
-            entry.unpack(&output).map_err(|error| {
-                storage_error(
+            } else if kind.is_file() {
+                let declared_size = entry.size();
+                let prospective_bytes =
+                    unpacked_bytes.checked_add(declared_size).ok_or_else(|| {
+                        VibexError::validation(
+                            "agent_archive_unpacked_too_large",
+                            "Agent archive expanded beyond the allowed size",
+                        )
+                    })?;
+                check_archive_budget_with_limit(
+                    entry_count,
+                    prospective_bytes,
+                    max_unpacked_bytes,
+                )?;
+                let remaining_budget = max_unpacked_bytes.saturating_sub(unpacked_bytes);
+                if let Some(parent) = output.parent() {
+                    fs::create_dir_all(parent).map_err(|error| {
+                        storage_error(
+                            "agent_archive_directory_failed",
+                            "Agent archive directory could not be created",
+                            error,
+                        )
+                    })?;
+                }
+                let mut output_file = create_archive_output_file(&output).map_err(|error| {
+                    storage_error(
+                        "agent_archive_extract_failed",
+                        "Agent tar entry could not be extracted",
+                        error,
+                    )
+                })?;
+                let actual_bytes = match copy_bounded_to_budget(
+                    &mut entry,
+                    &mut output_file,
+                    remaining_budget,
                     "agent_archive_extract_failed",
                     "Agent tar entry could not be extracted",
-                    error,
-                )
-            })?;
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        drop(output_file);
+                        let _ = fs::remove_file(&output);
+                        loop_error = Some(error);
+                        break;
+                    }
+                };
+                #[cfg(unix)]
+                if let Ok(mode) = entry.header().mode() {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let sanitized_mode = mode & 0o777;
+                    if sanitized_mode != 0
+                        && let Err(error) =
+                            output_file.set_permissions(fs::Permissions::from_mode(sanitized_mode))
+                    {
+                        drop(output_file);
+                        let _ = fs::remove_file(&output);
+                        return Err(storage_error(
+                            "agent_archive_extract_failed",
+                            "Agent tar entry permissions could not be applied",
+                            error,
+                        ));
+                    }
+                }
+                drop(output_file);
+                let charged_bytes = actual_bytes.max(declared_size);
+                unpacked_bytes = unpacked_bytes.checked_add(charged_bytes).ok_or_else(|| {
+                    VibexError::validation(
+                        "agent_archive_unpacked_too_large",
+                        "Agent archive expanded beyond the allowed size",
+                    )
+                })?;
+                check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
+            } else if entry.size() > max_unpacked_bytes.saturating_sub(unpacked_bytes) {
+                return Err(VibexError::validation(
+                    "agent_archive_unpacked_too_large",
+                    "Agent archive expanded beyond the allowed size",
+                ));
+            }
         }
     }
+
+    let mut limited = archive.into_inner();
+    if limited.limit() == 0 {
+        return Err(VibexError::validation(
+            "agent_archive_unpacked_too_large",
+            "Agent archive expanded beyond the allowed size",
+        ));
+    }
+    if let Some(error) = loop_error {
+        return Err(error);
+    }
+
+    let drain_result = io::copy(&mut limited, &mut io::sink());
+    if limited.limit() == 0 {
+        return Err(VibexError::validation(
+            "agent_archive_unpacked_too_large",
+            "Agent archive expanded beyond the allowed size",
+        ));
+    }
+    drain_result.map_err(|error| {
+        storage_error(
+            "agent_archive_read_failed",
+            "Agent tar archive could not be read",
+            error,
+        )
+    })?;
     Ok(())
 }
 
@@ -6936,6 +7099,20 @@ fn extract_zip_with_progress(
     archive: &Path,
     destination: &Path,
     on_progress: Option<ExtractProgressCallback>,
+) -> VibexResult<()> {
+    extract_zip_with_progress_and_limit(
+        archive,
+        destination,
+        on_progress,
+        ARCHIVE_MAX_UNPACKED_BYTES,
+    )
+}
+
+fn extract_zip_with_progress_and_limit(
+    archive: &Path,
+    destination: &Path,
+    on_progress: Option<ExtractProgressCallback>,
+    max_unpacked_bytes: u64,
 ) -> VibexResult<()> {
     let file = open_archive(archive)?;
     let mut archive = zip::ZipArchive::new(file).map_err(|error| {
@@ -6945,7 +7122,8 @@ fn extract_zip_with_progress(
     let total_entries = archive.len() as u64;
     let mut unpacked_bytes = 0_u64;
     for index in 0..archive.len() {
-        check_archive_budget(index.saturating_add(1), unpacked_bytes)?;
+        let entry_count = index.saturating_add(1);
+        check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
         let mut entry = archive.by_index(index).map_err(|error| {
             VibexError::validation("agent_zip_entry_invalid", "Agent zip entry was invalid")
                 .with_diagnostic("error", error.to_string())
@@ -6979,13 +7157,15 @@ fn extract_zip_with_progress(
             }
             continue;
         }
-        unpacked_bytes = unpacked_bytes.checked_add(entry.size()).ok_or_else(|| {
+        let declared_size = entry.size();
+        let prospective_bytes = unpacked_bytes.checked_add(declared_size).ok_or_else(|| {
             VibexError::validation(
                 "agent_archive_unpacked_too_large",
                 "Agent archive expanded beyond the allowed size",
             )
         })?;
-        check_archive_budget(index.saturating_add(1), unpacked_bytes)?;
+        check_archive_budget_with_limit(entry_count, prospective_bytes, max_unpacked_bytes)?;
+        let remaining_budget = max_unpacked_bytes.saturating_sub(unpacked_bytes);
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent).map_err(|error| {
                 storage_error(
@@ -6995,33 +7175,51 @@ fn extract_zip_with_progress(
                 )
             })?;
         }
-        let mut output_file = File::create(&output).map_err(|error| {
+        let mut output_file = create_archive_output_file(&output).map_err(|error| {
             storage_error(
                 "agent_zip_output_failed",
                 "Agent zip output file could not be created",
                 error,
             )
         })?;
-        io::copy(&mut entry, &mut output_file).map_err(|error| {
-            storage_error(
-                "agent_zip_extract_failed",
-                "Agent zip entry could not be extracted",
+        let actual_bytes = match copy_bounded_to_budget(
+            &mut entry,
+            &mut output_file,
+            remaining_budget,
+            "agent_zip_extract_failed",
+            "Agent zip entry could not be extracted",
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                drop(output_file);
+                let _ = fs::remove_file(&output);
+                return Err(error);
+            }
+        };
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode()
+            && let Err(error) = {
+                use std::os::unix::fs::PermissionsExt as _;
+                output_file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            }
+        {
+            drop(output_file);
+            let _ = fs::remove_file(&output);
+            return Err(storage_error(
+                "agent_zip_permissions_failed",
+                "Agent zip permissions could not be applied",
                 error,
+            ));
+        }
+        drop(output_file);
+        let charged_bytes = actual_bytes.max(declared_size);
+        unpacked_bytes = unpacked_bytes.checked_add(charged_bytes).ok_or_else(|| {
+            VibexError::validation(
+                "agent_archive_unpacked_too_large",
+                "Agent archive expanded beyond the allowed size",
             )
         })?;
-        #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode() {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&output, fs::Permissions::from_mode(mode & 0o777)).map_err(
-                |error| {
-                    storage_error(
-                        "agent_zip_permissions_failed",
-                        "Agent zip permissions could not be applied",
-                        error,
-                    )
-                },
-            )?;
-        }
+        check_archive_budget_with_limit(entry_count, unpacked_bytes, max_unpacked_bytes)?;
         if let Some(callback) = on_progress.as_ref() {
             callback((index + 1) as u64, total_entries);
         }
@@ -7029,14 +7227,65 @@ fn extract_zip_with_progress(
     Ok(())
 }
 
+fn copy_bounded_to_budget(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    remaining_budget: u64,
+    extract_error_code: &'static str,
+    extract_error_message: &'static str,
+) -> VibexResult<u64> {
+    let mut copied = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        // Read at most `remaining_budget - copied + 1` bytes so we detect
+        // overflow immediately without writing past `remaining_budget`.
+        let max_to_read = remaining_budget
+            .saturating_sub(copied)
+            .saturating_add(1)
+            .min(buffer.len() as u64) as usize;
+        let read = match reader.read(&mut buffer[..max_to_read]) {
+            Ok(0) => return Ok(copied),
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                return Err(storage_error(
+                    extract_error_code,
+                    extract_error_message,
+                    error,
+                ));
+            }
+        };
+        let allowed_to_write = remaining_budget.saturating_sub(copied);
+        if read as u64 > allowed_to_write {
+            return Err(VibexError::validation(
+                "agent_archive_unpacked_too_large",
+                "Agent archive expanded beyond the allowed size",
+            ));
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|error| storage_error(extract_error_code, extract_error_message, error))?;
+        copied = copied.saturating_add(read as u64);
+    }
+}
+
+#[cfg(test)]
 fn check_archive_budget(entry_count: usize, unpacked_bytes: u64) -> VibexResult<()> {
+    check_archive_budget_with_limit(entry_count, unpacked_bytes, ARCHIVE_MAX_UNPACKED_BYTES)
+}
+
+fn check_archive_budget_with_limit(
+    entry_count: usize,
+    unpacked_bytes: u64,
+    max_unpacked_bytes: u64,
+) -> VibexResult<()> {
     if entry_count > ARCHIVE_MAX_ENTRIES {
         return Err(VibexError::validation(
             "agent_archive_too_many_entries",
             "Agent archive contained too many entries",
         ));
     }
-    if unpacked_bytes > ARCHIVE_MAX_UNPACKED_BYTES {
+    if unpacked_bytes > max_unpacked_bytes {
         return Err(VibexError::validation(
             "agent_archive_unpacked_too_large",
             "Agent archive expanded beyond the allowed size",
@@ -7271,6 +7520,13 @@ fn sha256_file(path: &Path) -> VibexResult<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+const MAX_REGISTRY_CACHE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REGISTRY_METADATA_FILE_BYTES: usize = 64 * 1024;
+
+fn read_registry_cache_bytes(path: &Path) -> Option<Vec<u8>> {
+    crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_REGISTRY_CACHE_FILE_BYTES).ok()
+}
+
 fn registry_cache_is_fresh(path: &Path, now: i64) -> bool {
     registry_cache_fetched_at_ms(path)
         .and_then(|fetched_at_ms| now.checked_sub(fetched_at_ms))
@@ -7278,7 +7534,7 @@ fn registry_cache_is_fresh(path: &Path, now: i64) -> bool {
 }
 
 fn registry_cache_fetched_at_ms(path: &Path) -> Option<i64> {
-    fs::read(path)
+    crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_REGISTRY_METADATA_FILE_BYTES)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RegistryCacheMetadata>(&bytes).ok())
         .map(|metadata| metadata.fetched_at_ms)
@@ -9752,5 +10008,635 @@ printf '%s\n' '{"version":"1.2.3","scripts":["test-package"]}'
             config_service.managed_install_progress(&omp).is_none(),
             "dropping InstallProgressGuard must clear live progress"
         );
+    }
+
+    #[test]
+    fn copy_bounded_to_budget_stops_deflate_stream_without_writing_past_cap() {
+        let payload = vec![b'z'; 128 * 1024];
+        let mut compressed = Vec::new();
+        {
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(&mut compressed, flate2::Compression::default());
+            encoder.write_all(&payload).unwrap();
+            encoder.finish().unwrap();
+        }
+        assert!(
+            compressed.len() < 1024,
+            "fixture should represent a high-ratio deflate payload"
+        );
+
+        let mut reader = flate2::read::DeflateDecoder::new(io::Cursor::new(&compressed));
+        let mut out = Vec::new();
+        let err = copy_bounded_to_budget(
+            &mut reader,
+            &mut out,
+            1024,
+            "agent_zip_extract_failed",
+            "Agent zip entry could not be extracted",
+        )
+        .expect_err("deflate stream exceeding budget must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(
+            out.len() <= 1024,
+            "bounded copy must never write past remaining_budget, wrote {}",
+            out.len()
+        );
+
+        let exact_payload = vec![b'k'; 1024];
+        let mut exact_reader = io::Cursor::new(&exact_payload);
+        let mut exact_out = Vec::new();
+        let copied = copy_bounded_to_budget(
+            &mut exact_reader,
+            &mut exact_out,
+            1024,
+            "agent_zip_extract_failed",
+            "Agent zip entry could not be extracted",
+        )
+        .expect("exact-budget payload should succeed");
+        assert_eq!(copied, 1024);
+        assert_eq!(exact_out, exact_payload);
+    }
+
+    #[test]
+    fn extract_zip_enforces_actual_decompressed_byte_cap_for_spoofed_and_normal_deflate_bombs() {
+        use zip::write::SimpleFileOptions;
+        use zip::{CompressionMethod, ZipWriter};
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Single-entry high-ratio deflated ZIP whose decompressed payload (64 KiB)
+        //    exceeds the 1024-byte budget fails cleanly with `agent_archive_unpacked_too_large`.
+        let bomb_zip_path = temp.path().join("deflate-bomb.zip");
+        {
+            let file = File::create(&bomb_zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            writer
+                .start_file(
+                    "bin/bomb.bin",
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(&vec![b'A'; 64 * 1024]).unwrap();
+            writer.finish().unwrap();
+        }
+        let bomb_out = temp.path().join("bomb-out");
+        fs::create_dir_all(&bomb_out).unwrap();
+        let err = extract_zip_with_progress_and_limit(&bomb_zip_path, &bomb_out, None, 1024)
+            .expect_err("deflated ZIP exceeding byte budget must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(
+            !bomb_out.join("bin/bomb.bin").exists(),
+            "oversized ZIP entry must not leave partial files on disk"
+        );
+
+        // 2. Spoofed-header deflated ZIP (claims 16 bytes in LFH + CDH while the
+        //    deflate stream expands to 64 KiB) is rejected and removes any partial output.
+        let mut zip_bytes = fs::read(&bomb_zip_path).unwrap();
+        let spoofed_size = 16_u32.to_le_bytes();
+        let lfh_pos = zip_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x03\x04")
+            .expect("local file header");
+        zip_bytes[lfh_pos + 22..lfh_pos + 26].copy_from_slice(&spoofed_size);
+        let cdh_pos = zip_bytes
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .expect("central directory header");
+        zip_bytes[cdh_pos + 24..cdh_pos + 28].copy_from_slice(&spoofed_size);
+
+        let spoofed_zip_path = temp.path().join("spoofed-bomb.zip");
+        fs::write(&spoofed_zip_path, &zip_bytes).unwrap();
+        {
+            let mut verify = zip::ZipArchive::new(File::open(&spoofed_zip_path).unwrap()).unwrap();
+            assert_eq!(
+                verify.by_index(0).unwrap().size(),
+                16,
+                "spoofed ZIP header should report only 16 uncompressed bytes"
+            );
+        }
+
+        let spoofed_out = temp.path().join("spoofed-out");
+        fs::create_dir_all(&spoofed_out).unwrap();
+        let err = extract_zip_with_progress_and_limit(&spoofed_zip_path, &spoofed_out, None, 1024)
+            .expect_err("spoofed deflate bomb must be rejected without writing past cap");
+        assert!(
+            matches!(
+                err.code.as_str(),
+                "agent_archive_unpacked_too_large" | "agent_zip_extract_failed"
+            ),
+            "unexpected error code: {}",
+            err.code
+        );
+        assert!(
+            !spoofed_out.join("bin/bomb.bin").exists(),
+            "partial extracted file must be removed when extraction aborts"
+        );
+
+        // 3. Multi-entry deflated ZIP whose cumulative payload exceeds the budget.
+        let normal_zip_path = temp.path().join("normal-over-budget.zip");
+        {
+            let file = File::create(&normal_zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            writer.start_file("part1.bin", options).unwrap();
+            writer.write_all(&vec![b'1'; 600]).unwrap();
+            writer.start_file("part2.bin", options).unwrap();
+            writer.write_all(&vec![b'2'; 600]).unwrap();
+            writer.finish().unwrap();
+        }
+        let normal_out = temp.path().join("normal-out");
+        fs::create_dir_all(&normal_out).unwrap();
+        let err = extract_zip_with_progress_and_limit(&normal_zip_path, &normal_out, None, 1024)
+            .expect_err("cumulative deflated ZIP payload over cap must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(!normal_out.join("part2.bin").exists());
+
+        // 4. Exact-budget deflated ZIP succeeds.
+        let exact_zip_path = temp.path().join("exact-budget.zip");
+        let exact_payload = vec![b'E'; 1024];
+        {
+            let file = File::create(&exact_zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            writer
+                .start_file(
+                    "ok.bin",
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .unwrap();
+            writer.write_all(&exact_payload).unwrap();
+            writer.finish().unwrap();
+        }
+        let exact_out = temp.path().join("exact-out");
+        fs::create_dir_all(&exact_out).unwrap();
+        extract_zip_with_progress_and_limit(&exact_zip_path, &exact_out, None, 1024)
+            .expect("exact-budget deflated ZIP should succeed");
+        assert_eq!(fs::read(exact_out.join("ok.bin")).unwrap(), exact_payload);
+    }
+
+    #[test]
+    fn extract_tar_enforces_unpacked_byte_cap_and_preserves_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive_path = temp.path().join("bounded.tar.gz");
+        let payload = vec![b'B'; 4096];
+        {
+            let file = File::create(&archive_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/agent", payload.as_slice())
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let over_dir = temp.path().join("tar-over");
+        fs::create_dir_all(&over_dir).unwrap();
+        let err = extract_tar_with_strip_and_limit(
+            GzDecoder::new(File::open(&archive_path).unwrap()),
+            &over_dir,
+            0,
+            1024,
+        )
+        .expect_err("tar payload exceeding cap must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+        assert!(!over_dir.join("bin/agent").exists());
+
+        let ok_dir = temp.path().join("tar-ok");
+        fs::create_dir_all(&ok_dir).unwrap();
+        extract_tar_with_strip_and_limit(
+            GzDecoder::new(File::open(&archive_path).unwrap()),
+            &ok_dir,
+            0,
+            payload.len() as u64,
+        )
+        .expect("tar payload within cap should extract");
+        assert_eq!(fs::read(ok_dir.join("bin/agent")).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(ok_dir.join("bin/agent"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+    }
+
+    #[test]
+    fn install_progress_reporter_recovers_from_poisoned_last_emit_mutex() {
+        let temp = tempfile::tempdir().unwrap();
+        let db_path = temp.path().join("vibex.db");
+        let config_service = ProviderConfigService::new(&db_path);
+        let agent_id = AgentId::parse("codex").unwrap();
+        let reporter = InstallProgressReporter::new(config_service.clone(), agent_id.clone());
+
+        let _ = std::thread::spawn({
+            let last_emit = Arc::clone(&reporter.last_emit);
+            move || {
+                let _guard = last_emit.lock().unwrap();
+                panic!("intentional last_emit poison");
+            }
+        })
+        .join();
+        assert!(reporter.last_emit.is_poisoned());
+
+        reporter.set_download(
+            AgentManagedInstallStage::DownloadingPackage,
+            AgentManagedInstallActivity::DownloadingPackage,
+            512,
+            Some(1024),
+            false,
+        );
+        let stored = config_service
+            .managed_install_progress(&agent_id)
+            .expect("progress should still be recorded after mutex poison recovery");
+        assert_eq!(stored.percent, Some(50));
+        assert_eq!(stored.downloaded_bytes, Some(512));
+    }
+
+    #[test]
+    fn registry_cache_readers_reject_symlinks_directories_and_oversize_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_path = temp.path().join("registry.json");
+        let meta_path = temp.path().join("metadata.json");
+
+        // Regular valid files succeed.
+        fs::write(&cache_path, br#"{"agents":[]}"#).unwrap();
+        assert_eq!(
+            read_registry_cache_bytes(&cache_path).as_deref(),
+            Some(br#"{"agents":[]}"#.as_slice())
+        );
+        fs::write(&meta_path, br#"{"fetchedAtMs":12345}"#).unwrap();
+        assert_eq!(registry_cache_fetched_at_ms(&meta_path), Some(12345));
+        fs::remove_file(&cache_path).unwrap();
+        fs::remove_file(&meta_path).unwrap();
+
+        // Directories rejected.
+        fs::create_dir_all(&cache_path).unwrap();
+        fs::create_dir_all(&meta_path).unwrap();
+        assert!(read_registry_cache_bytes(&cache_path).is_none());
+        assert!(registry_cache_fetched_at_ms(&meta_path).is_none());
+        fs::remove_dir_all(&cache_path).unwrap();
+        fs::remove_dir_all(&meta_path).unwrap();
+
+        // Oversize metadata file (> MAX_REGISTRY_METADATA_FILE_BYTES) rejected, and oversize cache
+        // file (> MAX_REGISTRY_CACHE_FILE_BYTES) rejected via metadata length cap without huge allocs.
+        let mut huge_meta = String::from(r#"{"fetchedAtMs":12345}"#);
+        huge_meta.push_str(&" ".repeat(MAX_REGISTRY_METADATA_FILE_BYTES + 16));
+        fs::write(&meta_path, huge_meta).unwrap();
+        assert!(registry_cache_fetched_at_ms(&meta_path).is_none());
+        fs::remove_file(&meta_path).unwrap();
+
+        let oversize_cache = fs::File::create(&cache_path).unwrap();
+        oversize_cache
+            .set_len((MAX_REGISTRY_CACHE_FILE_BYTES + 1) as u64)
+            .unwrap();
+        drop(oversize_cache);
+        assert!(read_registry_cache_bytes(&cache_path).is_none());
+        fs::remove_file(&cache_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let external_cache = temp.path().join("external-registry.json");
+            fs::write(&external_cache, br#"{"agents":[]}"#).unwrap();
+            symlink(&external_cache, &cache_path).unwrap();
+            assert!(
+                read_registry_cache_bytes(&cache_path).is_none(),
+                "symlinked registry cache must be rejected via O_NOFOLLOW"
+            );
+
+            let external_meta = temp.path().join("external-metadata.json");
+            fs::write(&external_meta, br#"{"fetchedAtMs":99999}"#).unwrap();
+            symlink(&external_meta, &meta_path).unwrap();
+            assert!(
+                registry_cache_fetched_at_ms(&meta_path).is_none(),
+                "symlinked registry metadata must be rejected via O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_tar_rejects_trailing_zero_padding_bomb_and_oversized_skipped_dir_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let zero_chunk = [0_u8; 64 * 1024];
+
+        // 1. Trailing zero-padding gzip bomb after valid tar EOF blocks (> 16 MiB + 2*budget).
+        let trailing_bomb_path = temp.path().join("trailing-zero-bomb.tar.gz");
+        {
+            let file = File::create(&trailing_bomb_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            let payload = b"ok";
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "bin/ok.txt", payload.as_slice())
+                .unwrap();
+            let mut encoder = builder.into_inner().unwrap();
+            // Write 17 MiB of trailing compressed zeros past the tar EOF blocks.
+            for _ in 0..(17 * 16) {
+                encoder.write_all(&zero_chunk).unwrap();
+            }
+            encoder.finish().unwrap();
+        }
+        let trailing_out = temp.path().join("trailing-out");
+        fs::create_dir_all(&trailing_out).unwrap();
+        let err = extract_tar_with_strip_and_limit(
+            GzDecoder::new(File::open(&trailing_bomb_path).unwrap()),
+            &trailing_out,
+            0,
+            1024,
+        )
+        .expect_err("trailing zero-padding gzip bomb must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+
+        // 2. Oversized skipped directory payload (directory header claiming 17 MiB body).
+        let dir_bomb_path = temp.path().join("dir-payload-bomb.tar.gz");
+        {
+            let file = File::create(&dir_bomb_path).unwrap();
+            let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let dir_payload_len: u64 = 17 * 1024 * 1024;
+            let mut header = tar::Header::new_gnu();
+            header.set_path("spoofed-dir/").unwrap();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_size(dir_payload_len);
+            header.set_cksum();
+            encoder.write_all(header.as_bytes()).unwrap();
+            for _ in 0..(17 * 16) {
+                encoder.write_all(&zero_chunk).unwrap();
+            }
+            encoder.write_all(&[0_u8; 1024]).unwrap();
+            encoder.finish().unwrap();
+        }
+        let dir_bomb_out = temp.path().join("dir-bomb-out");
+        fs::create_dir_all(&dir_bomb_out).unwrap();
+        let err = extract_tar_with_strip_and_limit(
+            GzDecoder::new(File::open(&dir_bomb_path).unwrap()),
+            &dir_bomb_out,
+            0,
+            1024,
+        )
+        .expect_err("oversized skipped directory payload must fail");
+        assert_eq!(err.code, "agent_archive_unpacked_too_large");
+
+        // 3. Normal tar.gz with modest trailing zero padding and duplicate entry still succeeds.
+        let dup_tar_path = temp.path().join("duplicate-entries.tar.gz");
+        {
+            let file = File::create(&dup_tar_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            for content in [b"first-license".as_slice(), b"second-license".as_slice()] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "LICENSE", content)
+                    .unwrap();
+            }
+            let mut encoder = builder.into_inner().unwrap();
+            encoder.write_all(&[0_u8; 10 * 1024]).unwrap();
+            encoder.finish().unwrap();
+        }
+        let dup_out = temp.path().join("dup-out");
+        fs::create_dir_all(&dup_out).unwrap();
+        extract_tar_with_strip_and_limit(
+            GzDecoder::new(File::open(&dup_tar_path).unwrap()),
+            &dup_out,
+            0,
+            1024,
+        )
+        .expect("duplicate entries and modest trailing padding should succeed");
+        assert_eq!(
+            fs::read(dup_out.join("LICENSE")).unwrap(),
+            b"second-license"
+        );
+
+        // 4. On Unix, pre-existing symlinks at extraction targets are refused via O_NOFOLLOW
+        //    in both tar and zip extractors without modifying the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+            let sentinel = temp.path().join("sentinel.txt");
+            fs::write(&sentinel, b"untouched").unwrap();
+
+            let tar_symlink_out = temp.path().join("tar-symlink-out");
+            fs::create_dir_all(&tar_symlink_out).unwrap();
+            symlink(&sentinel, tar_symlink_out.join("LICENSE")).unwrap();
+            let tar_err = extract_tar_with_strip_and_limit(
+                GzDecoder::new(File::open(&dup_tar_path).unwrap()),
+                &tar_symlink_out,
+                0,
+                1024,
+            )
+            .expect_err("tar extraction must refuse pre-existing symlink target");
+            assert_eq!(tar_err.code, "agent_archive_extract_failed");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+
+            let zip_path = temp.path().join("single.zip");
+            {
+                let file = File::create(&zip_path).unwrap();
+                let mut writer = ZipWriter::new(file);
+                writer
+                    .start_file(
+                        "LICENSE",
+                        SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Stored)
+                            .unix_permissions(0o755),
+                    )
+                    .unwrap();
+                writer.write_all(b"zip-license").unwrap();
+                writer.finish().unwrap();
+            }
+            let zip_symlink_out = temp.path().join("zip-symlink-out");
+            fs::create_dir_all(&zip_symlink_out).unwrap();
+            symlink(&sentinel, zip_symlink_out.join("LICENSE")).unwrap();
+            let zip_err =
+                extract_zip_with_progress_and_limit(&zip_path, &zip_symlink_out, None, 1024)
+                    .expect_err("zip extraction must refuse pre-existing symlink target");
+            assert_eq!(zip_err.code, "agent_zip_output_failed");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+        }
+    }
+
+    #[test]
+    fn manifest_readers_reject_symlinks_directories_fifos_and_oversize_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("install-root");
+        fs::create_dir_all(&root).unwrap();
+        let manifest_path = root.join("vibex-install.json");
+
+        let valid_manifest = InstallManifest {
+            registry_agent_id: "codex".to_string(),
+            version: "1.0.0".to_string(),
+            fingerprint: "fp-test".to_string(),
+            runtime_version: Some("2.3.4".to_string()),
+            runtime_dependencies: BTreeMap::new(),
+            distribution_kind: AgentManagedDistributionKind::Npm,
+            launch: ManifestLaunch::Binary {
+                command: "bin/codex".to_string(),
+                args: Vec::new(),
+            },
+        };
+        let valid_json = serde_json::to_string(&valid_manifest).unwrap();
+
+        // 1. Valid regular manifest succeeds.
+        fs::write(&manifest_path, &valid_json).unwrap();
+        assert_eq!(
+            installed_distribution_kind(&root),
+            Some(AgentManagedDistributionKind::Npm)
+        );
+        assert_eq!(
+            read_manifest_runtime_version(&root).as_deref(),
+            Some("2.3.4")
+        );
+        fs::remove_file(&manifest_path).unwrap();
+
+        // 2. Oversized manifest (> 1 MiB) is ignored.
+        let mut oversized_json = valid_json.clone();
+        oversized_json.push_str(&" ".repeat(MAX_INSTALL_MANIFEST_FILE_BYTES + 16));
+        fs::write(&manifest_path, oversized_json).unwrap();
+        assert!(installed_distribution_kind(&root).is_none());
+        assert!(read_manifest_runtime_version(&root).is_none());
+        fs::remove_file(&manifest_path).unwrap();
+
+        // 3. Directory at vibex-install.json is ignored.
+        fs::create_dir_all(&manifest_path).unwrap();
+        assert!(installed_distribution_kind(&root).is_none());
+        assert!(read_manifest_runtime_version(&root).is_none());
+        fs::remove_dir_all(&manifest_path).unwrap();
+
+        // 4. On Unix, symlinked vibex-install.json and FIFOs are ignored without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let external = temp.path().join("external-manifest.json");
+            fs::write(&external, &valid_json).unwrap();
+            symlink(&external, &manifest_path).unwrap();
+            assert!(
+                installed_distribution_kind(&root).is_none(),
+                "symlinked vibex-install.json must be rejected via O_NOFOLLOW"
+            );
+            assert!(
+                read_manifest_runtime_version(&root).is_none(),
+                "symlinked vibex-install.json must be rejected via O_NOFOLLOW"
+            );
+            fs::remove_file(&manifest_path).unwrap();
+
+            let c_fifo = CString::new(manifest_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(
+                installed_distribution_kind(&root).is_none(),
+                "FIFO vibex-install.json must be rejected without blocking"
+            );
+            assert!(
+                read_manifest_runtime_version(&root).is_none(),
+                "FIFO vibex-install.json must be rejected without blocking"
+            );
+            fs::remove_file(&manifest_path).unwrap();
+        }
+    }
+
+    #[test]
+    fn verify_npm_lock_rejects_missing_oversize_directories_symlinks_and_fifos() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("npm-root");
+        fs::create_dir_all(&root).unwrap();
+        let lock_path = root.join("package-lock.json");
+
+        let package = "@scope/agent";
+        let version = "1.2.3";
+        let integrity = "sha512-fixture";
+        let resolved = canonical_npm_tarball_url(package, version).unwrap();
+        let valid_lock = serde_json::json!({
+            "packages": {
+                "node_modules/@scope/agent": {
+                    "version": version,
+                    "integrity": integrity,
+                    "resolved": resolved,
+                }
+            }
+        });
+        let valid_lock_json = serde_json::to_string(&valid_lock).unwrap();
+
+        // 1. Missing package-lock.json maps to agent_npm_lock_missing.
+        assert_eq!(
+            verify_npm_lock(&root, package, version, integrity, &resolved)
+                .unwrap_err()
+                .code,
+            "agent_npm_lock_missing"
+        );
+
+        // 2. Valid regular package-lock.json succeeds.
+        fs::write(&lock_path, &valid_lock_json).unwrap();
+        verify_npm_lock(&root, package, version, integrity, &resolved).unwrap();
+        fs::remove_file(&lock_path).unwrap();
+
+        // 3. Oversized (> 32 MiB) package-lock.json maps to agent_npm_lock_missing.
+        File::create(&lock_path)
+            .unwrap()
+            .set_len(MAX_NPM_PACKAGE_LOCK_FILE_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            verify_npm_lock(&root, package, version, integrity, &resolved)
+                .unwrap_err()
+                .code,
+            "agent_npm_lock_missing"
+        );
+        fs::remove_file(&lock_path).unwrap();
+
+        // 4. Directory at package-lock.json maps to agent_npm_lock_missing.
+        fs::create_dir(&lock_path).unwrap();
+        assert_eq!(
+            verify_npm_lock(&root, package, version, integrity, &resolved)
+                .unwrap_err()
+                .code,
+            "agent_npm_lock_missing"
+        );
+        fs::remove_dir(&lock_path).unwrap();
+
+        // 5. On Unix, symlinks and FIFOs are rejected via O_NOFOLLOW | O_NONBLOCK without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            use std::os::unix::fs::symlink;
+
+            let external = temp.path().join("external-package-lock.json");
+            fs::write(&external, &valid_lock_json).unwrap();
+            symlink(&external, &lock_path).unwrap();
+            assert_eq!(
+                verify_npm_lock(&root, package, version, integrity, &resolved)
+                    .unwrap_err()
+                    .code,
+                "agent_npm_lock_missing"
+            );
+            fs::remove_file(&lock_path).unwrap();
+
+            let c_fifo = CString::new(lock_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert_eq!(
+                verify_npm_lock(&root, package, version, integrity, &resolved)
+                    .unwrap_err()
+                    .code,
+                "agent_npm_lock_missing"
+            );
+            fs::remove_file(&lock_path).unwrap();
+        }
     }
 }

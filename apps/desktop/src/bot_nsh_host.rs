@@ -245,6 +245,7 @@ fn text_filled(
 }
 
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_BOT_TOPIC_DOC_BYTES: usize = 8 * 1024 * 1024;
 const BOT_IDLE_THRESHOLD_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 
 /// Active full-canvas NSH sub-view layered over the Bot Space center stage.
@@ -352,10 +353,15 @@ impl VibexWorkbench {
                 let needs_scan = self.bot_shell.nsh_workspace_bot_id.as_ref() != Some(&bot_id)
                     || self.bot_shell.nsh_workspace_dir.is_empty();
                 if needs_scan {
-                    self.bot_shell.nsh_workspace_bot_id = Some(bot_id);
+                    self.bot_shell.nsh_workspace_bot_id = Some(bot_id.clone());
                     self.bot_shell.nsh_workspace_dir = home_dir.clone();
-                    self.bot_shell.nsh_workspace_files = list_nsh_workspace_dir(&home_dir);
                     self.bot_shell.nsh_file_preview = None;
+                    if self.local_authority().is_some() {
+                        self.bot_shell.nsh_workspace_files = list_nsh_workspace_dir(&home_dir);
+                    } else {
+                        self.bot_shell.nsh_workspace_files.clear();
+                        self.load_nsh_workspace_files_remote(bot_id, None, home_dir, cx);
+                    }
                 }
             }
         }
@@ -5230,6 +5236,7 @@ impl VibexWorkbench {
             .as_ref()
             .filter(|m| m.bot_id == bot_id);
 
+        let is_remote = self.local_authority().is_none();
         let (title, content, max_lines, max_bytes) = match &target {
             BotDocTarget::GlobalMemory => (
                 "MEMORY.md".to_string(),
@@ -5245,10 +5252,13 @@ impl VibexWorkbench {
             ),
             BotDocTarget::Topic { slug } => {
                 let title = title_override.unwrap_or_else(|| format!("{slug}.md"));
-                let content = mem
-                    .and_then(|m| resolve_bot_doc_path(&m.home_dir, &target))
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .unwrap_or_default();
+                let content = if is_remote {
+                    String::new()
+                } else {
+                    mem.and_then(|m| resolve_bot_doc_path(&m.home_dir, &target))
+                        .and_then(|p| read_bot_topic_doc_bounded(&p))
+                        .unwrap_or_default()
+                };
                 (title, content, 200, 16 * 1024)
             }
             BotDocTarget::NewTopic => (String::new(), String::new(), 200, 16 * 1024),
@@ -5267,9 +5277,13 @@ impl VibexWorkbench {
             BotDocTarget::NewTopic => None,
         };
 
+        let remote_topic_slug = match (&target, is_remote) {
+            (BotDocTarget::Topic { slug }, true) => Some(slug.clone()),
+            _ => None,
+        };
         self.bot_shell.nsh_file_preview = None;
         self.bot_shell.nsh_subview = Some(BotNshSubView::MemoryDoc(BotDocEditorSnapshot {
-            bot_id,
+            bot_id: bot_id.clone(),
             bot_name,
             target,
             title,
@@ -5281,6 +5295,34 @@ impl VibexWorkbench {
             error: None,
         }));
         cx.notify();
+
+        if let Some(slug) = remote_topic_slug
+            && let Some(backend) = self.backend.clone()
+        {
+            let expected_bot_id = bot_id.clone();
+            let expected_slug = slug.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .bot()
+                    .read_bot_doc(bot_id, vibex_core::BotDocKind::Topic { slug })
+                    .await
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(resp)) = runner.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(BotNshSubView::MemoryDoc(doc)) =
+                            this.bot_shell.nsh_subview.as_mut()
+                            && doc.bot_id == expected_bot_id
+                            && matches!(&doc.target, BotDocTarget::Topic { slug } if slug == &expected_slug)
+                        {
+                            doc.content = resp.content;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn save_nsh_doc_editor(
@@ -5363,6 +5405,74 @@ impl VibexWorkbench {
                 }));
             }
             BotDocTarget::GlobalMemory | BotDocTarget::Topic { .. } => {
+                if self.local_authority().is_none() {
+                    let Some(backend) = self.backend.clone() else {
+                        self.set_nsh_doc_error(
+                            text(
+                                "Runtime backend is not ready.",
+                                "运行时后端尚未就绪。",
+                                "執行階段後端尚未就緒。",
+                            )
+                            .to_string(),
+                            cx,
+                        );
+                        return;
+                    };
+                    let doc_kind = match &target {
+                        BotDocTarget::GlobalMemory => vibex_core::BotDocKind::GlobalMemory,
+                        BotDocTarget::Topic { slug } => {
+                            vibex_core::BotDocKind::Topic { slug: slug.clone() }
+                        }
+                        _ => return,
+                    };
+                    if let Some(BotNshSubView::MemoryDoc(doc)) = self.bot_shell.nsh_subview.as_mut()
+                    {
+                        doc.saving = true;
+                        doc.error = None;
+                    }
+                    cx.notify();
+                    let bid = bot_id.clone();
+                    let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                        backend.bot().write_bot_doc(bot_id, doc_kind, content).await
+                    });
+                    self.bot_shell.mutation_task = Some(cx.spawn(async move |this, cx| {
+                        let result = runner.await;
+                        let _ = this.update(cx, |this, cx| match result {
+                            Ok(Ok(written)) => {
+                                if let Some(BotNshSubView::MemoryDoc(doc)) =
+                                    this.bot_shell.nsh_subview.as_mut()
+                                {
+                                    doc.saving = false;
+                                    doc.content = written.content;
+                                    doc.error = None;
+                                }
+                                this.bot_shell.copy_notice = Some(if written.redacted_count > 0 {
+                                    text_filled(
+                                        "Saved ({count} secret(s) scrubbed).",
+                                        "已保存（已脱敏 {count} 处密钥）。",
+                                        "已儲存（已脫敏 {count} 處金鑰）。",
+                                        &[("count", written.redacted_count.to_string())],
+                                    )
+                                } else {
+                                    text("Saved.", "已保存。", "已儲存。").to_string()
+                                });
+                                this.refresh_bot_detail(bid.clone(), cx);
+                                if !this.bot_shell.nsh_workspace_dir.is_empty() {
+                                    let dir = this.bot_shell.nsh_workspace_dir.clone();
+                                    this.browse_nsh_workspace_dir(bid, dir, cx);
+                                }
+                                cx.notify();
+                            }
+                            Ok(Err(err)) => {
+                                this.set_nsh_doc_error(err.message, cx);
+                            }
+                            Err(err) => {
+                                this.set_nsh_doc_error(err.to_string(), cx);
+                            }
+                        });
+                    }));
+                    return;
+                }
                 let Some(home_dir) = self
                     .bot_shell
                     .selected_memory
@@ -5395,7 +5505,7 @@ impl VibexWorkbench {
                 };
                 match write_bot_doc_file(&path, &content) {
                     Ok(redacted_count) => {
-                        let written = std::fs::read_to_string(&path).unwrap_or(content);
+                        let written = read_bot_topic_doc_bounded(&path).unwrap_or(content);
                         if let Some(BotNshSubView::MemoryDoc(doc)) =
                             self.bot_shell.nsh_subview.as_mut()
                         {
@@ -5638,14 +5748,13 @@ impl VibexWorkbench {
             .incoming_lan_requests
             .clear();
         self.bot_shell.colleague_lan_window_task = None;
-        if let Some(runtime) = self.local_authority() {
+        if let Some(backend) = self.backend.clone() {
             gpui_tokio::Tokio::spawn(cx, async move {
-                let controller = runtime.remote_connectivity();
-                if let Ok(Some(win)) = controller.active_lan_pairing_window()
+                if let Ok(Some(win)) = backend.device().lan_pairing_window().await
                     && win.discovery.permission_level
                         == vibex_core::RemoteDevicePermissionLevel::PeerBotOnly
                 {
-                    let _ = controller.cancel_active_lan_pairing().await;
+                    let _ = backend.device().cancel_lan_pairing().await;
                 }
             })
             .detach();
@@ -5654,55 +5763,64 @@ impl VibexWorkbench {
     }
 
     fn start_peer_lan_window_poller_from_nsh(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             return;
         };
-        let rt_start = runtime.clone();
+        let start_backend = backend.clone();
         let start_task = gpui_tokio::Tokio::spawn(cx, async move {
-            let controller = rt_start.remote_connectivity();
-            if controller
-                .active_lan_pairing_window()
+            let req = vibex_core::RemoteStartLanPairingRequest {
+                permission_level: vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
+                ttl_ms: Some(10 * 60 * 1000),
+            };
+            if start_backend
+                .device()
+                .lan_pairing_window()
+                .await
                 .ok()
                 .flatten()
                 .is_none()
-                && controller
-                    .start_zero_config_lan_pairing(
-                        vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
-                        10 * 60 * 1000,
-                    )
+                && start_backend
+                    .device()
+                    .start_zero_config_lan_pairing(vibex_backend::MutationRequest::new(req))
                     .await
                     .is_err()
             {
-                let _ = controller
-                    .start_lan_pairing_window(
-                        vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
-                        10 * 60 * 1000,
-                    )
+                let _ = start_backend
+                    .device()
+                    .start_lan_pairing(vibex_backend::MutationRequest::new(req))
                     .await;
             }
         });
+        let tokio = gpui_tokio::Tokio::handle(cx);
         self.bot_shell.colleague_lan_window_task = Some(cx.spawn(async move |this, cx| {
             let _ = start_task.await;
             loop {
-                let requests: Vec<vibex_bot_ui::bridge::BotIncomingLanLinkRequest> = runtime
-                    .remote_connectivity()
-                    .active_lan_pairing_window()
-                    .ok()
-                    .flatten()
-                    .map(|win| {
-                        win.pending_requests
-                            .into_iter()
-                            .filter(|r| {
-                                r.state == vibex_core::RemoteLanPairingRequestState::Pending
+                let poll_backend = backend.clone();
+                let requests: Vec<vibex_bot_ui::bridge::BotIncomingLanLinkRequest> = tokio
+                    .spawn(async move {
+                        poll_backend
+                            .device()
+                            .lan_pairing_window()
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|win| {
+                                win.pending_requests
+                                    .into_iter()
+                                    .filter(|r| {
+                                        r.state == vibex_core::RemoteLanPairingRequestState::Pending
+                                    })
+                                    .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
+                                        request_id: r.request_id.into_string(),
+                                        display_name: r.display_name,
+                                        verification_code: r.verification_code,
+                                        expires_at_ms: r.expires_at_ms,
+                                    })
+                                    .collect()
                             })
-                            .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
-                                request_id: r.request_id.into_string(),
-                                display_name: r.display_name,
-                                verification_code: r.verification_code,
-                                expires_at_ms: r.expires_at_ms,
-                            })
-                            .collect()
+                            .unwrap_or_default()
                     })
+                    .await
                     .unwrap_or_default();
                 let keep_polling = this
                     .update(cx, |this, cx| {
@@ -5732,35 +5850,52 @@ impl VibexWorkbench {
         approve: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             return;
         };
         let Ok(req_id) = vibex_core::RequestId::parse(request_id.clone()) else {
             return;
         };
-        match runtime
-            .remote_connectivity()
-            .decide_active_lan_pairing(&req_id, approve)
-        {
-            Ok(win) => {
-                self.bot_shell.colleague_link_dialog.incoming_lan_requests = win
-                    .pending_requests
-                    .into_iter()
-                    .filter(|r| r.state == vibex_core::RemoteLanPairingRequestState::Pending)
-                    .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
-                        request_id: r.request_id.into_string(),
-                        display_name: r.display_name,
-                        verification_code: r.verification_code,
-                        expires_at_ms: r.expires_at_ms,
-                    })
-                    .collect();
-                self.bot_shell.colleague_link_dialog.connect_error = None;
-            }
-            Err(err) => {
-                self.bot_shell.colleague_link_dialog.connect_error = Some(err.message);
-            }
-        }
-        cx.notify();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .device()
+                .decide_lan_pairing(vibex_backend::MutationRequest::new(
+                    vibex_core::RemoteLanPairingDecision {
+                        request_id: req_id,
+                        approve,
+                    },
+                ))
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = runner.await;
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(Ok(win)) => {
+                        this.bot_shell.colleague_link_dialog.incoming_lan_requests = win
+                            .pending_requests
+                            .into_iter()
+                            .filter(|r| {
+                                r.state == vibex_core::RemoteLanPairingRequestState::Pending
+                            })
+                            .map(|r| vibex_bot_ui::bridge::BotIncomingLanLinkRequest {
+                                request_id: r.request_id.into_string(),
+                                display_name: r.display_name,
+                                verification_code: r.verification_code,
+                                expires_at_ms: r.expires_at_ms,
+                            })
+                            .collect();
+                        this.bot_shell.colleague_link_dialog.connect_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.colleague_link_dialog.connect_error = Some(err.message);
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5794,6 +5929,7 @@ impl VibexWorkbench {
 
         let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
         let peer_name_for_task = display_name.clone();
+        let is_remote_authority = self.local_authority().is_none();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             let credential = crate::remote_client::connect_desktop_lan_peer(
                 direct_origin,
@@ -5812,10 +5948,7 @@ impl VibexWorkbench {
                 .clone()
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| instance_id.clone());
-            let endpoint_json = serde_json::json!({
-                "serverUrl": credential.record.server_url,
-                "deviceId": credential.record.auth.device_id.as_str(),
-            });
+            let endpoint_json = build_peer_endpoint_json(&credential, is_remote_authority);
             let _ = backend
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
@@ -5895,13 +6028,19 @@ impl VibexWorkbench {
     fn refresh_lan_nearby_colleagues_from_nsh(&mut self, cx: &mut Context<Self>) {
         self.bot_shell.colleague_link_dialog.lan_scanning = true;
         cx.notify();
-        let exclude_server_id = self.local_authority().and_then(|rt| {
-            rt.remote()
-                .gateway()
-                .identity()
-                .ok()
-                .map(|id| id.server_id().to_string())
-        });
+        let exclude_server_id = self
+            .remote_client
+            .as_ref()
+            .map(|client| client.credential.expected_server_id.clone())
+            .or_else(|| {
+                self.local_authority().and_then(|rt| {
+                    rt.remote()
+                        .gateway()
+                        .identity()
+                        .ok()
+                        .map(|id| id.server_id().to_string())
+                })
+            });
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
             tokio::task::spawn_blocking(move || {
                 vibex_desktop_runtime::discover_lan_colleagues(
@@ -5934,12 +6073,12 @@ impl VibexWorkbench {
     }
 
     fn generate_colleague_invite_from_nsh(&mut self, cx: &mut Context<Self>) {
-        let Some(runtime) = self.local_authority() else {
+        let Some(backend) = self.backend.clone() else {
             self.bot_shell.colleague_link_dialog.invite_error = Some(
                 text(
-                    "Switch to Local runtime to generate a Bot Link invite code.",
-                    "请先切换到本机运行时再生成 Bot 互联邀请码。",
-                    "請先切換到本機執行階段再產生 Bot 互聯邀請碼。",
+                    "Runtime backend is not ready yet.",
+                    "当前运行时尚未就绪，请稍后重试。",
+                    "目前執行階段尚未就緒，請稍後重試。",
                 )
                 .to_string(),
             );
@@ -5950,11 +6089,17 @@ impl VibexWorkbench {
         self.bot_shell.colleague_link_dialog.invite_error = None;
         cx.notify();
         let runner = gpui_tokio::Tokio::spawn(cx, async move {
-            let controller = runtime.remote_connectivity();
-            let response = controller.create_pairing_offer(
-                vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
-                10 * 60 * 1000,
-            )?;
+            let response = backend
+                .device()
+                .create_pairing_offer_v2(vibex_backend::MutationRequest::new(
+                    vibex_core::RemoteCreatePairingOfferRequest {
+                        permission_level: vibex_core::RemoteDevicePermissionLevel::PeerBotOnly,
+                        ttl_ms: Some(10 * 60 * 1000),
+                        direct_candidates: Vec::new(),
+                        relay_candidate: None,
+                    },
+                ))
+                .await?;
             let transport_segment = response
                 .offer
                 .summary
@@ -5987,7 +6132,7 @@ impl VibexWorkbench {
                     .collect::<Vec<Vec<bool>>>()
             })
             .unwrap_or_default();
-            Ok::<_, vibex_core::VibexError>((
+            Ok::<_, vibex_backend::BackendError>((
                 invite_link,
                 qr_rows,
                 response.offer.summary.expires_at_ms,
@@ -6047,6 +6192,7 @@ impl VibexWorkbench {
             return;
         };
         let allow_insecure = cfg!(debug_assertions);
+        let is_remote_authority = self.local_authority().is_none();
         self.bot_shell.colleague_link_dialog.connect_busy = true;
         self.bot_shell.colleague_link_dialog.connect_error = None;
         cx.notify();
@@ -6064,10 +6210,7 @@ impl VibexWorkbench {
             } else {
                 vibex_core::PeerTransportKind::Direct
             };
-            let endpoint_json = serde_json::json!({
-                "serverUrl": credential.record.server_url,
-                "deviceId": credential.record.auth.device_id.as_str(),
-            });
+            let endpoint_json = build_peer_endpoint_json(&credential, is_remote_authority);
             let _ = backend
                 .bot()
                 .upsert_peer_instance(vibex_core::UpsertPeerInstanceRequest {
@@ -6471,6 +6614,47 @@ impl VibexWorkbench {
         self.select_scoped_session(runtime_id, session_id, cx);
     }
 
+    fn load_nsh_workspace_files_remote(
+        &mut self,
+        bot_id: BotId,
+        relative_dir: Option<String>,
+        display_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let expected_bot_id = bot_id.clone();
+        let expected_dir = display_dir.clone();
+        let runner = gpui_tokio::Tokio::spawn(cx, async move {
+            backend
+                .bot()
+                .list_bot_workspace_files(bot_id, relative_dir)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(entries)) = runner.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.bot_shell.nsh_workspace_bot_id.as_ref() == Some(&expected_bot_id)
+                        && this.bot_shell.nsh_workspace_dir == expected_dir
+                    {
+                        this.bot_shell.nsh_workspace_files = entries
+                            .into_iter()
+                            .map(|e| BotWorkspaceFileItem {
+                                name: e.name,
+                                path: e.path,
+                                is_dir: e.is_dir,
+                                size_bytes: e.size_bytes,
+                            })
+                            .collect();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn browse_nsh_workspace_dir(&mut self, bot_id: BotId, path: String, cx: &mut Context<Self>) {
         let Some(home_dir) = self
             .bot_shell
@@ -6481,6 +6665,33 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if self.local_authority().is_none() {
+            let trimmed = path.trim();
+            let home_trimmed = home_dir.trim_end_matches(['/', '\\']);
+            let relative = if trimmed.is_empty() || trimmed == home_trimmed || trimmed == home_dir {
+                None
+            } else if let Some(rest) = trimmed
+                .strip_prefix(home_trimmed)
+                .map(|r| r.trim_start_matches(['/', '\\']))
+                .filter(|r| !r.is_empty())
+            {
+                Some(rest.replace('\\', "/"))
+            } else if !trimmed.starts_with('/') && !trimmed.contains(':') {
+                Some(trimmed.replace('\\', "/"))
+            } else {
+                None
+            };
+            let display_dir = match &relative {
+                Some(rel) => format!("{home_trimmed}/{rel}"),
+                None => home_dir,
+            };
+            self.bot_shell.nsh_workspace_bot_id = Some(bot_id.clone());
+            self.bot_shell.nsh_workspace_dir = display_dir.clone();
+            self.bot_shell.nsh_file_preview = None;
+            self.load_nsh_workspace_files_remote(bot_id, relative, display_dir, cx);
+            cx.notify();
+            return;
+        }
         let target_dir = if path.trim().is_empty() {
             PathBuf::from(&home_dir)
         } else {
@@ -6507,25 +6718,77 @@ impl VibexWorkbench {
         else {
             return;
         };
+        if self.local_authority().is_none() {
+            let Some(backend) = self.backend.clone() else {
+                return;
+            };
+            let home_trimmed = home_dir.trim_end_matches(['/', '\\']);
+            let relative = path
+                .trim()
+                .strip_prefix(home_trimmed)
+                .map(|r| r.trim_start_matches(['/', '\\']).replace('\\', "/"))
+                .unwrap_or_else(|| path.trim().replace('\\', "/"));
+            let name = relative
+                .rsplit('/')
+                .next()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&relative)
+                .to_string();
+            let display_path = path.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend
+                    .bot()
+                    .read_bot_workspace_file(bot_id, relative, Some(MAX_PREVIEW_BYTES + 1))
+                    .await
+            });
+            cx.spawn(async move |this, cx| {
+                let outcome = runner.await;
+                let _ = this.update(cx, |this, cx| match outcome {
+                    Ok(Ok(mut content)) => {
+                        let truncated = content.len() > MAX_PREVIEW_BYTES;
+                        if truncated {
+                            let mut cut = MAX_PREVIEW_BYTES;
+                            while cut > 0 && !content.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            content.truncate(cut);
+                        }
+                        if matches!(
+                            this.bot_shell.nsh_subview,
+                            Some(BotNshSubView::MemoryDoc(_))
+                        ) {
+                            this.bot_shell.nsh_subview = None;
+                        }
+                        this.bot_shell.nsh_file_preview = Some(BotFilePreviewSnapshot {
+                            name,
+                            path: display_path,
+                            content,
+                            truncated,
+                        });
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        this.bot_shell.action_error = Some(err.message);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.bot_shell.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let Some(resolved) = confine_path_to_home(&home_dir, &path) else {
             return;
         };
-        if !resolved.is_file() {
-            return;
-        }
         let name = resolved
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.clone());
-        match std::fs::read(&resolved) {
-            Ok(bytes) => {
-                let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-                let slice = if truncated {
-                    &bytes[..MAX_PREVIEW_BYTES]
-                } else {
-                    &bytes[..]
-                };
-                let content = String::from_utf8_lossy(slice).to_string();
+        match read_nsh_workspace_file_preview(&resolved, MAX_PREVIEW_BYTES) {
+            Ok(Some((content, truncated))) => {
                 if matches!(
                     self.bot_shell.nsh_subview,
                     Some(BotNshSubView::MemoryDoc(_))
@@ -6540,6 +6803,7 @@ impl VibexWorkbench {
                 });
                 cx.notify();
             }
+            Ok(None) => {}
             Err(err) => {
                 self.bot_shell.action_error = Some(err.to_string());
                 cx.notify();
@@ -6687,6 +6951,122 @@ impl VibexWorkbench {
     }
 }
 
+fn open_regular_file_nofollow_nonblock(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let lstat = std::fs::symlink_metadata(path)?;
+        if lstat.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symbolic link",
+            ));
+        }
+        if lstat.is_dir() {
+            return Ok(None);
+        }
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NOFOLLOW 0x0100`, `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0100 | 0x0004);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(err) if err.raw_os_error() == Some(libc::EISDIR) => return Ok(None),
+        #[cfg(target_os = "macos")]
+        Err(err) if err.raw_os_error() == Some(21) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::IsADirectory => return Ok(None),
+        Err(err) => return Err(err),
+    };
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(file))
+}
+
+/// Streams at most `max_bytes + 1` bytes from a non-symlink regular file so
+/// UI-thread Bot workspace file previews never slurp multi-GB files or block on
+/// FIFOs. Returns `Ok(None)` for directories and non-regular files.
+fn read_nsh_workspace_file_preview(
+    path: &Path,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    use std::io::Read as _;
+
+    let Some(file) = open_regular_file_nofollow_nonblock(path)? else {
+        return Ok(None);
+    };
+    let initial_cap = file
+        .metadata()
+        .ok()
+        .map(|meta| (meta.len() as usize).min(max_bytes.saturating_add(1)))
+        .unwrap_or(0)
+        .min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..]
+    };
+    let content = if truncated {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => valid.to_string(),
+            Err(err) if err.error_len().is_none() => {
+                // Truncated mid multi-byte UTF-8 sequence; drop trailing partial bytes.
+                std::str::from_utf8(&slice[..err.valid_up_to()])
+                    .unwrap_or_default()
+                    .to_string()
+            }
+            Err(_) => String::from_utf8_lossy(slice).into_owned(),
+        }
+    } else {
+        String::from_utf8_lossy(slice).into_owned()
+    };
+    Ok(Some((content, truncated)))
+}
+
+/// Reads a Bot topic Markdown document via a single non-symlink regular-file
+/// open capped at [`MAX_BOT_TOPIC_DOC_BYTES`] (8 MiB).
+fn read_bot_topic_doc_bounded(path: &Path) -> Option<String> {
+    read_bot_topic_doc_bounded_with_limit(path, MAX_BOT_TOPIC_DOC_BYTES)
+}
+
+fn read_bot_topic_doc_bounded_with_limit(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read as _;
+
+    let file = open_regular_file_nofollow_nonblock(path).ok()??;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let initial_cap = (meta.len() as usize).min(max_bytes).min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn confine_path_to_home(home_dir: &str, candidate: &str) -> Option<PathBuf> {
     let root = std::fs::canonicalize(Path::new(home_dir)).ok()?;
     let candidate_path = Path::new(candidate);
@@ -6725,6 +7105,42 @@ fn resolve_bot_local_path(raw: &str, search_roots: &[PathBuf]) -> Option<PathBuf
         .first()
         .map(|root| root.join(&candidate))
         .or(Some(candidate))
+}
+
+fn build_peer_endpoint_json(
+    credential: &crate::remote_client::DesktopRemoteCredential,
+    include_headless_credentials: bool,
+) -> serde_json::Value {
+    if !include_headless_credentials {
+        return serde_json::json!({
+            "serverUrl": credential.record.server_url,
+            "deviceId": credential.record.auth.device_id.as_str(),
+        });
+    }
+    let relay = credential.relay.as_ref().map(|r| {
+        serde_json::json!({
+            "url": r.url,
+            "roomId": r.room_id,
+            "localPeerId": r.local_peer_id,
+            "pcPeerId": r.pc_peer_id,
+            "pcPublicKey": r.pc_public_key,
+        })
+    });
+    serde_json::json!({
+        "serverUrl": credential.record.server_url,
+        "deviceId": credential.record.auth.device_id.as_str(),
+        "url": credential.record.server_url,
+        "auth": {
+            "deviceId": credential.record.auth.device_id.as_str(),
+            "authToken": credential.record.auth.auth_token,
+        },
+        "identityPrivateKey": credential.identity_private_key,
+        "expectedServerId": credential.expected_server_id,
+        "expectedServerIdentityPublicKey": credential.record.server_identity_public_key,
+        "pinnedTlsCertificateDer": credential.pinned_tls_certificate_der,
+        "allowInsecureLocalDev": credential.allow_insecure_local_dev,
+        "relay": relay,
+    })
 }
 
 fn list_nsh_workspace_dir(dir: &str) -> Vec<BotWorkspaceFileItem> {
@@ -6818,15 +7234,92 @@ fn resolve_bot_doc_path(home_dir: &str, target: &BotDocTarget) -> Option<PathBuf
     }
 }
 
+static BOT_DOC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn rename_bot_doc_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_bot_doc_file(path: &Path, raw_content: &str) -> Result<usize, String> {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+
     let redacted = redact_secrets(raw_content);
     let normalized = redacted.sanitized.replace('\r', "");
-    if let Some(parent) = path.parent() {
+    let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
+        return Err("bot doc path must include a file name".to_string());
+    };
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let tmp_path = path.with_extension("md.tmp");
-    std::fs::write(&tmp_path, normalized.as_bytes()).map_err(|err| err.to_string())?;
-    std::fs::rename(&tmp_path, path).map_err(|err| err.to_string())?;
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = BOT_DOC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(file_name);
+        tmp_name.push(format!(".tmp.{pid}.{seq}"));
+        let tmp_path = path.with_file_name(tmp_name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err("could not allocate unique temp file for bot doc".to_string());
+    };
+
+    let write_result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(normalized.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error.to_string());
+    }
+
+    if let Err(error) = rename_bot_doc_replacing(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error.to_string());
+    }
+
     Ok(redacted.redaction_count)
 }
 
@@ -9396,5 +9889,185 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn write_bot_doc_file_enforces_0600_overwrites_atomically_and_cleans_up_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc_path = dir.path().join("meta").join("SOUL.md");
+
+        let count = super::write_bot_doc_file(&doc_path, "# Soul\r\nLine 1\r\n")
+            .expect("initial bot doc write");
+        assert_eq!(count, 0);
+        assert_eq!(
+            std::fs::read_to_string(&doc_path).expect("read doc"),
+            "# Soul\nLine 1\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&doc_path)
+                .expect("doc metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            std::fs::set_permissions(&doc_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+        }
+
+        super::write_bot_doc_file(&doc_path, "# Updated Soul\n").expect("atomic doc overwrite");
+        assert_eq!(
+            std::fs::read_to_string(&doc_path).expect("read updated doc"),
+            "# Updated Soul\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&doc_path)
+                .expect("updated doc metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let parent = doc_path.parent().expect("doc parent");
+        let entries: Vec<String> = std::fs::read_dir(parent)
+            .expect("read doc dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["SOUL.md".to_string()]);
+
+        // Replace target with a non-empty directory so rename fails and verify temp cleanup.
+        std::fs::remove_file(&doc_path).expect("remove doc file");
+        std::fs::create_dir_all(&doc_path).expect("create blocking dir");
+        std::fs::write(doc_path.join("blocker"), b"busy").expect("write blocker");
+
+        assert!(
+            super::write_bot_doc_file(&doc_path, "# Blocked\n").is_err(),
+            "rename onto non-empty directory must fail"
+        );
+        let remaining: Vec<String> = std::fs::read_dir(parent)
+            .expect("read doc dir after failure")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["SOUL.md".to_string()],
+            "failed bot doc write must clean up its sibling temp file"
+        );
+    }
+
+    #[test]
+    fn bot_workspace_preview_reader_streams_bounded_prefix_and_rejects_symlinks_and_non_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Regular file within MAX_PREVIEW_BYTES returns full content with truncated = false.
+        let small = dir.path().join("small.txt");
+        std::fs::write(&small, "hello bot preview").expect("write small");
+        let (content, truncated) =
+            super::read_nsh_workspace_file_preview(&small, MAX_PREVIEW_BYTES)
+                .expect("small preview")
+                .expect("regular file");
+        assert_eq!(content, "hello bot preview");
+        assert!(!truncated);
+
+        // Huge sparse file (1 GiB) streams only MAX_PREVIEW_BYTES + 1 bytes and marks truncated = true.
+        let huge = dir.path().join("huge.log");
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::File::create(&huge).expect("create huge");
+            file.write_all(b"HEADER:").expect("write prefix");
+            file.set_len(1024 * 1024 * 1024)
+                .expect("set 1 GiB sparse len");
+        }
+        let (huge_preview, huge_truncated) =
+            super::read_nsh_workspace_file_preview(&huge, MAX_PREVIEW_BYTES)
+                .expect("huge preview")
+                .expect("regular file");
+        assert!(huge_truncated);
+        assert_eq!(huge_preview.len(), MAX_PREVIEW_BYTES);
+        assert!(huge_preview.starts_with("HEADER:"));
+
+        // Multi-byte UTF-8 boundary truncation drops partial trailing bytes cleanly.
+        let utf8_path = dir.path().join("cjk.txt");
+        let repeated = "中".repeat(10); // 30 bytes (3 bytes per char)
+        std::fs::write(&utf8_path, &repeated).expect("write cjk");
+        let (utf8_preview, utf8_truncated) = super::read_nsh_workspace_file_preview(&utf8_path, 10)
+            .expect("utf8 preview")
+            .expect("regular file");
+        assert!(utf8_truncated);
+        assert_eq!(utf8_preview, "中中中");
+
+        // Directory silently returns Ok(None).
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).expect("create subdir");
+        assert!(
+            super::read_nsh_workspace_file_preview(&subdir, MAX_PREVIEW_BYTES)
+                .expect("dir no-op")
+                .is_none()
+        );
+
+        // Symlink is rejected via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.txt");
+            std::os::unix::fs::symlink(&small, &link).expect("create symlink");
+            assert!(
+                super::read_nsh_workspace_file_preview(&link, MAX_PREVIEW_BYTES).is_err(),
+                "symlink preview must be rejected"
+            );
+        }
+
+        // FIFO returns Ok(None) immediately without blocking.
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
+            let fifo = dir.path().join("preview.fifo");
+            let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr fifo");
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            assert!(
+                super::read_nsh_workspace_file_preview(&fifo, MAX_PREVIEW_BYTES)
+                    .expect("fifo non-blocking no-op")
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn bot_topic_doc_reader_enforces_8mib_cap_utf8_and_nofollow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let valid = dir.path().join("topic.md");
+        std::fs::write(&valid, "# Topic\nNotes here.\n").expect("write topic");
+        assert_eq!(
+            super::read_bot_topic_doc_bounded(&valid).as_deref(),
+            Some("# Topic\nNotes here.\n")
+        );
+
+        let oversized = dir.path().join("oversized.md");
+        let file = std::fs::File::create(&oversized).expect("create oversized");
+        file.set_len((super::MAX_BOT_TOPIC_DOC_BYTES as u64) + 1)
+            .expect("extend oversized");
+        drop(file);
+        assert!(super::read_bot_topic_doc_bounded(&oversized).is_none());
+
+        let subdir = dir.path().join("dir.md");
+        std::fs::create_dir(&subdir).expect("create dir");
+        assert!(super::read_bot_topic_doc_bounded(&subdir).is_none());
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked.md");
+            std::os::unix::fs::symlink(&valid, &link).expect("symlink topic");
+            assert!(
+                super::read_bot_topic_doc_bounded(&link).is_none(),
+                "symlinked topic doc must be rejected"
+            );
+        }
     }
 }

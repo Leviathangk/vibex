@@ -183,6 +183,17 @@ impl TimelineCompactionPass {
 /// so it is asked rarely and answered generously.
 const TIMELINE_COMPACTION_SESSION_BATCH: u32 = 64;
 
+/// Loopback authentication proxy configuration for plugin-contributed HTTP/SSE
+/// MCP servers. When installed on [`AgentManager`], plugin HTTP/SSE MCP entries
+/// rewrite their upstream URL to this loopback proxy so OAuth tokens refresh
+/// and Keychain secrets inject dynamically on every request without ever
+/// storing plaintext credentials in SQLite or CLI config files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginMcpProxyConfig {
+    pub base_url: String,
+    pub bearer_token: String,
+}
+
 pub struct AgentManager {
     db_path: PathBuf,
     observability: Arc<RuntimeObservability>,
@@ -223,6 +234,9 @@ pub struct AgentManager {
     computer_mcp_tool: StdMutex<Option<ComputerMcpToolConfig>>,
     /// The installed Android virtual-screen phone MCP launch configuration.
     phone_mcp_tool: StdMutex<Option<PhoneMcpToolConfig>>,
+    /// Loopback auth proxy rewriting plugin-owned HTTP/SSE MCP servers so
+    /// OAuth tokens refresh dynamically and secrets never persist in SQLite.
+    plugin_mcp_proxy: OnceLock<PluginMcpProxyConfig>,
     /// Where the sweep over histories written before the timeline folded its
     /// update runs on disk has got to.
     ///
@@ -758,6 +772,84 @@ fn mark_schema_verified(db_path: &Path) {
     }
 }
 
+const AGENT_TOOL_PREFERENCES_FILE: &str = "agent-tool-preferences.json";
+const MAX_AGENT_TOOL_PREFERENCES_BYTES: u64 = 256 * 1024;
+static AGENT_TOOL_PREFS_TMP_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn agent_tool_preferences_path(db_path: &Path) -> Option<PathBuf> {
+    if db_path.as_os_str() == ":memory:" {
+        return None;
+    }
+    let parent = db_path.parent().filter(|p| !p.as_os_str().is_empty())?;
+    Some(parent.join(AGENT_TOOL_PREFERENCES_FILE))
+}
+
+fn load_agent_tool_preferences(db_path: &Path) -> vibex_core::AgentToolPreferences {
+    let Some(path) = agent_tool_preferences_path(db_path) else {
+        return vibex_core::AgentToolPreferences::default();
+    };
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return vibex_core::AgentToolPreferences::default();
+    };
+    if !meta.file_type().is_file() || meta.len() > MAX_AGENT_TOOL_PREFERENCES_BYTES {
+        return vibex_core::AgentToolPreferences::default();
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<vibex_core::AgentToolPreferences>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_agent_tool_preferences(db_path: &Path, preferences: &vibex_core::AgentToolPreferences) {
+    let Some(path) = agent_tool_preferences_path(db_path) else {
+        return;
+    };
+    let Ok(encoded) = serde_json::to_vec_pretty(preferences) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = AGENT_TOOL_PREFS_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{AGENT_TOOL_PREFERENCES_FILE}.tmp.{pid}.{seq}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                let ok = file.write_all(&encoded).and_then(|()| file.sync_all());
+                drop(file);
+                if ok.is_ok() {
+                    if std::fs::rename(&tmp, &path).is_err() {
+                        #[cfg(windows)]
+                        {
+                            let _ = std::fs::remove_file(&path);
+                            if std::fs::rename(&tmp, &path).is_err() {
+                                let _ = std::fs::remove_file(&tmp);
+                            }
+                        }
+                        #[cfg(not(windows))]
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+                return;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
+}
+
 impl AgentManager {
     pub fn new(db_path: impl Into<PathBuf>) -> VibexResult<Self> {
         Self::new_with_observability(db_path, Arc::new(RuntimeObservability::new()))
@@ -778,6 +870,7 @@ impl AgentManager {
         let (session_removals, _) = broadcast::channel(256);
         let (session_interrupts, _) = broadcast::channel(256);
         let (notification_events, _) = broadcast::channel(256);
+        let persisted_tool_preferences = load_agent_tool_preferences(&db_path);
         let manager = Self {
             db_path,
             observability,
@@ -798,8 +891,9 @@ impl AgentManager {
             browser_mcp_tool: OnceLock::new(),
             computer_mcp_tool: StdMutex::new(None),
             phone_mcp_tool: StdMutex::new(None),
+            plugin_mcp_proxy: OnceLock::new(),
             timeline_compaction_sweep: StdMutex::new(TimelineCompactionSweep::default()),
-            agent_tool_preferences: StdMutex::new(vibex_core::AgentToolPreferences::default()),
+            agent_tool_preferences: StdMutex::new(persisted_tool_preferences),
             message_reactions_enabled: AtomicBool::new(true),
             auto_session_title_enabled: AtomicBool::new(true),
             predicted_input_enabled: AtomicBool::new(true),
@@ -825,6 +919,12 @@ impl AgentManager {
         };
         manager.recover_interrupted_sessions(&mut conn)?;
         Ok(manager)
+    }
+
+    /// Installs the loopback authentication proxy endpoint for plugin-owned
+    /// HTTP/SSE MCP servers.
+    pub fn set_plugin_mcp_proxy(&self, config: PluginMcpProxyConfig) {
+        let _ = self.plugin_mcp_proxy.set(config);
     }
 
     /// Registers an online runtime under an explicit route. Duplicate routes
@@ -1276,8 +1376,16 @@ impl AgentManager {
         tool: vibex_core::AgentBuiltinTool,
         enabled: bool,
     ) {
-        if let Ok(mut preferences) = self.agent_tool_preferences.lock() {
-            preferences.set_enabled(agent_id, tool, enabled);
+        let updated = {
+            if let Ok(mut preferences) = self.agent_tool_preferences.lock() {
+                preferences.set_enabled(agent_id, tool, enabled);
+                Some(preferences.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(preferences) = updated {
+            save_agent_tool_preferences(&self.db_path, &preferences);
         }
     }
 
@@ -1296,8 +1404,9 @@ impl AgentManager {
     /// from an empty map that only fills in as the reader touches rows.
     pub fn replace_agent_tool_preferences(&self, preferences: vibex_core::AgentToolPreferences) {
         if let Ok(mut slot) = self.agent_tool_preferences.lock() {
-            *slot = preferences;
+            *slot = preferences.clone();
         }
+        save_agent_tool_preferences(&self.db_path, &preferences);
     }
 
     /// The per-Agent tool answers, for a client that has to render them.
@@ -6715,7 +6824,7 @@ impl AgentManager {
         let mcp_servers =
             McpServerRepository::list_enabled_for_agent(&conn, agent_id, provider_kind)?
                 .into_iter()
-                .filter_map(runtime_mcp_server_from_record)
+                .filter_map(|server| self.resolve_runtime_mcp_server(server))
                 .collect();
         let skills = SkillRepository::list_enabled_for_agent(&conn, agent_id, provider_kind)?
             .into_iter()
@@ -6731,6 +6840,50 @@ impl AgentManager {
             mcp_servers,
             skills,
         })
+    }
+
+    fn resolve_runtime_mcp_server(&self, server: McpServer) -> Option<ProviderRuntimeMcpServer> {
+        let plugin_mcp_pair = extract_plugin_mcp_tags(&server.tags);
+        let mut resolved = runtime_mcp_server_from_record(server)?;
+        let Some((plugin_id, plugin_server_id)) = plugin_mcp_pair else {
+            return Some(resolved);
+        };
+        let home_dir = self
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let svc = vibex_config_switch::PluginConfigService::new(home_dir, &self.db_path);
+
+        match resolved.transport {
+            ProviderRuntimeMcpTransport::Http | ProviderRuntimeMcpTransport::Sse => {
+                if let Some(proxy) = self.plugin_mcp_proxy.get() {
+                    let base = proxy.base_url.trim_end_matches('/');
+                    resolved.url = Some(format!(
+                        "{base}/mcp/plugin/{}/{}",
+                        plugin_id.as_str(),
+                        plugin_server_id
+                    ));
+                    resolved.headers = vec![(
+                        "Authorization".to_owned(),
+                        format!("Bearer {}", proxy.bearer_token),
+                    )];
+                } else if let Ok((url, headers)) =
+                    svc.resolve_plugin_mcp_http_target(&plugin_id, &plugin_server_id)
+                {
+                    resolved.url = Some(url);
+                    resolved.headers = headers;
+                }
+            }
+            ProviderRuntimeMcpTransport::Stdio => {
+                if let Ok(env_pairs) =
+                    svc.resolve_plugin_mcp_stdio_env(&plugin_id, &plugin_server_id)
+                {
+                    resolved.env = env_pairs;
+                }
+            }
+        }
+        Some(resolved)
     }
 
     /// Answers a permission request against the runtime the session is
@@ -10638,6 +10791,19 @@ fn disabled_agent_error(
         error = error.with_diagnostic("updatedAtMs", config.updated_at_ms.to_string());
     }
     error
+}
+
+fn extract_plugin_mcp_tags(tags: &[String]) -> Option<(vibex_core::PluginId, String)> {
+    for tag in tags {
+        if let Some(rest) = tag.strip_prefix("plugin-mcp:")
+            && let Some((pid_raw, server_id)) = rest.split_once(':')
+            && !server_id.is_empty()
+            && let Ok(plugin_id) = vibex_core::PluginId::parse(pid_raw)
+        {
+            return Some((plugin_id, server_id.to_owned()));
+        }
+    }
+    None
 }
 
 fn runtime_mcp_server_from_record(server: McpServer) -> Option<ProviderRuntimeMcpServer> {
@@ -22352,5 +22518,32 @@ mod tests {
 
         cleanup_db(&db_path);
         let _ = fs::remove_dir_all(workspace_root);
+    }
+
+    #[test]
+    fn agent_tool_preferences_persist_across_manager_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-agent-tool-prefs-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("vibex.db");
+
+        {
+            let manager = AgentManager::new(&db_path).unwrap();
+            manager.set_agent_tool_enabled("codex", vibex_core::AgentBuiltinTool::Browser, false);
+            let updated = manager.agent_tool_preferences();
+            assert!(!updated.enabled("codex", vibex_core::AgentBuiltinTool::Browser));
+            assert!(dir.join("agent-tool-preferences.json").exists());
+        }
+
+        {
+            let reopened = AgentManager::new(&db_path).unwrap();
+            let loaded = reopened.agent_tool_preferences();
+            assert!(!loaded.enabled("codex", vibex_core::AgentBuiltinTool::Browser));
+            assert!(loaded.enabled("codex", vibex_core::AgentBuiltinTool::Computer));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

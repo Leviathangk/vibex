@@ -67,14 +67,118 @@ mod usage;
 pub use usage::*;
 #[cfg(test)]
 pub(crate) mod tests_support {
+    use std::ffi::OsString;
     use std::fs;
-    use std::path::PathBuf;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// Removes a temporary database and its write-ahead log.
-    pub(crate) fn cleanup(path: PathBuf) {
-        let _ = fs::remove_file(&path);
+    /// RAII guard for a temporary test SQLite database file and its WAL/SHM
+    /// sidecars. Dropping the guard removes `.db`, `-wal`, `-shm`, and
+    /// `-journal` automatically on scope exit or panic.
+    #[derive(Debug)]
+    pub(crate) struct TempDbPath {
+        path: PathBuf,
+    }
+
+    impl TempDbPath {
+        pub(crate) fn new(path: PathBuf) -> Self {
+            Self { path }
+        }
+    }
+
+    impl Deref for TempDbPath {
+        type Target = Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempDbPath {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl From<&TempDbPath> for PathBuf {
+        fn from(value: &TempDbPath) -> Self {
+            value.path.clone()
+        }
+    }
+
+    impl Drop for TempDbPath {
+        fn drop(&mut self) {
+            cleanup_db_files(&self.path);
+        }
+    }
+
+    fn non_empty_env_path(value: OsString) -> Option<PathBuf> {
+        if value.is_empty() {
+            return None;
+        }
+        if let Some(text) = value.to_str()
+            && text.trim().is_empty()
+        {
+            return None;
+        }
+        Some(PathBuf::from(value))
+    }
+
+    pub(crate) fn resolve_test_temp_dir(
+        tmpdir_env: Option<OsString>,
+        home_dir: Option<PathBuf>,
+        fallback: PathBuf,
+    ) -> PathBuf {
+        if let Some(dir) = tmpdir_env.and_then(non_empty_env_path) {
+            return dir;
+        }
+        if let Some(home_tmp) = home_dir
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|home| home.join("tmp"))
+            .filter(|path| path.is_dir())
+        {
+            return home_tmp;
+        }
+        fallback
+    }
+
+    pub(crate) fn test_temp_dir() -> PathBuf {
+        let dir = resolve_test_temp_dir(
+            std::env::var_os("TMPDIR"),
+            dirs::home_dir(),
+            std::env::temp_dir(),
+        );
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    pub(crate) fn temp_db_path(label: &str) -> TempDbPath {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = test_temp_dir().join(format!(
+            "vibex-db-{label}-{}-{seq}-{}.db",
+            std::process::id(),
+            vibex_core::RequestId::new().as_str()
+        ));
+        TempDbPath::new(path)
+    }
+
+    /// Removes a temporary database and its write-ahead log / shared-memory sidecars.
+    pub(crate) fn cleanup_db_files(path: &Path) {
+        let _ = fs::remove_file(path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(sidecar));
+        }
         let _ = fs::remove_file(path.with_extension("db-wal"));
         let _ = fs::remove_file(path.with_extension("db-shm"));
+    }
+
+    /// Removes a temporary database and its write-ahead log.
+    pub(crate) fn cleanup(path: impl AsRef<Path>) {
+        cleanup_db_files(path.as_ref());
     }
 }
 mod vibex_use;
@@ -11680,17 +11784,85 @@ impl GitSnapshotRepository {
     }
 }
 
+fn effective_worktree_identity_key(record: &ManagedWorktreeRecord) -> Option<&str> {
+    if record.closed_at_ms.is_some() || record.status != GitManagedWorktreeStatus::Active {
+        None
+    } else {
+        record
+            .worktree_path_identity
+            .as_ref()
+            .map(|identity| identity.comparison_key.as_str())
+    }
+}
+
+fn paths_share_live_filesystem_identity(left: &str, right: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (Ok(left_meta), Ok(right_meta)) = (fs::metadata(left), fs::metadata(right)) else {
+            return false;
+        };
+        left_meta.dev() == right_meta.dev() && left_meta.ino() == right_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let (Ok(_), Ok(_)) = (fs::metadata(left), fs::metadata(right)) else {
+            return false;
+        };
+        let (Ok(left_canonical), Ok(right_canonical)) =
+            (fs::canonicalize(left), fs::canonicalize(right))
+        else {
+            return false;
+        };
+        left_canonical == right_canonical
+    }
+}
+
 impl ManagedWorktreeRepository {
-    pub fn insert(conn: &Connection, record: &ManagedWorktreeRecord) -> VibexResult<()> {
-        if let Some(identity) = record.worktree_path_identity.as_ref()
-            && let Some(existing) = Self::get_by_identity_key(conn, &identity.comparison_key)?
+    fn resolve_worktree_identity_key<'a>(
+        conn: &Connection,
+        record: &'a ManagedWorktreeRecord,
+    ) -> VibexResult<Option<&'a str>> {
+        let Some(key) = effective_worktree_identity_key(record) else {
+            return Ok(None);
+        };
+        if let Some(existing) = Self::get_by_identity_key(conn, key)?
             && existing.worktree_id != record.worktree_id
         {
-            return Err(VibexError::conflict(
-                "managed_worktree_identity_conflict",
-                "canonical worktree identity is already managed",
-            ));
+            let existing_is_stale = existing.closed_at_ms.is_some()
+                || existing.status != GitManagedWorktreeStatus::Active
+                || (existing.worktree_path != record.worktree_path
+                    && Path::new(&record.worktree_path).exists()
+                    && !paths_share_live_filesystem_identity(
+                        &existing.worktree_path,
+                        &record.worktree_path,
+                    ));
+            if existing_is_stale {
+                conn.execute(
+                    "
+                    UPDATE git_managed_worktrees
+                    SET worktree_identity_key = NULL
+                    WHERE worktree_id = ?1
+                    ",
+                    params![existing.worktree_id.as_str()],
+                )
+                .map_err(storage_err(
+                    "managed_worktree_identity_evict_failed",
+                    "failed to evict stale managed worktree identity key",
+                ))?;
+            } else {
+                return Err(VibexError::conflict(
+                    "managed_worktree_identity_conflict",
+                    "canonical worktree identity is already managed",
+                ));
+            }
         }
+        Ok(Some(key))
+    }
+
+    pub fn insert(conn: &Connection, record: &ManagedWorktreeRecord) -> VibexResult<()> {
+        let effective_worktree_identity_key = Self::resolve_worktree_identity_key(conn, record)?;
         let repository_identity_json = record
             .repository_identity
             .as_ref()
@@ -11726,10 +11898,7 @@ impl ManagedWorktreeRepository {
                     .repository_identity
                     .as_ref()
                     .map(|identity| identity.comparison_key.as_str()),
-                record
-                    .worktree_path_identity
-                    .as_ref()
-                    .map(|identity| identity.comparison_key.as_str()),
+                effective_worktree_identity_key,
                 repository_identity_json,
                 worktree_identity_json,
                 record.worktree_path_identity.as_ref().map(|identity| {
@@ -11761,15 +11930,7 @@ impl ManagedWorktreeRepository {
     }
 
     pub fn upsert(conn: &Connection, record: &ManagedWorktreeRecord) -> VibexResult<()> {
-        if let Some(identity) = record.worktree_path_identity.as_ref()
-            && let Some(existing) = Self::get_by_identity_key(conn, &identity.comparison_key)?
-            && existing.worktree_id != record.worktree_id
-        {
-            return Err(VibexError::conflict(
-                "managed_worktree_identity_conflict",
-                "canonical worktree identity is already managed",
-            ));
-        }
+        let effective_worktree_identity_key = Self::resolve_worktree_identity_key(conn, record)?;
         let repository_identity_json = record
             .repository_identity
             .as_ref()
@@ -11824,10 +11985,7 @@ impl ManagedWorktreeRepository {
                     .repository_identity
                     .as_ref()
                     .map(|identity| identity.comparison_key.as_str()),
-                record
-                    .worktree_path_identity
-                    .as_ref()
-                    .map(|identity| identity.comparison_key.as_str()),
+                effective_worktree_identity_key,
                 repository_identity_json,
                 worktree_identity_json,
                 record.worktree_path_identity.as_ref().map(|identity| {
@@ -11885,24 +12043,51 @@ impl ManagedWorktreeRepository {
         head: Option<&str>,
         closed_at_ms: Option<i64>,
     ) -> VibexResult<()> {
-        conn.execute(
-            "
-            UPDATE git_managed_worktrees
-            SET status = ?2, head = COALESCE(?3, head), updated_at_ms = ?4, closed_at_ms = ?5
-            WHERE worktree_path = ?1
-            ",
-            params![
-                worktree_path,
-                enum_to_db(&status)?,
-                head,
-                unix_timestamp_ms(),
-                closed_at_ms
-            ],
-        )
-        .map_err(storage_err(
-            "managed_worktree_status_update_failed",
-            "failed to update managed worktree status",
-        ))?;
+        let clear_identity_key =
+            closed_at_ms.is_some() || status != GitManagedWorktreeStatus::Active;
+        if clear_identity_key {
+            conn.execute(
+                "
+                UPDATE git_managed_worktrees
+                SET status = ?2,
+                    head = COALESCE(?3, head),
+                    updated_at_ms = ?4,
+                    closed_at_ms = ?5,
+                    worktree_identity_key = NULL
+                WHERE worktree_path = ?1
+                ",
+                params![
+                    worktree_path,
+                    enum_to_db(&status)?,
+                    head,
+                    unix_timestamp_ms(),
+                    closed_at_ms
+                ],
+            )
+            .map_err(storage_err(
+                "managed_worktree_status_update_failed",
+                "failed to update managed worktree status",
+            ))?;
+        } else {
+            conn.execute(
+                "
+                UPDATE git_managed_worktrees
+                SET status = ?2, head = COALESCE(?3, head), updated_at_ms = ?4, closed_at_ms = ?5
+                WHERE worktree_path = ?1
+                ",
+                params![
+                    worktree_path,
+                    enum_to_db(&status)?,
+                    head,
+                    unix_timestamp_ms(),
+                    closed_at_ms
+                ],
+            )
+            .map_err(storage_err(
+                "managed_worktree_status_update_failed",
+                "failed to update managed worktree status",
+            ))?;
+        }
         Ok(())
     }
 
@@ -23525,6 +23710,286 @@ mod tests {
     }
 
     #[test]
+    fn managed_worktree_releases_and_evicts_stale_identity_keys_while_keeping_live_conflicts() {
+        let temp = temp_db_path("worktree-identity-eviction");
+        let mut conn = open_database(&temp).unwrap();
+        apply_migrations(&mut conn).unwrap();
+
+        let test_dir = tests_support::test_temp_dir()
+            .join(format!("vibex-db-wt-id-{}", RequestId::new().as_str()));
+        fs::create_dir_all(&test_dir).unwrap();
+
+        let (project, main_workspace) = WorkspaceRepository::ensure(
+            &conn,
+            test_dir.join("main"),
+            WorkspaceMode::CurrentCheckout,
+        )
+        .unwrap();
+        let now = unix_timestamp_ms();
+
+        let make_identity = |path: &str, key: &str, exists: bool| vibex_core::GitPathIdentity {
+            original_path: path.to_string(),
+            normalized_path: path.to_string(),
+            canonical_path: Some(path.to_string()),
+            filesystem_id: Some(key.to_string()),
+            comparison_key: key.to_string(),
+            exists,
+        };
+        let make_record = |path: String,
+                           key: &str,
+                           status: GitManagedWorktreeStatus,
+                           closed_at_ms: Option<i64>| {
+            ManagedWorktreeRecord {
+                worktree_id: RequestId::new(),
+                project_id: project.id.clone(),
+                workspace_id: None,
+                repo_root: main_workspace.root_path.clone(),
+                worktree_path_identity: Some(make_identity(&path, key, true)),
+                worktree_path: path,
+                repository_identity: None,
+                branch: Some("feature/test".to_string()),
+                origin_workspace_id: Some(main_workspace.id.clone()),
+                base_ref: Some("main".to_string()),
+                base_head: Some("abc1234".to_string()),
+                target_workspace_id: Some(main_workspace.id.clone()),
+                target_branch: Some("main".to_string()),
+                head: Some("abc1234".to_string()),
+                status,
+                reconciliation_state: GitWorktreeReconciliationState::Consistent,
+                diagnostic: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+                closed_at_ms,
+            }
+        };
+
+        // 1. Archiving via `update_status` clears `worktree_identity_key` so a new
+        // worktree reusing that `(dev, ino)` succeeds while preserving historical JSON.
+        let archived_key = "fs:1:1001";
+        let wt1_path = test_dir.join("wt-archived").to_string_lossy().into_owned();
+        let wt1 = make_record(
+            wt1_path.clone(),
+            archived_key,
+            GitManagedWorktreeStatus::Active,
+            None,
+        );
+        ManagedWorktreeRepository::insert(&conn, &wt1).unwrap();
+        assert_eq!(
+            ManagedWorktreeRepository::get_by_identity_key(&conn, archived_key)
+                .unwrap()
+                .map(|r| r.worktree_id),
+            Some(wt1.worktree_id.clone())
+        );
+
+        ManagedWorktreeRepository::update_status(
+            &conn,
+            &wt1_path,
+            GitManagedWorktreeStatus::Archived,
+            Some("def5678"),
+            Some(now + 10),
+        )
+        .unwrap();
+        assert!(
+            ManagedWorktreeRepository::get_by_identity_key(&conn, archived_key)
+                .unwrap()
+                .is_none(),
+            "closing a worktree must clear worktree_identity_key"
+        );
+        let archived_row = ManagedWorktreeRepository::get_by_id(&conn, &wt1.worktree_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            archived_row
+                .worktree_path_identity
+                .as_ref()
+                .map(|id| id.comparison_key.as_str()),
+            Some(archived_key),
+            "historical worktree_identity_json must stay intact"
+        );
+
+        let wt2_path = test_dir.join("wt-reused").to_string_lossy().into_owned();
+        let wt2 = make_record(
+            wt2_path,
+            archived_key,
+            GitManagedWorktreeStatus::Active,
+            None,
+        );
+        ManagedWorktreeRepository::insert(&conn, &wt2).unwrap();
+        assert_eq!(
+            ManagedWorktreeRepository::get_by_identity_key(&conn, archived_key)
+                .unwrap()
+                .map(|r| r.worktree_id),
+            Some(wt2.worktree_id.clone())
+        );
+
+        // Inserting an already-closed record also stores NULL worktree_identity_key
+        // while keeping worktree_identity_json.
+        let wt_closed = make_record(
+            test_dir
+                .join("wt-closed-insert")
+                .to_string_lossy()
+                .into_owned(),
+            archived_key,
+            GitManagedWorktreeStatus::Discarded,
+            Some(now + 20),
+        );
+        ManagedWorktreeRepository::insert(&conn, &wt_closed).unwrap();
+        assert_eq!(
+            ManagedWorktreeRepository::get_by_identity_key(&conn, archived_key)
+                .unwrap()
+                .map(|r| r.worktree_id),
+            Some(wt2.worktree_id.clone())
+        );
+        let closed_row = ManagedWorktreeRepository::get_by_id(&conn, &wt_closed.worktree_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            closed_row
+                .worktree_path_identity
+                .as_ref()
+                .map(|id| id.comparison_key.as_str()),
+            Some(archived_key)
+        );
+
+        // Legacy closed row that still has a non-NULL `worktree_identity_key`
+        // in SQLite gets its stale key evicted when a new Active record arrives.
+        let legacy_closed_key = "fs:1:1505";
+        let legacy_closed = make_record(
+            test_dir
+                .join("wt-legacy-closed")
+                .to_string_lossy()
+                .into_owned(),
+            legacy_closed_key,
+            GitManagedWorktreeStatus::Archived,
+            Some(now + 25),
+        );
+        ManagedWorktreeRepository::insert(&conn, &legacy_closed).unwrap();
+        conn.execute(
+            "UPDATE git_managed_worktrees SET worktree_identity_key = ?1 WHERE worktree_id = ?2",
+            params![legacy_closed_key, legacy_closed.worktree_id.as_str()],
+        )
+        .unwrap();
+        let legacy_replacement = make_record(
+            test_dir
+                .join("wt-legacy-replacement")
+                .to_string_lossy()
+                .into_owned(),
+            legacy_closed_key,
+            GitManagedWorktreeStatus::Active,
+            None,
+        );
+        ManagedWorktreeRepository::insert(&conn, &legacy_replacement).unwrap();
+        assert_eq!(
+            ManagedWorktreeRepository::get_by_identity_key(&conn, legacy_closed_key)
+                .unwrap()
+                .map(|r| r.worktree_id),
+            Some(legacy_replacement.worktree_id.clone())
+        );
+
+        // 2. An Active record whose directory was deleted from disk has its stale
+        // `worktree_identity_key` evicted when a new real directory recycles the key.
+        let recycled_key = "fs:1:2002";
+        let deleted_dir = test_dir.join("wt-deleted-on-disk");
+        fs::create_dir_all(&deleted_dir).unwrap();
+        let stale_active = make_record(
+            deleted_dir.to_string_lossy().into_owned(),
+            recycled_key,
+            GitManagedWorktreeStatus::Active,
+            None,
+        );
+        ManagedWorktreeRepository::insert(&conn, &stale_active).unwrap();
+        fs::remove_dir_all(&deleted_dir).unwrap();
+
+        let new_live_dir = test_dir.join("wt-recycled-inode");
+        fs::create_dir_all(&new_live_dir).unwrap();
+        let replacement = make_record(
+            new_live_dir.to_string_lossy().into_owned(),
+            recycled_key,
+            GitManagedWorktreeStatus::Active,
+            None,
+        );
+        ManagedWorktreeRepository::upsert(&conn, &replacement).unwrap();
+        assert_eq!(
+            ManagedWorktreeRepository::get_by_identity_key(&conn, recycled_key)
+                .unwrap()
+                .map(|r| r.worktree_id),
+            Some(replacement.worktree_id.clone())
+        );
+        let evicted_row = ManagedWorktreeRepository::get_by_id(&conn, &stale_active.worktree_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            evicted_row
+                .worktree_path_identity
+                .as_ref()
+                .map(|id| id.comparison_key.as_str()),
+            Some(recycled_key),
+            "evicting index key must preserve historical worktree_identity_json"
+        );
+
+        // 3. Synthetic non-existent Active records with the same key still conflict.
+        let synthetic_key = "fs:1:3003";
+        let syn_a = make_record(
+            test_dir
+                .join("nonexistent-a")
+                .to_string_lossy()
+                .into_owned(),
+            synthetic_key,
+            GitManagedWorktreeStatus::Active,
+            None,
+        );
+        ManagedWorktreeRepository::insert(&conn, &syn_a).unwrap();
+        let syn_b = make_record(
+            test_dir
+                .join("nonexistent-b")
+                .to_string_lossy()
+                .into_owned(),
+            synthetic_key,
+            GitManagedWorktreeStatus::Active,
+            None,
+        );
+        let syn_err = ManagedWorktreeRepository::insert(&conn, &syn_b)
+            .expect_err("synthetic active identity collision must still conflict");
+        assert_eq!(syn_err.code, "managed_worktree_identity_conflict");
+
+        // 4. An Active record genuinely aliasing the same live directory via symlink
+        // still fails with `managed_worktree_identity_conflict`.
+        #[cfg(unix)]
+        {
+            let real_dir = test_dir.join("wt-real-live");
+            fs::create_dir_all(&real_dir).unwrap();
+            let alias_link = test_dir.join("wt-symlink-alias");
+            std::os::unix::fs::symlink(&real_dir, &alias_link).unwrap();
+
+            let live_key = "fs:1:4004";
+            let live_real = make_record(
+                real_dir.to_string_lossy().into_owned(),
+                live_key,
+                GitManagedWorktreeStatus::Active,
+                None,
+            );
+            ManagedWorktreeRepository::insert(&conn, &live_real).unwrap();
+
+            let live_alias = make_record(
+                alias_link.to_string_lossy().into_owned(),
+                live_key,
+                GitManagedWorktreeStatus::Active,
+                None,
+            );
+            let insert_err = ManagedWorktreeRepository::insert(&conn, &live_alias)
+                .expect_err("symlink alias to live active worktree must conflict on insert");
+            assert_eq!(insert_err.code, "managed_worktree_identity_conflict");
+
+            let upsert_err = ManagedWorktreeRepository::upsert(&conn, &live_alias)
+                .expect_err("symlink alias to live active worktree must conflict on upsert");
+            assert_eq!(upsert_err.code, "managed_worktree_identity_conflict");
+        }
+
+        let _ = fs::remove_dir_all(&test_dir);
+        cleanup_db(temp);
+    }
+
+    #[test]
     fn worktree_v33_migrates_legacy_rows_additively() {
         let temp = temp_db_path("worktree-v33-legacy");
         let mut conn = open_database(&temp).unwrap();
@@ -25754,7 +26219,7 @@ mod tests {
         correlation: &str,
         rows: usize,
         interleave_reasoning: bool,
-    ) -> (PathBuf, Connection, AgentSession) {
+    ) -> (tests_support::TempDbPath, Connection, AgentSession) {
         let temp = temp_db_path(label);
         let mut conn = open_database(&temp).unwrap();
         apply_migrations(&mut conn).unwrap();
@@ -26378,7 +26843,7 @@ mod tests {
         in_flight_rows: usize,
         summary_bytes: usize,
     ) -> (
-        PathBuf,
+        tests_support::TempDbPath,
         DbConnection,
         AgentSession,
         TimelineItem,
@@ -26894,7 +27359,9 @@ mod tests {
     }
 
     /// Seeds a session and returns it with its first row's sequence.
-    fn seed_session_for_coalescing(label: &str) -> (PathBuf, DbConnection, AgentSession, i64) {
+    fn seed_session_for_coalescing(
+        label: &str,
+    ) -> (tests_support::TempDbPath, DbConnection, AgentSession, i64) {
         let temp = temp_db_path(label);
         let mut conn = open_database(&temp).unwrap();
         apply_migrations(&mut conn).unwrap();
@@ -28971,7 +29438,12 @@ mod tests {
     fn turn_boundary_fixture(
         label: &str,
         turns: &[(usize, bool)],
-    ) -> (DbConnection, VibexSessionId, Vec<i64>, PathBuf) {
+    ) -> (
+        DbConnection,
+        VibexSessionId,
+        Vec<i64>,
+        tests_support::TempDbPath,
+    ) {
         let temp = temp_db_path(label);
         let mut conn = open_database(&temp).unwrap();
         apply_migrations(&mut conn).unwrap();
@@ -30750,17 +31222,108 @@ mod tests {
         Ok(())
     }
 
-    fn temp_db_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "vibex-db-{label}-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ))
+    fn temp_db_path(label: &str) -> tests_support::TempDbPath {
+        tests_support::temp_db_path(label)
     }
 
-    fn cleanup_db(path: PathBuf) {
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("db-wal"));
-        let _ = fs::remove_file(path.with_extension("db-shm"));
+    fn cleanup_db(path: impl AsRef<Path>) {
+        tests_support::cleanup(path);
+    }
+
+    #[test]
+    fn temp_db_path_drop_deletes_db_wal_and_shm_without_explicit_cleanup() {
+        let db_path: PathBuf;
+        let wal_path: PathBuf;
+        let shm_path: PathBuf;
+        {
+            let temp = temp_db_path("raii-drop-cleanup");
+            db_path = temp.to_path_buf();
+            let mut wal = db_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            wal_path = PathBuf::from(wal);
+            let mut shm = db_path.as_os_str().to_os_string();
+            shm.push("-shm");
+            shm_path = PathBuf::from(shm);
+
+            let mut conn = open_database(&temp).unwrap();
+            apply_migrations(&mut conn).unwrap();
+            // Close the SQLite handle before writing mock WAL/SHM sidecars so
+            // Windows does not hold an open memory-mapped `-shm` section.
+            drop(conn);
+            fs::write(&wal_path, b"wal").unwrap();
+            fs::write(&shm_path, b"shm").unwrap();
+            assert!(db_path.exists());
+            assert!(wal_path.exists());
+            assert!(shm_path.exists());
+        }
+        assert!(!db_path.exists(), "db file should be removed on drop");
+        assert!(!wal_path.exists(), "wal file should be removed on drop");
+        assert!(!shm_path.exists(), "shm file should be removed on drop");
+    }
+
+    #[test]
+    fn temp_db_path_drop_cleans_up_on_panic_and_honors_tmpdir_and_home_tmp() {
+        let first = temp_db_path("unique-check");
+        let second = temp_db_path("unique-check");
+        assert_ne!(first.as_ref(), second.as_ref());
+
+        let home_root = tests_support::test_temp_dir().join(format!(
+            "vibex-db-home-tmp-check-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        let home_tmp = home_root.join("tmp");
+        fs::create_dir_all(&home_tmp).unwrap();
+        let custom_tmpdir = home_root.join("explicit-tmpdir");
+
+        assert_eq!(
+            tests_support::resolve_test_temp_dir(
+                Some(custom_tmpdir.clone().into_os_string()),
+                Some(home_root.clone()),
+                PathBuf::from("/fallback"),
+            ),
+            custom_tmpdir
+        );
+        assert_eq!(
+            tests_support::resolve_test_temp_dir(
+                Some(std::ffi::OsString::from("  ")),
+                Some(home_root.clone()),
+                PathBuf::from("/fallback"),
+            ),
+            home_tmp
+        );
+        assert_eq!(
+            tests_support::resolve_test_temp_dir(
+                None,
+                Some(home_root.join("no-tmp-subdir")),
+                PathBuf::from("/fallback"),
+            ),
+            PathBuf::from("/fallback")
+        );
+        let _ = fs::remove_dir_all(&home_root);
+
+        let panicked_paths =
+            std::sync::Arc::new(std::sync::Mutex::new(None::<(PathBuf, PathBuf, PathBuf)>));
+        let captured = std::sync::Arc::clone(&panicked_paths);
+        let outcome = std::panic::catch_unwind(move || {
+            let temp = temp_db_path("raii-panic-cleanup");
+            let db = temp.to_path_buf();
+            let mut wal = db.as_os_str().to_os_string();
+            wal.push("-wal");
+            let wal = PathBuf::from(wal);
+            let mut shm = db.as_os_str().to_os_string();
+            shm.push("-shm");
+            let shm = PathBuf::from(shm);
+            fs::write(&db, b"db").unwrap();
+            fs::write(&wal, b"wal").unwrap();
+            fs::write(&shm, b"shm").unwrap();
+            *captured.lock().unwrap() = Some((db, wal, shm));
+            panic!("simulated test failure");
+        });
+        assert!(outcome.is_err());
+        let (db, wal, shm) = panicked_paths.lock().unwrap().clone().unwrap();
+        assert!(!db.exists());
+        assert!(!wal.exists());
+        assert!(!shm.exists());
     }
 }
 
@@ -30768,17 +31331,12 @@ mod tests {
 mod permission_lifecycle_tests {
     use super::*;
 
-    fn temp_db_path(label: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "vibex-db-{label}-{}.db",
-            vibex_core::RequestId::new().as_str()
-        ))
+    fn temp_db_path(label: &str) -> tests_support::TempDbPath {
+        tests_support::temp_db_path(label)
     }
 
-    fn cleanup_db(path: PathBuf) {
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("db-wal"));
-        let _ = fs::remove_file(path.with_extension("db-shm"));
+    fn cleanup_db(path: impl AsRef<Path>) {
+        tests_support::cleanup(path);
     }
 
     fn seeded_session(conn: &Connection, label: &str) -> VibexSessionId {

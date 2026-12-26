@@ -335,7 +335,6 @@ pub fn render_connections_section(
     ));
 
     // Connections list
-    let open_menu_id = signals.conn_open_row_menu.get();
     let list_items: Vec<AnyElement> = if conn.rows.is_empty() {
         vec![card_block(
             view()
@@ -520,8 +519,6 @@ pub fn render_connections_section(
                 let ssh_has_runtime = row.registered_runtime_id.is_some();
                 let ssh_row_busy = row.ssh_operation.is_some() || row.ssh_maintenance_busy;
 
-                let is_menu_open =
-                    !direct_or_wsl_in_flight && open_menu_id.as_deref() == Some(row.id.as_str());
                 let row_id_toggle = row.id.clone();
                 let menu_anchor = element_ref();
                 let menu_trigger =
@@ -536,7 +533,7 @@ pub fn render_connections_section(
                             false,
                             theme,
                             move || {
-                                let cur = signals.conn_open_row_menu.get();
+                                let cur = signals.conn_open_row_menu.get_untracked();
                                 if cur.as_deref() == Some(row_id_toggle.as_str()) {
                                     signals.conn_open_row_menu.set(None);
                                 } else {
@@ -546,125 +543,128 @@ pub fn render_connections_section(
                             },
                         ));
 
-                let mut menu_box = if direct_or_wsl_in_flight {
+                let menu_box = if direct_or_wsl_in_flight {
                     view().flex_shrink_0()
                 } else {
-                    view().flex_shrink_0().child(menu_trigger)
-                };
-                if is_menu_open {
-                    let mut menu_items = view().w_full().flex_col().gap(px(2.0));
+                    let row_id = row.id.clone();
+                    let row_name = row.name.clone();
+                    let transport = row.transport;
+                    let uses_adopted_home = row.uses_adopted_home;
+                    let ssh_op_none = row.ssh_operation.is_none();
+                    let b_menu = bridge.clone();
 
-                    if row.transport == ConnectionTransport::Ssh {
-                        let b = bridge.clone();
-                        let pid = row.id.clone();
-                        menu_items = menu_items.child(menu_action_item(
-                            loc.tr("Edit SSH profile", "编辑 SSH 配置", "編輯 SSH 設定"),
-                            icons::pencil(),
-                            false,
-                            ssh_row_busy || row_connecting,
-                            theme,
-                            move || {
-                                signals.conn_open_row_menu.set(None);
-                                b.send(SettingsCommand::ConnectionsOpenEditSsh(pid.clone()));
-                            },
-                        ));
-                    }
-
-                    let show_reconnect = match row.transport {
-                        ConnectionTransport::Ssh => !row_connecting && row.ssh_operation.is_none(),
-                        ConnectionTransport::Direct | ConnectionTransport::Wsl => {
-                            !direct_or_wsl_in_flight
+                    let menu_overlay = dynamic(move || {
+                        if signals.conn_open_row_menu.get().as_deref() != Some(row_id.as_str()) {
+                            return view().size(px(0.0)).into_element();
                         }
-                    };
-                    if show_reconnect {
-                        let b = bridge.clone();
-                        let id = row.id.clone();
-                        let tr = row.transport;
-                        menu_items = menu_items.child(menu_action_item(
-                            loc.tr("Reconnect", "重新连接", "重新連線"),
-                            icons::refresh(),
-                            false,
-                            row.transport == ConnectionTransport::Ssh && ssh_row_busy,
-                            theme,
-                            move || {
-                                signals.conn_open_row_menu.set(None);
-                                b.send(SettingsCommand::ConnectionsConnectOrReconnect {
-                                    id: id.clone(),
-                                    transport: tr,
-                                });
-                            },
-                        ));
-                    }
 
-                    if row.transport == ConnectionTransport::Ssh {
-                        if ssh_has_runtime && !row_connecting {
-                            let b_upd = bridge.clone();
-                            let pid_upd = row.id.clone();
+                        let mut menu_items = view().w_full().flex_col().gap(px(2.0));
+
+                        if transport == ConnectionTransport::Ssh {
+                            let b = b_menu.clone();
+                            let pid = row_id.clone();
                             menu_items = menu_items.child(menu_action_item(
-                                loc.tr("Update runtime", "更新远程运行时", "更新遠端執行階段"),
-                                icons::download(),
+                                loc.tr("Edit SSH profile", "编辑 SSH 配置", "編輯 SSH 設定"),
+                                icons::pencil(),
                                 false,
-                                ssh_row_busy,
+                                ssh_row_busy || row_connecting,
                                 theme,
                                 move || {
                                     signals.conn_open_row_menu.set(None);
-                                    b_upd.send(SettingsCommand::ConnectionsUpdateSshRuntime(
-                                        pid_upd.clone(),
-                                    ));
+                                    b.send(SettingsCommand::ConnectionsOpenEditSsh(pid.clone()));
                                 },
                             ));
                         }
 
-                        let b_log = bridge.clone();
-                        let pid_log = row.id.clone();
-                        menu_items = menu_items.child(menu_action_item(
-                            loc.tr("View server log", "查看服务端日志", "檢視伺服器日誌"),
-                            icons::square_terminal(),
-                            false,
-                            false,
-                            theme,
-                            move || {
-                                signals.conn_open_row_menu.set(None);
-                                b_log.send(SettingsCommand::ConnectionsRequestSshLog(
-                                    pid_log.clone(),
-                                ));
-                            },
-                        ));
-
-                        if ssh_has_runtime && !row_connecting {
-                            let pid_un = row.id.clone();
-                            let name_un = row.name.clone();
-                            let adopted = row.uses_adopted_home;
+                        let show_reconnect = match transport {
+                            ConnectionTransport::Ssh => !row_connecting && ssh_op_none,
+                            ConnectionTransport::Direct | ConnectionTransport::Wsl => true,
+                        };
+                        if show_reconnect {
+                            let b = b_menu.clone();
+                            let id = row_id.clone();
                             menu_items = menu_items.child(menu_action_item(
-                                loc.tr(
-                                    "Uninstall runtime",
-                                    "卸载远程运行时",
-                                    "解除安裝遠端執行階段",
-                                ),
-                                icons::trash(),
-                                true,
-                                ssh_row_busy,
+                                loc.tr("Reconnect", "重新连接", "重新連線"),
+                                icons::refresh(),
+                                false,
+                                transport == ConnectionTransport::Ssh && ssh_row_busy,
                                 theme,
                                 move || {
                                     signals.conn_open_row_menu.set(None);
-                                    signals.conn_uninstall_remove_home.set(false);
-                                    signals.active_modal.set(Some(
-                                        ActiveSettingsModal::ConnectionsConfirmUninstall {
-                                            profile_id: pid_un.clone(),
-                                            name: name_un.clone(),
-                                            uses_adopted_home: adopted,
-                                        },
-                                    ));
+                                    b.send(SettingsCommand::ConnectionsConnectOrReconnect {
+                                        id: id.clone(),
+                                        transport,
+                                    });
                                 },
                             ));
                         }
-                    }
 
-                    if !direct_or_wsl_in_flight {
-                        let id_rm = row.id.clone();
-                        let name_rm = row.name.clone();
-                        let tr_rm = row.transport;
-                        let remove_disabled = row.transport == ConnectionTransport::Ssh
+                        if transport == ConnectionTransport::Ssh {
+                            if ssh_has_runtime && !row_connecting {
+                                let b_upd = b_menu.clone();
+                                let pid_upd = row_id.clone();
+                                menu_items = menu_items.child(menu_action_item(
+                                    loc.tr("Update runtime", "更新远程运行时", "更新遠端執行階段"),
+                                    icons::download(),
+                                    false,
+                                    ssh_row_busy,
+                                    theme,
+                                    move || {
+                                        signals.conn_open_row_menu.set(None);
+                                        b_upd.send(SettingsCommand::ConnectionsUpdateSshRuntime(
+                                            pid_upd.clone(),
+                                        ));
+                                    },
+                                ));
+                            }
+
+                            let b_log = b_menu.clone();
+                            let pid_log = row_id.clone();
+                            menu_items = menu_items.child(menu_action_item(
+                                loc.tr("View server log", "查看服务端日志", "檢視伺服器日誌"),
+                                icons::square_terminal(),
+                                false,
+                                false,
+                                theme,
+                                move || {
+                                    signals.conn_open_row_menu.set(None);
+                                    b_log.send(SettingsCommand::ConnectionsRequestSshLog(
+                                        pid_log.clone(),
+                                    ));
+                                },
+                            ));
+
+                            if ssh_has_runtime && !row_connecting {
+                                let pid_un = row_id.clone();
+                                let name_un = row_name.clone();
+                                menu_items = menu_items.child(menu_action_item(
+                                    loc.tr(
+                                        "Uninstall runtime",
+                                        "卸载远程运行时",
+                                        "解除安裝遠端執行階段",
+                                    ),
+                                    icons::trash(),
+                                    true,
+                                    ssh_row_busy,
+                                    theme,
+                                    move || {
+                                        signals.conn_open_row_menu.set(None);
+                                        signals.conn_uninstall_remove_home.set(false);
+                                        signals.active_modal.set(Some(
+                                            ActiveSettingsModal::ConnectionsConfirmUninstall {
+                                                profile_id: pid_un.clone(),
+                                                name: name_un.clone(),
+                                                uses_adopted_home,
+                                            },
+                                        ));
+                                    },
+                                ));
+                            }
+                        }
+
+                        let id_rm = row_id.clone();
+                        let name_rm = row_name.clone();
+                        let remove_disabled = transport == ConnectionTransport::Ssh
                             && (ssh_row_busy || row_connecting);
                         menu_items = menu_items.child(menu_action_item(
                             loc.tr("Remove", "移除", "移除"),
@@ -678,21 +678,26 @@ pub fn render_connections_section(
                                     ActiveSettingsModal::ConnectionsConfirmRemove {
                                         id: id_rm.clone(),
                                         name: name_rm.clone(),
-                                        transport: tr_rm,
+                                        transport,
                                     },
                                 ));
                             },
                         ));
-                    }
 
-                    menu_box = menu_box.child(anchored_menu_overlay(
-                        &menu_anchor,
-                        184.0,
-                        theme,
-                        move || signals.conn_open_row_menu.set(None),
-                        menu_items.into_element(),
-                    ));
-                }
+                        anchored_menu_overlay(
+                            &menu_anchor,
+                            184.0,
+                            theme,
+                            move || signals.conn_open_row_menu.set(None),
+                            menu_items.into_element(),
+                        )
+                    });
+
+                    view()
+                        .flex_shrink_0()
+                        .child(menu_trigger)
+                        .child(menu_overlay)
+                };
 
                 let mut info_col = view()
                     .flex_col()
@@ -1422,7 +1427,6 @@ pub fn render_operator_access_section(
             let snap = snap_sig.get();
             let op = &snap.operator_access;
             let create_open = signals.op_create_open.get();
-            let open_row_menu = signals.op_open_row_menu.get();
             let confirm_state = signals.op_confirm.get();
 
             let mut list = view().w_full().flex_col().gap(px(2.0));
@@ -1446,7 +1450,6 @@ pub fn render_operator_access_section(
                             principal,
                             snap.now_ms,
                             loc,
-                            open_row_menu.as_deref(),
                             confirm_state.as_ref(),
                             op.busy_principal_id.as_deref(),
                             signals,
@@ -2170,7 +2173,6 @@ fn render_operator_principal_row(
     p: &OperatorPrincipalRow,
     now_ms: i64,
     loc: SettingsLocale,
-    open_menu_id: Option<&str>,
     confirm_state: Option<&OperatorTokenConfirm>,
     busy_id: Option<&str>,
     signals: SettingsUiSignals,
@@ -2178,7 +2180,6 @@ fn render_operator_principal_row(
     theme: SettingsTheme,
 ) -> AnyElement {
     let busy = busy_id == Some(p.id.as_str());
-    let is_menu_open = open_menu_id == Some(p.id.as_str());
 
     let mut wrapper = view().w_full().flex_col().gap(px(8.0));
 
@@ -2293,26 +2294,31 @@ fn render_operator_principal_row(
                 }
             },
         ));
-    let mut menu_box = view().flex_shrink_0().child(op_menu_trigger);
+    let pid_menu = p.id.clone();
+    let pname_menu = p.name.clone();
+    let revoked = p.revoked;
+    let draft_edit = (!revoked).then(|| OperatorTokenDraft {
+        editing_principal_id: Some(p.id.clone()),
+        name: p.name.clone(),
+        ttl_days_str: String::new(),
+        scopes: p.scopes.iter().cloned().collect(),
+        default_approval_policy: p.default_approval_policy,
+        allowed_workspaces_csv: p.allowed_workspaces.join(", "),
+        allowed_agents_csv: p.allowed_agents.join(", "),
+        rate_limit_str: p
+            .rate_limit_per_minute
+            .map(|n| n.to_string())
+            .unwrap_or_default(),
+        scopes_expanded: true,
+    });
+    let op_menu_overlay = dynamic(move || {
+        if signals.op_open_row_menu.get().as_deref() != Some(pid_menu.as_str()) {
+            return view().size(px(0.0)).into_element();
+        }
 
-    if is_menu_open {
         let mut menu_items = view().w_full().flex_col().gap(px(2.0));
 
-        if !p.revoked {
-            let draft_edit = OperatorTokenDraft {
-                editing_principal_id: Some(p.id.clone()),
-                name: p.name.clone(),
-                ttl_days_str: String::new(),
-                scopes: p.scopes.iter().cloned().collect(),
-                default_approval_policy: p.default_approval_policy,
-                allowed_workspaces_csv: p.allowed_workspaces.join(", "),
-                allowed_agents_csv: p.allowed_agents.join(", "),
-                rate_limit_str: p
-                    .rate_limit_per_minute
-                    .map(|n| n.to_string())
-                    .unwrap_or_default(),
-                scopes_expanded: true,
-            };
+        if let Some(draft_edit) = draft_edit.clone() {
             menu_items = menu_items.child(menu_action_item(
                 loc.tr("Edit", "编辑", "編輯"),
                 icons::pencil(),
@@ -2327,8 +2333,8 @@ fn render_operator_principal_row(
                 },
             ));
 
-            let pid_rot = p.id.clone();
-            let pname_rot = p.name.clone();
+            let pid_rot = pid_menu.clone();
+            let pname_rot = pname_menu.clone();
             menu_items = menu_items.child(menu_action_item(
                 loc.tr("Rotate token", "轮换令牌", "輪換權杖"),
                 icons::refresh(),
@@ -2345,8 +2351,8 @@ fn render_operator_principal_row(
                 },
             ));
 
-            let pid_rev = p.id.clone();
-            let pname_rev = p.name.clone();
+            let pid_rev = pid_menu.clone();
+            let pname_rev = pname_menu.clone();
             menu_items = menu_items.child(menu_action_item(
                 loc.tr("Revoke", "吊销", "撤銷"),
                 icons::shield_alert(),
@@ -2365,13 +2371,13 @@ fn render_operator_principal_row(
         }
 
         // Backend requires tokens to be revoked before permanent deletion.
-        let pid_del = p.id.clone();
-        let pname_del = p.name.clone();
+        let pid_del = pid_menu.clone();
+        let pname_del = pname_menu.clone();
         menu_items = menu_items.child(menu_action_item(
             loc.tr("Delete", "删除", "刪除"),
             icons::trash(),
             true,
-            !p.revoked,
+            !revoked,
             theme,
             move || {
                 signals.op_open_row_menu.set(None);
@@ -2383,14 +2389,19 @@ fn render_operator_principal_row(
             },
         ));
 
-        menu_box = menu_box.child(anchored_menu_overlay(
+        anchored_menu_overlay(
             &op_menu_anchor,
             164.0,
             theme,
             move || signals.op_open_row_menu.set(None),
             menu_items.into_element(),
-        ));
-    }
+        )
+    });
+
+    let menu_box = view()
+        .flex_shrink_0()
+        .child(op_menu_trigger)
+        .child(op_menu_overlay);
 
     actions = actions.child(menu_box);
 
@@ -3209,6 +3220,7 @@ pub fn render_channels_section(
     wide_split_sig: Memo<bool>,
 ) -> AnyElement {
     let has_backend_sig = computed(move || snap_sig.get().im_channels.has_backend);
+    let unavailable_sig = computed(move || snap_sig.get().im_channels.unavailable);
     let has_channels_sig = computed(move || !snap_sig.get().im_channels.channels.is_empty());
     let b_root = bridge.clone();
 
@@ -3230,6 +3242,50 @@ pub fn render_channels_section(
                                 "連線 Vibex 執行階段後即可設定訊息管道。",
                             ),
                             theme.primary,
+                            None,
+                            theme,
+                        ),
+                        is_highlighted(loc.tr("IM channels", "IM 渠道", "IM 頻道"), signals),
+                        theme,
+                    )],
+                    theme,
+                ))
+                .into_element();
+        }
+
+        if unavailable_sig.get() {
+            return view()
+                .w_full()
+                .max_w(px(820.0))
+                .p(px(24.0))
+                .flex_col()
+                .gap(px(16.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text(loc.tr("IM Channels", "消息渠道", "訊息管道"))
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.fg),
+                        )
+                        .child(status_badge("Beta", theme.primary)),
+                )
+                .child(settings_card(
+                    None,
+                    None,
+                    None,
+                    vec![card_block(
+                        callout_banner(
+                            icons::info(),
+                            loc.tr(
+                                "IM channel management is not supported by this runtime version. Update the remote runtime or switch to Local.",
+                                "当前远程运行时版本暂不支持通过客户端管理 IM 渠道。请升级远程运行时或切换回本机。",
+                                "目前遠端執行階段版本暫不支援透過用戶端管理 IM 頻道。請升級遠端執行階段或切換回本機。",
+                            ),
+                            theme.info,
                             None,
                             theme,
                         ),
@@ -3277,16 +3333,19 @@ pub fn render_channels_section(
                         )
                     } else {
                         primary_btn(
-                            loc.tr("Add Telegram", "添加 Telegram", "新增 Telegram"),
+                            loc.tr("Add channel", "添加渠道", "新增管道"),
                             Some(icons::plus()),
                             false,
                             28.0,
                             theme,
                             move || {
+                                signals.im_create_kind.set("telegram".to_string());
                                 signals.im_name_draft.set(String::new());
                                 signals.im_token_draft.set(String::new());
                                 signals.im_chat_id_draft.set(String::new());
                                 signals.im_topic_mode_draft.set(false);
+                                signals.im_plugin_choice.set(None);
+                                signals.im_plugin_require_mention.set(true);
                                 signals.im_create_error.set(None);
                                 signals.im_create_open.set(true);
                             },
@@ -3502,9 +3561,9 @@ pub fn render_channels_section(
                                         )
                                         .child(
                                             text(loc.tr(
-                                                "Add a Telegram bot to chat with Vibex sessions remotely.",
-                                                "添加 Telegram 机器人即可在聊天软件中远程对话与审批。",
-                                                "新增 Telegram 機器人即可在通訊軟體中遠端對話與核准。",
+                                                "Add a Telegram bot or a plugin IM connector to chat with Vibex sessions remotely.",
+                                                "添加 Telegram 机器人或插件消息连接器，即可在聊天软件中远程对话与审批。",
+                                                "新增 Telegram 機器人或外掛訊息連接器，即可在通訊軟體中遠端對話與核准。",
                                             ))
                                             .text_size(px(12.0))
                                             .text_color(theme.fg_muted),
@@ -3575,102 +3634,210 @@ fn render_im_create_form(
     bridge: &Arc<SettingsBridge>,
     theme: SettingsTheme,
 ) -> AnyElement {
-    let topic_toggle = dynamic(move || {
-        let topic_mode = signals.im_topic_mode_draft.get();
-        toggle_switch(topic_mode, false, theme, move || {
-            signals
-                .im_topic_mode_draft
-                .set(!signals.im_topic_mode_draft.get_untracked());
-        })
-    });
+    let b_outer = bridge.clone();
+    dynamic(move || {
+        let snap = snap_sig.get();
+        let creating = snap.im_channels.creating;
+        let plugin_options = &snap.im_channels.available_plugin_channels;
+        let kind = signals.im_create_kind.get();
+        let is_plugin = kind == "plugin";
 
-    let b_create = bridge.clone();
-    let form_footer = dynamic(move || {
-        let creating = snap_sig.get().im_channels.creating;
-        let err = signals.im_create_error.get();
-        let b_sub = b_create.clone();
-
-        let mut col = view().w_full().flex_col().gap(px(8.0));
-        if let Some(msg) = err {
-            col = col.child(callout_banner(
-                icons::alert_triangle(),
-                msg,
-                theme.danger,
-                None,
-                theme,
-            ));
-        }
-
-        col = col.child(
-            view()
-                .w_full()
-                .flex_row()
-                .items_center()
-                .justify_end()
-                .gap(px(8.0))
-                .child(secondary_btn(
-                    loc.tr("Cancel", "取消", "取消"),
+        let kind_switcher = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(if !is_plugin {
+                primary_btn("Telegram", None, false, 26.0, theme, || {})
+            } else {
+                secondary_btn("Telegram", None, false, false, 26.0, theme, move || {
+                    signals.im_create_kind.set("telegram".to_string());
+                    signals.im_create_error.set(None);
+                })
+            })
+            .child(if is_plugin {
+                primary_btn(
+                    loc.tr("Plugin connector", "插件连接器", "外掛連接器"),
                     None,
-                    creating,
-                    true,
-                    28.0,
+                    false,
+                    26.0,
+                    theme,
+                    || {},
+                )
+            } else {
+                let first_opt = plugin_options
+                    .first()
+                    .map(|o| (o.plugin_id.clone(), o.channel_id.clone()));
+                secondary_btn(
+                    loc.tr("Plugin connector", "插件连接器", "外掛連接器"),
+                    None,
+                    false,
+                    false,
+                    26.0,
                     theme,
                     move || {
-                        signals.im_create_open.set(false);
-                        signals.im_create_error.set(None);
-                    },
-                ))
-                .child(primary_btn(
-                    if creating {
-                        loc.tr("Creating", "创建中", "建立中")
-                    } else {
-                        loc.tr("Create channel", "创建渠道", "建立管道")
-                    },
-                    None,
-                    creating,
-                    28.0,
-                    theme,
-                    move || {
-                        let name = signals.im_name_draft.get_untracked().trim().to_string();
-                        let bot_token = signals.im_token_draft.get_untracked().trim().to_string();
-                        let chat_id = signals.im_chat_id_draft.get_untracked().trim().to_string();
-                        if name.is_empty() || bot_token.is_empty() || chat_id.is_empty() {
-                            signals.im_create_error.set(Some(
-                                loc.tr(
-                                    "A channel name, bot token, and chat ID are all required.",
-                                    "渠道名称、Bot Token 和 Chat ID 均为必填项。",
-                                    "管道名稱、Bot Token 與 Chat ID 均為必填項。",
-                                )
-                                .to_string(),
-                            ));
-                            return;
+                        signals.im_create_kind.set("plugin".to_string());
+                        if signals.im_plugin_choice.get_untracked().is_none() {
+                            signals.im_plugin_choice.set(first_opt.clone());
                         }
                         signals.im_create_error.set(None);
-                        b_sub.send(SettingsCommand::ImChannelsCreateTelegram {
-                            name,
-                            bot_token,
-                            chat_id,
-                            topic_mode: signals.im_topic_mode_draft.get_untracked(),
-                        });
                     },
-                )),
-        );
-        col.into_element()
-    });
+                )
+            });
 
-    settings_card(
-        Some(loc.tr(
-            "New Telegram channel",
-            "新建 Telegram 渠道",
-            "新增 Telegram 管道",
-        )),
-        Some(loc.tr(
-            "Create a bot with @BotFather, then enter the bot token and target chat ID. Bot tokens are stored in your system keychain.",
-            "请先通过 @BotFather 创建机器人并获取 Token，再填写目标 Chat ID。Bot Token 会安全存储在系统钥匙串中。",
-            "請先透過 @BotFather 建立機器人並取得 Token，再填寫目標 Chat ID。Bot Token 會安全儲存在系統鑰匙圈中。",
-        )),
-        None,
-        vec![card_block(
+        let err = signals.im_create_error.get();
+        let b_sub = b_outer.clone();
+
+        let body_fields = if is_plugin {
+            if plugin_options.is_empty() {
+                callout_banner(
+                    icons::info(),
+                    loc.tr(
+                        "No enabled plugin declares an IM channel connector (contributes.imChannels). Install and enable a Slack, Discord, WeCom, or DingTalk connector plugin in Config Center -> Plugins first.",
+                        "当前没有已启用的插件声明消息渠道连接器（contributes.imChannels）。请先在“配置中心 → 插件”中安装并启用 Slack / Discord / 企微 / 钉钉等连接器插件。",
+                        "目前沒有已啟用的外掛聲明訊息管道連接器（contributes.imChannels）。請先在「設定中心 → 外掛」中安裝並啟用 Slack / Discord / 企微 / 釘釘等連接器外掛。",
+                    ),
+                    theme.fg_muted,
+                    None,
+                    theme,
+                )
+            } else {
+                let selected_pair = signals.im_plugin_choice.get().or_else(|| {
+                    plugin_options
+                        .first()
+                        .map(|o| (o.plugin_id.clone(), o.channel_id.clone()))
+                });
+                let mut opt_row = view().w_full().flex_row().flex_wrap().gap(px(6.0));
+                for opt in plugin_options {
+                    let pair = (opt.plugin_id.clone(), opt.channel_id.clone());
+                    let active = selected_pair.as_ref() == Some(&pair);
+                    let label = format!("{} · {}", opt.plugin_name, opt.display_name);
+                    opt_row = opt_row.child(if active {
+                        primary_btn(label, None, false, 26.0, theme, || {})
+                    } else {
+                        let pair_set = pair.clone();
+                        secondary_btn(label, None, false, false, 26.0, theme, move || {
+                            signals.im_plugin_choice.set(Some(pair_set.clone()));
+                            signals.im_create_error.set(None);
+                        })
+                    });
+                }
+                let mention_on = signals.im_plugin_require_mention.get();
+                let mention_toggle = toggle_switch(mention_on, false, theme, move || {
+                    signals
+                        .im_plugin_require_mention
+                        .set(!signals.im_plugin_require_mention.get_untracked());
+                });
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                text(loc.tr(
+                                    "Connector provider",
+                                    "选择插件连接器",
+                                    "選擇外掛連接器",
+                                ))
+                                .text_size(px(11.5))
+                                .text_color(theme.fg_secondary),
+                            )
+                            .child(opt_row),
+                    )
+                    .child(
+                        view()
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(10.0))
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(loc.tr("Channel name", "渠道名称", "管道名稱"))
+                                            .text_size(px(11.5))
+                                            .text_color(theme.fg_secondary),
+                                    )
+                                    .child(text_field(
+                                        move || signals.im_name_draft.get(),
+                                        loc.tr(
+                                            "Engineering Slack",
+                                            "研发群 Slack",
+                                            "研發群 Slack",
+                                        ),
+                                        false,
+                                        false,
+                                        false,
+                                        None,
+                                        theme,
+                                        move |v| {
+                                            signals.im_name_draft.set(v);
+                                            signals.im_create_error.set(None);
+                                        },
+                                    )),
+                            )
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        text(loc.tr(
+                                            "Default Chat / Channel ID (optional)",
+                                            "默认会话 / 频道 ID（可选）",
+                                            "預設對話 / 頻道 ID（選填）",
+                                        ))
+                                        .text_size(px(11.5))
+                                        .text_color(theme.fg_secondary),
+                                    )
+                                    .child(text_field(
+                                        move || signals.im_chat_id_draft.get(),
+                                        "C0123456789",
+                                        true,
+                                        false,
+                                        false,
+                                        None,
+                                        theme,
+                                        move |v| {
+                                            signals.im_chat_id_draft.set(v);
+                                            signals.im_create_error.set(None);
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                text(loc.tr(
+                                    "Require @mention or slash command in group chats",
+                                    "群聊中仅响应 @提及 或斜杠命令",
+                                    "群組中僅回應 @提及 或斜線指令",
+                                ))
+                                .text_size(px(12.0))
+                                .text_color(theme.fg_secondary),
+                            )
+                            .child(mention_toggle),
+                    )
+                    .into_element()
+            }
+        } else {
+            let topic_mode = signals.im_topic_mode_draft.get();
+            let topic_toggle = toggle_switch(topic_mode, false, theme, move || {
+                signals
+                    .im_topic_mode_draft
+                    .set(!signals.im_topic_mode_draft.get_untracked());
+            });
             view()
                 .w_full()
                 .flex_col()
@@ -3804,13 +3971,167 @@ fn render_im_create_form(
                                 .child(topic_toggle),
                         ),
                 )
-                .child(form_footer)
-                .into_element(),
-            false,
+                .into_element()
+        };
+
+        let first_plugin_fallback = plugin_options
+            .first()
+            .map(|o| (o.plugin_id.clone(), o.channel_id.clone()));
+        let submit_disabled = creating || (is_plugin && plugin_options.is_empty());
+
+        let mut footer_col = view().w_full().flex_col().gap(px(8.0));
+        if let Some(msg) = err {
+            footer_col = footer_col.child(callout_banner(
+                icons::alert_triangle(),
+                msg,
+                theme.danger,
+                None,
+                theme,
+            ));
+        }
+        footer_col = footer_col.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(secondary_btn(
+                    loc.tr("Cancel", "取消", "取消"),
+                    None,
+                    creating,
+                    true,
+                    28.0,
+                    theme,
+                    move || {
+                        signals.im_create_open.set(false);
+                        signals.im_create_error.set(None);
+                    },
+                ))
+                .child(primary_btn(
+                    if creating {
+                        loc.tr("Creating", "创建中", "建立中")
+                    } else {
+                        loc.tr("Create channel", "创建渠道", "建立管道")
+                    },
+                    None,
+                    submit_disabled,
+                    28.0,
+                    theme,
+                    move || {
+                        let name = signals.im_name_draft.get_untracked().trim().to_string();
+                        if is_plugin {
+                            let chosen = signals
+                                .im_plugin_choice
+                                .get_untracked()
+                                .or_else(|| first_plugin_fallback.clone());
+                            let Some((plugin_id, channel_id)) = chosen else {
+                                signals.im_create_error.set(Some(
+                                    loc.tr(
+                                        "Select a plugin IM connector first.",
+                                        "请先选择一个插件消息连接器。",
+                                        "請先選擇一個外掛訊息連接器。",
+                                    )
+                                    .to_string(),
+                                ));
+                                return;
+                            };
+                            if name.is_empty() {
+                                signals.im_create_error.set(Some(
+                                    loc.tr(
+                                        "Channel name is required.",
+                                        "请填写渠道名称。",
+                                        "請填寫管道名稱。",
+                                    )
+                                    .to_string(),
+                                ));
+                                return;
+                            }
+                            let chat_id_raw =
+                                signals.im_chat_id_draft.get_untracked().trim().to_string();
+                            let chat_id = (!chat_id_raw.is_empty()).then_some(chat_id_raw);
+                            signals.im_create_error.set(None);
+                            b_sub.send(SettingsCommand::ImChannelsCreatePlugin {
+                                name,
+                                plugin_id,
+                                channel_id,
+                                chat_id,
+                                require_mention_in_groups: signals
+                                    .im_plugin_require_mention
+                                    .get_untracked(),
+                            });
+                            return;
+                        }
+                        let bot_token = signals.im_token_draft.get_untracked().trim().to_string();
+                        let chat_id = signals.im_chat_id_draft.get_untracked().trim().to_string();
+                        if name.is_empty() || bot_token.is_empty() || chat_id.is_empty() {
+                            signals.im_create_error.set(Some(
+                                loc.tr(
+                                    "A channel name, bot token, and chat ID are all required.",
+                                    "渠道名称、Bot Token 和 Chat ID 均为必填项。",
+                                    "管道名稱、Bot Token 與 Chat ID 均為必填項。",
+                                )
+                                .to_string(),
+                            ));
+                            return;
+                        }
+                        signals.im_create_error.set(None);
+                        b_sub.send(SettingsCommand::ImChannelsCreateTelegram {
+                            name,
+                            bot_token,
+                            chat_id,
+                            topic_mode: signals.im_topic_mode_draft.get_untracked(),
+                        });
+                    },
+                )),
+        );
+
+        let card_title = if is_plugin {
+            loc.tr(
+                "New plugin IM channel",
+                "新建插件消息渠道",
+                "新增外掛訊息管道",
+            )
+        } else {
+            loc.tr(
+                "New Telegram channel",
+                "新建 Telegram 渠道",
+                "新增 Telegram 管道",
+            )
+        };
+        let card_sub = if is_plugin {
+            loc.tr(
+                "Connect any enabled plugin declaring contributes.imChannels. Credentials remain inside the plugin's Keychain settings.",
+                "挂载任意已启用且声明了 contributes.imChannels 的连接器插件。凭证继续保留在插件自己的密钥链配置中。",
+                "掛載任意已啟用且聲明了 contributes.imChannels 的連接器外掛。憑證繼續保留在外掛自己的鑰匙圈設定中。",
+            )
+        } else {
+            loc.tr(
+                "Create a bot with @BotFather, then enter the bot token and target chat ID. Bot tokens are stored in your system keychain.",
+                "请先通过 @BotFather 创建机器人并获取 Token，再填写目标 Chat ID。Bot Token 会安全存储在系统钥匙串中。",
+                "請先透過 @BotFather 建立機器人並取得 Token，再填寫目標 Chat ID。Bot Token 會安全儲存在系統鑰匙圈中。",
+            )
+        };
+
+        settings_card(
+            Some(card_title),
+            Some(card_sub),
+            None,
+            vec![card_block(
+                view()
+                    .w_full()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(kind_switcher)
+                    .child(body_fields)
+                    .child(footer_col)
+                    .into_element(),
+                false,
+                theme,
+            )],
             theme,
-        )],
-        theme,
-    )
+        )
+    })
     .into_element()
 }
 
@@ -3993,11 +4314,14 @@ fn render_im_channel_detail(
                     .text_color(theme.fg),
                 )
                 .child(
-                    text(loc.tr(
-                        "Send /pair <code> in Telegram to authorize your account.",
-                        "在 Telegram 中发送 /pair <配对码> 完成账号授权。",
-                        "在 Telegram 中傳送 /pair <配對碼> 完成帳號授權。",
-                    ))
+                    text(
+                        loc.tr(
+                            "Send /pair <code> in {kind} to authorize your account.",
+                            "在 {kind} 中发送 /pair <配对码> 完成账号授权。",
+                            "在 {kind} 中傳送 /pair <配對碼> 完成帳號授權。",
+                        )
+                        .replace("{kind}", &ch.kind_label),
+                    )
                     .text_size(px(11.5))
                     .text_color(theme.fg_muted),
                 ),

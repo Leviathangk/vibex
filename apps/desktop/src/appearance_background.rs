@@ -12,9 +12,11 @@
 //! not an error the reader has to see: resolution simply reports "no image" and
 //! the workbench paints the theme's own page color again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use gpui::{
     AnyElement, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Pixels, Size,
@@ -145,7 +147,54 @@ pub(crate) fn resolve(home: Option<&Path>, state: &BackgroundImageUiState) -> Op
         return None;
     }
     let path = path(home?, file_name);
-    path.is_file().then_some(path)
+    is_non_empty_file(&path).then_some(path)
+}
+
+static BACKGROUND_IMAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+}
+
+fn create_unique_sibling_temp(
+    directory: &Path,
+    prefix: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = BACKGROUND_IMAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = directory.join(format!(".{prefix}.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique temp file for background image",
+    ))
+}
+
+fn rename_replacing_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Imports `source` into the managed background directory and returns the file
@@ -174,6 +223,109 @@ pub(crate) fn import(source: &Path, home: &Path) -> Result<String, String> {
     )
 }
 
+/// A `Read + Seek` wrapper that caps reads at a fixed byte offset from 0 so
+/// decoders cannot read unboundedly if an open file grows concurrently.
+struct BoundedSeekReader<R> {
+    inner: R,
+    pos: u64,
+    limit: u64,
+}
+
+impl<R> BoundedSeekReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            pos: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for BoundedSeekReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.pos);
+        if remaining == 0 {
+            return Ok(0);
+        }
+        let max_len = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let read = self.inner.read(&mut buf[..max_len])?;
+        self.pos = self.pos.saturating_add(read as u64);
+        Ok(read)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for BoundedSeekReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            std::io::SeekFrom::Start(offset) => offset,
+            std::io::SeekFrom::Current(delta) => {
+                self.pos.checked_add_signed(delta).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?
+            }
+            std::io::SeekFrom::End(delta) => {
+                let raw_end = self.inner.seek(std::io::SeekFrom::End(0))?;
+                let bounded_end = raw_end.min(self.limit);
+                bounded_end.checked_add_signed(delta).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid seek to a negative or overflowing position",
+                    )
+                })?
+            }
+        };
+        let actual = self.inner.seek(std::io::SeekFrom::Start(next))?;
+        self.pos = actual;
+        Ok(actual)
+    }
+}
+
+fn open_verified_source_file(source: &Path) -> Result<std::fs::File, String> {
+    let pre_meta = std::fs::metadata(source)
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    if !pre_meta.is_file() {
+        return Err("the selected path is not a file".to_string());
+    }
+    if pre_meta.len() > BACKGROUND_IMAGE_MAX_SOURCE_BYTES {
+        return Err("the selected image is larger than 32 MB".to_string());
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(source)
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    if !opened_meta.is_file() {
+        return Err("the selected path is not a file".to_string());
+    }
+    if opened_meta.len() > BACKGROUND_IMAGE_MAX_SOURCE_BYTES {
+        return Err("the selected image is larger than 32 MB".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (pre_meta.dev(), pre_meta.ino()) != (opened_meta.dev(), opened_meta.ino()) {
+            return Err(
+                "could not read the selected file: source changed during import".to_string(),
+            );
+        }
+    }
+    Ok(file)
+}
+
 fn import_with_limits(
     source: &Path,
     home: &Path,
@@ -182,19 +334,13 @@ fn import_with_limits(
     downscale_max_edge: u32,
     max_decode_pixels: u64,
 ) -> Result<String, String> {
-    let metadata = std::fs::metadata(source)
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
-    if !metadata.is_file() {
-        return Err("the selected path is not a file".to_string());
-    }
-    if metadata.len() > BACKGROUND_IMAGE_MAX_SOURCE_BYTES {
-        return Err("the selected image is larger than 32 MB".to_string());
-    }
-    let file = std::fs::File::open(source)
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
-    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
-        .with_guessed_format()
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let mut file = open_verified_source_file(source)?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(BoundedSeekReader::new(
+        &mut file,
+        BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+    )))
+    .with_guessed_format()
+    .map_err(|error| format!("could not read the selected file: {error}"))?;
     reader.limits(decode_limits());
     let Some(format) = reader.format() else {
         return Err("choose a PNG, JPEG, WebP, GIF, BMP, or TIFF image".to_string());
@@ -212,7 +358,15 @@ fn import_with_limits(
         return Err("the selected image dimensions are too large".to_string());
     }
 
-    let animated_frames = animation_frames(source, format);
+    file.rewind()
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    let animated_frames = animation_frames_from_reader(
+        std::io::BufReader::new(BoundedSeekReader::new(
+            &mut file,
+            BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+        )),
+        format,
+    );
     if let Some(frames) = animated_frames {
         let total = pixels.checked_mul(u64::from(frames));
         if width > max_stored_edge
@@ -230,13 +384,28 @@ fn import_with_limits(
     let needs_downscale = animated_frames.is_none()
         && (pixels > max_stored_pixels || width > max_stored_edge || height > max_stored_edge);
     if needs_downscale {
-        let (encoded, stored_extension) = decode_and_downscale(source, format, downscale_max_edge)?;
+        file.rewind()
+            .map_err(|error| format!("could not read the selected file: {error}"))?;
+        let (encoded, stored_extension) = decode_and_downscale_from_reader(
+            std::io::BufReader::new(BoundedSeekReader::new(
+                &mut file,
+                BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+            )),
+            format,
+            downscale_max_edge,
+        )?;
         let digest = format!("{:x}", Sha256::digest(&encoded));
         return install_bytes(home, &digest, stored_extension, &encoded);
     }
 
-    let digest = file_digest(source)?;
-    install_copy(home, &digest, extension, source)
+    file.rewind()
+        .map_err(|error| format!("could not read the selected file: {error}"))?;
+    install_copy_from_reader(
+        home,
+        extension,
+        &mut file,
+        BACKGROUND_IMAGE_MAX_SOURCE_BYTES,
+    )
 }
 
 fn decode_limits() -> image::Limits {
@@ -245,27 +414,61 @@ fn decode_limits() -> image::Limits {
     limits
 }
 
-fn install_copy(
+fn install_copy_from_reader<R: std::io::Read>(
     home: &Path,
-    digest: &str,
     extension: &str,
-    source: &Path,
+    reader: &mut R,
+    max_source_bytes: u64,
 ) -> Result<String, String> {
-    let file_name = format!("{digest}.{extension}");
     let directory = home.join(BACKGROUND_IMAGE_DIRECTORY);
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create background image storage: {error}"))?;
+    let (temporary, mut dest_file) = create_unique_sibling_temp(&directory, "import")
+        .map_err(|error| format!("could not store the background image: {error}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    let mut buffer = [0u8; 64 * 1024];
+    let copy_result: Result<(), String> = (|| {
+        loop {
+            let read = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("could not read the selected file: {error}")),
+            };
+            total_bytes = total_bytes.saturating_add(read as u64);
+            if total_bytes > max_source_bytes {
+                return Err("the selected image is larger than 32 MB".to_string());
+            }
+            let chunk = &buffer[..read];
+            hasher.update(chunk);
+            dest_file
+                .write_all(chunk)
+                .map_err(|error| format!("could not store the background image: {error}"))?;
+        }
+        if total_bytes == 0 {
+            return Err("could not read the selected file: source became empty".to_string());
+        }
+        dest_file
+            .sync_all()
+            .map_err(|error| format!("could not store the background image: {error}"))?;
+        Ok(())
+    })();
+    drop(dest_file);
+    if let Err(error) = copy_result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    let digest = format!("{:x}", hasher.finalize());
+    let file_name = format!("{digest}.{extension}");
     let destination = directory.join(&file_name);
-    if !destination.exists() {
-        let temporary = directory.join(format!(".{digest}.tmp"));
-        if let Err(error) = std::fs::copy(source, &temporary) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("could not store the background image: {error}"));
-        }
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(format!("could not install the background image: {error}"));
-        }
+    if is_non_empty_file(&destination) {
+        let _ = std::fs::remove_file(&temporary);
+    } else if let Err(error) = rename_replacing_file(&temporary, &destination) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("could not install the background image: {error}"));
     }
     Ok(file_name)
 }
@@ -281,13 +484,18 @@ fn install_bytes(
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create background image storage: {error}"))?;
     let destination = directory.join(&file_name);
-    if !destination.exists() {
-        let temporary = directory.join(format!(".{digest}.tmp"));
-        if let Err(error) = std::fs::write(&temporary, bytes) {
+    if !is_non_empty_file(&destination) {
+        let (temporary, mut dest_file) = create_unique_sibling_temp(&directory, digest)
+            .map_err(|error| format!("could not store the background image: {error}"))?;
+        let write_result = dest_file
+            .write_all(bytes)
+            .and_then(|()| dest_file.sync_all());
+        drop(dest_file);
+        if let Err(error) = write_result {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("could not store the background image: {error}"));
         }
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
+        if let Err(error) = rename_replacing_file(&temporary, &destination) {
             let _ = std::fs::remove_file(&temporary);
             return Err(format!("could not install the background image: {error}"));
         }
@@ -295,16 +503,14 @@ fn install_bytes(
     Ok(file_name)
 }
 
-fn decode_and_downscale(
-    source: &Path,
+fn decode_and_downscale_from_reader<R: std::io::BufRead + std::io::Seek>(
+    buffered: R,
     format: image::ImageFormat,
     max_edge: u32,
 ) -> Result<(Vec<u8>, &'static str), String> {
     use image::ImageDecoder as _;
 
-    let file = std::fs::File::open(source)
-        .map_err(|error| format!("could not read the selected file: {error}"))?;
-    let mut reader = image::ImageReader::with_format(std::io::BufReader::new(file), format);
+    let mut reader = image::ImageReader::with_format(buffered, format);
     reader.limits(decode_limits());
 
     let mut decoder = reader
@@ -368,10 +574,12 @@ fn encode_downscaled(image: &image::DynamicImage) -> Result<(Vec<u8>, &'static s
 /// and reports `None`. The frames are decoded to count them, on the import's
 /// own task rather than the UI thread, and each one is dropped as it is
 /// counted.
-fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
+fn animation_frames_from_reader<R: std::io::BufRead + std::io::Seek>(
+    reader: R,
+    format: image::ImageFormat,
+) -> Option<u32> {
     use image::AnimationDecoder as _;
 
-    let reader = std::io::BufReader::new(std::fs::File::open(source).ok()?);
     let frames = match format {
         image::ImageFormat::Gif => image::codecs::gif::GifDecoder::new(reader)
             .ok()?
@@ -389,8 +597,14 @@ fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
     (frames > 1).then(|| u32::try_from(frames).ok()).flatten()
 }
 
+fn animation_frames(source: &Path, format: image::ImageFormat) -> Option<u32> {
+    let file = std::fs::File::open(source).ok()?;
+    animation_frames_from_reader(std::io::BufReader::new(file), format)
+}
+
 /// The SHA-256 of a file's bytes, read in chunks so a large wallpaper never has
 /// to be held in memory to be named.
+#[cfg(test)]
 fn file_digest(source: &Path) -> Result<String, String> {
     let mut file = std::fs::File::open(source)
         .map_err(|error| format!("could not read the selected file: {error}"))?;
@@ -409,6 +623,11 @@ pub(crate) fn object_fit(fit: BackgroundImageFit) -> ObjectFit {
     }
 }
 
+/// Upper bound on settled (`Ready` / `Unsupported`) blur cache entries kept in
+/// memory across `(home, file_name, blur_percent)` slider positions. In-flight
+/// `Pending` entries are never evicted.
+const MAX_BLUR_CACHE_ENTRIES: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct BlurCacheKey {
     home: PathBuf,
@@ -423,9 +642,100 @@ enum BlurCacheEntry {
     Unsupported,
 }
 
-fn blur_cache() -> &'static Mutex<HashMap<BlurCacheKey, BlurCacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<BlurCacheKey, BlurCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct BlurCache {
+    entries: HashMap<BlurCacheKey, BlurCacheEntry>,
+    settled_order: VecDeque<BlurCacheKey>,
+}
+
+impl BlurCache {
+    fn settled_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| !matches!(entry, BlurCacheEntry::Pending))
+            .count()
+    }
+
+    fn insert_pending(&mut self, key: BlurCacheKey) -> bool {
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        self.entries.insert(key, BlurCacheEntry::Pending);
+        true
+    }
+
+    fn insert_settled(&mut self, key: BlurCacheKey, entry: BlurCacheEntry) {
+        debug_assert!(!matches!(entry, BlurCacheEntry::Pending));
+        let already_settled = self
+            .entries
+            .get(&key)
+            .is_some_and(|existing| !matches!(existing, BlurCacheEntry::Pending));
+        if already_settled {
+            self.settled_order.retain(|existing| existing != &key);
+        }
+
+        let target_limit = if already_settled {
+            MAX_BLUR_CACHE_ENTRIES
+        } else {
+            MAX_BLUR_CACHE_ENTRIES.saturating_sub(1)
+        };
+        while self.settled_count() > target_limit {
+            let Some(oldest) = self.settled_order.pop_front() else {
+                if let Some(evict_key) = self
+                    .entries
+                    .iter()
+                    .find(|(k, v)| *k != &key && !matches!(v, BlurCacheEntry::Pending))
+                    .map(|(k, _)| k.clone())
+                {
+                    self.entries.remove(&evict_key);
+                } else {
+                    break;
+                }
+                continue;
+            };
+            if oldest == key {
+                continue;
+            }
+            if matches!(
+                self.entries.get(&oldest),
+                Some(BlurCacheEntry::Ready(_) | BlurCacheEntry::Unsupported)
+            ) {
+                self.entries.remove(&oldest);
+            }
+        }
+
+        self.entries.insert(key.clone(), entry);
+        self.settled_order.push_back(key);
+    }
+
+    fn remove_entry(&mut self, key: &BlurCacheKey) {
+        if let Some(removed) = self.entries.remove(key)
+            && !matches!(removed, BlurCacheEntry::Pending)
+        {
+            self.settled_order.retain(|existing| existing != key);
+        }
+    }
+
+    fn remove_if_pending(&mut self, key: &BlurCacheKey) {
+        if matches!(self.entries.get(key), Some(BlurCacheEntry::Pending)) {
+            self.entries.remove(key);
+        }
+    }
+}
+
+fn lock_mutex_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn blur_cache() -> &'static Mutex<BlurCache> {
+    static CACHE: OnceLock<Mutex<BlurCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BlurCache::default()))
+}
+
+fn lock_blur_cache() -> MutexGuard<'static, BlurCache> {
+    lock_mutex_recover(blur_cache())
 }
 
 struct BlurPendingGuard {
@@ -436,19 +746,14 @@ struct BlurPendingGuard {
 impl BlurPendingGuard {
     fn settle(mut self, entry: BlurCacheEntry) {
         self.settled = true;
-        if let Ok(mut cache) = blur_cache().lock() {
-            cache.insert(self.key.clone(), entry);
-        }
+        lock_blur_cache().insert_settled(self.key.clone(), entry);
     }
 }
 
 impl Drop for BlurPendingGuard {
     fn drop(&mut self) {
-        if !self.settled
-            && let Ok(mut cache) = blur_cache().lock()
-            && matches!(cache.get(&self.key), Some(BlurCacheEntry::Pending))
-        {
-            cache.remove(&self.key);
+        if !self.settled {
+            lock_blur_cache().remove_if_pending(&self.key);
         }
     }
 }
@@ -514,11 +819,14 @@ pub(crate) fn resolve_blurred_cached(
         file_name: file_name.to_string(),
         blur_percent,
     };
-    if let Ok(mut cache) = blur_cache().lock() {
-        match cache.get(&key) {
-            Some(BlurCacheEntry::Ready(path)) if path.is_file() => return Some(path.clone()),
+    {
+        let mut cache = lock_blur_cache();
+        match cache.entries.get(&key) {
+            Some(BlurCacheEntry::Ready(path)) if is_non_empty_file(path) => {
+                return Some(path.clone());
+            }
             Some(BlurCacheEntry::Ready(_)) => {
-                cache.remove(&key);
+                cache.remove_entry(&key);
             }
             Some(BlurCacheEntry::Pending | BlurCacheEntry::Unsupported) => return None,
             None => {}
@@ -526,10 +834,8 @@ pub(crate) fn resolve_blurred_cached(
     }
     let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
     for candidate in candidates {
-        if candidate.is_file() {
-            if let Ok(mut cache) = blur_cache().lock() {
-                cache.insert(key, BlurCacheEntry::Ready(candidate.clone()));
-            }
+        if is_non_empty_file(&candidate) {
+            lock_blur_cache().insert_settled(key, BlurCacheEntry::Ready(candidate.clone()));
             return Some(candidate);
         }
     }
@@ -553,14 +859,7 @@ pub(crate) fn claim_blur_generation(home: &Path, file_name: &str, blur_percent: 
         file_name: file_name.to_string(),
         blur_percent,
     };
-    let Ok(mut cache) = blur_cache().lock() else {
-        return false;
-    };
-    if cache.contains_key(&key) {
-        return false;
-    }
-    cache.insert(key, BlurCacheEntry::Pending);
-    true
+    lock_blur_cache().insert_pending(key)
 }
 
 /// Generates and atomically caches a blurred proxy for a static wallpaper.
@@ -584,7 +883,7 @@ pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) 
 
     let candidates = blurred_cache_candidates(home, file_name, blur_percent)?;
     for candidate in &candidates {
-        if candidate.is_file() {
+        if is_non_empty_file(candidate) {
             guard.settle(BlurCacheEntry::Ready(candidate.clone()));
             return Some(candidate.clone());
         }
@@ -656,18 +955,20 @@ pub(crate) fn generate_blurred(home: &Path, file_name: &str, blur_percent: u16) 
         return None;
     }
     let destination = directory.join(format!("{digest}-b{blur_percent}.{extension}"));
-    if !destination.exists() {
-        let temporary = directory.join(format!(
-            ".{digest}-b{blur_percent}-{}.tmp",
-            std::process::id()
-        ));
-        if std::fs::write(&temporary, &encoded).is_err() {
+    if !is_non_empty_file(&destination) {
+        let prefix = format!("{digest}-b{blur_percent}");
+        let Ok((temporary, mut file)) = create_unique_sibling_temp(&directory, &prefix) else {
+            return None;
+        };
+        let write_result = file.write_all(&encoded).and_then(|()| file.sync_all());
+        drop(file);
+        if write_result.is_err() {
             let _ = std::fs::remove_file(&temporary);
             return None;
         }
-        if std::fs::rename(&temporary, &destination).is_err() {
+        if rename_replacing_file(&temporary, &destination).is_err() {
             let _ = std::fs::remove_file(&temporary);
-            if !destination.is_file() {
+            if !is_non_empty_file(&destination) {
                 return None;
             }
         }
@@ -1294,5 +1595,224 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(effective_sidebar_blur_percent(&stronger, true), 80);
+    }
+
+    #[test]
+    fn blur_cache_bounds_settled_entries_preserves_pending_and_recovers_poison() {
+        let mut cache = BlurCache::default();
+        let home = PathBuf::from("/virtual/home");
+
+        let pending_keys: Vec<BlurCacheKey> = (1..=3)
+            .map(|idx| BlurCacheKey {
+                home: home.clone(),
+                file_name: format!("pending-{idx}.png"),
+                blur_percent: 45,
+            })
+            .collect();
+        for key in &pending_keys {
+            assert!(cache.insert_pending(key.clone()));
+            assert!(!cache.insert_pending(key.clone()));
+        }
+
+        let extra = 40usize;
+        let total_settled = MAX_BLUR_CACHE_ENTRIES + extra;
+        for idx in 0..total_settled {
+            let key = BlurCacheKey {
+                home: home.clone(),
+                file_name: format!("settled-{idx}.png"),
+                blur_percent: ((idx % 100) + 1) as u16,
+            };
+            let entry = if idx % 3 == 0 {
+                BlurCacheEntry::Unsupported
+            } else {
+                BlurCacheEntry::Ready(home.join(format!("blur-{idx}.jpg")))
+            };
+            cache.insert_settled(key, entry);
+        }
+
+        assert_eq!(cache.settled_count(), MAX_BLUR_CACHE_ENTRIES);
+        assert_eq!(
+            cache.entries.len(),
+            MAX_BLUR_CACHE_ENTRIES + pending_keys.len()
+        );
+        for key in &pending_keys {
+            assert!(
+                matches!(cache.entries.get(key), Some(BlurCacheEntry::Pending)),
+                "in-flight Pending entry must never be evicted"
+            );
+        }
+        // Oldest settled entries were evicted FIFO while newest remain.
+        assert!(!cache.entries.contains_key(&BlurCacheKey {
+            home: home.clone(),
+            file_name: "settled-0.png".to_string(),
+            blur_percent: 1,
+        }));
+        assert!(cache.entries.contains_key(&BlurCacheKey {
+            home: home.clone(),
+            file_name: format!("settled-{}.png", total_settled - 1),
+            blur_percent: (((total_settled - 1) % 100) + 1) as u16,
+        }));
+
+        // Settling an in-flight Pending entry keeps settled count bounded at MAX_BLUR_CACHE_ENTRIES.
+        cache.insert_settled(
+            pending_keys[0].clone(),
+            BlurCacheEntry::Ready(home.join("pending-1-done.jpg")),
+        );
+        assert_eq!(cache.settled_count(), MAX_BLUR_CACHE_ENTRIES);
+        assert!(matches!(
+            cache.entries.get(&pending_keys[0]),
+            Some(BlurCacheEntry::Ready(_))
+        ));
+        assert!(matches!(
+            cache.entries.get(&pending_keys[1]),
+            Some(BlurCacheEntry::Pending)
+        ));
+
+        // Poisoned mutex recovery must yield the inner BlurCache without panicking.
+        let shared = std::sync::Arc::new(Mutex::new(cache));
+        let shared_for_panic = std::sync::Arc::clone(&shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared_for_panic.lock().unwrap();
+            panic!("simulated worker panic holding blur cache lock");
+        })
+        .join();
+        assert!(shared.lock().is_err(), "mutex should be poisoned");
+        let recovered = lock_mutex_recover(&shared);
+        assert_eq!(recovered.settled_count(), MAX_BLUR_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn background_and_blur_installers_repair_zero_byte_files_without_temp_leaks() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = write_png(source_dir.path(), "wallpaper.png", 64, 40);
+        let digest = file_digest(&source).unwrap();
+
+        // 1. Seed a 0-byte leftover destination for `install_copy` (`import`).
+        let bg_dir = home.path().join(BACKGROUND_IMAGE_DIRECTORY);
+        std::fs::create_dir_all(&bg_dir).unwrap();
+        let copy_dest = bg_dir.join(format!("{digest}.png"));
+        std::fs::write(&copy_dest, b"").unwrap();
+        assert_eq!(std::fs::metadata(&copy_dest).unwrap().len(), 0);
+        assert_eq!(
+            resolve(
+                Some(home.path()),
+                &BackgroundImageUiState {
+                    file: Some(format!("{digest}.png")),
+                    ..Default::default()
+                }
+            ),
+            None,
+            "0-byte wallpaper must not resolve as a valid background image"
+        );
+
+        let imported = import(&source, home.path()).unwrap();
+        assert_eq!(imported, format!("{digest}.png"));
+        assert_eq!(
+            std::fs::read(&copy_dest).unwrap(),
+            std::fs::read(&source).unwrap()
+        );
+
+        // 2. Seed a 0-byte leftover destination for `install_bytes`.
+        let raw_bytes = b"synthetic-encoded-image-payload";
+        let bytes_digest = format!("{:x}", Sha256::digest(raw_bytes));
+        let bytes_dest = bg_dir.join(format!("{bytes_digest}.jpg"));
+        std::fs::write(&bytes_dest, b"").unwrap();
+        let installed = install_bytes(home.path(), &bytes_digest, "jpg", raw_bytes).unwrap();
+        assert_eq!(installed, format!("{bytes_digest}.jpg"));
+        assert_eq!(std::fs::read(&bytes_dest).unwrap(), raw_bytes);
+
+        // Verify zero leftover `.tmp` files in `backgrounds/`.
+        for entry in std::fs::read_dir(&bg_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "unexpected leftover temp file in backgrounds/: {name}"
+            );
+        }
+
+        // 3. Seed a 0-byte leftover blurred proxy and verify `resolve_blurred_cached`
+        // ignores it and `generate_blurred` repairs it without leaving `.tmp` files.
+        let blur_dir = bg_dir.join(BACKGROUND_IMAGE_BLUR_SUBDIRECTORY);
+        std::fs::create_dir_all(&blur_dir).unwrap();
+        let zero_blur = blur_dir.join(format!("{digest}-b45.jpg"));
+        std::fs::write(&zero_blur, b"").unwrap();
+        assert_eq!(resolve_blurred_cached(home.path(), &imported, 45), None);
+
+        let blurred_path =
+            generate_blurred(home.path(), &imported, 45).expect("blur generation repairs 0-byte");
+        assert!(is_non_empty_file(&blurred_path));
+        for entry in std::fs::read_dir(&blur_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "unexpected leftover temp file in backgrounds/blur/: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_copy_from_reader_bounds_growth_hashes_identically_and_cleans_temps() {
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = write_png(source_dir.path(), "wallpaper.png", 64, 40);
+        let raw_bytes = std::fs::read(&source).unwrap();
+        let expected_digest = file_digest(&source).unwrap();
+
+        // In-bounds streaming copy produces byte-identical content-addressed output.
+        let mut cursor = std::io::Cursor::new(raw_bytes.clone());
+        let file_name =
+            install_copy_from_reader(home.path(), "png", &mut cursor, raw_bytes.len() as u64)
+                .expect("exact-size stream copy should succeed");
+        assert_eq!(file_name, format!("{expected_digest}.png"));
+        assert_eq!(
+            std::fs::read(path(home.path(), &file_name)).unwrap(),
+            raw_bytes
+        );
+
+        // Re-importing identical content cleans up its sibling temp file.
+        let mut second_cursor = std::io::Cursor::new(raw_bytes.clone());
+        let reimported = install_copy_from_reader(
+            home.path(),
+            "png",
+            &mut second_cursor,
+            raw_bytes.len() as u64,
+        )
+        .expect("re-import of identical bytes should succeed");
+        assert_eq!(reimported, file_name);
+
+        // A stream that grows past max_source_bytes mid-read is rejected and leaves zero .tmp files.
+        let oversized = vec![0xABu8; 4096];
+        let mut oversized_cursor = std::io::Cursor::new(oversized);
+        let err = install_copy_from_reader(home.path(), "png", &mut oversized_cursor, 1024)
+            .expect_err("oversized stream must fail");
+        assert_eq!(err, "the selected image is larger than 32 MB");
+
+        let bg_dir = home.path().join(BACKGROUND_IMAGE_DIRECTORY);
+        for entry in std::fs::read_dir(&bg_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp"),
+                "unexpected leftover temp file in backgrounds/: {name}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn import_rejects_fifo_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let fifo_path = source_dir.path().join("wallpaper.png");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("fifo CString");
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo should succeed");
+
+        let err = import(&fifo_path, home.path()).expect_err("FIFO must be rejected");
+        assert_eq!(err, "the selected path is not a file");
+        assert!(!home.path().join(BACKGROUND_IMAGE_DIRECTORY).exists());
     }
 }

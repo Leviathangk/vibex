@@ -2,7 +2,8 @@
 //! notification deduplication state.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,7 @@ use crate::AgentHandle;
 use crate::agent_install::{ManagedInstallTarget, agent_requires_node_24, version_is_newer};
 
 const AGENT_UPDATE_STATE_FILE: &str = "agent-update-state.json";
+const AGENT_UPDATE_SETTINGS_FILE: &str = "agent-update-settings.json";
 const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(45);
 const PENDING_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const PENDING_IDLE_SETTLE_WINDOW: Duration = Duration::from_secs(5);
@@ -66,6 +68,7 @@ struct MonitorRuntimeState {
 /// same version.
 pub struct AgentUpdateMonitor {
     state_path: PathBuf,
+    settings_path: PathBuf,
     agent: AgentHandle,
     inner: Mutex<MonitorRuntimeState>,
     check_lock: tokio::sync::Mutex<()>,
@@ -79,7 +82,9 @@ pub struct AgentUpdateMonitor {
 impl AgentUpdateMonitor {
     pub fn new(home_dir: PathBuf, agent: AgentHandle) -> Self {
         let state_path = home_dir.join(AGENT_UPDATE_STATE_FILE);
+        let settings_path = home_dir.join(AGENT_UPDATE_SETTINGS_FILE);
         let persisted = read_persisted_state(&state_path).unwrap_or_default();
+        let settings = read_persisted_settings(&settings_path).unwrap_or_default();
         let initial_snapshot = AgentUpdateSummarySnapshot {
             seq: 1,
             checking: false,
@@ -91,9 +96,10 @@ impl AgentUpdateMonitor {
         let (snapshot_tx, _) = watch::channel(initial_snapshot);
         Self {
             state_path,
+            settings_path,
             agent,
             inner: Mutex::new(MonitorRuntimeState {
-                settings: AgentUpdateSettings::default(),
+                settings,
                 persisted,
                 pending_idle: BTreeMap::new(),
                 consecutive_failures: 0,
@@ -120,8 +126,9 @@ impl AgentUpdateMonitor {
     pub fn settings(&self) -> AgentUpdateSettings {
         self.inner
             .lock()
-            .map(|guard| guard.settings.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settings
+            .clone()
     }
 
     pub fn set_settings(&self, settings: AgentUpdateSettings) {
@@ -129,7 +136,11 @@ impl AgentUpdateMonitor {
         let mut snapshot_changed = false;
         let auto_candidates = collect_auto_update_candidates(&settings, &current.items);
         let mut reverted_to_available = BTreeSet::new();
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.settings = settings.clone();
             // Drop pending idle entries for agents that were pinned, ignored at
             // their target version, or had automatic updates turned back off
@@ -180,6 +191,13 @@ impl AgentUpdateMonitor {
         }
         if snapshot_changed {
             self.publish_snapshot(current);
+        }
+        if let Err(error) = write_persisted_json(&self.settings_path, &settings) {
+            tracing::warn!(
+                target: "vibex_desktop",
+                error = %error,
+                "failed to persist managed Agent update settings"
+            );
         }
         self.wakeup.notify_one();
     }
@@ -275,7 +293,11 @@ impl AgentUpdateMonitor {
 
         let auto_candidates = collect_auto_update_candidates(&settings, &next_items);
         let mut enqueued_any = false;
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .pending_idle
                 .retain(|agent_id, _| active_ids.contains(agent_id));
@@ -638,7 +660,11 @@ impl AgentUpdateMonitor {
             None
         };
 
-        let persisted_to_write = if let Ok(mut guard) = self.inner.lock() {
+        let persisted_to_write = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.persisted.last_checked_at_ms = Some(completed_at);
             guard.persisted.last_notified_versions = updated_notified;
             if !any_succeeded && any_failed {
@@ -652,13 +678,9 @@ impl AgentUpdateMonitor {
                 guard.consecutive_failures = 0;
                 guard.next_retry_after_ms = None;
             }
-            Some(guard.persisted.clone())
-        } else {
-            None
+            guard.persisted.clone()
         };
-        if let Some(persisted) = persisted_to_write {
-            self.write_persisted_state_best_effort(&persisted);
-        }
+        self.write_persisted_state_best_effort(&persisted_to_write);
 
         let snapshot = AgentUpdateSummarySnapshot {
             seq: self.next_seq(),
@@ -757,7 +779,11 @@ impl AgentUpdateMonitor {
     /// Suppresses notifications and prompts for a specific version of an Agent
     /// until a newer release is published.
     pub fn skip_version(&self, agent_id: &AgentId, version: String) -> AgentUpdateSummarySnapshot {
-        if let Ok(mut guard) = self.inner.lock() {
+        {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .settings
                 .ignore_version(agent_id.as_str(), version.clone());
@@ -1023,17 +1049,17 @@ impl AgentUpdateMonitor {
     }
 
     async fn process_pending_idle_updates(&self) {
-        let pending_entries: Vec<(AgentId, PendingIdleUpdate)> = self
-            .inner
-            .lock()
-            .map(|guard| {
-                guard
-                    .pending_idle
-                    .iter()
-                    .map(|(id, entry)| (id.clone(), entry.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pending_entries: Vec<(AgentId, PendingIdleUpdate)> = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .pending_idle
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.clone()))
+                .collect()
+        };
 
         for (agent_id, entry) in pending_entries {
             if self.stopped.load(Ordering::Acquire) {
@@ -1099,7 +1125,10 @@ impl AgentUpdateMonitor {
         startup_done: bool,
         now_ms: i64,
     ) -> Option<AgentUpdateCheckReason> {
-        let guard = self.inner.lock().ok()?;
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !guard.settings.auto_check_enabled {
             return None;
         }
@@ -1124,9 +1153,10 @@ impl AgentUpdateMonitor {
     }
 
     fn compute_next_wakeup_duration(&self, now_ms: i64) -> Duration {
-        let Ok(guard) = self.inner.lock() else {
-            return Duration::from_secs(60 * 60);
-        };
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !guard.pending_idle.is_empty() {
             let has_settling = guard
                 .pending_idle
@@ -1205,54 +1235,60 @@ impl AgentUpdateMonitor {
         mark_idle_now: bool,
         automatic: bool,
     ) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let idle_since = if mark_idle_now {
-                guard
-                    .pending_idle
-                    .get(agent_id)
-                    .and_then(|existing| existing.idle_since)
-                    .or_else(|| Some(Instant::now()))
-            } else {
-                None
-            };
-            guard.pending_idle.insert(
-                agent_id.clone(),
-                PendingIdleUpdate {
-                    target,
-                    target_version,
-                    idle_since,
-                    automatic,
-                },
-            );
-        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idle_since = if mark_idle_now {
+            guard
+                .pending_idle
+                .get(agent_id)
+                .and_then(|existing| existing.idle_since)
+                .or_else(|| Some(Instant::now()))
+        } else {
+            None
+        };
+        guard.pending_idle.insert(
+            agent_id.clone(),
+            PendingIdleUpdate {
+                target,
+                target_version,
+                idle_since,
+                automatic,
+            },
+        );
     }
 
     fn remove_pending_idle(&self, agent_id: &AgentId) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.pending_idle.remove(agent_id);
-        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending_idle
+            .remove(agent_id);
     }
 
     fn snapshot_notified_versions(&self) -> BTreeMap<String, String> {
         self.inner
             .lock()
-            .map(|guard| guard.persisted.last_notified_versions.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .persisted
+            .last_notified_versions
+            .clone()
     }
 
     fn record_notified_version(&self, agent_id: &str, version: String) {
-        let persisted = if let Ok(mut guard) = self.inner.lock() {
+        let persisted = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard
                 .persisted
                 .last_notified_versions
                 .insert(agent_id.to_string(), version);
-            Some(guard.persisted.clone())
-        } else {
-            None
+            guard.persisted.clone()
         };
-        if let Some(persisted) = persisted {
-            self.write_persisted_state_best_effort(&persisted);
-        }
+        self.write_persisted_state_best_effort(&persisted);
     }
 
     fn set_checking(&self, checking: bool) {
@@ -1278,19 +1314,19 @@ impl AgentUpdateMonitor {
         now_ms: i64,
         notice: Option<AgentUpdateBatchNotice>,
     ) -> AgentUpdateSummarySnapshot {
-        let persisted = if let Ok(mut guard) = self.inner.lock() {
+        let persisted = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.pending_idle.clear();
             guard.persisted.last_checked_at_ms = Some(now_ms);
             guard.persisted.last_notified_versions.clear();
             guard.consecutive_failures = 0;
             guard.next_retry_after_ms = None;
-            Some(guard.persisted.clone())
-        } else {
-            None
+            guard.persisted.clone()
         };
-        if let Some(persisted) = persisted {
-            self.write_persisted_state_best_effort(&persisted);
-        }
+        self.write_persisted_state_best_effort(&persisted);
         let snapshot = AgentUpdateSummarySnapshot {
             seq: self.next_seq(),
             checking: false,
@@ -1310,14 +1346,14 @@ impl AgentUpdateMonitor {
         auto_updated: Vec<AgentUpdateItem>,
         failed: Vec<AgentUpdateItem>,
     ) -> AgentUpdateBatchNotice {
-        let notice_seq = self
-            .inner
-            .lock()
-            .map(|mut guard| {
-                guard.notice_seq = guard.notice_seq.saturating_add(1);
-                guard.notice_seq
-            })
-            .unwrap_or(1);
+        let notice_seq = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.notice_seq = guard.notice_seq.saturating_add(1);
+            guard.notice_seq
+        };
         AgentUpdateBatchNotice {
             notice_seq,
             from_manual_check,
@@ -1454,25 +1490,112 @@ fn count_active_sessions_for_agent(
     active
 }
 
+const MAX_AGENT_UPDATE_STATE_BYTES: usize = 512 * 1024;
+
 fn read_persisted_state(path: &Path) -> Option<PersistedAgentUpdateState> {
-    let bytes = fs::read(path).ok()?;
+    let bytes =
+        crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_AGENT_UPDATE_STATE_BYTES)
+            .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
+fn read_persisted_settings(path: &Path) -> Option<AgentUpdateSettings> {
+    let bytes =
+        crate::bounded_fs::read_regular_file_nofollow_bounded(path, MAX_AGENT_UPDATE_STATE_BYTES)
+            .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+static AGENT_UPDATE_STATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_private_state_temp(path: &Path) -> std::io::Result<(PathBuf, File)> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "agent update state path must include a file name",
+            )
+        })?;
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = AGENT_UPDATE_STATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(error);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temporary agent update state file",
+    ))
+}
+
+fn rename_state_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            fs::remove_file(to)?;
+            fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn write_persisted_state(path: &Path, state: &PersistedAgentUpdateState) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    write_persisted_json(path, state)
+}
+
+fn write_persisted_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
-    let payload = serde_json::to_vec_pretty(state)
+    let payload = serde_json::to_vec_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, payload)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    let (tmp_path, mut file) = create_unique_private_state_temp(path)?;
+    let write_result = file.write_all(&payload).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(error) = rename_state_file_replacing(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1672,6 +1795,124 @@ mod tests {
         assert_eq!(loaded, state);
     }
 
+    fn state_tmp_entries(dir: &Path) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .expect("read state dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains(".tmp."))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn write_persisted_state_enforces_0600_and_cleans_up_temp_on_rename_failure() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let state_path = temp_dir.path().join(AGENT_UPDATE_STATE_FILE);
+        let state = PersistedAgentUpdateState {
+            last_checked_at_ms: Some(1_700_000_000_123),
+            last_notified_versions: BTreeMap::from([("codex".to_string(), "0.2.0".to_string())]),
+        };
+
+        write_persisted_state(&state_path, &state).expect("write persisted state");
+        assert_eq!(read_persisted_state(&state_path), Some(state.clone()));
+        assert!(
+            state_tmp_entries(temp_dir.path()).is_empty(),
+            "successful write must leave no sibling .tmp. files"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&state_path)
+                .expect("state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "persisted state file must be 0600");
+        }
+
+        // Rename onto an existing directory fails; sibling .tmp. file must be cleaned up.
+        let blocked_dir = temp_dir.path().join("blocked-state.json");
+        fs::create_dir_all(&blocked_dir).expect("create blocking dir");
+        let err = write_persisted_state(&blocked_dir, &state)
+            .expect_err("rename over directory must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            state_tmp_entries(temp_dir.path()).is_empty(),
+            "failed rename must clean up sibling .tmp. file"
+        );
+
+        let invalid =
+            write_persisted_state(Path::new(""), &state).expect_err("empty path must be rejected");
+        assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by write_persisted_state_supports_bare_relative_filename"]
+    fn write_persisted_state_bare_relative_helper() {
+        if std::env::var_os("VIBEX_AGENT_UPDATE_BARE_RELATIVE_TEST").is_none() {
+            return;
+        }
+        let path = Path::new(AGENT_UPDATE_STATE_FILE);
+        assert_eq!(path.parent(), Some(Path::new("")));
+        let state = PersistedAgentUpdateState {
+            last_checked_at_ms: Some(1_700_000_000_456),
+            last_notified_versions: BTreeMap::from([("claude".to_string(), "1.2.3".to_string())]),
+        };
+        write_persisted_state(path, &state).expect("bare relative filename write must succeed");
+    }
+
+    #[test]
+    fn write_persisted_state_supports_bare_relative_filename() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(temp_dir.path())
+            .args([
+                "--exact",
+                "agent_update::tests::write_persisted_state_bare_relative_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_AGENT_UPDATE_BARE_RELATIVE_TEST", "1")
+            .output()
+            .expect("run bare relative helper");
+        assert!(
+            output.status.success(),
+            "bare relative helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let written_path = temp_dir.path().join(AGENT_UPDATE_STATE_FILE);
+        assert_eq!(
+            read_persisted_state(&written_path),
+            Some(PersistedAgentUpdateState {
+                last_checked_at_ms: Some(1_700_000_000_456),
+                last_notified_versions: BTreeMap::from([(
+                    "claude".to_string(),
+                    "1.2.3".to_string(),
+                )]),
+            })
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&written_path)
+                .expect("bare relative state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "bare relative state file must be 0600");
+        }
+        assert!(
+            state_tmp_entries(temp_dir.path()).is_empty(),
+            "bare relative write must leave no sibling .tmp. files"
+        );
+    }
+
     #[test]
     fn switching_policy_collects_already_discovered_auto_update_candidates() {
         let items = vec![
@@ -1791,5 +2032,83 @@ mod tests {
         tokio_rt
             .block_on(runtime.shutdown())
             .expect("shutdown desktop runtime");
+    }
+
+    #[test]
+    fn read_persisted_state_rejects_symlinks_directories_and_oversize_files() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join(AGENT_UPDATE_STATE_FILE);
+
+        // Directory rejected.
+        fs::create_dir_all(&path).unwrap();
+        assert!(read_persisted_state(&path).is_none());
+        fs::remove_dir_all(&path).unwrap();
+
+        // Oversize file (> MAX_AGENT_UPDATE_STATE_BYTES) rejected.
+        let mut huge = String::from(r#"{"lastCheckedAtMs":123,"lastNotifiedVersions":{}}"#);
+        huge.push_str(&" ".repeat(MAX_AGENT_UPDATE_STATE_BYTES + 16));
+        fs::write(&path, huge).unwrap();
+        assert!(read_persisted_state(&path).is_none());
+        fs::remove_file(&path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let external = temp_dir.path().join("external-state.json");
+            fs::write(
+                &external,
+                r#"{"lastCheckedAtMs":999,"lastNotifiedVersions":{}}"#,
+            )
+            .unwrap();
+            symlink(&external, &path).unwrap();
+            assert!(
+                read_persisted_state(&path).is_none(),
+                "symlinked agent update state must be rejected via O_NOFOLLOW"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_update_monitor_recovers_from_poisoned_inner_mutex() {
+        use crate::DesktopRuntimeFacade as _;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let runtime = crate::DesktopRuntime::start(crate::DesktopRuntimeConfig::isolated_test(
+            temp_dir.path(),
+        ))
+        .await
+        .expect("start desktop runtime");
+        let monitor = runtime.agent_updates();
+
+        let _ = std::thread::spawn({
+            let monitor = Arc::clone(&monitor);
+            move || {
+                let mut guard = monitor.inner.lock().unwrap();
+                guard.notice_seq = 7;
+                panic!("intentional agent_update inner poison");
+            }
+        })
+        .join();
+        assert!(monitor.inner.is_poisoned());
+
+        let mut next_settings = monitor.settings();
+        next_settings.auto_check_enabled = false;
+        monitor.set_settings(next_settings.clone());
+        assert!(!monitor.settings().auto_check_enabled);
+
+        let codex = AgentId::parse("codex").unwrap();
+        monitor.skip_version(&codex, "9.9.9".to_string());
+        assert!(monitor.settings().is_version_ignored("codex", "9.9.9"));
+
+        let notice = monitor.next_notice(true, Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(notice.notice_seq, 8);
+        assert!(monitor.should_run_scheduled_check(true, 1_000).is_none());
+        assert_eq!(
+            monitor.compute_next_wakeup_duration(1_000),
+            Duration::from_secs(24 * 60 * 60)
+        );
+
+        runtime.shutdown().await.expect("shutdown desktop runtime");
     }
 }

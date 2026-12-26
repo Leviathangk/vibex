@@ -6,8 +6,17 @@
 // page (`vibex-release-notes.md`) and `scripts/release-body.mjs` expect.
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -32,8 +41,42 @@ function git(args) {
     cwd: ROOT,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 30_000
   }).trim();
+}
+
+let atomicWriteCounter = 0;
+
+export function writeOutputAtomically(outPath, content) {
+  const dir = dirname(outPath);
+  const base = basename(outPath);
+  mkdirSync(dir, { recursive: true });
+  let tmpPath = "";
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const suffix = attempt === 0 ? `${Date.now()}` : `${Date.now()}.${atomicWriteCounter++}`;
+    const candidate = join(dir, `.${base}.tmp.${process.pid}.${suffix}`);
+    try {
+      writeFileSync(candidate, content, { encoding: "utf8", flag: "wx" });
+      tmpPath = candidate;
+      break;
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "EEXIST") {
+        continue;
+      }
+      rmSync(candidate, { force: true });
+      throw error;
+    }
+  }
+  if (!tmpPath) {
+    fail(`could not allocate unique temporary file for ${outPath}`);
+  }
+  try {
+    renameSync(tmpPath, outPath);
+  } catch (error) {
+    rmSync(tmpPath, { force: true });
+    throw error;
+  }
 }
 
 export function classifyCommit(commit) {
@@ -181,6 +224,26 @@ function assert(condition, message) {
   if (!condition) fail(`self-test failed: ${message}`);
 }
 
+export function resolveSelfTestTempBaseDir(env = process.env) {
+  const configured = typeof env.TMPDIR === "string" ? env.TMPDIR.trim() : "";
+  if (configured) {
+    mkdirSync(configured, { recursive: true });
+    return configured;
+  }
+  let home = "";
+  try {
+    home = homedir();
+  } catch {
+    home = "";
+  }
+  if (home) {
+    const homeTmp = join(home, "tmp");
+    mkdirSync(homeTmp, { recursive: true, mode: 0o700 });
+    return homeTmp;
+  }
+  return tmpdir();
+}
+
 function runSelfTest() {
   const rendered = renderNightlyNotes({
     version: "0.1.15-nightly.1.20261213",
@@ -210,6 +273,56 @@ function runSelfTest() {
   });
   assert(empty.includes("No new source commits"), "handles empty range in English");
   assert(empty.includes("无新增源码提交"), "handles empty range in Chinese");
+
+  const tempBaseDir = resolveSelfTestTempBaseDir();
+  const tempRoot = mkdtempSync(join(tempBaseDir, "vibex-nightly-notes-"));
+  try {
+    const customTmp = join(tempRoot, "custom-tmp");
+    assert(
+      resolveSelfTestTempBaseDir({ TMPDIR: customTmp }) === customTmp,
+      "prefers explicit TMPDIR when set"
+    );
+    const home = homedir();
+    if (home) {
+      assert(
+        resolveSelfTestTempBaseDir({ TMPDIR: "" }) === join(home, "tmp"),
+        "prefers ~/tmp when TMPDIR is empty"
+      );
+    }
+
+    const nestedDir = join(tempRoot, "nested");
+    const targetPath = join(nestedDir, "notes.md");
+
+    writeOutputAtomically(targetPath, "first-draft\n");
+    assert(readFileSync(targetPath, "utf8") === "first-draft\n", "creates target atomically");
+    assert(
+      readdirSync(nestedDir).filter((name) => name.includes(".tmp.")).length === 0,
+      "leaves no .tmp. files after create"
+    );
+
+    writeOutputAtomically(targetPath, "second-draft\n");
+    assert(readFileSync(targetPath, "utf8") === "second-draft\n", "overwrites target atomically");
+    assert(
+      readdirSync(nestedDir).filter((name) => name.includes(".tmp.")).length === 0,
+      "leaves no .tmp. files after overwrite"
+    );
+
+    const blockingDir = join(nestedDir, "occupied-dir");
+    mkdirSync(blockingDir, { recursive: true });
+    let renameFailed = false;
+    try {
+      writeOutputAtomically(blockingDir, "should-fail\n");
+    } catch {
+      renameFailed = true;
+    }
+    assert(renameFailed, "fails cleanly when rename target is a directory");
+    assert(
+      readdirSync(nestedDir).filter((name) => name.includes(".tmp.")).length === 0,
+      "cleans up .tmp. files when rename fails"
+    );
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 
   console.log("nightly-notes self-test passed");
 }
@@ -243,8 +356,7 @@ function main() {
   });
   if (options.output) {
     const outPath = resolve(ROOT, options.output);
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, markdown, "utf8");
+    writeOutputAtomically(outPath, markdown);
     console.log(`nightly release notes written to ${options.output}`);
   } else {
     process.stdout.write(markdown);

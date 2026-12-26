@@ -1,4 +1,9 @@
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
 
 use gpui::{
     AnyElement, Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px, uniform_list,
@@ -11,8 +16,8 @@ use gpui_component::{
     v_flex,
 };
 use vibex_content::{
-    OfficeDocumentController, OfficeDocumentModel, OfficeFileKind, OfficePresentationDocument,
-    OfficeSheetDocument, OfficeTextDocument,
+    OFFICE_MAX_DECODED_BYTES, OfficeDocumentController, OfficeDocumentModel, OfficeFileKind,
+    OfficePresentationDocument, OfficeSheetDocument, OfficeTextDocument,
 };
 
 use crate::locale;
@@ -46,8 +51,9 @@ pub struct OfficePhysicalObservation {
     pub system_open_available: bool,
 }
 
-/// `cmd.exe` is console-subsystem; without this flag it would briefly flash a
-/// console window when the GUI app opens a document through it.
+/// Keep Windows helper processes (such as `rundll32.exe`) from briefly
+/// flashing a console window when the GUI app opens a document through them.
+#[cfg(any(target_os = "windows", test))]
 fn suppress_child_console_window(command: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -58,6 +64,59 @@ fn suppress_child_console_window(command: &mut Command) {
 
     #[cfg(not(target_os = "windows"))]
     let _ = command;
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_system_open_command(path: &Path) -> Command {
+    let mut command = Command::new("rundll32.exe");
+    command
+        .arg("url.dll,FileProtocolHandler")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    suppress_child_console_window(&mut command);
+    command
+}
+
+#[cfg(any(all(not(target_os = "macos"), not(target_os = "windows")), test))]
+fn build_unix_system_open_command(program: &str, args: &[&str], path: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    let mut command = Command::new("open");
+    command
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command.spawn()
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    build_windows_system_open_command(path).spawn()
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+fn spawn_system_open(path: &Path) -> io::Result<Child> {
+    match build_unix_system_open_command("xdg-open", &[], path).spawn() {
+        Ok(child) => Ok(child),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            build_unix_system_open_command("gio", &["open"], path).spawn()
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl OfficeSurface {
@@ -183,21 +242,14 @@ impl OfficeSurface {
         let Some(path) = self.document_path.as_ref() else {
             return;
         };
-        let result = if cfg!(target_os = "macos") {
-            Command::new("open").arg(path).spawn()
-        } else if cfg!(target_os = "windows") {
-            let mut command = Command::new("cmd");
-            command.args(["/C", "start", ""]).arg(path);
-            suppress_child_console_window(&mut command);
-            command.spawn()
-        } else {
-            Command::new("xdg-open").arg(path).spawn()
-        };
+        let result = spawn_system_open(path);
         self.note = Some(match result {
             Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
+                let _ = std::thread::Builder::new()
+                    .name("vibex-office-open-reaper".to_string())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
                 locale::text(
                     "System open requested",
                     "已请求系统应用打开",
@@ -562,6 +614,94 @@ impl Render for OfficeSurface {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum OfficeSourceRead {
+    Bytes(Vec<u8>),
+    ExceedsLimit,
+}
+
+/// Opens a supported Office document once (`O_NONBLOCK` on Linux/macOS,
+/// allowing symlinks to regular files while rejecting directories and FIFOs)
+/// and bounds reads to `max_bytes + 1` bytes before `OfficeDocumentController::open`.
+fn read_office_source_bounded(path: &Path, max_bytes: usize) -> io::Result<OfficeSourceRead> {
+    let path_meta = fs::metadata(path)?;
+    if !path_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "office document is not a regular file",
+        ));
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // macOS `<sys/fcntl.h>`: `#define O_NONBLOCK 0x0004` (stable Darwin ABI).
+        options.custom_flags(0x0004);
+    }
+
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(target_os = "linux")]
+        Err(error) if error.raw_os_error() == Some(libc::EISDIR) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document is not a regular file",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(21) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::IsADirectory => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document is not a regular file",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "office document is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (fd_meta.dev(), fd_meta.ino()) != (path_meta.dev(), path_meta.ino()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "office document changed during open",
+            ));
+        }
+    }
+    if fd_meta.len() > max_bytes as u64 {
+        return Ok(OfficeSourceRead::ExceedsLimit);
+    }
+
+    let initial_cap = fd_meta.len().min(max_bytes as u64).min(1024 * 1024) as usize;
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Ok(OfficeSourceRead::ExceedsLimit);
+    }
+    Ok(OfficeSourceRead::Bytes(bytes))
+}
+
 /// Runs off the UI thread: reads and parses the document into a fresh
 /// controller so large files never block rendering.
 fn load_office_document(
@@ -579,8 +719,14 @@ fn load_office_document(
         );
     }
     let bytes = if OfficeFileKind::from_path(&path).supported() {
-        match fs::read(&path) {
-            Ok(bytes) => bytes,
+        match read_office_source_bounded(&path, OFFICE_MAX_DECODED_BYTES) {
+            Ok(OfficeSourceRead::Bytes(bytes)) => bytes,
+            Ok(OfficeSourceRead::ExceedsLimit) => {
+                // Delegate to `controller.open` with an empty buffer so it records
+                // the exact `office_source_size_invalid` failure & lifecycle state
+                // without allocating > OFFICE_MAX_DECODED_BYTES.
+                Vec::new()
+            }
             Err(error) => {
                 return (
                     controller,
@@ -607,4 +753,275 @@ fn load_office_document(
         },
     };
     (controller, phase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_system_open_uses_rundll32_instead_of_cmd_start() {
+        let path = Path::new(r"C:\Docs\Q1 & Q2 ^ (final) %TEMP%.xlsx");
+        let command = build_windows_system_open_command(path);
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("rundll32.exe"));
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("url.dll,FileProtocolHandler"),
+                path.as_os_str(),
+            ]
+        );
+    }
+
+    #[test]
+    fn unix_system_open_builds_xdg_open_and_gio_commands() {
+        let path = Path::new("/docs/Q1 & Q2.docx");
+        let xdg = build_unix_system_open_command("xdg-open", &[], path);
+        assert_eq!(xdg.get_program(), std::ffi::OsStr::new("xdg-open"));
+        assert_eq!(xdg.get_args().collect::<Vec<_>>(), vec![path.as_os_str()]);
+
+        let gio = build_unix_system_open_command("gio", &["open"], path);
+        assert_eq!(gio.get_program(), std::ffi::OsStr::new("gio"));
+        assert_eq!(
+            gio.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("open"), path.as_os_str()]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as an isolated subprocess by office_surface AppImage tests"]
+    fn office_appimage_sanitization_test_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if std::env::var_os("VIBEX_OFFICE_APPIMAGE_TEST").is_none() {
+            return;
+        }
+
+        let target = Path::new("/docs/report & notes.docx");
+        for (label, command) in [
+            (
+                "xdg-open",
+                build_unix_system_open_command("xdg-open", &[], target),
+            ),
+            (
+                "gio open",
+                build_unix_system_open_command("gio", &["open"], target),
+            ),
+        ] {
+            let envs = command.get_envs().collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                envs.get(OsStr::new("APPDIR")),
+                Some(&None),
+                "{label}: APPDIR must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("APPIMAGE")),
+                Some(&None),
+                "{label}: APPIMAGE must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(OsStr::new("/usr/lib"))),
+                "{label}: mount-local LD_LIBRARY_PATH entry must be stripped"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("QT_PLUGIN_PATH")),
+                Some(&None),
+                "{label}: mount-local QT_PLUGIN_PATH must be removed"
+            );
+            assert_eq!(
+                envs.get(OsStr::new("XDG_DATA_DIRS")),
+                Some(&Some(OsStr::new("/usr/share"))),
+                "{label}: mount-local XDG_DATA_DIRS entry must be stripped"
+            );
+        }
+
+        // Verify live fallback from missing xdg-open to sanitized gio open with null stdio.
+        let out_path = PathBuf::from(
+            std::env::var_os("VIBEX_OFFICE_GIO_OUT").expect("VIBEX_OFFICE_GIO_OUT env"),
+        );
+        let bin_dir = PathBuf::from(
+            std::env::var_os("VIBEX_OFFICE_FAKE_BIN").expect("VIBEX_OFFICE_FAKE_BIN env"),
+        );
+        let gio_script = bin_dir.join("gio");
+        fs::write(
+            &gio_script,
+            "#!/bin/sh\n\
+             ORIG_PATH=\"$PATH\"\n\
+             PATH=/usr/bin:/bin\n\
+             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+               \"$1\" \"$2\" \
+               \"${APPDIR:-UNSET}\" \
+               \"${LD_LIBRARY_PATH:-UNSET}\" \
+               \"${QT_PLUGIN_PATH:-UNSET}\" \
+               \"$ORIG_PATH\" \
+               \"$(readlink /proc/$$/fd/0)\" \
+               \"$(readlink /proc/$$/fd/1)\" \
+               \"$(readlink /proc/$$/fd/2)\" \
+               > \"$VIBEX_OFFICE_GIO_OUT\"\n",
+        )
+        .expect("write fake gio script");
+        fs::set_permissions(&gio_script, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake gio script");
+
+        let mut child =
+            spawn_system_open(target).expect("spawn_system_open should fall back to gio");
+        assert!(
+            child.wait().expect("wait fake gio").success(),
+            "fake gio script should exit 0"
+        );
+        let observed = fs::read_to_string(&out_path).expect("read fake gio output");
+        let expected = format!(
+            "open|{}|UNSET|/usr/lib|UNSET|{}|/dev/null|/dev/null|/dev/null",
+            target.display(),
+            bin_dir.display()
+        );
+        assert_eq!(observed, expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_open_sanitizes_appimage_env_falls_back_to_gio_and_nulls_stdio() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create fake bin dir");
+        let out_path = dir.path().join("gio-out.txt");
+        let appimage_path = format!("/opt/vibex-test-mount/usr/bin:{}", bin_dir.display());
+
+        let output = Command::new(std::env::current_exe().expect("current_exe"))
+            .args([
+                "--exact",
+                "office_surface::tests::office_appimage_sanitization_test_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_OFFICE_APPIMAGE_TEST", "1")
+            .env("VIBEX_OFFICE_FAKE_BIN", &bin_dir)
+            .env("VIBEX_OFFICE_GIO_OUT", &out_path)
+            .env("PATH", &appimage_path)
+            .env("APPDIR", "/opt/vibex-test-mount")
+            .env("APPIMAGE", "/opt/vibex-test.AppImage")
+            .env("LD_LIBRARY_PATH", "/opt/vibex-test-mount/usr/lib:/usr/lib")
+            .env("QT_PLUGIN_PATH", "/opt/vibex-test-mount/usr/plugins")
+            .env(
+                "XDG_DATA_DIRS",
+                "/opt/vibex-test-mount/usr/share:/usr/share",
+            )
+            .output()
+            .expect("run office_surface AppImage helper");
+        assert!(
+            output.status.success(),
+            "office_surface AppImage helper failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn office_source_reader_bounds_oversized_files_allows_regular_symlinks_and_rejects_dirs_and_fifos()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Regular file within bound reads cleanly; smaller custom limit returns ExceedsLimit.
+        let regular = dir.path().join("notes.docx");
+        fs::write(&regular, b"regular-office-bytes").expect("write regular");
+        assert_eq!(
+            read_office_source_bounded(&regular, OFFICE_MAX_DECODED_BYTES).expect("read regular"),
+            OfficeSourceRead::Bytes(b"regular-office-bytes".to_vec())
+        );
+        assert_eq!(
+            read_office_source_bounded(&regular, 8).expect("small limit"),
+            OfficeSourceRead::ExceedsLimit
+        );
+
+        // Oversized (> OFFICE_MAX_DECODED_BYTES) regular file stops without slurping
+        // and preserves OfficeDocumentController::open's exact size error contract.
+        let huge = dir.path().join("huge.xlsx");
+        let huge_file = fs::File::create(&huge).expect("create huge");
+        huge_file
+            .set_len((OFFICE_MAX_DECODED_BYTES as u64) + 4096)
+            .expect("set_len huge");
+        assert_eq!(
+            read_office_source_bounded(&huge, OFFICE_MAX_DECODED_BYTES).expect("bounded huge"),
+            OfficeSourceRead::ExceedsLimit
+        );
+        let (_, huge_phase) = load_office_document(huge, 1);
+        match huge_phase {
+            OfficeSurfacePhase::Error { code, .. } => {
+                assert_eq!(code, "office_source_size_invalid");
+            }
+            other => panic!("expected office_source_size_invalid, got {other:?}"),
+        }
+
+        // Directory disguised with a supported extension is rejected as office_source_read_failed.
+        let dir_doc = dir.path().join("folder.docx");
+        fs::create_dir(&dir_doc).expect("mkdir");
+        assert!(read_office_source_bounded(&dir_doc, OFFICE_MAX_DECODED_BYTES).is_err());
+        let (_, dir_phase) = load_office_document(dir_doc, 1);
+        match dir_phase {
+            OfficeSurfacePhase::Error { code, .. } => {
+                assert_eq!(code, "office_source_read_failed");
+            }
+            other => panic!("expected office_source_read_failed for directory, got {other:?}"),
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlink to a regular Office file MUST continue to be readable.
+            let link_doc = dir.path().join("linked.docx");
+            symlink(&regular, &link_doc).expect("symlink regular");
+            assert_eq!(
+                read_office_source_bounded(&link_doc, OFFICE_MAX_DECODED_BYTES)
+                    .expect("read symlink to regular"),
+                OfficeSourceRead::Bytes(b"regular-office-bytes".to_vec())
+            );
+            // Passing the symlink through load_office_document must reach controller.open
+            // (failing archive parsing rather than office_source_read_failed).
+            let (_, link_phase) = load_office_document(link_doc, 1);
+            match link_phase {
+                OfficeSurfacePhase::Error { code, .. } => {
+                    assert_ne!(
+                        code, "office_source_read_failed",
+                        "symlink to regular file must be opened"
+                    );
+                }
+                other => panic!("unexpected phase for non-zip docx symlink: {other:?}"),
+            }
+
+            // FIFO (and symlink to FIFO) must be rejected immediately without hanging.
+            let fifo_doc = dir.path().join("pipe.xlsx");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_doc)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo should succeed");
+            assert!(read_office_source_bounded(&fifo_doc, OFFICE_MAX_DECODED_BYTES).is_err());
+            let (_, fifo_phase) = load_office_document(fifo_doc.clone(), 1);
+            match fifo_phase {
+                OfficeSurfacePhase::Error { code, .. } => {
+                    assert_eq!(code, "office_source_read_failed");
+                }
+                other => panic!("expected office_source_read_failed for FIFO, got {other:?}"),
+            }
+
+            let fifo_link = dir.path().join("pipe-link.pptx");
+            symlink(&fifo_doc, &fifo_link).expect("symlink fifo");
+            let (_, fifo_link_phase) = load_office_document(fifo_link, 1);
+            match fifo_link_phase {
+                OfficeSurfacePhase::Error { code, .. } => {
+                    assert_eq!(code, "office_source_read_failed");
+                }
+                other => {
+                    panic!("expected office_source_read_failed for FIFO symlink, got {other:?}")
+                }
+            }
+        }
+    }
 }

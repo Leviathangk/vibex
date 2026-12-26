@@ -74,6 +74,8 @@ const TELEGRAM_REACTION_EMOJI: &[&str] = &[
 /// binary is rarely what the user meant. The channel caps well below that so a
 /// paste of a disk image is rejected with a reason instead of timing out.
 const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// The largest JSON control-plane API response body accepted from Telegram.
+const MAX_IM_API_JSON_BYTES: usize = 4 * 1024 * 1024;
 
 /// Whether a document is worth handing to the Agent.
 fn is_accepted_document(mime_type: &str) -> bool {
@@ -119,6 +121,7 @@ impl TelegramAdapter {
         let client = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .redirect(crate::im_http_redirect_policy())
             .build()
             .map_err(|_| ImError::Internal)?;
         Ok(Self {
@@ -217,7 +220,7 @@ impl TelegramAdapter {
             return Err(ImError::AuthFailed);
         }
         let too_many_requests = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if too_many_requests || value.get("error_code").and_then(Value::as_i64) == Some(429) {
             return Err(ImError::RateLimited {
                 retry_after_ms: retry_after_ms(&value),
@@ -256,7 +259,7 @@ impl TelegramAdapter {
             return Err(ImError::AuthFailed);
         }
         let too_many_requests = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if too_many_requests || value.get("error_code").and_then(Value::as_i64) == Some(429) {
             return Err(ImError::RateLimited {
                 retry_after_ms: retry_after_ms(&value),
@@ -524,7 +527,7 @@ impl TelegramAdapter {
             return Err(ImError::AuthFailed);
         }
         let too_many_requests = status == reqwest::StatusCode::TOO_MANY_REQUESTS;
-        let value: Value = response.json().await.map_err(|_| ImError::Transport)?;
+        let value = read_bounded_json(response, MAX_IM_API_JSON_BYTES).await?;
         if too_many_requests || value.get("error_code").and_then(Value::as_i64) == Some(429) {
             return Err(ImError::RateLimited {
                 retry_after_ms: retry_after_ms(&value),
@@ -885,35 +888,71 @@ impl TelegramAdapter {
         let username = self.bot_username.read().await.clone();
         username
             .as_deref()
-            .is_some_and(|username| text.starts_with(&format!("@{username}")))
+            .is_some_and(|username| contains_telegram_mention(text, username))
     }
 
     fn set_state(&self, state: ImChannelState, error_code: Option<String>, retry_after_ms: u64) {
-        if let Ok(mut status) = self.status.lock() {
-            status.state = state;
-            status.since_ms = unix_timestamp_ms();
-            status.generation = status.generation.saturating_add(1);
-            status.last_error = error_code.map(|code| vibex_core::ImChannelErrorView {
-                code,
-                message: "Telegram connection reported an error".to_string(),
-                retry_at_ms: (retry_after_ms > 0)
-                    .then(|| unix_timestamp_ms().saturating_add(retry_after_ms as i64)),
-            });
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.state = state;
+        status.since_ms = unix_timestamp_ms();
+        status.generation = status.generation.saturating_add(1);
+        status.last_error = error_code.map(|code| vibex_core::ImChannelErrorView {
+            code,
+            message: "Telegram connection reported an error".to_string(),
+            retry_at_ms: (retry_after_ms > 0)
+                .then(|| unix_timestamp_ms().saturating_add(retry_after_ms as i64)),
+        });
     }
 
     fn mark_outbound(&self) {
-        if let Ok(mut status) = self.status.lock() {
-            status.last_outbound_at_ms = Some(unix_timestamp_ms());
-            status.state = ImChannelState::Connected;
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.last_outbound_at_ms = Some(unix_timestamp_ms());
+        status.state = ImChannelState::Connected;
     }
 
     pub fn mark_inbound(&self) {
-        if let Ok(mut status) = self.status.lock() {
-            status.last_inbound_at_ms = Some(unix_timestamp_ms());
-        }
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        status.last_inbound_at_ms = Some(unix_timestamp_ms());
     }
+}
+
+fn is_telegram_username_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn contains_telegram_mention(text: &str, bot_username: &str) -> bool {
+    let username = bot_username.trim().trim_start_matches('@');
+    if username.is_empty() {
+        return false;
+    }
+    for (at_idx, _) in text.match_indices('@') {
+        let prev_char = text[..at_idx].chars().next_back();
+        if prev_char.is_some_and(is_telegram_username_char) {
+            continue;
+        }
+        let after_at = &text[at_idx + 1..];
+        let Some(candidate) = after_at.get(..username.len()) else {
+            continue;
+        };
+        if !candidate.eq_ignore_ascii_case(username) {
+            continue;
+        }
+        let next_char = after_at[username.len()..].chars().next();
+        if next_char.is_some_and(is_telegram_username_char) {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn sender_name(from: &Value) -> String {
@@ -972,6 +1011,32 @@ fn reaction_payload(emoji: &str) -> Option<Value> {
     TELEGRAM_REACTION_EMOJI
         .contains(&emoji)
         .then(|| json!([{ "type": "emoji", "emoji": emoji }]))
+}
+
+async fn read_bounded_json(mut response: reqwest::Response, max_bytes: usize) -> ImResult<Value> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err(ImError::Transport);
+    }
+    let initial_capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .map(|length| length.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = response.chunk().await.map_err(|_| ImError::Transport)? {
+        if bytes
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > max_bytes)
+        {
+            return Err(ImError::Transport);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| ImError::Transport)
 }
 
 fn provider_error(value: &Value) -> ImError {
@@ -1516,6 +1581,331 @@ mod tests {
             ImError::ProviderRejected { ref code, .. } if code == "telegram_file_path_invalid"
         ));
         assert_eq!(*captured_uri.lock().unwrap(), None);
+
+        server.abort();
+    }
+
+    #[test]
+    fn contains_telegram_mention_matches_case_insensitively_on_token_boundaries() {
+        assert!(contains_telegram_mention("@mybot", "mybot"));
+        assert!(contains_telegram_mention("@MyBot", "@mybot"));
+        assert!(contains_telegram_mention("@MYBOT hello", "mybot"));
+        assert!(contains_telegram_mention("hello @mybot!", "mybot"));
+        assert!(contains_telegram_mention(
+            "hey @MyBot: check this?",
+            "mybot"
+        ));
+        assert!(contains_telegram_mention("(@mybot)", "mybot"));
+        assert!(contains_telegram_mention("你好@MyBot，帮我看看", "mybot"));
+        assert!(contains_telegram_mention(
+            "email@mybot.com ping @MyBot please",
+            "mybot"
+        ));
+
+        assert!(!contains_telegram_mention("hello world", "mybot"));
+        assert!(!contains_telegram_mention("@mybot_other hello", "mybot"));
+        assert!(!contains_telegram_mention("@mybot2 hello", "mybot"));
+        assert!(!contains_telegram_mention("@mybotextra", "mybot"));
+        assert!(!contains_telegram_mention("email@mybot.com", "mybot"));
+        assert!(!contains_telegram_mention("user_1@mybot.org", "mybot"));
+        assert!(!contains_telegram_mention("prefix_@mybot", "mybot"));
+        assert!(!contains_telegram_mention("hello @你好世界", "mybot"));
+        assert!(!contains_telegram_mention("@mybot", ""));
+        assert!(!contains_telegram_mention("@mybot", "@"));
+    }
+
+    #[tokio::test]
+    async fn is_group_trigger_uses_case_insensitive_boundary_mention_matching() {
+        let adapter = adapter();
+        *adapter.bot_username.write().await = Some("MyBot".to_string());
+
+        assert!(adapter.is_group_trigger("@MyBot").await);
+        assert!(adapter.is_group_trigger("@mybot hello").await);
+        assert!(adapter.is_group_trigger("  @MYBOT, status?").await);
+        assert!(adapter.is_group_trigger("hello @mybot!").await);
+        assert!(
+            adapter
+                .is_group_trigger("hey @MyBot can you check this?")
+                .await
+        );
+        assert!(adapter.is_group_trigger("/status").await);
+        assert!(adapter.is_group_trigger("/status@mybot").await);
+
+        assert!(!adapter.is_group_trigger("hello everyone").await);
+        assert!(!adapter.is_group_trigger("@mybot_other hello").await);
+        assert!(!adapter.is_group_trigger("@mybotextra").await);
+        assert!(!adapter.is_group_trigger("email@mybot.com").await);
+        assert!(!adapter.is_group_trigger("   ").await);
+
+        let no_mention_adapter = TelegramAdapter::new(
+            ImChannelId::new(),
+            "123:test".to_string(),
+            "-100123".to_string(),
+            false,
+            Some("http://127.0.0.1:1".to_string()),
+            Arc::new(Mutex::new(ImChannelStatus::default())),
+        )
+        .expect("adapter");
+        assert!(no_mention_adapter.is_group_trigger("plain message").await);
+        assert!(!no_mention_adapter.is_group_trigger("   ").await);
+    }
+
+    #[tokio::test]
+    async fn json_api_rejects_oversized_responses_and_preserves_status_handling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::body::Body;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+
+        let streamed_bytes = Arc::new(AtomicUsize::new(0));
+        let streamed_bytes_handler = Arc::clone(&streamed_bytes);
+
+        let router = axum::Router::new()
+            .route(
+                "/bot123:test/getMe",
+                post(move || {
+                    let counter = Arc::clone(&streamed_bytes_handler);
+                    async move {
+                        let chunk = vec![b'a'; 256 * 1024];
+                        let total_chunks = 128_usize; // 32 MiB if not aborted
+                        let stream = futures_util::stream::unfold(0_usize, move |sent| {
+                            let counter = Arc::clone(&counter);
+                            let chunk = chunk.clone();
+                            async move {
+                                if sent >= total_chunks {
+                                    return None;
+                                }
+                                let piece = if sent == 0 {
+                                    let mut prefix =
+                                        br#"{"ok":true,"result":{"username":""#.to_vec();
+                                    prefix.extend_from_slice(&chunk);
+                                    prefix
+                                } else {
+                                    chunk
+                                };
+                                counter.fetch_add(piece.len(), Ordering::SeqCst);
+                                Some((Ok::<_, std::io::Error>(piece), sent + 1))
+                            }
+                        });
+                        (StatusCode::OK, Body::from_stream(stream)).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/bot123:test/getUpdates",
+                post(|| async {
+                    let declared = MAX_IM_API_JSON_BYTES + 1024;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_LENGTH, declared.to_string())],
+                        vec![b' '; declared],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/bot123:test/sendPhoto",
+                post(|| async {
+                    let declared = MAX_IM_API_JSON_BYTES + 2048;
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_LENGTH, declared.to_string())],
+                        vec![b' '; declared],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/bot123:test/unauth",
+                post(|| async { (StatusCode::UNAUTHORIZED, "unauthorized").into_response() }),
+            )
+            .route(
+                "/bot123:test/forbidden",
+                post(|| async { (StatusCode::FORBIDDEN, "forbidden").into_response() }),
+            )
+            .route(
+                "/bot123:test/ratelimit",
+                post(|| async {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        axum::Json(json!({
+                            "ok": false,
+                            "error_code": 429,
+                            "description": "Too Many Requests",
+                            "parameters": { "retry_after": 3 }
+                        })),
+                    )
+                        .into_response()
+                }),
+            );
+        let (api_base, server) = spawn_mock_telegram_server(router).await;
+        let adapter = adapter_with_base(api_base);
+
+        // Chunked > 4 MiB JSON response on `call()` aborts early as ImError::Transport.
+        let call_err = adapter
+            .call("getMe", json!({}))
+            .await
+            .expect_err("oversized chunked JSON response must fail");
+        assert!(matches!(call_err, ImError::Transport));
+        let produced = streamed_bytes.load(Ordering::SeqCst);
+        assert!(
+            produced > MAX_IM_API_JSON_BYTES && produced < 16 * 1024 * 1024,
+            "streaming JSON cap should abort near MAX_IM_API_JSON_BYTES without reading 32 MiB, produced={produced}"
+        );
+
+        // Oversized Content-Length JSON response on `get_updates()` fails as ImError::Transport.
+        let updates_err = adapter
+            .get_updates(None)
+            .await
+            .expect_err("oversized getUpdates JSON must fail");
+        assert!(matches!(updates_err, ImError::Transport));
+
+        // Oversized JSON response on `send_photo_multipart()` fails as ImError::Transport.
+        let target = ImTarget {
+            chat_id: "-100123".to_string(),
+            thread_key: String::new(),
+        };
+        let photo_err = adapter
+            .send_photo_multipart(&target, b"\x89PNG", "test.png", "cap", &[], false)
+            .await
+            .expect_err("oversized sendPhoto JSON must fail");
+        assert!(matches!(photo_err, ImError::Transport));
+
+        // Existing 401/403 AuthFailed and 429 RateLimited semantics remain intact.
+        assert!(matches!(
+            adapter.call("unauth", json!({})).await,
+            Err(ImError::AuthFailed)
+        ));
+        assert!(matches!(
+            adapter.call("forbidden", json!({})).await,
+            Err(ImError::AuthFailed)
+        ));
+        assert!(matches!(
+            adapter.call("ratelimit", json!({})).await,
+            Err(ImError::RateLimited {
+                retry_after_ms: 3_000
+            })
+        ));
+
+        server.abort();
+    }
+
+    #[test]
+    fn telegram_adapter_status_updates_recover_from_poisoned_mutex() {
+        let status = Arc::new(Mutex::new(ImChannelStatus::default()));
+        let adapter = TelegramAdapter::new(
+            ImChannelId::new(),
+            "123456:TESTTOKEN".to_string(),
+            "-100123".to_string(),
+            true,
+            None,
+            Arc::clone(&status),
+        )
+        .expect("adapter");
+
+        let status_for_poison = Arc::clone(&status);
+        let _ = std::thread::spawn(move || {
+            let _guard = status_for_poison.lock().unwrap();
+            panic!("intentional telegram status poison");
+        })
+        .join();
+        assert!(status.is_poisoned());
+
+        adapter.set_state(
+            ImChannelState::Degraded,
+            Some("poll_timeout".to_string()),
+            1_500,
+        );
+        adapter.mark_inbound();
+        adapter.mark_outbound();
+
+        let guard = status.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.state, ImChannelState::Connected);
+        assert_eq!(guard.generation, 1);
+        assert!(guard.last_inbound_at_ms.is_some());
+        assert!(guard.last_outbound_at_ms.is_some());
+        assert_eq!(
+            guard.last_error.as_ref().map(|e| e.code.as_str()),
+            Some("poll_timeout")
+        );
+    }
+
+    #[tokio::test]
+    async fn telegram_adapter_enforces_hardened_redirect_hop_limit_and_allows_local_redirect() {
+        use axum::Json;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+
+        let router = axum::Router::new()
+            .route(
+                "/bot123:test/getFile",
+                post(|Json(body): Json<Value>| async move {
+                    let file_id = body
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let file_path = match file_id {
+                        "one_hop" => "photos/one_hop.jpg",
+                        _ => "photos/too_many.jpg",
+                    };
+                    Json(json!({
+                        "ok": true,
+                        "result": { "file_id": file_id, "file_path": file_path }
+                    }))
+                }),
+            )
+            .route(
+                "/file/bot123:test/photos/one_hop.jpg",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/cdn/final.jpg")]).into_response()
+                }),
+            )
+            .route(
+                "/cdn/final.jpg",
+                get(|| async { (StatusCode::OK, b"TGIMG".to_vec()).into_response() }),
+            )
+            .route(
+                "/file/bot123:test/photos/too_many.jpg",
+                get(|| async {
+                    (StatusCode::FOUND, [(header::LOCATION, "/hop/1")]).into_response()
+                }),
+            )
+            .route(
+                "/hop/{n}",
+                get(
+                    |axum::extract::Path(n): axum::extract::Path<usize>| async move {
+                        if n < 8 {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, format!("/hop/{}", n + 1))],
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, b"SHOULD_NOT_REACH".to_vec()).into_response()
+                        }
+                    },
+                ),
+            );
+        let (api_base, server) = spawn_mock_telegram_server(router).await;
+        let adapter = adapter_with_base(api_base);
+
+        // 1-hop local redirect succeeds.
+        let bytes = adapter
+            .download_file("one_hop")
+            .await
+            .expect("1-hop local redirect should succeed")
+            .expect("some bytes");
+        assert_eq!(bytes, b"TGIMG");
+
+        // >5 redirect hops is rejected by im_http_redirect_policy (default reqwest allows 10).
+        let err = adapter
+            .download_file("too_many")
+            .await
+            .expect_err("TelegramAdapter must reject redirect chains exceeding 5 hops");
+        assert!(matches!(err, ImError::Transport));
 
         server.abort();
     }

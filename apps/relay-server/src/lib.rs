@@ -954,6 +954,66 @@ struct RoomDailyTrafficTable {
 
 const TRAFFIC_PERSIST_MIN_BYTES: u64 = 1024 * 1024;
 const TRAFFIC_PERSIST_INTERVAL_MS: i64 = 5_000;
+const MAX_TRAFFIC_STATE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -983,6 +1043,7 @@ struct TrafficQuotaTracker {
     last_persisted_bytes: u64,
     last_persisted_daily_bytes: u64,
     last_persisted_at_ms: i64,
+    next_persist_seq: u64,
 }
 
 impl TrafficQuotaTracker {
@@ -1006,6 +1067,7 @@ impl TrafficQuotaTracker {
             last_persisted_bytes: 0,
             last_persisted_daily_bytes: 0,
             last_persisted_at_ms: now_ms,
+            next_persist_seq: 0,
         };
         if let Some(path) = config.traffic_state_path.as_deref()
             && let Some(loaded) = load_traffic_state(path)
@@ -1039,7 +1101,7 @@ impl TrafficQuotaTracker {
     fn refresh_period(
         &mut self,
         now_ms: i64,
-    ) -> (bool, Option<(PathBuf, PersistedTrafficQuotaState)>) {
+    ) -> (bool, Option<(u64, PathBuf, PersistedTrafficQuotaState)>) {
         let mut rolled = false;
         if self.limit_bytes.is_some()
             && let Some(current_period) = traffic_period_key(self.mode, self.reset_day, now_ms)
@@ -1104,9 +1166,15 @@ impl TrafficQuotaTracker {
         }
     }
 
-    fn snapshot_for_persist(&self, now_ms: i64) -> Option<(PathBuf, PersistedTrafficQuotaState)> {
+    fn snapshot_for_persist(
+        &mut self,
+        now_ms: i64,
+    ) -> Option<(u64, PathBuf, PersistedTrafficQuotaState)> {
         let path = self.state_path.clone()?;
+        self.next_persist_seq = self.next_persist_seq.saturating_add(1);
+        let seq = self.next_persist_seq;
         Some((
+            seq,
             path,
             PersistedTrafficQuotaState {
                 version: 1,
@@ -1124,7 +1192,7 @@ impl TrafficQuotaTracker {
         &mut self,
         now_ms: i64,
         force: bool,
-    ) -> Option<(PathBuf, PersistedTrafficQuotaState)> {
+    ) -> Option<(u64, PathBuf, PersistedTrafficQuotaState)> {
         self.state_path.as_ref()?;
         let delta_primary = self.used_bytes.saturating_sub(self.last_persisted_bytes);
         let delta_daily = self
@@ -1146,14 +1214,93 @@ impl TrafficQuotaTracker {
 }
 
 fn load_traffic_state(path: &FsPath) -> Option<PersistedTrafficQuotaState> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+    load_traffic_state_bounded(path, MAX_TRAFFIC_STATE_BYTES)
+}
+
+fn load_traffic_state_bounded(path: &FsPath, max_bytes: u64) -> Option<PersistedTrafficQuotaState> {
+    use std::io::Read as _;
+
+    let sym_meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warn!(error = %err, "relay traffic state file could not be inspected");
+            return None;
+        }
+    };
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        warn!("relay traffic state path is not a regular file");
+        return None;
+    }
+    if sym_meta.len() > max_bytes {
+        warn!(
+            size_bytes = sym_meta.len(),
+            max_bytes, "relay traffic state file exceeds size limit"
+        );
+        return None;
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flag = unix_o_nofollow_flag();
+        if flag != 0 {
+            options.custom_flags(flag);
+        }
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
         Err(err) => {
             warn!(error = %err, "relay traffic state file could not be read");
             return None;
         }
     };
+    let open_meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            warn!(error = %err, "relay traffic state handle metadata could not be read");
+            return None;
+        }
+    };
+    if !open_meta.is_file() {
+        warn!("relay traffic state handle is not a regular file");
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if sym_meta.dev() != open_meta.dev() || sym_meta.ino() != open_meta.ino() {
+            warn!("relay traffic state file changed during open");
+            return None;
+        }
+    }
+    if open_meta.len() > max_bytes {
+        warn!(
+            size_bytes = open_meta.len(),
+            max_bytes, "relay traffic state file exceeds size limit"
+        );
+        return None;
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(open_meta.len()).unwrap_or(0));
+    if let Err(err) = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+    {
+        warn!(error = %err, "relay traffic state file could not be read");
+        return None;
+    }
+    if bytes.len() as u64 > max_bytes {
+        warn!(
+            size_bytes = bytes.len(),
+            max_bytes, "relay traffic state file grew past size limit while reading"
+        );
+        return None;
+    }
+
     match serde_json::from_slice::<PersistedTrafficQuotaState>(&bytes) {
         Ok(state) => Some(state),
         Err(err) => {
@@ -1163,26 +1310,55 @@ fn load_traffic_state(path: &FsPath) -> Option<PersistedTrafficQuotaState> {
     }
 }
 
-fn persist_traffic_state(path: &FsPath, state: &PersistedTrafficQuotaState) {
+fn persist_traffic_state(path: &FsPath, state: &PersistedTrafficQuotaState, seq: u64) -> bool {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && let Err(err) = std::fs::create_dir_all(parent)
     {
         warn!(error = %err, "relay traffic state directory could not be created");
-        return;
+        return false;
     }
     let Ok(payload) = serde_json::to_vec_pretty(state) else {
-        return;
+        return false;
     };
-    let tmp_path = path.with_extension("json.tmp");
-    if let Err(err) = std::fs::write(&tmp_path, payload) {
-        warn!(error = %err, "relay traffic state temp file could not be written");
-        return;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed("traffic-state.json"));
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&tmp_name),
+        _ => PathBuf::from(&tmp_name),
+    };
+    let mut open_options = std::fs::OpenOptions::new();
+    open_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_options.mode(0o600);
     }
+    let mut file = match open_options.open(&tmp_path) {
+        Ok(file) => file,
+        Err(err) => {
+            warn!(error = %err, "relay traffic state temp file could not be created");
+            return false;
+        }
+    };
+    if let Err(err) = std::io::Write::write_all(&mut file, &payload).and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        warn!(error = %err, "relay traffic state temp file could not be written");
+        return false;
+    }
+    drop(file);
     if let Err(err) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         warn!(error = %err, "relay traffic state file could not be updated");
+        return false;
     }
+    true
 }
 
 fn traffic_period_key(
@@ -1306,6 +1482,10 @@ struct RelayServerInner {
     room_daily_traffic: std::sync::Mutex<RoomDailyTrafficTable>,
     /// Cumulative traffic quota state (disabled by default).
     traffic_quota: std::sync::Mutex<TrafficQuotaTracker>,
+    /// Serializes traffic quota persistence and tracks the highest persisted
+    /// sequence number, kept separate from `traffic_quota` so in-memory byte
+    /// accounting never blocks on disk fsync.
+    traffic_persist_gate: std::sync::Mutex<u64>,
     /// Broadcasts `true` as soon as the configured traffic quota is exceeded,
     /// allowing active sockets to terminate immediately.
     traffic_exhausted_tx: watch::Sender<bool>,
@@ -1513,10 +1693,12 @@ impl RelayServerState {
                     bytes_by_room: HashMap::new(),
                 }),
                 traffic_quota: std::sync::Mutex::new(tracker),
+                traffic_persist_gate: std::sync::Mutex::new(0),
                 traffic_exhausted_tx,
                 clock_offset_ms: AtomicI64::new(0),
                 push: Mutex::new(PushState::default()),
                 push_client: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .expect("Relay push HTTP client configuration is valid"),
@@ -1543,6 +1725,25 @@ impl RelayServerState {
         self.inner.traffic_exhausted_tx.subscribe()
     }
 
+    fn persist_traffic_snapshot(
+        &self,
+        seq: u64,
+        path: &FsPath,
+        state: &PersistedTrafficQuotaState,
+    ) {
+        let mut last_seq = self
+            .inner
+            .traffic_persist_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if seq <= *last_seq {
+            return;
+        }
+        if persist_traffic_state(path, state, seq) {
+            *last_seq = seq;
+        }
+    }
+
     fn traffic_quota_status(&self) -> RelayTrafficQuotaStatus {
         if !self.config().has_global_traffic_limit() {
             return RelayTrafficQuotaStatus::default();
@@ -1554,8 +1755,8 @@ impl RelayServerState {
             (tracker.status(), persist, tracker.is_exceeded())
         };
         self.sync_traffic_exhausted_signal(exhausted);
-        if let Some((path, snapshot)) = persist {
-            persist_traffic_state(&path, &snapshot);
+        if let Some((seq, path, snapshot)) = persist {
+            self.persist_traffic_snapshot(seq, &path, &snapshot);
         }
         status
     }
@@ -1571,8 +1772,8 @@ impl RelayServerState {
             (tracker.is_exceeded(), persist)
         };
         self.sync_traffic_exhausted_signal(exceeded);
-        if let Some((path, snapshot)) = persist {
-            persist_traffic_state(&path, &snapshot);
+        if let Some((seq, path, snapshot)) = persist {
+            self.persist_traffic_snapshot(seq, &path, &snapshot);
         }
         if exceeded {
             return Err(traffic_limit_exceeded_error());
@@ -1624,8 +1825,8 @@ impl RelayServerState {
                 )
             }
         };
-        if let Some((path, snapshot)) = persist {
-            persist_traffic_state(&path, &snapshot);
+        if let Some((seq, path, snapshot)) = persist {
+            self.persist_traffic_snapshot(seq, &path, &snapshot);
         }
         self.sync_traffic_exhausted_signal(exceeded);
         if newly_exceeded {
@@ -1966,6 +2167,7 @@ impl RelayServerState {
         let Some(limit) = self.config().max_traffic_bytes_per_room_per_day else {
             return Ok(());
         };
+        let max_entries = self.config().max_tracked_client_ips.max(1);
         let now = self.now_ms();
         let current_day = utc_year_month_day(now);
         let exceeded = {
@@ -1975,10 +2177,27 @@ impl RelayServerState {
                 table.bytes_by_room.clear();
             }
             if !table.bytes_by_room.contains_key(room_id)
-                && table.bytes_by_room.len() >= self.config().max_tracked_client_ips
+                && table.bytes_by_room.len() >= max_entries
             {
                 // Keep memory bounded while preferring to retain heavy rooms.
                 table.bytes_by_room.retain(|_, used| *used >= limit / 4);
+                while table.bytes_by_room.len() >= max_entries {
+                    let Some(evict_room) = table
+                        .bytes_by_room
+                        .iter()
+                        .min_by(|(room_a, used_a), (room_b, used_b)| {
+                            (**used_a >= limit, **used_a, room_a.as_str()).cmp(&(
+                                **used_b >= limit,
+                                **used_b,
+                                room_b.as_str(),
+                            ))
+                        })
+                        .map(|(room, _)| room.clone())
+                    else {
+                        break;
+                    };
+                    table.bytes_by_room.remove(&evict_room);
+                }
             }
             let used = table.bytes_by_room.entry(room_id.clone()).or_insert(0);
             if *used >= limit {
@@ -2351,9 +2570,10 @@ impl RelayServerState {
                 last_seen_at_ms: now,
             },
         );
-        if let Ok(mut active) = room.active_device_connections.lock() {
-            active.insert(peer_id.clone(), connection_id.clone());
-        }
+        room.active_device_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(peer_id.clone(), connection_id.clone());
         room.last_seen_at_ms = now;
         info!(
             room_id = room_id.as_str(),
@@ -2389,9 +2609,11 @@ impl RelayServerState {
                 .is_some_and(|route| &route.connection_id == connection_id)
         {
             room.peers.remove(peer_id);
-            if let Ok(mut active) = room.active_device_connections.lock()
-                && active.get(peer_id) == Some(connection_id)
-            {
+            let mut active = room
+                .active_device_connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.get(peer_id) == Some(connection_id) {
                 active.remove(peer_id);
             }
             room.last_seen_at_ms = self.now_ms();
@@ -3236,6 +3458,33 @@ async fn register_push(
     .into_response()
 }
 
+struct PendingPushGuard(Option<(std::sync::Arc<RelayServerInner>, PushDedupKey)>);
+
+impl PendingPushGuard {
+    fn new(inner: std::sync::Arc<RelayServerInner>, key: PushDedupKey) -> Self {
+        Self(Some((inner, key)))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PendingPushGuard {
+    fn drop(&mut self) {
+        let Some((inner, key)) = self.0.take() else {
+            return;
+        };
+        if let Ok(mut push) = inner.push.try_lock() {
+            push.pending.remove(&key);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                inner.push.lock().await.pending.remove(&key);
+            });
+        }
+    }
+}
+
 async fn dispatch_push(
     State(state): State<RelayServerState>,
     extensions: Extensions,
@@ -3325,8 +3574,11 @@ async fn dispatch_push(
         })
         .into_response();
     };
+    let mut pending_guard =
+        PendingPushGuard::new(std::sync::Arc::clone(&state.inner), dedup_key.clone());
     let delivery = dispatch_to_push_adapter(&state, registration, notification).await;
     let mut push = state.inner.push.lock().await;
+    pending_guard.disarm();
     push.pending.remove(&dedup_key);
     match delivery {
         Ok(()) => {
@@ -3484,14 +3736,34 @@ fn client_ip_from_extensions(extensions: &Extensions, headers: &HeaderMap) -> Op
 }
 
 fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    let value = headers.get("x-forwarded-for")?.to_str().ok()?;
-    parse_forwarded_entry(value.rsplit(',').next()?)
+    // `HeaderMap::get_all` preserves header order; iterate from last to first
+    // and right to left across comma-separated tokens so the immediate reverse
+    // proxy's appended hop always wins over any client-injected leading header.
+    let values: Vec<_> = headers.get_all("x-forwarded-for").iter().collect();
+    for value in values.into_iter().rev() {
+        let raw = value.to_str().ok()?;
+        if let Some(entry) = raw
+            .rsplit(',')
+            .map(str::trim)
+            .find(|token| !token.is_empty())
+        {
+            return parse_forwarded_entry(entry);
+        }
+    }
+    None
 }
 
 fn parse_forwarded_entry(value: &str) -> Option<IpAddr> {
     let value = value.trim();
+    if value.is_empty() || value.len() > 64 {
+        return None;
+    }
     if let Ok(ip) = value.parse::<IpAddr>() {
         return Some(ip);
+    }
+    // Some proxies emit bracketed IPv6 literals without a port (e.g. `[2001:db8::1]`).
+    if let Some(bracketed) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        return bracketed.parse::<std::net::Ipv6Addr>().ok().map(IpAddr::V6);
     }
     // `host:port` is not what the header is specified to carry, but a proxy
     // that emits it should not silently disable the limit for that request.
@@ -3932,10 +4204,12 @@ async fn handle_socket(socket: WebSocket, state: RelayServerState, client_ip: Op
                     };
                     let bytes = frame.encoded.len();
                     if let Some((source_peer, source_conn)) = frame.source_device.as_ref() {
-                        let still_active = writer_active_devices
-                            .lock()
-                            .map(|active| active.get(source_peer) == Some(source_conn))
-                            .unwrap_or(true);
+                        let still_active = {
+                            let active = writer_active_devices
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            active.get(source_peer) == Some(source_conn)
+                        };
                         if !still_active {
                             // The device that queued this frame has disconnected
                             // or reconnected on a newer socket; drop stale data
@@ -6064,6 +6338,66 @@ mod tests {
             client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &with_port),
             Some("203.0.113.7".parse().unwrap())
         );
+
+        // Multiple X-Forwarded-For headers: attacker header first, proxy header second.
+        let mut multi_header = HeaderMap::new();
+        multi_header.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+        multi_header.append("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &multi_header),
+            Some("203.0.113.7".parse().unwrap())
+        );
+
+        // A malformed rightmost header must not fall back to an earlier spoofed header.
+        let mut multi_header_bad_last = HeaderMap::new();
+        multi_header_bad_last.append("x-forwarded-for", HeaderValue::from_static("198.51.100.9"));
+        multi_header_bad_last.append(
+            "x-forwarded-for",
+            HeaderValue::from_static("not-an-address"),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &multi_header_bad_last),
+            None
+        );
+
+        // Trailing empty commas are skipped to reach the rightmost non-empty entry.
+        let mut trailing_commas = HeaderMap::new();
+        trailing_commas.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, 203.0.113.7, , "),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &trailing_commas),
+            Some("203.0.113.7".parse().unwrap())
+        );
+
+        // Bracketed IPv6 with port and without port.
+        let mut ipv6_with_port = HeaderMap::new();
+        ipv6_with_port.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, [2001:db8::1]:443"),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &ipv6_with_port),
+            Some("2001:db8::1".parse().unwrap())
+        );
+
+        let mut bare_bracketed_ipv6 = HeaderMap::new();
+        bare_bracketed_ipv6.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.9, [2001:db8::1]"),
+        );
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &bare_bracketed_ipv6),
+            Some("2001:db8::1".parse().unwrap())
+        );
+
+        let mut bracketed_ipv4 = HeaderMap::new();
+        bracketed_ipv4.insert("x-forwarded-for", HeaderValue::from_static("[203.0.113.7]"));
+        assert_eq!(
+            client_ip_from_request("127.0.0.1:5000".parse().unwrap(), &bracketed_ipv4),
+            None
+        );
     }
 
     #[tokio::test]
@@ -7850,6 +8184,445 @@ mod tests {
             penalty_count(&state, desktop_ip),
             1,
             "the receiving PC is not charged"
+        );
+    }
+
+    #[test]
+    fn persist_traffic_snapshot_skips_stale_out_of_order_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("traffic.json");
+
+        let mut config = test_config();
+        config.max_traffic_bytes = Some(100_000_000);
+        config.traffic_limit_mode = RelayTrafficLimitMode::Monthly;
+        config.traffic_state_path = Some(state_path.clone());
+        let state = RelayServerState::new(config);
+
+        let snapshot = |used_bytes: u64, updated_at_ms: i64| PersistedTrafficQuotaState {
+            version: 1,
+            mode: RelayTrafficLimitMode::Monthly,
+            period: Some("2026-12".to_string()),
+            used_bytes,
+            daily_period: None,
+            daily_used_bytes: 0,
+            updated_at_ms,
+        };
+
+        // Persist a newer snapshot first, then deliver stale and duplicate
+        // sequence numbers out of order.
+        state.persist_traffic_snapshot(5, &state_path, &snapshot(5_000_000, 5_000));
+        state.persist_traffic_snapshot(3, &state_path, &snapshot(3_000_000, 3_000));
+        state.persist_traffic_snapshot(5, &state_path, &snapshot(123, 5_001));
+
+        let loaded = load_traffic_state(&state_path).expect("state file must contain valid JSON");
+        assert_eq!(loaded.used_bytes, 5_000_000);
+        assert_eq!(loaded.updated_at_ms, 5_000);
+
+        // A strictly newer snapshot (e.g. post-rollover reset to 0) succeeds.
+        state.persist_traffic_snapshot(6, &state_path, &snapshot(0, 6_000));
+        let loaded = load_traffic_state(&state_path).expect("rolled state must be valid JSON");
+        assert_eq!(loaded.used_bytes, 0);
+        assert_eq!(loaded.updated_at_ms, 6_000);
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["traffic.json".to_string()]);
+    }
+
+    #[test]
+    fn concurrent_traffic_snapshot_persists_keep_highest_seq_0600_mode_and_no_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("traffic.json");
+
+        let mut config = test_config();
+        config.max_traffic_bytes = Some(100_000_000);
+        config.traffic_limit_mode = RelayTrafficLimitMode::Total;
+        config.traffic_state_path = Some(state_path.clone());
+        let state = RelayServerState::new(config);
+
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 6;
+        const MAX_SEQ: u64 = (THREADS * ROUNDS) as u64;
+        let barrier = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            for thread_idx in 0..THREADS {
+                let state = state.clone();
+                let state_path = state_path.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        // Interleave sequence numbers across threads so writes
+                        // contend heavily and arrive out of order.
+                        let seq = (round * THREADS + (THREADS - 1 - thread_idx) + 1) as u64;
+                        let snapshot = PersistedTrafficQuotaState {
+                            version: 1,
+                            mode: RelayTrafficLimitMode::Total,
+                            period: None,
+                            used_bytes: seq * 1_024,
+                            daily_period: None,
+                            daily_used_bytes: 0,
+                            updated_at_ms: seq as i64 * 100,
+                        };
+                        state.persist_traffic_snapshot(seq, &state_path, &snapshot);
+                    }
+                });
+            }
+        });
+
+        let loaded = load_traffic_state(&state_path).expect("state file must contain valid JSON");
+        assert_eq!(loaded.used_bytes, MAX_SEQ * 1_024);
+        assert_eq!(loaded.updated_at_ms, MAX_SEQ as i64 * 100);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["traffic.json".to_string()]);
+
+        // Also verify concurrent end-to-end record_traffic_bytes flushes leave
+        // valid JSON matching the final cumulative total and no temp files.
+        let dir2 = tempfile::tempdir().unwrap();
+        let state_path2 = dir2.path().join("traffic.json");
+        let mut config2 = test_config();
+        config2.max_traffic_bytes = Some(100 * TRAFFIC_PERSIST_MIN_BYTES);
+        config2.traffic_limit_mode = RelayTrafficLimitMode::Total;
+        config2.traffic_state_path = Some(state_path2.clone());
+        let state2 = RelayServerState::new(config2);
+        let barrier2 = std::sync::Barrier::new(THREADS);
+
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let state = state2.clone();
+                let barrier = &barrier2;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..3 {
+                        assert!(state.record_traffic_bytes(TRAFFIC_PERSIST_MIN_BYTES as usize));
+                    }
+                });
+            }
+        });
+
+        let loaded2 =
+            load_traffic_state(&state_path2).expect("concurrent record_traffic_bytes valid JSON");
+        assert_eq!(
+            loaded2.used_bytes,
+            (THREADS * 3) as u64 * TRAFFIC_PERSIST_MIN_BYTES
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path2)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let entries2: Vec<String> = std::fs::read_dir(dir2.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries2, vec!["traffic.json".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn dispatch_push_cleans_up_pending_on_cancellation_allowing_retry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let first_started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_first = std::sync::Arc::new(tokio::sync::Notify::new());
+
+        let attempts_handler = std::sync::Arc::clone(&attempts);
+        let first_started_handler = std::sync::Arc::clone(&first_started);
+        let release_first_handler = std::sync::Arc::clone(&release_first);
+        let adapter_router = Router::new().route(
+            "/push",
+            post(move |Json(_request): Json<RelayPushAdapterRequest>| {
+                let attempts = std::sync::Arc::clone(&attempts_handler);
+                let first_started = std::sync::Arc::clone(&first_started_handler);
+                let release_first = std::sync::Arc::clone(&release_first_handler);
+                async move {
+                    let call = attempts.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        first_started.notify_one();
+                        release_first.notified().await;
+                    }
+                    StatusCode::OK
+                }
+            }),
+        );
+        let adapter_task = tokio::spawn(async move {
+            axum::serve(listener, adapter_router).await.unwrap();
+        });
+
+        let mut config = test_config();
+        config.push_provider = Some(RelayNotificationProviderKind::Fcm);
+        config.push_auth_token = Some("operator-token-at-least-24-bytes".to_string());
+        config.push_adapter_url = Some(format!("http://{address}/push"));
+        config.push_adapter_auth_token = Some("adapter-token-at-least-24-bytes".to_string());
+        let state = RelayServerState::new(config);
+        let router = build_router_with_state(state.clone());
+
+        let registration = RelayPushRegistration {
+            installation_id: "install-cancel".to_string(),
+            provider: RelayNotificationProviderKind::Fcm,
+            provider_token: "provider-token-cancel".to_string(),
+        };
+        let registered = post_push_registration(
+            router.clone(),
+            Some("operator-token-at-least-24-bytes"),
+            registration,
+        )
+        .await;
+        assert_eq!(registered.status(), StatusCode::OK);
+
+        let notification = RelayOpaqueNotification {
+            notification_id: "notification-cancel".to_string(),
+            installation_id: "install-cancel".to_string(),
+            opaque_locator: "opaque-cancel-ref".to_string(),
+            expires_at_ms: unix_timestamp_ms() + 60_000,
+            ciphertext: None,
+        };
+
+        let in_flight = tokio::spawn(post_push_dispatch(
+            router.clone(),
+            Some("operator-token-at-least-24-bytes"),
+            notification.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), first_started.notified())
+            .await
+            .expect("first push dispatch should reach slow adapter");
+        assert_eq!(
+            state.inner.push.lock().await.pending.len(),
+            1,
+            "dedup key should be recorded as pending while adapter call is in flight"
+        );
+
+        in_flight.abort();
+        let _ = in_flight.await;
+        tokio::task::yield_now().await;
+
+        assert!(
+            state.inner.push.lock().await.pending.is_empty(),
+            "dropping cancelled dispatch_push future must clean up push.pending"
+        );
+
+        let retry = post_push_dispatch(
+            router.clone(),
+            Some("operator-token-at-least-24-bytes"),
+            notification,
+        )
+        .await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        let result: RelayPushDispatchResult = json_body(retry).await;
+        assert!(result.accepted);
+        assert!(!result.duplicate);
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        release_first.notify_waiters();
+        adapter_task.abort();
+    }
+
+    #[test]
+    fn charge_room_daily_traffic_enforces_hard_entry_bound_and_preserves_exhausted_rooms() {
+        let mut config = test_config();
+        config.max_tracked_client_ips = 3;
+        config.max_traffic_bytes_per_room_per_day = Some(400);
+        let state = RelayServerState::new(config);
+
+        let exhausted_room = RelayRoomId::new();
+        let mid_room = RelayRoomId::new();
+        let light_heavy_room = RelayRoomId::new();
+
+        // Exhaust one room and charge two others above limit / 4 (= 100).
+        let err = state
+            .charge_room_daily_traffic(&exhausted_room, 400)
+            .unwrap_err();
+        assert_eq!(err.code, RelayErrorCode::BandwidthLimit);
+        assert!(state.charge_room_daily_traffic(&mid_room, 250).is_ok());
+        assert!(
+            state
+                .charge_room_daily_traffic(&light_heavy_room, 120)
+                .is_ok()
+        );
+        assert_eq!(state.room_daily_traffic().bytes_by_room.len(), 3);
+
+        // Additional rooms consuming >= limit / 4 must never grow the table past max_tracked_client_ips.
+        for _ in 0..6 {
+            let next_room = RelayRoomId::new();
+            assert!(state.charge_room_daily_traffic(&next_room, 150).is_ok());
+            assert!(
+                state.room_daily_traffic().bytes_by_room.len() <= 3,
+                "room_daily_traffic exceeded hard cap"
+            );
+        }
+
+        assert_eq!(state.room_daily_traffic().bytes_by_room.len(), 3);
+        // The exhausted room must remain enforced ahead of non-exhausted rooms.
+        assert!(
+            state
+                .room_daily_traffic()
+                .bytes_by_room
+                .contains_key(&exhausted_room),
+            "exhausted room should be preserved over non-exhausted rooms"
+        );
+        let retry_err = state
+            .charge_room_daily_traffic(&exhausted_room, 1)
+            .unwrap_err();
+        assert_eq!(retry_err.code, RelayErrorCode::BandwidthLimit);
+
+        // Zero max_tracked_client_ips clamps to 1 and stays strictly bounded.
+        let mut min_config = test_config();
+        min_config.max_tracked_client_ips = 0;
+        min_config.max_traffic_bytes_per_room_per_day = Some(400);
+        let min_state = RelayServerState::new(min_config);
+        for _ in 0..4 {
+            let room = RelayRoomId::new();
+            assert!(min_state.charge_room_daily_traffic(&room, 200).is_ok());
+            assert_eq!(min_state.room_daily_traffic().bytes_by_room.len(), 1);
+        }
+    }
+
+    #[test]
+    fn load_traffic_state_rejects_symlinks_dirs_and_oversized_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-relay-traffic-state-test-{}",
+            RelayRoomId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file silently returns None.
+        let missing = dir.join("missing.json");
+        assert!(load_traffic_state(&missing).is_none());
+
+        // Valid regular state file loads cleanly.
+        let valid_state = PersistedTrafficQuotaState {
+            version: 1,
+            mode: RelayTrafficLimitMode::Monthly,
+            period: Some("2026-12".to_string()),
+            used_bytes: 12345,
+            daily_period: Some("2026-12-26".to_string()),
+            daily_used_bytes: 678,
+            updated_at_ms: 1_700_000_000_000,
+        };
+        let valid_path = dir.join("traffic-state.json");
+        let valid_bytes = serde_json::to_vec(&valid_state).unwrap();
+        std::fs::write(&valid_path, &valid_bytes).unwrap();
+        let loaded = load_traffic_state(&valid_path).expect("valid state must load");
+        assert_eq!(loaded.used_bytes, 12345);
+        assert_eq!(loaded.daily_used_bytes, 678);
+
+        // Oversized file exceeding 16 MiB is rejected without reading unbounded bytes.
+        let oversized = dir.join("oversized.json");
+        {
+            let file = std::fs::File::create(&oversized).unwrap();
+            file.set_len(MAX_TRAFFIC_STATE_BYTES + 1).unwrap();
+        }
+        assert!(load_traffic_state(&oversized).is_none());
+
+        // Exact small bound also rejects files exceeding max_bytes.
+        assert!(load_traffic_state_bounded(&valid_path, (valid_bytes.len() as u64) - 1).is_none());
+
+        // Directory at state path is rejected.
+        let dir_path = dir.join("dir-state.json");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(load_traffic_state(&dir_path).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let link_path = dir.join("symlink-state.json");
+            symlink(&valid_path, &link_path).unwrap();
+            assert!(
+                load_traffic_state(&link_path).is_none(),
+                "symlinked traffic state file must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn active_device_connections_mutex_recovers_after_poison() {
+        let state = RelayServerState::new(test_config());
+        let room_id = RelayRoomId::new();
+        let pc_peer_id = RelayPeerId::new();
+        let device_peer_id = RelayPeerId::new();
+        let (pc_control_tx, _pc_control_rx) = mpsc::channel(4);
+        let (pc_data_tx, _pc_data_rx) = mpsc::channel(4);
+        let pc_queued_bytes = std::sync::Arc::new(AtomicUsize::new(0));
+        let active_devices = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+        let _ = state
+            .register_room(
+                room_id.clone(),
+                pc_peer_id.clone(),
+                PcRoomChannels {
+                    control_sender: pc_control_tx,
+                    data_sender: pc_data_tx,
+                    queued_bytes: pc_queued_bytes,
+                    active_device_connections: active_devices.clone(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Poison the active_device_connections mutex.
+        let poison_target = active_devices.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.lock().unwrap();
+            panic!("intentional active_device_connections poison");
+        })
+        .join();
+        assert!(active_devices.is_poisoned());
+
+        // register_device must recover from poison and record the device connection.
+        let (dev_ctrl, _) = mpsc::channel(4);
+        let (dev_data, _) = mpsc::channel(4);
+        let (dev_conn, _, _) = state
+            .register_device(
+                room_id.clone(),
+                device_peer_id.clone(),
+                dev_ctrl,
+                dev_data,
+                std::sync::Arc::new(AtomicUsize::new(0)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            active_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&device_peer_id),
+            Some(&dev_conn)
+        );
+
+        // unregister_device must recover from poison and remove the device connection.
+        state
+            .unregister_device(&room_id, &device_peer_id, &dev_conn)
+            .await;
+        assert!(
+            !active_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&device_peer_id)
         );
     }
 }

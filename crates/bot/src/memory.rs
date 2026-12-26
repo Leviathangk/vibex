@@ -4,9 +4,117 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Hard upper bound on any single Bot memory, topic, or journal file read.
+const MAX_BOT_MEMORY_READ_BYTES: u64 = crate::home_fs::MAX_BOT_REGULAR_FILE_READ_BYTES;
+
+fn create_private_parent_dir(path: &Path, err_code: &'static str) -> VibexResult<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|err| {
+                VibexError::storage(
+                    err_code,
+                    format!("failed to create directory {}: {err}", parent.display()),
+                )
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            VibexError::storage(
+                err_code,
+                format!("failed to create directory {}: {err}", parent.display()),
+            )
+        })
+    }
+}
+
+fn open_private_append_file(path: &Path, err_code: &'static str) -> VibexResult<fs::File> {
+    create_private_parent_dir(path, err_code)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(VibexError::storage(
+                err_code,
+                format!("refusing to append to symlink {}", path.display()),
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(VibexError::storage(
+                err_code,
+                format!("refusing to append to non-regular file {}", path.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(VibexError::storage(
+                err_code,
+                format!("failed to inspect {}: {err}", path.display()),
+            ));
+        }
+    }
+
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(crate::home_fs::unix_o_nofollow_flag());
+    }
+
+    let file = options.open(path).map_err(|err| {
+        VibexError::storage(
+            err_code,
+            format!("failed to open {}: {err}", path.display()),
+        )
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                VibexError::storage(
+                    err_code,
+                    format!(
+                        "failed to enforce 0600 permissions on {}: {err}",
+                        path.display()
+                    ),
+                )
+            })?;
+    }
+
+    Ok(file)
+}
+
+fn read_bounded_file(
+    path: &Path,
+    err_code: &'static str,
+    allow_missing: bool,
+) -> VibexResult<String> {
+    match crate::home_fs::read_bounded_regular_utf8_file(path, MAX_BOT_MEMORY_READ_BYTES, err_code)?
+    {
+        Some(content) => Ok(content),
+        None if allow_missing => Ok(String::new()),
+        None => Err(VibexError::storage(
+            err_code,
+            format!("file {} does not exist", path.display()),
+        )),
+    }
+}
 
 use vibex_core::{
     BOT_MEMORY_MAX_BYTES, BOT_MEMORY_MAX_LINES, BOT_THREAD_MEMORY_MAX_BYTES,
@@ -63,7 +171,10 @@ impl BotMemoryService {
     }
 
     fn bot_lock(&self, bot_id: &BotId) -> Arc<Mutex<()>> {
-        let mut map = self.locks.lock().expect("bot memory lock map poisoned");
+        let mut map = self
+            .locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.entry(bot_id.clone())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
@@ -71,9 +182,10 @@ impl BotMemoryService {
 
     /// Removes the per-Bot mutex entry when a Bot is permanently deleted.
     pub fn remove_bot_lock(&self, bot_id: &BotId) {
-        if let Ok(mut map) = self.locks.lock() {
-            map.remove(bot_id);
-        }
+        self.locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(bot_id);
     }
 
     /// Saves a redacted entry into `MEMORY.md`, a thread note, or a topic file,
@@ -85,7 +197,7 @@ impl BotMemoryService {
         request: MemorySaveRequest,
     ) -> VibexResult<BotMemoryJournalEntry> {
         let lock = self.bot_lock(bot_id);
-        let _guard = lock.lock().expect("bot memory mutex poisoned");
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let paths = self.home_fs.paths_for_slug(slug);
         let (target_path, target_label, max_lines, max_bytes) = resolve_memory_target(
@@ -162,7 +274,7 @@ impl BotMemoryService {
         }
 
         let lock = self.bot_lock(bot_id);
-        let _guard = lock.lock().expect("bot memory mutex poisoned");
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let paths = self.home_fs.paths_for_slug(slug);
         let (target_path, target_label, _, _) =
@@ -220,7 +332,7 @@ impl BotMemoryService {
         journal_id: &str,
     ) -> VibexResult<BotMemoryJournalEntry> {
         let lock = self.bot_lock(bot_id);
-        let _guard = lock.lock().expect("bot memory mutex poisoned");
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let paths = self.home_fs.paths_for_slug(slug);
         let mut entries = read_journal_entries(&paths.journal_path)?;
@@ -268,7 +380,7 @@ impl BotMemoryService {
                 now_ms,
             ) {
                 let lock = self.bot_lock(bot_id);
-                let _guard = lock.lock().expect("bot memory mutex poisoned");
+                let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let redacted = redact_secrets(request.content.trim());
                 let line = format!(
                     "- {}",
@@ -314,7 +426,7 @@ impl BotMemoryService {
         proposal: &vibex_core::BotTidyUpProposal,
     ) -> VibexResult<vibex_core::BotTidyUpOutcome> {
         let lock = self.bot_lock(bot_id);
-        let _guard = lock.lock().expect("bot memory mutex poisoned");
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let paths = self.home_fs.paths_for_slug(slug);
         let previous_content = read_optional_file(&paths.memory_md_path)?;
@@ -354,7 +466,7 @@ impl BotMemoryService {
             return Ok(false);
         }
         let lock = self.bot_lock(&baseline.bot_id);
-        let _guard = lock.lock().expect("bot memory mutex poisoned");
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
         let paths = self.home_fs.paths_for_slug(slug);
         let current = read_optional_file(&paths.memory_md_path)?;
@@ -565,15 +677,7 @@ fn resolve_safe_memory_undo_path(paths: &BotHomePaths, rel_target: &str) -> Vibe
 }
 
 fn read_optional_file(path: &Path) -> VibexResult<String> {
-    if !path.exists() {
-        return Ok(String::new());
-    }
-    fs::read_to_string(path).map_err(|err| {
-        VibexError::storage(
-            "bot_memory_read_failed",
-            format!("failed to read {}: {err}", path.display()),
-        )
-    })
+    read_bounded_file(path, "bot_memory_read_failed", true)
 }
 
 fn append_bullet_to_markdown(existing: &str, section: Option<&str>, bullet: &str) -> String {
@@ -659,24 +763,7 @@ fn joined_len(lines: &[String]) -> usize {
 }
 
 fn append_to_archive(archive_path: &Path, source_label: &str, lines: &[String]) -> VibexResult<()> {
-    if let Some(parent) = archive_path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            VibexError::storage(
-                "bot_memory_archive_failed",
-                format!("failed to create archive parent dir: {err}"),
-            )
-        })?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(archive_path)
-        .map_err(|err| {
-            VibexError::storage(
-                "bot_memory_archive_failed",
-                format!("failed to open archive file: {err}"),
-            )
-        })?;
+    let mut file = open_private_append_file(archive_path, "bot_memory_archive_failed")?;
     writeln!(
         file,
         "\n<!-- archived from {source_label} at {} -->",
@@ -694,30 +781,13 @@ fn append_to_archive(archive_path: &Path, source_label: &str, lines: &[String]) 
 }
 
 fn append_journal_entry(path: &Path, entry: &BotMemoryJournalEntry) -> VibexResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|err| {
-            VibexError::storage(
-                "bot_journal_write_failed",
-                format!("failed to create journal dir: {err}"),
-            )
-        })?;
-    }
     let line = serde_json::to_string(entry).map_err(|err| {
         VibexError::storage(
             "bot_journal_serialize_failed",
             format!("failed to serialize memory journal entry: {err}"),
         )
     })?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|err| {
-            VibexError::storage(
-                "bot_journal_write_failed",
-                format!("failed to open journal file: {err}"),
-            )
-        })?;
+    let mut file = open_private_append_file(path, "bot_journal_write_failed")?;
     writeln!(file, "{line}").map_err(|err| {
         VibexError::storage(
             "bot_journal_write_failed",
@@ -727,15 +797,10 @@ fn append_journal_entry(path: &Path, entry: &BotMemoryJournalEntry) -> VibexResu
 }
 
 fn read_journal_entries(path: &Path) -> VibexResult<Vec<BotMemoryJournalEntry>> {
-    if !path.exists() {
+    let raw = read_bounded_file(path, "bot_journal_read_failed", true)?;
+    if raw.is_empty() {
         return Ok(Vec::new());
     }
-    let raw = fs::read_to_string(path).map_err(|err| {
-        VibexError::storage(
-            "bot_journal_read_failed",
-            format!("failed to read journal: {err}"),
-        )
-    })?;
     let mut out = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -765,10 +830,15 @@ fn write_journal_entries(path: &Path, entries: &[BotMemoryJournalEntry]) -> Vibe
 }
 
 fn list_topic_files(paths: &BotHomePaths) -> VibexResult<Vec<BotMemoryTopicSummary>> {
+    if !crate::home_fs::is_non_symlink_dir(&paths.home_dir)
+        || !crate::home_fs::is_non_symlink_dir(&paths.memory_dir)
+    {
+        return Ok(Vec::new());
+    }
     let mut topics = Vec::new();
     let mut seen_slugs = HashSet::new();
     for dir in [&paths.memory_topics_dir, &paths.memory_dir] {
-        if !dir.exists() {
+        if !crate::home_fs::is_non_symlink_dir(dir) {
             continue;
         }
         let entries = fs::read_dir(dir).map_err(|err| {
@@ -779,7 +849,10 @@ fn list_topic_files(paths: &BotHomePaths) -> VibexResult<Vec<BotMemoryTopicSumma
         })?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                 continue;
             }
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -795,7 +868,9 @@ fn list_topic_files(paths: &BotHomePaths) -> VibexResult<Vec<BotMemoryTopicSumma
             if is_reserved_memory_topic(&slug) || !seen_slugs.insert(slug.to_ascii_lowercase()) {
                 continue;
             }
-            let content = fs::read_to_string(&path).unwrap_or_default();
+            let Ok(content) = read_bounded_file(&path, "bot_memory_topics_failed", true) else {
+                continue;
+            };
             let title = content
                 .lines()
                 .find(|l| l.trim_start().starts_with("# "))
@@ -1025,6 +1100,222 @@ mod tests {
             fs::read_to_string(&paths.soul_path).unwrap(),
             "# Original Soul\n"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn memory_mutations_preserve_0600_and_reject_symlinks_and_oversized_reads() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!("vibex-bot-sec-{}", uuid::Uuid::new_v4()));
+        let home_fs = BotHomeFs::new(root.clone());
+        let paths = home_fs
+            .ensure_bot_layout("sec-bot", "Sec Bot", "# Soul\n")
+            .unwrap();
+        let svc = BotMemoryService::new(home_fs);
+        let bot_id = BotId::new();
+
+        // Pre-existing loosened 0644 files must be tightened back to 0600.
+        fs::set_permissions(&paths.memory_md_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&paths.memory_archive_path, "# Archive\n").unwrap();
+        fs::set_permissions(
+            &paths.memory_archive_path,
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        fs::write(&paths.journal_path, "").unwrap();
+        fs::set_permissions(&paths.journal_path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let saved = svc
+            .save_memory(
+                &bot_id,
+                "sec-bot",
+                MemorySaveRequest {
+                    scope: BotMemoryScope::Global,
+                    session_id: None,
+                    topic: None,
+                    section: None,
+                    content: "Keep secrets private".to_string(),
+                    until: None,
+                },
+            )
+            .expect("save memory");
+        assert_eq!(
+            fs::metadata(&paths.memory_md_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&paths.journal_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        append_to_archive(
+            &paths.memory_archive_path,
+            "memory/MEMORY.md",
+            &["- archived fact".to_string()],
+        )
+        .expect("append archive");
+        assert_eq!(
+            fs::metadata(&paths.memory_archive_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let forgotten = svc
+            .forget_memory(
+                &bot_id,
+                "sec-bot",
+                BotMemoryScope::Global,
+                None,
+                None,
+                "Keep secrets",
+            )
+            .expect("forget memory")
+            .expect("matching entry removed");
+        assert_eq!(
+            fs::metadata(&paths.memory_md_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        svc.undo_memory_entry(&bot_id, "sec-bot", &forgotten.id)
+            .expect("undo forget");
+        assert_eq!(
+            fs::metadata(&paths.memory_md_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&paths.journal_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Symlinked archive, journal, and topic files are rejected / skipped.
+        let outside = root.join("outside.md");
+        fs::write(&outside, "# Outside\n").unwrap();
+        let sym_archive = root.join("sym-archive.md");
+        symlink(&outside, &sym_archive).unwrap();
+        let archive_err = append_to_archive(&sym_archive, "src", &["- x".to_string()])
+            .expect_err("symlink archive must be rejected");
+        assert_eq!(archive_err.code, "bot_memory_archive_failed");
+
+        let sym_journal = root.join("sym-journal.jsonl");
+        symlink(&outside, &sym_journal).unwrap();
+        let journal_err = append_journal_entry(&sym_journal, &saved)
+            .expect_err("symlink journal append must be rejected");
+        assert_eq!(journal_err.code, "bot_journal_write_failed");
+        let read_sym_err =
+            read_optional_file(&sym_journal).expect_err("symlink read must be rejected");
+        assert_eq!(read_sym_err.code, "bot_memory_read_failed");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "# Outside\n");
+
+        let sym_topic = paths.memory_topics_dir.join("escape.md");
+        symlink(&outside, &sym_topic).unwrap();
+        let topics = list_topic_files(&paths).expect("list topics");
+        assert!(
+            topics.iter().all(|t| t.slug != "escape"),
+            "symlinked topic file must not be read or listed"
+        );
+
+        // Oversized file read is rejected without reading past the limit.
+        let oversized_path = root.join("oversized.md");
+        let oversized_file = fs::File::create(&oversized_path).unwrap();
+        oversized_file
+            .set_len(MAX_BOT_MEMORY_READ_BYTES + 16)
+            .unwrap();
+        let oversized_err =
+            read_optional_file(&oversized_path).expect_err("oversized read must fail");
+        assert_eq!(oversized_err.code, "bot_memory_read_failed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bot_memory_service_recovers_from_poisoned_mutexes() {
+        let root = std::env::temp_dir().join(format!("vibex-bot-poison-{}", uuid::Uuid::new_v4()));
+        let home_fs = BotHomeFs::new(root.clone());
+        home_fs
+            .ensure_bot_layout("poison-bot", "Poison Bot", "# Soul\n")
+            .unwrap();
+        let svc = BotMemoryService::new(home_fs);
+        let bot_id = BotId::new();
+
+        // Poison the per-bot mutex first.
+        let per_bot_lock = svc.bot_lock(&bot_id);
+        let per_bot_clone = Arc::clone(&per_bot_lock);
+        let _ = std::thread::spawn(move || {
+            let _guard = per_bot_clone.lock().unwrap();
+            panic!("poison per-bot lock");
+        })
+        .join();
+        assert!(per_bot_lock.is_poisoned());
+
+        // Poison the top-level locks map mutex as well.
+        let map_clone = Arc::clone(&svc.locks);
+        let _ = std::thread::spawn(move || {
+            let _guard = map_clone.lock().unwrap();
+            panic!("poison locks map");
+        })
+        .join();
+        assert!(svc.locks.is_poisoned());
+
+        let saved = svc
+            .save_memory(
+                &bot_id,
+                "poison-bot",
+                MemorySaveRequest {
+                    scope: BotMemoryScope::Global,
+                    session_id: None,
+                    topic: None,
+                    section: None,
+                    content: "Recovered from poisoned mutexes".to_string(),
+                    until: None,
+                },
+            )
+            .expect("save_memory must recover from poisoned locks");
+        assert!(
+            saved
+                .new_content
+                .contains("Recovered from poisoned mutexes")
+        );
+
+        let forgotten = svc
+            .forget_memory(
+                &bot_id,
+                "poison-bot",
+                BotMemoryScope::Global,
+                None,
+                None,
+                "Recovered",
+            )
+            .expect("forget_memory must recover")
+            .expect("line removed");
+        svc.undo_memory_entry(&bot_id, "poison-bot", &forgotten.id)
+            .expect("undo_memory_entry must recover");
+        svc.remove_bot_lock(&bot_id);
 
         let _ = fs::remove_dir_all(&root);
     }

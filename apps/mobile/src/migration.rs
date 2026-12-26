@@ -18,6 +18,7 @@ use std::{
     fs,
     io::Write as _,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use nsh_core::storage::Storage;
@@ -33,6 +34,11 @@ const LEGACY_IDENTITY: &str = "client-identity.json";
 const LEGACY_SETTINGS: &str = "app-settings.json";
 const LEGACY_COMPOSER: &str = "composer-state.json";
 const LEGACY_IDENTITY_SCHEMA: &str = "vibex-native-mobile-client-identity.v1";
+
+/// Maximum file sizes read during legacy migration (bounds memory usage).
+const MAX_LEGACY_HOSTS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LEGACY_DRAFTS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LEGACY_SMALL_FILE_BYTES: usize = 256 * 1024;
 
 /// The directory name the GPUI client gave its own data on iOS
 /// (`$HOME/Library/Application Support/Vibex`).
@@ -79,12 +85,16 @@ fn legacy_dirs_in(os: &str, data_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The first place `name` exists, in [`legacy_dirs_in`] order.
+/// The first place `name` exists as a regular non-symlink file, in
+/// [`legacy_dirs_in`] order.
 fn legacy_file_in(os: &str, data_dir: &Path, name: &str) -> Option<PathBuf> {
     legacy_dirs_in(os, data_dir)
         .into_iter()
         .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+        .find(|path| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+        })
 }
 
 /// One runtime imported from the old hosts file.
@@ -197,7 +207,9 @@ fn import_hosts_in(os: &str, data_dir: &Path) -> Option<ImportedHosts> {
 }
 
 fn read_hosts(path: &Path) -> Vec<ImportedHost> {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) =
+        crate::session::read_bounded_regular_file_to_string(path, MAX_LEGACY_HOSTS_BYTES)
+    else {
         return Vec::new();
     };
     if let Ok(file) = serde_json::from_str::<LegacyHostsV2>(&text) {
@@ -236,8 +248,10 @@ fn read_hosts(path: &Path) -> Vec<ImportedHost> {
 }
 
 fn read_single_credential(path: &Path) -> Option<MobileCredentialBundle> {
-    let mut bundle =
-        serde_json::from_str::<MobileCredentialBundle>(&fs::read_to_string(path).ok()?).ok()?;
+    let text =
+        crate::session::read_bounded_regular_file_to_string(path, MAX_LEGACY_SMALL_FILE_BYTES)
+            .ok()?;
+    let mut bundle = serde_json::from_str::<MobileCredentialBundle>(&text).ok()?;
     bundle.migrate_official_relay_origin();
     Some(bundle)
 }
@@ -298,7 +312,9 @@ pub fn import_settings(data_dir: &Path) -> Option<ImportedSettings> {
 
 fn import_settings_in(os: &str, data_dir: &Path) -> Option<ImportedSettings> {
     let path = legacy_file_in(os, data_dir, LEGACY_SETTINGS)?;
-    let text = fs::read_to_string(path).ok()?;
+    let text =
+        crate::session::read_bounded_regular_file_to_string(&path, MAX_LEGACY_SMALL_FILE_BYTES)
+            .ok()?;
     let file = serde_json::from_str::<LegacySettingsFile>(&text).ok()?;
     let derived_defaults = file.schema_version.as_deref() == Some(LEGACY_SETTINGS_V1)
         && file.notifications == Some(false)
@@ -363,7 +379,9 @@ fn import_drafts_in(os: &str, data_dir: &Path) -> BTreeMap<String, String> {
     let Some(path) = legacy_file_in(os, data_dir, LEGACY_COMPOSER) else {
         return BTreeMap::new();
     };
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) =
+        crate::session::read_bounded_regular_file_to_string(&path, MAX_LEGACY_DRAFTS_BYTES)
+    else {
         return BTreeMap::new();
     };
     let Ok(file) = serde_json::from_str::<LegacyComposerFile>(&text) else {
@@ -394,7 +412,10 @@ fn import_identity_in(
     hosts: &[MobileCredentialBundle],
 ) -> Option<ClientDeviceIdentity> {
     let private_key = legacy_file_in(os, data_dir, LEGACY_IDENTITY)
-        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|path| {
+            crate::session::read_bounded_regular_file_to_string(&path, MAX_LEGACY_SMALL_FILE_BYTES)
+                .ok()
+        })
         .and_then(|text| serde_json::from_str::<LegacyIdentityFile>(&text).ok())
         .filter(|file| file.schema_version == LEGACY_IDENTITY_SCHEMA)
         .map(|file| file.private_key)
@@ -435,6 +456,8 @@ struct LegacyIdentityFile {
     private_key: String,
 }
 
+static IDENTITY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Keeps the identity a completed pairing used, so a re-pair updates the entry
 /// the runtime already has for this phone.
 pub fn save_identity(data_dir: &Path, bundle: &MobileCredentialBundle) {
@@ -445,27 +468,70 @@ pub fn save_identity(data_dir: &Path, bundle: &MobileCredentialBundle) {
     let Ok(encoded) = serde_json::to_vec(&file) else {
         return;
     };
-    let path: PathBuf = data_dir.join(LEGACY_IDENTITY);
-    let temporary = data_dir.join(format!("{LEGACY_IDENTITY}.tmp"));
-    let _ = fs::remove_file(&temporary);
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+    if fs::create_dir_all(data_dir).is_err() {
+        return;
     }
-    let Ok(mut handle) = options.open(&temporary) else {
+    let path: PathBuf = data_dir.join(LEGACY_IDENTITY);
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..16 {
+        let seq = IDENTITY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = data_dir.join(format!(".{LEGACY_IDENTITY}.tmp.{pid}.{seq}"));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(handle) => {
+                opened = Some((candidate, handle));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return,
+        }
+    }
+    let Some((temporary, mut handle)) = opened else {
         return;
     };
-    if handle
-        .write_all(&encoded)
-        .and_then(|_| handle.sync_all())
-        .is_ok()
-    {
-        let _ = fs::rename(&temporary, &path);
-    } else {
+    let write_result = handle.write_all(&encoded).and_then(|_| handle.sync_all());
+    drop(handle);
+    if write_result.is_err() || replace_identity_file(&temporary, &path).is_err() {
         let _ = fs::remove_file(&temporary);
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_identity_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn replace_identity_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
+        }
     }
 }
 
@@ -708,5 +774,218 @@ mod tests {
         assert!(import_drafts(directory.path()).is_empty());
         assert!(import_hosts(directory.path()).is_none());
         assert!(import_identity(directory.path(), &[]).is_none());
+    }
+
+    fn tmp_entries(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn save_identity_creates_missing_data_dir_with_0600_and_round_trips() {
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("missing").join("nested");
+        assert!(!data_dir.exists());
+
+        let bundle = valid_bundle("server-first-pair");
+        save_identity(&data_dir, &bundle);
+
+        let identity_path = data_dir.join(LEGACY_IDENTITY);
+        assert!(identity_path.is_file());
+        assert!(
+            tmp_entries(&data_dir).is_empty(),
+            "leftover tmp files found: {:?}",
+            tmp_entries(&data_dir)
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&identity_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let imported = import_identity(&data_dir, std::slice::from_ref(&bundle))
+            .expect("saved identity must round-trip via import_identity");
+        assert_eq!(
+            imported.public_key_base64(),
+            bundle.record.device_identity_public_key
+        );
+        assert_eq!(imported.private_key_base64(), bundle.identity_private_key);
+
+        // If rename fails (target path is a directory), the temp file is cleaned up.
+        let blocked = root.path().join("blocked");
+        fs::create_dir_all(blocked.join(LEGACY_IDENTITY)).unwrap();
+        save_identity(&blocked, &bundle);
+        assert!(
+            tmp_entries(&blocked).is_empty(),
+            "rename failure must not leave tmp files: {:?}",
+            tmp_entries(&blocked)
+        );
+    }
+
+    #[test]
+    fn save_identity_concurrent_writes_leave_valid_identity_and_no_tmp_files() {
+        use std::sync::{Arc, Barrier};
+
+        let root = tempfile::tempdir().unwrap();
+        let data_dir = root.path().join("concurrent");
+        let thread_count = 8;
+        let bundles = Arc::new(
+            (0..thread_count)
+                .map(|i| valid_bundle(&format!("server-{i}")))
+                .collect::<Vec<_>>(),
+        );
+        let barrier = Arc::new(Barrier::new(thread_count));
+
+        let handles = (0..thread_count)
+            .map(|i| {
+                let data_dir = data_dir.clone();
+                let bundles = Arc::clone(&bundles);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..15 {
+                        save_identity(&data_dir, &bundles[i]);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let identity_path = data_dir.join(LEGACY_IDENTITY);
+        let raw = fs::read_to_string(&identity_path).expect("identity file must exist");
+        let parsed: LegacyIdentityFile =
+            serde_json::from_str(&raw).expect("identity file must always contain valid JSON");
+        assert_eq!(parsed.schema_version, LEGACY_IDENTITY_SCHEMA);
+        assert!(
+            bundles
+                .iter()
+                .any(|bundle| bundle.identity_private_key == parsed.private_key),
+            "persisted key must match one of the concurrently written bundles"
+        );
+
+        let imported = import_identity(&data_dir, &bundles)
+            .expect("import_identity must succeed after concurrent save_identity calls");
+        assert_eq!(imported.private_key_base64(), parsed.private_key);
+        assert!(
+            tmp_entries(&data_dir).is_empty(),
+            "concurrent writes must not leave tmp files: {:?}",
+            tmp_entries(&data_dir)
+        );
+    }
+
+    #[test]
+    fn legacy_readers_reject_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = valid_bundle("server-a");
+
+        // Oversized settings (> 256 KiB) is rejected.
+        {
+            let f = fs::File::create(dir.path().join(LEGACY_SETTINGS)).unwrap();
+            f.set_len((MAX_LEGACY_SMALL_FILE_BYTES + 1) as u64).unwrap();
+        }
+        assert!(import_settings(dir.path()).is_none());
+
+        // Oversized drafts (> 4 MiB) is rejected.
+        {
+            let f = fs::File::create(dir.path().join(LEGACY_COMPOSER)).unwrap();
+            f.set_len((MAX_LEGACY_DRAFTS_BYTES + 1) as u64).unwrap();
+        }
+        assert!(import_drafts(dir.path()).is_empty());
+
+        // Oversized hosts (> 4 MiB) and single credential (> 256 KiB) are rejected.
+        let big_hosts = dir.path().join(LEGACY_HOSTS);
+        {
+            let f = fs::File::create(&big_hosts).unwrap();
+            f.set_len((MAX_LEGACY_HOSTS_BYTES + 1) as u64).unwrap();
+        }
+        assert!(read_hosts(&big_hosts).is_empty());
+
+        let big_cred = dir.path().join(LEGACY_CREDENTIAL);
+        {
+            let f = fs::File::create(&big_cred).unwrap();
+            f.set_len((MAX_LEGACY_SMALL_FILE_BYTES + 1) as u64).unwrap();
+        }
+        assert!(read_single_credential(&big_cred).is_none());
+
+        // Oversized identity (> 256 KiB) falls back cleanly instead of reading unbounded data.
+        let other = valid_bundle("server-b");
+        {
+            let f = fs::File::create(dir.path().join(LEGACY_IDENTITY)).unwrap();
+            f.set_len((MAX_LEGACY_SMALL_FILE_BYTES + 1) as u64).unwrap();
+        }
+        let imported_id = import_identity(dir.path(), &[bundle.clone(), other.clone()]).unwrap();
+        assert_eq!(
+            imported_id.private_key_base64(),
+            bundle.identity_private_key
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let target_dir = tempfile::tempdir().unwrap();
+            let symlink_dir = tempfile::tempdir().unwrap();
+            let real_settings = target_dir.path().join(LEGACY_SETTINGS);
+            fs::write(
+                &real_settings,
+                r#"{"schemaVersion":"vibex-native-mobile-app-settings.v3","theme":"dark"}"#,
+            )
+            .unwrap();
+            symlink(&real_settings, symlink_dir.path().join(LEGACY_SETTINGS)).unwrap();
+            assert!(import_settings(symlink_dir.path()).is_none());
+
+            let real_drafts = target_dir.path().join(LEGACY_COMPOSER);
+            fs::write(
+                &real_drafts,
+                r#"{"schemaVersion":"vibex-native-mobile-composer.v1","sessions":[{"sessionId":"s1","draft":"secret"}]}"#,
+            )
+            .unwrap();
+            symlink(&real_drafts, symlink_dir.path().join(LEGACY_COMPOSER)).unwrap();
+            assert!(import_drafts(symlink_dir.path()).is_empty());
+
+            let real_hosts = target_dir.path().join(LEGACY_HOSTS);
+            fs::write(
+                &real_hosts,
+                serde_json::json!({
+                    "schemaVersion": "vibex-native-mobile-hosts.v2",
+                    "hosts": [{ "bundle": bundle, "addedAtMs": 1 }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let link_hosts = symlink_dir.path().join(LEGACY_HOSTS);
+            symlink(&real_hosts, &link_hosts).unwrap();
+            assert!(read_hosts(&link_hosts).is_empty());
+            assert!(import_hosts(symlink_dir.path()).is_none());
+
+            let real_cred = target_dir.path().join(LEGACY_CREDENTIAL);
+            fs::write(&real_cred, serde_json::to_string(&other).unwrap()).unwrap();
+            let link_cred = symlink_dir.path().join(LEGACY_CREDENTIAL);
+            symlink(&real_cred, &link_cred).unwrap();
+            assert!(read_single_credential(&link_cred).is_none());
+
+            let real_identity = target_dir.path().join(LEGACY_IDENTITY);
+            fs::write(
+                &real_identity,
+                serde_json::json!({
+                    "schemaVersion": LEGACY_IDENTITY_SCHEMA,
+                    "privateKey": other.identity_private_key,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            symlink(&real_identity, symlink_dir.path().join(LEGACY_IDENTITY)).unwrap();
+            let fallback = import_identity(symlink_dir.path(), &[bundle.clone(), other]).unwrap();
+            assert_eq!(fallback.private_key_base64(), bundle.identity_private_key);
+        }
     }
 }

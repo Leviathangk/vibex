@@ -28,11 +28,33 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 /// running for minutes, and the list is read while the add dialog is opening.
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const UPLOAD_SCRIPT: &str = r#"set -eu; umask 077; mkdir -p "$(dirname "$1")"; cat > "$1""#;
+/// Launch script for the WSL foreground runtime keepalive. Rotates the runtime
+/// log file to `.1` before appending when it already exceeds 10 MiB.
+const WSL_RUNTIME_LAUNCH_SCRIPT: &str = r#"set -a; . "$1"; set +a; mkdir -p "$(dirname "$3")"; if [ -f "$3" ] && [ "$(wc -c < "$3" 2>/dev/null || echo 0)" -gt 10485760 ]; then mv -f "$3" "$3.1" 2>/dev/null || true; fi; exec "$2" serve --no-pairing >> "$3" 2>&1"#;
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
+const MAX_WSL_COMMAND_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WSL_COMMAND_STDERR_BYTES: usize = 1024 * 1024;
+const MAX_WSL_LIST_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_WSL_LIST_STDERR_BYTES: usize = 256 * 1024;
 /// How much of a child's output travels with an error. `wsl.exe` prints one
 /// actionable sentence, and the point of keeping it is that the reader can
 /// read it.
 const MAX_DETAIL_CHARS: usize = 2048;
+
+/// Reads up to `max_bytes` from a child pipe while draining any overflow to
+/// `std::io::sink()` so the child never deadlocks on a full pipe buffer.
+fn drain_pipe_bounded<R: Read>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let _ = (&mut reader).take(limit).read_to_end(&mut buf);
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        (buf, true)
+    } else {
+        (buf, false)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WslError {
@@ -215,24 +237,20 @@ impl WslCommand {
             }))
         });
         let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
-        if let Some(mut output) = child.stdout.take() {
+        if let Some(output) = child.stdout.take() {
             std::thread::spawn(move || {
-                let mut buffer = Vec::new();
-                let _ = output.read_to_end(&mut buffer);
-                let _ = stdout_tx.send(buffer);
+                let _ = stdout_tx.send(drain_pipe_bounded(output, MAX_WSL_COMMAND_STDOUT_BYTES));
             });
         } else {
-            let _ = stdout_tx.send(Vec::new());
+            let _ = stdout_tx.send((Vec::new(), false));
         }
         let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
-        if let Some(mut error) = child.stderr.take() {
+        if let Some(error) = child.stderr.take() {
             std::thread::spawn(move || {
-                let mut buffer = Vec::new();
-                let _ = error.read_to_end(&mut buffer);
-                let _ = stderr_tx.send(buffer);
+                let _ = stderr_tx.send(drain_pipe_bounded(error, MAX_WSL_COMMAND_STDERR_BYTES));
             });
         } else {
-            let _ = stderr_tx.send(Vec::new());
+            let _ = stderr_tx.send((Vec::new(), false));
         }
         let started = Instant::now();
         let mut timed_out = false;
@@ -258,10 +276,10 @@ impl WslCommand {
             std::thread::sleep(Duration::from_millis(25));
         };
         if timed_out {
-            let stdout = stdout_rx
+            let (stdout, _) = stdout_rx
                 .recv_timeout(Duration::from_millis(200))
                 .unwrap_or_default();
-            let stderr = stderr_rx
+            let (stderr, _) = stderr_rx
                 .recv_timeout(Duration::from_millis(200))
                 .unwrap_or_default();
             let detail = child_detail(&stdout, &stderr);
@@ -272,8 +290,8 @@ impl WslCommand {
             };
             return Err(WslError::retryable("wsl_timeout", message));
         }
-        let stdout = stdout_rx.recv().unwrap_or_default();
-        let stderr = stderr_rx.recv().unwrap_or_default();
+        let (stdout, stdout_overflowed) = stdout_rx.recv().unwrap_or_default();
+        let (stderr, _stderr_overflowed) = stderr_rx.recv().unwrap_or_default();
         if let Some(handle) = stdin_thread {
             let _ = handle.join();
         }
@@ -283,6 +301,15 @@ impl WslCommand {
                 "the WSL command timed out",
             ));
         };
+        if stdout_overflowed {
+            return Err(WslError::new(
+                "wsl_output_too_large",
+                format!(
+                    "wsl.exe stdout exceeded the {} byte limit",
+                    MAX_WSL_COMMAND_STDOUT_BYTES
+                ),
+            ));
+        }
         if !status.success() {
             let exit = status.code().unwrap_or(-1);
             return Err(if explain {
@@ -411,7 +438,7 @@ impl WslKeepalive {
                 "--exec",
                 "/bin/sh",
                 "-c",
-                "set -a; . \"$1\"; set +a; mkdir -p \"$(dirname \"$3\")\"; exec \"$2\" serve --no-pairing >> \"$3\" 2>&1",
+                WSL_RUNTIME_LAUNCH_SCRIPT,
                 "sh",
                 env_file,
                 binary,
@@ -519,18 +546,10 @@ fn list_distros_with_timeout(program: &Path, timeout: Duration) -> Result<Vec<St
     // child that fills one of them before exiting would otherwise wait for a
     // reader that this loop cannot reach.
     let stdout_reader = child.stdout.take().map(|output| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = std::io::BufReader::new(output).read_to_end(&mut bytes);
-            bytes
-        })
+        std::thread::spawn(move || drain_pipe_bounded(output, MAX_WSL_LIST_STDOUT_BYTES))
     });
     let stderr_reader = child.stderr.take().map(|output| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = std::io::BufReader::new(output).read_to_end(&mut bytes);
-            bytes
-        })
+        std::thread::spawn(move || drain_pipe_bounded(output, MAX_WSL_LIST_STDERR_BYTES))
     });
     let started = Instant::now();
     let status = loop {
@@ -559,10 +578,10 @@ fn list_distros_with_timeout(program: &Path, timeout: Duration) -> Result<Vec<St
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    let stdout = stdout_reader
+    let (stdout, stdout_overflowed) = stdout_reader
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default();
-    let stderr = stderr_reader
+    let (stderr, _stderr_overflowed) = stderr_reader
         .and_then(|reader| reader.join().ok())
         .unwrap_or_default();
     let Some(status) = status else {
@@ -571,6 +590,15 @@ fn list_distros_with_timeout(program: &Path, timeout: Duration) -> Result<Vec<St
             "wsl.exe did not list distros",
         ));
     };
+    if stdout_overflowed {
+        return Err(WslError::new(
+            "wsl_list_output_too_large",
+            format!(
+                "wsl.exe distro list stdout exceeded the {} byte limit",
+                MAX_WSL_LIST_STDOUT_BYTES
+            ),
+        ));
+    }
     if !status.success() {
         let detail = child_detail(&stdout, &stderr);
         let exit = status.code().unwrap_or(-1);
@@ -1071,5 +1099,232 @@ mod tests {
             !keepalive_impl.contains(".spawn()"),
             "WslKeepalive must not bypass spawn_wsl_keepalive_command with raw .spawn()"
         );
+
+        let (_, drop_impl) = production
+            .split_once("impl Drop for WslKeepalive {")
+            .expect("impl Drop for WslKeepalive must exist");
+        let drop_impl = drop_impl
+            .split_once("#[derive(Debug)]")
+            .map(|(head, _)| head)
+            .unwrap_or(drop_impl);
+        assert!(
+            drop_impl.contains("self.child.kill()"),
+            "WslKeepalive Drop must kill its process group"
+        );
+        assert!(
+            drop_impl.contains("self.child.wait()"),
+            "WslKeepalive Drop must reap its child to avoid zombies"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_runtime_rotates_oversized_log_and_appends_small_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let wsl = fake_wsl(dir.path(), "#!/bin/sh\nshift 5\nexec \"$@\"\n");
+        let env_file = dir.path().join("runtime.env");
+        std::fs::write(&env_file, "VIBEX_TEST_FLAG=rotated\n").unwrap();
+        let binary = fake_wsl(
+            dir.path(),
+            "#!/bin/sh\nprintf 'started:%s:%s\\n' \"$VIBEX_TEST_FLAG\" \"$*\"\n",
+        );
+
+        let _guard = test_support::process_guard();
+
+        // > 10 MiB existing log rotates to `.1` before appending new output.
+        let large_log = dir.path().join("logs").join("runtime.log");
+        std::fs::create_dir_all(large_log.parent().unwrap()).unwrap();
+        let oversized_len = 10 * 1024 * 1024 + 1;
+        let file = std::fs::File::create(&large_log).unwrap();
+        file.set_len(oversized_len).unwrap();
+        drop(file);
+
+        let mut keepalive = WslKeepalive::spawn_runtime(
+            &wsl,
+            "Ubuntu",
+            env_file.to_str().unwrap(),
+            binary.to_str().unwrap(),
+            large_log.to_str().unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while keepalive.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(keepalive.try_wait().unwrap().is_some());
+
+        let rotated_log = dir.path().join("logs").join("runtime.log.1");
+        assert!(rotated_log.exists(), "oversized log should rotate to .1");
+        assert_eq!(
+            std::fs::metadata(&rotated_log).unwrap().len(),
+            oversized_len
+        );
+        assert_eq!(
+            std::fs::read_to_string(&large_log).unwrap(),
+            "started:rotated:serve --no-pairing\n"
+        );
+
+        // <= 10 MiB existing log is appended without creating `.1`.
+        let small_log = dir.path().join("logs").join("small.log");
+        std::fs::write(&small_log, "existing-entry\n").unwrap();
+        let mut keepalive_small = WslKeepalive::spawn_runtime(
+            &wsl,
+            "Ubuntu",
+            env_file.to_str().unwrap(),
+            binary.to_str().unwrap(),
+            small_log.to_str().unwrap(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while keepalive_small.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(keepalive_small.try_wait().unwrap().is_some());
+
+        assert!(
+            !dir.path().join("logs").join("small.log.1").exists(),
+            "small log must not be rotated"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&small_log).unwrap(),
+            "existing-entry\nstarted:rotated:serve --no-pairing\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_keepalive_drop_kills_and_reaps_child_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids_file = dir.path().join("pids");
+        let wsl = fake_wsl(
+            dir.path(),
+            &format!(
+                "#!/bin/sh\nsleep 60 &\ngrandchild=$!\nprintf '%s %s\\n' \"$$\" \"$grandchild\" > \"{}.tmp\"\nmv \"{}.tmp\" \"{}\"\nwait \"$grandchild\"\n",
+                pids_file.display(),
+                pids_file.display(),
+                pids_file.display()
+            ),
+        );
+        let _guard = test_support::process_guard();
+        let keepalive = WslKeepalive::spawn(&wsl, "Ubuntu").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pids_raw = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pids_file) {
+                break raw;
+            }
+            assert!(Instant::now() < deadline, "keepalive child did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut parts = pids_raw.split_whitespace();
+        let child_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+        let grandchild_pid: libc::pid_t = parts.next().unwrap().parse().unwrap();
+
+        drop(keepalive);
+
+        // `Drop` calls both `kill()` and `wait()`, so the direct child must be
+        // completely reaped (`ESRCH`, not a lingering zombie) immediately.
+        let child_rc = unsafe { libc::kill(child_pid, 0) };
+        let child_is_esrch =
+            child_rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut grandchild_gone = false;
+        while Instant::now() < deadline {
+            let grandchild_rc = unsafe { libc::kill(grandchild_pid, 0) };
+            if grandchild_rc != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                grandchild_gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !grandchild_gone {
+            unsafe {
+                libc::kill(grandchild_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            child_is_esrch,
+            "WslKeepalive child {child_pid} was not cleanly reaped on Drop"
+        );
+        assert!(
+            grandchild_gone,
+            "WslKeepalive grandchild {grandchild_pid} survived Drop"
+        );
+    }
+
+    #[test]
+    fn drain_pipe_bounded_enforces_cap_and_drains_remainder() {
+        let (empty, overflow) = drain_pipe_bounded(std::io::Cursor::new(Vec::<u8>::new()), 16);
+        assert!(empty.is_empty());
+        assert!(!overflow);
+
+        let exact_input = vec![b'a'; 16];
+        let (exact, overflow) = drain_pipe_bounded(std::io::Cursor::new(exact_input.clone()), 16);
+        assert_eq!(exact, exact_input);
+        assert!(!overflow);
+
+        let over_by_one = vec![b'b'; 17];
+        let mut cursor = std::io::Cursor::new(over_by_one);
+        let (capped, overflow) = drain_pipe_bounded(&mut cursor, 16);
+        assert_eq!(capped, vec![b'b'; 16]);
+        assert!(overflow);
+        assert_eq!(cursor.position(), 17);
+
+        let large = (0..128 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut large_cursor = std::io::Cursor::new(large.clone());
+        let (capped_large, overflow_large) = drain_pipe_bounded(&mut large_cursor, 64);
+        assert_eq!(capped_large, &large[..64]);
+        assert!(overflow_large);
+        assert_eq!(large_cursor.position(), large.len() as u64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wsl_command_and_list_distros_reject_oversized_stdout_and_bound_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = test_support::process_guard();
+
+        // 1. WslCommand rejects >16 MiB stdout cleanly without hanging.
+        let loud_stdout = fake_wsl(
+            dir.path(),
+            "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=65536 count=257 2>/dev/null\n",
+        );
+        let mut command = WslCommand::new(&loud_stdout, "Ubuntu");
+        command.remote_script("echo loud\n").unwrap();
+        let error = command
+            .run_with_timeout(Duration::from_secs(10))
+            .unwrap_err();
+        assert_eq!(error.code, "wsl_output_too_large");
+
+        // 2. WslCommand truncates >1 MiB stderr safely while preserving normal stdout.
+        let loud_stderr = fake_wsl(
+            dir.path(),
+            "#!/bin/sh\ncat >/dev/null\ndd if=/dev/zero bs=65536 count=17 1>&2 2>/dev/null\nprintf 'healthy-output\\n'\n",
+        );
+        let mut command = WslCommand::new(&loud_stderr, "Ubuntu");
+        command.remote_script("echo ok\n").unwrap();
+        let output = command.run_with_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(output.stdout_lossy(), "healthy-output\n");
+        assert_eq!(output.stderr.len(), MAX_WSL_COMMAND_STDERR_BYTES);
+
+        // 3. list_distros rejects >1 MiB stdout cleanly without hanging.
+        let loud_list = fake_wsl(
+            dir.path(),
+            "#!/bin/sh\ndd if=/dev/zero bs=65536 count=17 2>/dev/null\n",
+        );
+        let list_error =
+            list_distros_with_timeout(&loud_list, Duration::from_secs(10)).unwrap_err();
+        assert_eq!(list_error.code, "wsl_list_output_too_large");
+
+        // 4. list_distros bounds >256 KiB stderr while preserving normal distro list.
+        let noisy_list_stderr = fake_wsl(
+            dir.path(),
+            "#!/bin/sh\ndd if=/dev/zero bs=65536 count=5 1>&2 2>/dev/null\nprintf 'Ubuntu-24.04\\nDebian\\n'\n",
+        );
+        let distros =
+            list_distros_with_timeout(&noisy_list_stderr, Duration::from_secs(10)).unwrap();
+        assert_eq!(distros, ["Ubuntu-24.04", "Debian"]);
     }
 }

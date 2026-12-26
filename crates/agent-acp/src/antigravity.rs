@@ -17,9 +17,10 @@
 //! in-turn background command, subagent, or tool call.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -2215,17 +2216,27 @@ fn read_transcript_step_entry(
     expected_step_idx: i64,
     max_bytes: u64,
 ) -> Option<Value> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
+    read_transcript_step_entry_from_file(file, file_len, expected_step_idx, max_bytes)
+}
+
+fn read_transcript_step_entry_from_file(
+    mut file: File,
+    file_len: u64,
+    expected_step_idx: i64,
+    max_bytes: u64,
+) -> Option<Value> {
     if file_len == 0 {
         return None;
     }
     let mut window = TRANSCRIPT_TAIL_INITIAL_BYTES.min(file_len).min(max_bytes);
     loop {
         let offset = file_len.saturating_sub(window);
+        let to_read = file_len - offset;
         file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buf = Vec::with_capacity(usize::try_from(file_len - offset).ok()?);
-        file.read_to_end(&mut buf).ok()?;
+        let mut buf = Vec::with_capacity(usize::try_from(to_read).ok()?);
+        (&mut file).take(to_read).read_to_end(&mut buf).ok()?;
         let text = String::from_utf8_lossy(&buf);
         let trimmed = text.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -2269,17 +2280,24 @@ fn read_transcript_step_entry(
 }
 
 fn read_transcript_tail_lines(path: &Path) -> Option<Vec<String>> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
+    read_transcript_tail_lines_from_file(file, file_len)
+}
+
+fn read_transcript_tail_lines_from_file(mut file: File, file_len: u64) -> Option<Vec<String>> {
     if file_len == 0 {
         return None;
     }
-    let mut window = TRANSCRIPT_TAIL_INITIAL_BYTES.min(file_len);
+    let mut window = TRANSCRIPT_TAIL_INITIAL_BYTES
+        .min(file_len)
+        .min(TRANSCRIPT_TAIL_MAX_BYTES);
     loop {
         let offset = file_len.saturating_sub(window);
+        let to_read = file_len - offset;
         file.seek(SeekFrom::Start(offset)).ok()?;
-        let mut buf = Vec::with_capacity(usize::try_from(file_len - offset).ok()?);
-        file.read_to_end(&mut buf).ok()?;
+        let mut buf = Vec::with_capacity(usize::try_from(to_read).ok()?);
+        (&mut file).take(to_read).read_to_end(&mut buf).ok()?;
         let text = String::from_utf8_lossy(&buf);
         let trimmed = text.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -2593,40 +2611,211 @@ fn read_antigravity_log_append(path: &Path, offset: &mut u64) -> Option<Vec<u8>>
     Some(buf)
 }
 
+static CAPTURE_FILE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static ONBOARDING_URL_CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn rename_capture_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+            ) && std::fs::symlink_metadata(to).is_ok_and(|meta| !meta.is_dir()) =>
+        {
+            std::fs::remove_file(to)?;
+            std::fs::rename(from, to)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn write_private_capture_file_atomic(
+    dst_path: &Path,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    write_private_capture_file_atomic_with_counter(dst_path, contents, &CAPTURE_FILE_TMP_SEQ)
+}
+
+pub(crate) fn write_private_capture_file_atomic_with_counter(
+    dst_path: &Path,
+    contents: &[u8],
+    tmp_seq: &AtomicU64,
+) -> std::io::Result<()> {
+    let Some(parent) = dst_path.parent() else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "capture file path has no parent directory",
+        ));
+    };
+    if !parent.is_dir() {
+        return Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            "capture directory does not exist",
+        ));
+    }
+    let Some(file_name) = dst_path.file_name().and_then(|name| name.to_str()) else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "capture file path has no valid file name",
+        ));
+    };
+    let tmp_stem = file_name.trim_start_matches('.');
+    let tmp_stem = if tmp_stem.is_empty() {
+        file_name
+    } else {
+        tmp_stem
+    };
+
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{tmp_stem}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(error) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    {
+                        drop(file);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(error);
+                    }
+                }
+                opened = Some((tmp_path, file));
+                break;
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    let Some((tmp_path, mut file)) = opened else {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "could not allocate unique temporary capture file",
+        ));
+    };
+
+    let write_result = file.write_all(contents).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    if let Err(error) = rename_capture_file_replacing(&tmp_path, dst_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
+    }
+
+    Ok(())
+}
+
 fn write_captured_onboarding_url(capture_dir: &Path, url: &str) {
+    write_captured_onboarding_url_at_stamp(capture_dir, url, vibex_core::unix_timestamp_ms());
+}
+
+fn write_captured_onboarding_url_at_stamp(capture_dir: &Path, url: &str, stamp: i64) {
     if !capture_dir.is_dir() {
         return;
     }
     let pid = std::process::id();
-    let stamp = vibex_core::unix_timestamp_ms();
-    let tmp_path = capture_dir.join(format!(".agy_onboarding_{pid}_{stamp}.tmp"));
-    let dst_path = capture_dir.join(format!("agy_onboarding_{pid}_{stamp}.url"));
-    if std::fs::write(&tmp_path, format!("{url}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp_path, &dst_path);
-    }
+    let seq = ONBOARDING_URL_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dst_path = capture_dir.join(format!("agy_onboarding_{pid}_{stamp}_{seq}.url"));
+    let payload = format!("{url}\n");
+    let _ = write_private_capture_file_atomic(&dst_path, payload.as_bytes());
 }
 
+fn validated_external_browser_url(url: &str) -> Option<&str> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn configure_system_browser_open_command(
+    program: &str,
+    args: &[&str],
+    url: &str,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    crate::process_environment::sanitize_inherited_appimage_environment(&mut command);
+    vibex_core::process_environment::apply_windows_no_window(&mut command);
+    command
+        .args(args)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+#[cfg(unix)]
+fn spawn_detached_browser_opener_reaper(
+    mut child: std::process::Child,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("vibex-oauth-open-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+}
+
+#[cfg(unix)]
+fn reap_detached_browser_opener(child: std::process::Child) {
+    let _ = spawn_detached_browser_opener_reaper(child);
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn reap_detached_browser_opener(_child: std::process::Child) {}
+
 fn open_external_url_in_system_browser(url: &str) {
+    let Some(url) = validated_external_browser_url(url) else {
+        return;
+    };
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(url).spawn();
+        if let Ok(child) = configure_system_browser_open_command("open", &[], url).spawn() {
+            reap_detached_browser_opener(child);
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler"])
-            .arg(url)
-            .spawn();
+        let _ = configure_system_browser_open_command(
+            "rundll32.exe",
+            &["url.dll,FileProtocolHandler"],
+            url,
+        )
+        .spawn();
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        for program in ["xdg-open", "gio", "kde-open", "gnome-open"] {
-            let mut command = std::process::Command::new(program);
-            if program == "gio" {
-                command.arg("open");
-            }
-            match command.arg(url).spawn() {
-                Ok(_) => break,
+        for (program, args) in [
+            ("xdg-open", &[][..]),
+            ("gio", &["open"][..]),
+            ("kde-open", &[][..]),
+            ("gnome-open", &[][..]),
+        ] {
+            match configure_system_browser_open_command(program, args, url).spawn() {
+                Ok(child) => {
+                    reap_detached_browser_opener(child);
+                    break;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => break,
             }
@@ -2660,8 +2849,8 @@ pub(crate) fn spawn_antigravity_1_5_32_onboarding_workaround(
     if let Some(dir) = capture_dir.as_ref()
         && dir.is_dir()
     {
-        let _ = std::fs::write(
-            dir.join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER),
+        let _ = write_private_capture_file_atomic(
+            &dir.join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER),
             b"1",
         );
     }
@@ -4879,5 +5068,389 @@ mod tests {
             )
         );
         let _ = server.await;
+    }
+
+    #[test]
+    fn external_browser_url_validation_allows_http_https_and_rejects_malformed_urls() {
+        assert_eq!(
+            validated_external_browser_url("https://accounts.google.com/o/oauth2/auth?x=1"),
+            Some("https://accounts.google.com/o/oauth2/auth?x=1")
+        );
+        assert_eq!(
+            validated_external_browser_url(
+                "  http://127.0.0.1:57659/onboarding?useWebSocket=false  "
+            ),
+            Some("http://127.0.0.1:57659/onboarding?useWebSocket=false")
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "/usr/bin/calc",
+            "--remote-debugging-port=9222",
+            "https://accounts.google.com/auth\n--flag",
+            "https://accounts.google.com/auth\r--flag",
+            "https://accounts.google.com/auth\t--flag",
+            "https://accounts.google.com/auth\0null",
+            "https://accounts.google.com/auth\x1b[31m",
+            "\x07https://accounts.google.com/auth",
+        ] {
+            assert_eq!(
+                validated_external_browser_url(rejected),
+                None,
+                "expected URL to be rejected: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn configure_system_browser_open_command_sets_args_and_wires_process_hygiene() {
+        let cmd = configure_system_browser_open_command(
+            "gio",
+            &["open"],
+            "https://accounts.google.com/o/oauth2",
+        );
+        assert_eq!(cmd.get_program(), "gio");
+        let args: Vec<&str> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(args, vec!["open", "https://accounts.google.com/o/oauth2"]);
+
+        let source = include_str!("antigravity.rs");
+        let production = source
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or(source);
+        let fn_body = production
+            .split("fn configure_system_browser_open_command(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n#[cfg(unix)]").next())
+            .expect("configure_system_browser_open_command body");
+        assert!(
+            fn_body.contains(
+                "crate::process_environment::sanitize_inherited_appimage_environment(&mut command)"
+            ),
+            "browser opener command must sanitize inherited AppImage environment"
+        );
+        assert!(
+            fn_body
+                .contains("vibex_core::process_environment::apply_windows_no_window(&mut command)"),
+            "browser opener command must suppress console windows on Windows"
+        );
+        assert!(
+            fn_body.contains(".stdin(std::process::Stdio::null())")
+                && fn_body.contains(".stdout(std::process::Stdio::null())")
+                && fn_body.contains(".stderr(std::process::Stdio::null())"),
+            "browser opener command must redirect stdio to Stdio::null()"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "invoked as a child process by browser opener AppImage sanitization test"]
+    fn browser_opener_appimage_sanitization_helper() {
+        use std::collections::BTreeMap;
+        use std::ffi::{OsStr, OsString};
+
+        if std::env::var_os("VIBEX_TEST_BROWSER_OPENER_APPIMAGE").is_none() {
+            return;
+        }
+        let command = configure_system_browser_open_command(
+            "xdg-open",
+            &[],
+            "https://accounts.google.com/o/oauth2",
+        );
+        let envs: BTreeMap<OsString, Option<OsString>> = command
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("LD_LIBRARY_PATH")),
+            Some(&Some(OsString::from("/opt/host/lib")))
+        );
+        assert_eq!(envs.get(OsStr::new("QT_PLUGIN_PATH")), Some(&None));
+        assert_eq!(
+            envs.get(OsStr::new("XDG_DATA_DIRS")),
+            Some(&Some(OsString::from("/usr/share")))
+        );
+        assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn configure_system_browser_open_command_strips_appimage_env_and_nulls_stdio() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "antigravity::tests::browser_opener_appimage_sanitization_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("VIBEX_TEST_BROWSER_OPENER_APPIMAGE", "1")
+            .env("APPDIR", "/tmp/.mount_vibex-test")
+            .env("APPIMAGE", "/opt/Vibex.AppImage")
+            .env(
+                "LD_LIBRARY_PATH",
+                "/tmp/.mount_vibex-test/usr/lib:/opt/host/lib",
+            )
+            .env("QT_PLUGIN_PATH", "/tmp/.mount_vibex-test/usr/plugins")
+            .env(
+                "XDG_DATA_DIRS",
+                "/tmp/.mount_vibex-test/usr/share:/usr/share",
+            )
+            .output()
+            .expect("spawn browser opener AppImage test helper");
+        assert!(
+            output.status.success(),
+            "AppImage sanitization helper failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let dir = TempDir::new().unwrap();
+        let report_path = dir.path().join("stdio.txt");
+        let report_str = report_path.to_str().unwrap();
+        let mut command = configure_system_browser_open_command(
+            "/bin/sh",
+            &[
+                "-c",
+                "exec 3<&0 4>&1 5>&2; printf '%s|%s|%s|%s' \"$(readlink /proc/self/fd/3)\" \"$(readlink /proc/self/fd/4)\" \"$(readlink /proc/self/fd/5)\" \"$2\" > \"$1\"",
+                "_",
+                report_str,
+            ],
+            "https://accounts.google.com/oauth",
+        );
+        let status = command.status().expect("spawn stdio probe");
+        assert!(status.success());
+        assert_eq!(
+            std::fs::read_to_string(&report_path).unwrap(),
+            "/dev/null|/dev/null|/dev/null|https://accounts.google.com/oauth"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_browser_opener_reaper_prevents_zombies_on_unix() {
+        let mut command = configure_system_browser_open_command(
+            "/bin/sh",
+            &["-c", "exit 0", "_"],
+            "https://accounts.google.com/oauth",
+        );
+        let child = command.spawn().expect("spawn short-lived opener stub");
+        let pid = child.id();
+
+        let reaper = spawn_detached_browser_opener_reaper(child).expect("spawn reaper thread");
+        reaper.join().expect("reaper thread completed cleanly");
+
+        // SAFETY: `waitpid` with `WNOHANG` after `reaper.join()` checks that our
+        // process no longer holds an unreaped zombie for `pid`; `ECHILD` proves
+        // the background reaper thread already waited on it.
+        let mut status: libc::c_int = 0;
+        let wait_result = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        assert_eq!(
+            wait_result, -1,
+            "detached opener child pid {pid} must be reaped without leaving a zombie"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD),
+            "expected ECHILD proving reaper thread already waited on child pid {pid}"
+        );
+    }
+
+    #[test]
+    fn captured_onboarding_urls_and_marker_are_distinct_and_private() {
+        let dir = TempDir::new().unwrap();
+        let stamp = 1_700_000_000_000i64;
+        let first_url = "http://127.0.0.1:57659/onboarding?state=first&useWebSocket=false";
+        let second_url = "http://127.0.0.1:57659/onboarding?state=second&useWebSocket=false";
+
+        write_captured_onboarding_url_at_stamp(dir.path(), first_url, stamp);
+        write_captured_onboarding_url_at_stamp(dir.path(), second_url, stamp);
+
+        let marker_path = dir
+            .path()
+            .join(ANTIGRAVITY_1_5_32_ONBOARDING_WORKAROUND_MARKER);
+        write_private_capture_file_atomic(&marker_path, b"1").unwrap();
+
+        let mut url_entries: Vec<(String, String)> = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp."),
+                "unexpected temporary file left in capture dir: {name}"
+            );
+            if name.starts_with("agy_onboarding_") && name.ends_with(".url") {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let mode = std::fs::metadata(entry.path())
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777;
+                    assert_eq!(mode, 0o600, "captured OAuth URL {name} must be 0600");
+                }
+                let content = std::fs::read_to_string(entry.path())
+                    .unwrap()
+                    .trim()
+                    .to_string();
+                url_entries.push((name, content));
+            }
+        }
+
+        assert_eq!(
+            url_entries.len(),
+            2,
+            "same-millisecond onboarding captures must not collide: {url_entries:?}"
+        );
+        let urls: HashSet<&str> = url_entries.iter().map(|(_, url)| url.as_str()).collect();
+        assert!(urls.contains(first_url));
+        assert!(urls.contains(second_url));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let marker_mode = std::fs::metadata(&marker_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(marker_mode, 0o600, "onboarding marker must be 0600");
+        }
+        assert_eq!(std::fs::read(&marker_path).unwrap(), b"1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn captured_file_atomic_write_refuses_symlink_traversal() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let temp = TempDir::new().unwrap();
+        let capture_dir = temp.path().join("capture");
+        std::fs::create_dir_all(&capture_dir).unwrap();
+        let victim = temp.path().join("victim.txt");
+        std::fs::write(&victim, b"secret-untouched").unwrap();
+
+        let dst_path = capture_dir.join("agy_onboarding_target.url");
+        let pid = std::process::id();
+        let planted_tmp = capture_dir.join(format!(".agy_onboarding_target.url.tmp.{pid}.0"));
+        symlink(&victim, &planted_tmp).unwrap();
+
+        let counter = AtomicU64::new(0);
+        write_private_capture_file_atomic_with_counter(
+            &dst_path,
+            b"https://accounts.google.com/o/oauth2/auth?state=abc\n",
+            &counter,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"secret-untouched");
+        assert_eq!(
+            std::fs::read_to_string(&dst_path).unwrap(),
+            "https://accounts.google.com/o/oauth2/auth?state=abc\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&dst_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(counter.load(Ordering::Relaxed) >= 2);
+
+        // Replacing a symlink at the destination path must swap the directory
+        // entry atomically without modifying the symlink target.
+        let victim2 = temp.path().join("victim2.txt");
+        std::fs::write(&victim2, b"still-untouched").unwrap();
+        let dst_link = capture_dir.join("agy_onboarding_link.url");
+        symlink(&victim2, &dst_link).unwrap();
+        write_private_capture_file_atomic(&dst_link, b"https://example.com/auth\n").unwrap();
+        assert_eq!(std::fs::read(&victim2).unwrap(), b"still-untouched");
+        assert!(
+            !std::fs::symlink_metadata(&dst_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&dst_link).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn captured_file_atomic_write_cleans_up_temp_file_on_rename_error() {
+        let dir = TempDir::new().unwrap();
+        let blocked_dst = dir.path().join("agy_onboarding_blocked.url");
+        std::fs::create_dir_all(&blocked_dst).unwrap();
+
+        let err = write_private_capture_file_atomic(&blocked_dst, b"https://example.com/auth\n")
+            .unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::NotFound);
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rename error must clean up temporary sibling files: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn transcript_tail_readers_bound_reads_when_file_grows_after_metadata() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("transcript.jsonl");
+        let initial = "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\"}\n{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\"}\n";
+        std::fs::write(&path, initial).unwrap();
+
+        let snapshot_file_tail = File::open(&path).unwrap();
+        let snapshot_file_step = File::open(&path).unwrap();
+        let snapshot_file_missing_step = File::open(&path).unwrap();
+        let recorded_len = snapshot_file_tail.metadata().unwrap().len();
+
+        // Simulate an active Antigravity process streaming a huge newly
+        // appended line after `metadata().len()` was sampled.
+        let mut appender = OpenOptions::new().append(true).open(&path).unwrap();
+        let appended = format!(
+            "{{\"step_index\":99,\"payload\":\"{}\"}}\n",
+            "z".repeat(256 * 1024)
+        );
+        appender.write_all(appended.as_bytes()).unwrap();
+        appender.flush().unwrap();
+
+        let lines = read_transcript_tail_lines_from_file(snapshot_file_tail, recorded_len)
+            .expect("tail lines within recorded file_len");
+        assert_eq!(
+            lines,
+            vec![
+                "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\"}".to_string(),
+                "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\"}".to_string(),
+            ],
+            "read_transcript_tail_lines must never read newly appended bytes past file_len"
+        );
+
+        let found = read_transcript_step_entry_from_file(
+            snapshot_file_step,
+            recorded_len,
+            2,
+            TRANSCRIPT_FULL_TAIL_MAX_BYTES,
+        )
+        .expect("step 2 within recorded file_len must be found");
+        assert_eq!(found["step_index"], 2);
+
+        let not_seen = read_transcript_step_entry_from_file(
+            snapshot_file_missing_step,
+            recorded_len,
+            99,
+            TRANSCRIPT_FULL_TAIL_MAX_BYTES,
+        );
+        assert!(
+            not_seen.is_none(),
+            "read_transcript_step_entry must not read step 99 appended past file_len"
+        );
     }
 }

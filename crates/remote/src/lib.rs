@@ -177,6 +177,9 @@ struct RemoteRouterState {
     team_service: Option<Arc<dyn RemoteTeamService>>,
     bot_service: Option<Arc<dyn RemoteBotService>>,
     forge_service: Option<Arc<dyn RemoteForgeService>>,
+    browser_source: Option<Arc<dyn RemoteBrowserSource>>,
+    phone_source: Option<Arc<dyn RemotePhoneSource>>,
+    computer_source: Option<Arc<dyn RemoteComputerSource>>,
     plugin_home_dir: Option<PathBuf>,
     plugin_change_observer: Option<Arc<dyn RemotePluginChangeObserver>>,
     workbench: Option<RemoteWorkbenchRuntime>,
@@ -191,6 +194,49 @@ struct RemoteRouterState {
 /// invalidation to all connected remote clients.
 pub trait RemotePluginChangeObserver: Send + Sync {
     fn on_plugin_changed(&self, event: vibex_core::RemotePluginChangedEvent);
+}
+
+/// Authority-hosted embedded browser RPC + live binary screencast frame source.
+#[async_trait]
+pub trait RemoteBrowserSource: Send + Sync {
+    async fn execute(
+        &self,
+        action: vibex_core::RemoteBrowserAction,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn subscribe_frames(
+        &self,
+        tab_id: vibex_core::BrowserTabId,
+        quality: vibex_core::BrowserCaptureQuality,
+    ) -> VibexResult<tokio::sync::mpsc::Receiver<(vibex_core::BrowserFrame, u64)>>;
+}
+
+/// Authority-hosted phone-control RPC + live downlink screen frame source.
+#[async_trait]
+pub trait RemotePhoneSource: Send + Sync {
+    async fn execute(
+        &self,
+        action: vibex_core::RemotePhoneAction,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn subscribe_frames(
+        &self,
+        device_id: String,
+    ) -> VibexResult<tokio::sync::mpsc::Receiver<vibex_core::PhoneLiveFrame>>;
+}
+
+/// Authority-hosted computer-use RPC + live binary desktop frame source.
+#[async_trait]
+pub trait RemoteComputerSource: Send + Sync {
+    async fn execute(
+        &self,
+        action: vibex_core::RemoteComputerAction,
+    ) -> VibexResult<serde_json::Value>;
+
+    async fn subscribe_frames(
+        &self,
+        session_id: Option<vibex_core::ComputerSessionId>,
+    ) -> VibexResult<tokio::sync::mpsc::Receiver<vibex_core::ComputerFrame>>;
 }
 
 #[async_trait]
@@ -219,12 +265,33 @@ pub trait RemoteAgentTimelineDisplaySettingsSource: Send + Sync {
     async fn timeline_display_settings(
         &self,
     ) -> VibexResult<vibex_core::AgentTimelineDisplaySettings>;
+
+    async fn set_timeline_display_settings(
+        &self,
+        _settings: vibex_core::AgentTimelineDisplaySettings,
+    ) -> VibexResult<vibex_core::AgentTimelineDisplaySettings> {
+        Err(VibexError::capability(
+            "remote_timeline_display_settings_write_unavailable",
+            "updating timeline display settings is not available on this service",
+        ))
+    }
 }
 
 /// Live mirror of unsent Desktop composer drafts, keyed by session id.
 #[async_trait]
 pub trait RemoteAgentComposerDraftSource: Send + Sync {
     async fn composer_draft(&self, session_id: &VibexSessionId) -> VibexResult<Option<String>>;
+
+    async fn set_composer_draft(
+        &self,
+        _session_id: &VibexSessionId,
+        _draft: Option<String>,
+    ) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "remote_composer_draft_write_unavailable",
+            "updating composer drafts is not available on this service",
+        ))
+    }
 }
 
 /// The Desktop shell owns the sidebar tree, so the service does not read it
@@ -631,6 +698,84 @@ pub trait RemotePairingRouteSource: Send + Sync {
     async fn pairing_publications(
         &self,
     ) -> VibexResult<Vec<vibex_core::RemotePairingPublicationSummary>>;
+
+    async fn remote_connectivity_snapshot(
+        &self,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "remote connectivity controls are unavailable on this runtime",
+        ))
+    }
+
+    async fn enable_remote_connectivity_method(
+        &self,
+        _request: vibex_core::RemoteConnectivityEnableRequest,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "remote connectivity controls are unavailable on this runtime",
+        ))
+    }
+
+    async fn disable_remote_connectivity_method(
+        &self,
+        _method: vibex_core::RemoteConnectivityMethod,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "remote connectivity controls are unavailable on this runtime",
+        ))
+    }
+
+    async fn repair_remote_connectivity_method(
+        &self,
+        _method: vibex_core::RemoteConnectivityMethod,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "remote connectivity controls are unavailable on this runtime",
+        ))
+    }
+
+    async fn disable_all_remote_connectivity(
+        &self,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "remote connectivity controls are unavailable on this runtime",
+        ))
+    }
+
+    async fn set_local_clients_enabled(
+        &self,
+        _enabled: bool,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "local client listener controls are unavailable on this runtime",
+        ))
+    }
+
+    async fn probe_relay_info(
+        &self,
+        _origin: String,
+    ) -> VibexResult<vibex_core::RelayPublicationInfo> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "relay info probing is unavailable on this runtime",
+        ))
+    }
+
+    async fn record_claimed_pairing_entry(
+        &self,
+        _request: vibex_core::RemoteConnectivityClaimedEntryRequest,
+    ) -> VibexResult<vibex_core::RemoteConnectivitySnapshot> {
+        Err(VibexError::capability(
+            "remote_connectivity_unavailable",
+            "remote connectivity controls are unavailable on this runtime",
+        ))
+    }
 }
 
 #[async_trait]
@@ -815,6 +960,488 @@ pub trait RemoteManagementSnapshotSource: Send + Sync {
         Err(VibexError::capability(
             "remote_operator_unavailable",
             "operator access management is not available on this service",
+        ))
+    }
+
+    async fn delete_model_provider_profile(
+        &self,
+        _profile_id: vibex_core::ModelProviderProfileId,
+    ) -> VibexResult<bool> {
+        Err(VibexError::capability(
+            "remote_provider_management_unavailable",
+            "deleting shared model providers is not available on this service",
+        ))
+    }
+
+    async fn model_gateway_inflight(&self) -> VibexResult<Vec<vibex_core::GatewayInflight>> {
+        Err(VibexError::capability(
+            "remote_model_gateway_unavailable",
+            "model gateway inflight status is not available on this service",
+        ))
+    }
+
+    async fn list_model_routes(&self) -> VibexResult<Vec<vibex_core::ModelRoute>> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model routes are not available on this service",
+        ))
+    }
+
+    async fn list_all_agent_model_route_bindings(
+        &self,
+    ) -> VibexResult<Vec<vibex_core::AgentModelRouteBinding>> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model route bindings are not available on this service",
+        ))
+    }
+
+    async fn create_model_route(
+        &self,
+        _route: vibex_core::ModelRoute,
+    ) -> VibexResult<vibex_core::ModelRoute> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model routes are not available on this service",
+        ))
+    }
+
+    async fn update_model_route(
+        &self,
+        _request: vibex_core::ModelRouteUpdateRequest,
+    ) -> VibexResult<vibex_core::ModelRoute> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model routes are not available on this service",
+        ))
+    }
+
+    async fn delete_model_route(
+        &self,
+        _request: vibex_core::ModelRouteDeleteRequest,
+    ) -> VibexResult<bool> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model routes are not available on this service",
+        ))
+    }
+
+    async fn bind_agent_model_route(
+        &self,
+        _request: vibex_core::AgentModelRouteBindRequest,
+    ) -> VibexResult<vibex_core::AgentModelRouteBinding> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model routes are not available on this service",
+        ))
+    }
+
+    async fn unbind_agent_model_route(
+        &self,
+        _request: vibex_core::AgentModelRouteUnbindRequest,
+    ) -> VibexResult<bool> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model routes are not available on this service",
+        ))
+    }
+
+    async fn set_agent_default_model_route(
+        &self,
+        _request: vibex_core::AgentModelRouteDefaultRequest,
+    ) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "remote_model_routes_unavailable",
+            "model routes are not available on this service",
+        ))
+    }
+
+    async fn model_catalog_status(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
+        Err(VibexError::capability(
+            "remote_model_catalog_unavailable",
+            "model catalogue status is not available on this service",
+        ))
+    }
+
+    async fn refresh_model_catalog(&self) -> VibexResult<vibex_core::ModelCatalogStatus> {
+        Err(VibexError::capability(
+            "remote_model_catalog_unavailable",
+            "refreshing the model catalogue is not available on this service",
+        ))
+    }
+
+    async fn test_model_provider_proxy(
+        &self,
+        _request: vibex_core::ModelProviderProxyTestRequest,
+    ) -> VibexResult<vibex_core::ModelProviderTestResult> {
+        Err(VibexError::capability(
+            "remote_provider_management_unavailable",
+            "testing provider proxy routes is not available on this service",
+        ))
+    }
+
+    async fn probe_model_provider_endpoints(
+        &self,
+        _request: vibex_core::ModelProviderEndpointProbeRequest,
+    ) -> VibexResult<vibex_core::ModelProviderEndpointProbeResponse> {
+        Err(VibexError::capability(
+            "remote_provider_management_unavailable",
+            "probing provider endpoints is not available on this service",
+        ))
+    }
+
+    async fn get_agent_model_provider_profile_detail(
+        &self,
+        _request: vibex_core::AgentModelProviderProfileDetailRequest,
+    ) -> VibexResult<vibex_core::ProviderProfile> {
+        Err(VibexError::capability(
+            "remote_provider_management_unavailable",
+            "reading agent provider profile detail is not available on this service",
+        ))
+    }
+
+    async fn helper_complete(
+        &self,
+        _request: vibex_core::HelperCompletionRequest,
+    ) -> VibexResult<vibex_core::HelperCompletion> {
+        Err(VibexError::capability(
+            vibex_core::HELPER_UNAVAILABLE,
+            "Helper AI is not available on this service",
+        ))
+    }
+
+    async fn relay_status(&self) -> VibexResult<vibex_core::RelayStatusSummary> {
+        Err(VibexError::capability(
+            "remote_relay_status_unavailable",
+            "relay status is not available on this service",
+        ))
+    }
+
+    async fn list_im_channels(&self) -> VibexResult<Vec<vibex_core::ImChannelSummary>> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn create_im_channel(
+        &self,
+        _draft: vibex_core::ImChannelDraft,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn set_im_channel_enabled(
+        &self,
+        _request: vibex_core::ImChannelEnabledRequest,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn set_im_channel_bot_token(
+        &self,
+        _request: vibex_core::ImChannelSecretUpdateRequest,
+    ) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn set_im_channel_app_secret(
+        &self,
+        _request: vibex_core::ImChannelAppSecretUpdateRequest,
+    ) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn delete_im_channel(&self, _channel_id: vibex_core::ImChannelId) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn set_im_channel_default_session(
+        &self,
+        _request: vibex_core::ImChannelDefaultSessionUpdate,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn set_im_channel_event_filter(
+        &self,
+        _request: vibex_core::ImChannelEventFilterUpdate,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn set_im_channel_locale(
+        &self,
+        _request: vibex_core::ImChannelLocaleUpdate,
+    ) -> VibexResult<vibex_core::ImChannelSummary> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn test_im_channel(
+        &self,
+        _channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<vibex_core::ImChannelTestReport> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn create_im_pairing_code(
+        &self,
+        _request: vibex_core::ImPairingRequest,
+    ) -> VibexResult<vibex_core::ImPairingCodeInfo> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn list_im_principals(
+        &self,
+        _channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<Vec<vibex_core::ImPrincipalSummary>> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn revoke_im_principal(
+        &self,
+        _principal_id: vibex_core::ImPrincipalId,
+    ) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn list_im_bindings(
+        &self,
+        _channel_id: vibex_core::ImChannelId,
+    ) -> VibexResult<Vec<vibex_core::ImBindingSummary>> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn revoke_im_binding(&self, _binding_id: vibex_core::ImBindingId) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "im_channels_unavailable",
+            "IM channels are not available on this service",
+        ))
+    }
+
+    async fn list_compute_workers(
+        &self,
+        _refresh_statuses: bool,
+    ) -> VibexResult<Vec<vibex_core::ComputeWorkerSummary>> {
+        Err(VibexError::capability(
+            "compute_workers_unavailable",
+            "Compute workers are not available on this service",
+        ))
+    }
+
+    async fn list_compute_jobs(
+        &self,
+        _limit: usize,
+    ) -> VibexResult<Vec<vibex_core::ComputeJobSummary>> {
+        Err(VibexError::capability(
+            "compute_workers_unavailable",
+            "Compute workers are not available on this service",
+        ))
+    }
+
+    async fn set_compute_worker_enabled(
+        &self,
+        _device_id: String,
+        _enabled: bool,
+    ) -> VibexResult<()> {
+        Err(VibexError::capability(
+            "compute_workers_unavailable",
+            "Compute workers are not available on this service",
+        ))
+    }
+
+    async fn cancel_compute_job(
+        &self,
+        _job_id: String,
+        _reason: String,
+    ) -> VibexResult<vibex_core::ComputeJobSummary> {
+        Err(VibexError::capability(
+            "compute_workers_unavailable",
+            "Compute workers are not available on this service",
+        ))
+    }
+
+    async fn create_compute_worker_pairing_code(
+        &self,
+        _ttl_ms: Option<u32>,
+    ) -> VibexResult<vibex_core::ComputeWorkerPairingCodeResponse> {
+        Err(VibexError::capability(
+            "compute_workers_unavailable",
+            "Compute workers are not available on this service",
+        ))
+    }
+
+    async fn storage_usage(&self) -> VibexResult<vibex_core::StorageUsage> {
+        Err(VibexError::capability(
+            "storage_unavailable",
+            "Runtime storage inspection is not available on this service",
+        ))
+    }
+
+    async fn clear_storage(
+        &self,
+        _kind: vibex_core::StorageCleanupKind,
+    ) -> VibexResult<vibex_core::StorageCleanupReport> {
+        Err(VibexError::capability(
+            "storage_unavailable",
+            "Runtime storage cleanup is not available on this service",
+        ))
+    }
+
+    async fn get_network_proxy(&self) -> VibexResult<vibex_core::RuntimeNetworkProxyConfig> {
+        Err(VibexError::capability(
+            "network_proxy_unavailable",
+            "Runtime network proxy settings are not available on this service",
+        ))
+    }
+
+    async fn set_network_proxy(
+        &self,
+        _config: vibex_core::RuntimeNetworkProxyConfig,
+    ) -> VibexResult<vibex_core::RuntimeNetworkProxyConfig> {
+        Err(VibexError::capability(
+            "network_proxy_unavailable",
+            "Runtime network proxy settings are not available on this service",
+        ))
+    }
+
+    async fn test_network_proxy(
+        &self,
+        _config: vibex_core::RuntimeNetworkProxyConfig,
+    ) -> VibexResult<vibex_core::RuntimeNetworkProxyTestResult> {
+        Err(VibexError::capability(
+            "network_proxy_unavailable",
+            "Runtime network proxy probe is not available on this service",
+        ))
+    }
+
+    async fn agent_update_snapshot(&self) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent update status is not available on this service",
+        ))
+    }
+
+    async fn agent_update_settings(&self) -> VibexResult<vibex_core::AgentUpdateSettings> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent update settings are not available on this service",
+        ))
+    }
+
+    async fn set_agent_update_settings(
+        &self,
+        _settings: vibex_core::AgentUpdateSettings,
+    ) -> VibexResult<vibex_core::AgentUpdateSettings> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent update settings are not available on this service",
+        ))
+    }
+
+    async fn check_all_agent_updates(
+        &self,
+        _reason: vibex_core::AgentUpdateCheckReason,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent update checks are not available on this service",
+        ))
+    }
+
+    async fn update_all_agents(&self) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent updates are not available on this service",
+        ))
+    }
+
+    async fn update_agent(
+        &self,
+        _agent_id: vibex_core::AgentId,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent updates are not available on this service",
+        ))
+    }
+
+    async fn rollback_agent(
+        &self,
+        _agent_id: vibex_core::AgentId,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent rollback is not available on this service",
+        ))
+    }
+
+    async fn skip_agent_version(
+        &self,
+        _agent_id: vibex_core::AgentId,
+        _version: String,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent update actions are not available on this service",
+        ))
+    }
+
+    async fn cancel_pending_agent_update(
+        &self,
+        _agent_id: vibex_core::AgentId,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent update actions are not available on this service",
+        ))
+    }
+
+    async fn dismiss_completed_agent_updates(
+        &self,
+    ) -> VibexResult<vibex_core::AgentUpdateSummarySnapshot> {
+        Err(VibexError::capability(
+            "agent_updates_unavailable",
+            "Managed Agent update actions are not available on this service",
         ))
     }
 }
@@ -1079,6 +1706,9 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            browser_source: None,
+            phone_source: None,
+            computer_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: None,
@@ -1114,6 +1744,9 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            browser_source: None,
+            phone_source: None,
+            computer_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: None,
@@ -1154,6 +1787,9 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            browser_source: None,
+            phone_source: None,
+            computer_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: Some(workbench),
@@ -1196,6 +1832,9 @@ impl RemoteRouterState {
             team_service: None,
             bot_service: None,
             forge_service: None,
+            browser_source: None,
+            phone_source: None,
+            computer_source: None,
             plugin_home_dir: None,
             plugin_change_observer: None,
             workbench: Some(workbench),
@@ -1377,6 +2016,45 @@ impl RemoteDispatcher {
     pub fn with_forge_service(mut self, service: Arc<dyn RemoteForgeService>) -> Self {
         self.state.forge_service = Some(service);
         self
+    }
+
+    pub fn with_browser_source(mut self, source: Arc<dyn RemoteBrowserSource>) -> Self {
+        self.state.browser_source = Some(source);
+        self
+    }
+
+    pub fn has_browser_source(&self) -> bool {
+        self.state.browser_source.is_some()
+    }
+
+    pub fn browser_source(&self) -> Option<&Arc<dyn RemoteBrowserSource>> {
+        self.state.browser_source.as_ref()
+    }
+
+    pub fn with_phone_source(mut self, source: Arc<dyn RemotePhoneSource>) -> Self {
+        self.state.phone_source = Some(source);
+        self
+    }
+
+    pub fn has_phone_source(&self) -> bool {
+        self.state.phone_source.is_some()
+    }
+
+    pub fn phone_source(&self) -> Option<&Arc<dyn RemotePhoneSource>> {
+        self.state.phone_source.as_ref()
+    }
+
+    pub fn with_computer_source(mut self, source: Arc<dyn RemoteComputerSource>) -> Self {
+        self.state.computer_source = Some(source);
+        self
+    }
+
+    pub fn has_computer_source(&self) -> bool {
+        self.state.computer_source.is_some()
+    }
+
+    pub fn computer_source(&self) -> Option<&Arc<dyn RemoteComputerSource>> {
+        self.state.computer_source.as_ref()
     }
 
     /// Sets the explicit runtime home directory used by remote plugin RPCs
@@ -3407,6 +4085,67 @@ async fn dispatch_provider_request(
         | RemoteProviderRequest::TestModelProviderProfile(..)
         | RemoteProviderRequest::TestModelProviderCredential(..)) => {
             Box::pin(dispatch_provider_request_part_5(
+                state,
+                runtime,
+                request_id,
+                correlation_id,
+                request,
+            ))
+            .await
+        }
+        request @ (RemoteProviderRequest::DeleteModelProviderProfile(..)
+        | RemoteProviderRequest::ModelGatewayInflight(..)
+        | RemoteProviderRequest::ListModelRoutes(..)
+        | RemoteProviderRequest::ListAllAgentModelRouteBindings(..)
+        | RemoteProviderRequest::CreateModelRoute(..)
+        | RemoteProviderRequest::UpdateModelRoute(..)
+        | RemoteProviderRequest::DeleteModelRoute(..)
+        | RemoteProviderRequest::BindAgentModelRoute(..)
+        | RemoteProviderRequest::UnbindAgentModelRoute(..)
+        | RemoteProviderRequest::SetAgentDefaultModelRoute(..)
+        | RemoteProviderRequest::ModelCatalogStatus(..)
+        | RemoteProviderRequest::RefreshModelCatalog(..)
+        | RemoteProviderRequest::TestModelProviderProxy(..)
+        | RemoteProviderRequest::ProbeModelProviderEndpoints(..)
+        | RemoteProviderRequest::GetAgentModelProviderProfileDetail(..)
+        | RemoteProviderRequest::HelperComplete(..)
+        | RemoteProviderRequest::RelayStatus(..)
+        | RemoteProviderRequest::ListImChannels(..)
+        | RemoteProviderRequest::CreateImChannel(..)
+        | RemoteProviderRequest::SetImChannelEnabled(..)
+        | RemoteProviderRequest::SetImChannelBotToken(..)
+        | RemoteProviderRequest::SetImChannelAppSecret(..)
+        | RemoteProviderRequest::DeleteImChannel(..)
+        | RemoteProviderRequest::SetImChannelDefaultSession(..)
+        | RemoteProviderRequest::SetImChannelEventFilter(..)
+        | RemoteProviderRequest::SetImChannelLocale(..)
+        | RemoteProviderRequest::TestImChannel(..)
+        | RemoteProviderRequest::CreateImPairingCode(..)
+        | RemoteProviderRequest::ListImPrincipals(..)
+        | RemoteProviderRequest::RevokeImPrincipal(..)
+        | RemoteProviderRequest::ListImBindings(..)
+        | RemoteProviderRequest::RevokeImBinding(..)
+        | RemoteProviderRequest::ListComputeWorkers(..)
+        | RemoteProviderRequest::ListComputeJobs(..)
+        | RemoteProviderRequest::SetComputeWorkerEnabled(..)
+        | RemoteProviderRequest::CancelComputeJob(..)
+        | RemoteProviderRequest::CreateComputeWorkerPairingCode(..)
+        | RemoteProviderRequest::GetStorageUsage(..)
+        | RemoteProviderRequest::ClearStorage(..)
+        | RemoteProviderRequest::GetNetworkProxy(..)
+        | RemoteProviderRequest::SetNetworkProxy(..)
+        | RemoteProviderRequest::TestNetworkProxy(..)
+        | RemoteProviderRequest::GetAgentUpdateSnapshot(..)
+        | RemoteProviderRequest::GetAgentUpdateSettings(..)
+        | RemoteProviderRequest::SetAgentUpdateSettings(..)
+        | RemoteProviderRequest::CheckAllAgentUpdates(..)
+        | RemoteProviderRequest::UpdateAllAgents(..)
+        | RemoteProviderRequest::UpdateAgent(..)
+        | RemoteProviderRequest::RollbackAgent(..)
+        | RemoteProviderRequest::SkipAgentVersion(..)
+        | RemoteProviderRequest::CancelPendingAgentUpdate(..)
+        | RemoteProviderRequest::DismissCompletedAgentUpdates(..)) => {
+            Box::pin(dispatch_provider_request_part_6(
                 state,
                 runtime,
                 request_id,
@@ -5952,6 +6691,1045 @@ async fn dispatch_provider_request_part_5(
     }
 }
 
+#[inline(never)]
+async fn dispatch_provider_request_part_6(
+    state: &RemoteRouterState,
+    runtime: &RemoteProviderRuntime,
+    request_id: RequestId,
+    correlation_id: Option<vibex_core::CorrelationId>,
+    request: RemoteProviderRequest,
+) -> VibexResult<serde_json::Value> {
+    let management_source = || {
+        state.management_snapshot.as_ref().ok_or_else(|| {
+            VibexError::capability(
+                "remote_management_unavailable",
+                "remote management APIs are not available on this service",
+            )
+        })
+    };
+    match request {
+        RemoteProviderRequest::DeleteModelProviderProfile(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let profile_id = request.profile_id.clone();
+            let result = management_source()?
+                .delete_model_provider_profile(request.profile_id)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("model_provider:{profile_id}"),
+                "Shared model Provider profile deleted from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let deleted = result?;
+            serde_json::to_value(vibex_core::RemoteModelProviderProfileDeleteResponse { deleted })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ModelGatewayInflight(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let inflight = management_source()?.model_gateway_inflight().await?;
+            serde_json::to_value(vibex_core::RemoteModelGatewayInflightResponse { inflight })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListModelRoutes(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let routes = management_source()?.list_model_routes().await?;
+            serde_json::to_value(vibex_core::RemoteModelRouteListResponse { routes })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListAllAgentModelRouteBindings(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let bindings = management_source()?
+                .list_all_agent_model_route_bindings()
+                .await?;
+            serde_json::to_value(vibex_core::RemoteAgentModelRouteBindingListResponse { bindings })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::CreateModelRoute(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let route_id = request.route.id.clone();
+            let result = management_source()?.create_model_route(request.route).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("model_route:{route_id}"),
+                "Model route created from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let route = result?;
+            serde_json::to_value(vibex_core::RemoteModelRouteResponse { route })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::UpdateModelRoute(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let route_id = request.request.route.id.clone();
+            let result = management_source()?
+                .update_model_route(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("model_route:{route_id}"),
+                "Model route updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let route = result?;
+            serde_json::to_value(vibex_core::RemoteModelRouteResponse { route })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::DeleteModelRoute(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let route_id = request.request.model_route_id.clone();
+            let result = management_source()?
+                .delete_model_route(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("model_route:{route_id}"),
+                "Model route deleted from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let deleted = result?;
+            serde_json::to_value(vibex_core::RemoteModelRouteDeleteResponse { deleted })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::BindAgentModelRoute(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let agent_id = request.request.agent_id.clone();
+            let result = management_source()?
+                .bind_agent_model_route(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("agent_model_route:{agent_id}"),
+                "Model route bound to Agent from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let binding = result?;
+            serde_json::to_value(vibex_core::RemoteAgentModelRouteBindResponse { binding })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::UnbindAgentModelRoute(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let agent_id = request.request.agent_id.clone();
+            let result = management_source()?
+                .unbind_agent_model_route(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("agent_model_route:{agent_id}"),
+                "Model route unbound from Agent from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let removed = result?;
+            serde_json::to_value(vibex_core::RemoteAgentModelRouteUnbindResponse { removed })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetAgentDefaultModelRoute(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let agent_id = request.request.agent_id.clone();
+            let result = management_source()?
+                .set_agent_default_model_route(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("agent_model_route:{agent_id}"),
+                "Default model route updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            result?;
+            serde_json::to_value(vibex_core::RemoteAgentModelRouteDefaultResponse { updated: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ModelCatalogStatus(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let status = management_source()?.model_catalog_status().await?;
+            serde_json::to_value(vibex_core::RemoteModelCatalogStatusResponse { status })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RefreshModelCatalog(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let status = management_source()?.refresh_model_catalog().await?;
+            serde_json::to_value(vibex_core::RemoteModelCatalogStatusResponse { status })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::TestModelProviderProxy(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = management_source()?
+                .test_model_provider_proxy(request.request)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteModelProviderTestResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ProbeModelProviderEndpoints(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let response = management_source()?
+                .probe_model_provider_endpoints(request.request)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteModelProviderEndpointProbeResponse { response })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::GetAgentModelProviderProfileDetail(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let profile = management_source()?
+                .get_agent_model_provider_profile_detail(request.request)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteAgentModelProviderProfileDetailResponse {
+                profile,
+            })
+            .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::HelperComplete(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let completion = management_source()?
+                .helper_complete(request.request)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteHelperCompleteResponse { completion })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RelayStatus(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let status = management_source()?.relay_status().await?;
+            serde_json::to_value(vibex_core::RemoteRelayStatusResponse { status })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListImChannels(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let channels = management_source()?.list_im_channels().await?;
+            serde_json::to_value(vibex_core::RemoteImChannelListResponse { channels })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::CreateImChannel(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let result = management_source()?.create_im_channel(request.draft).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                "im_channel".to_string(),
+                "IM channel created from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let channel = result?;
+            serde_json::to_value(vibex_core::RemoteImChannelResponse { channel })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetImChannelEnabled(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.request.channel_id.clone();
+            let result = management_source()?
+                .set_im_channel_enabled(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel enabled state updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let channel = result?;
+            serde_json::to_value(vibex_core::RemoteImChannelResponse { channel })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetImChannelBotToken(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.request.channel_id.clone();
+            let result = management_source()?
+                .set_im_channel_bot_token(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel bot token updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            result?;
+            serde_json::to_value(vibex_core::RemoteImChannelAckResponse { ok: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetImChannelAppSecret(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.request.channel_id.clone();
+            let result = management_source()?
+                .set_im_channel_app_secret(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel app secret updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            result?;
+            serde_json::to_value(vibex_core::RemoteImChannelAckResponse { ok: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::DeleteImChannel(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.channel_id.clone();
+            let result = management_source()?
+                .delete_im_channel(request.channel_id)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel deleted from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            result?;
+            serde_json::to_value(vibex_core::RemoteImChannelAckResponse { ok: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetImChannelDefaultSession(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.request.channel_id.clone();
+            let result = management_source()?
+                .set_im_channel_default_session(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel default session updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let channel = result?;
+            serde_json::to_value(vibex_core::RemoteImChannelResponse { channel })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetImChannelEventFilter(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.request.channel_id.clone();
+            let result = management_source()?
+                .set_im_channel_event_filter(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel event filter updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let channel = result?;
+            serde_json::to_value(vibex_core::RemoteImChannelResponse { channel })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetImChannelLocale(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.request.channel_id.clone();
+            let result = management_source()?
+                .set_im_channel_locale(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel locale updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let channel = result?;
+            serde_json::to_value(vibex_core::RemoteImChannelResponse { channel })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::TestImChannel(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let report = management_source()?
+                .test_im_channel(request.channel_id)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteImChannelTestResponse { report })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::CreateImPairingCode(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let channel_id = request.request.channel_id.clone();
+            let result = management_source()?
+                .create_im_pairing_code(request.request)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_channel:{channel_id}"),
+                "IM channel pairing code created from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let pairing = result?;
+            serde_json::to_value(vibex_core::RemoteImPairingCodeResponse { pairing })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListImPrincipals(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let principals = management_source()?
+                .list_im_principals(request.channel_id)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteImPrincipalListResponse { principals })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RevokeImPrincipal(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let principal_id = request.principal_id.clone();
+            let result = management_source()?
+                .revoke_im_principal(request.principal_id)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_principal:{principal_id}"),
+                "IM principal revoked from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            result?;
+            serde_json::to_value(vibex_core::RemoteImChannelAckResponse { ok: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListImBindings(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let bindings = management_source()?
+                .list_im_bindings(request.channel_id)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteImBindingListResponse { bindings })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RevokeImBinding(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let binding_id = request.binding_id.clone();
+            let result = management_source()?
+                .revoke_im_binding(request.binding_id)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("im_binding:{binding_id}"),
+                "IM binding revoked from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            result?;
+            serde_json::to_value(vibex_core::RemoteImChannelAckResponse { ok: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListComputeWorkers(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadDeviceManagement,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let workers = management_source()?
+                .list_compute_workers(request.refresh_statuses)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteComputeWorkersListResponse { workers })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ListComputeJobs(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadDeviceManagement,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let jobs = management_source()?
+                .list_compute_jobs(request.limit)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteComputeJobsListResponse { jobs })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetComputeWorkerEnabled(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateDeviceManagement,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let device_id = request.device_id.clone();
+            let enabled = request.enabled;
+            let result = management_source()?
+                .set_compute_worker_enabled(request.device_id, enabled)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("compute_worker:{device_id}"),
+                if enabled {
+                    "Compute worker enabled from a paired device"
+                } else {
+                    "Compute worker disabled from a paired device"
+                },
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            result?;
+            serde_json::to_value(vibex_core::RemoteImChannelAckResponse { ok: true })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::CancelComputeJob(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateDeviceManagement,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let job_id = request.job_id.clone();
+            let result = management_source()?
+                .cancel_compute_job(request.job_id, request.reason)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("compute_job:{job_id}"),
+                "Compute job cancel requested from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let job = result?;
+            serde_json::to_value(vibex_core::RemoteComputeJobCancelResponse { job })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::CreateComputeWorkerPairingCode(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateDeviceManagement,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let result = management_source()?
+                .create_compute_worker_pairing_code(request.ttl_ms)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                "compute_worker_pairing".to_string(),
+                "Compute worker pairing code created from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = result?;
+            serde_json::to_value(vibex_core::RemoteComputeWorkerPairingCodeResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::GetStorageUsage(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let usage = management_source()?.storage_usage().await?;
+            serde_json::to_value(vibex_core::RemoteStorageUsageResponse { usage })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::ClearStorage(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let kind = request.kind;
+            let result = management_source()?.clear_storage(kind).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("storage:{kind:?}"),
+                "Runtime storage cleanup requested from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let report = result?;
+            serde_json::to_value(vibex_core::RemoteStorageClearResponse { report })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::GetNetworkProxy(request) => {
+            // Proxy URLs may hold embedded credentials; require mutation-grade
+            // provider permission and never expose under read-only scopes.
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let config = management_source()?.get_network_proxy().await?;
+            serde_json::to_value(vibex_core::RemoteNetworkProxyResponse { config })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetNetworkProxy(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let mode = request.config.mode;
+            let result = management_source()?.set_network_proxy(request.config).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("network_proxy:{mode:?}"),
+                "Runtime network proxy updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let config = result?;
+            serde_json::to_value(vibex_core::RemoteNetworkProxyResponse { config })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::TestNetworkProxy(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = management_source()?
+                .test_network_proxy(request.config)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteNetworkProxyTestResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::GetAgentUpdateSnapshot(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = management_source()?.agent_update_snapshot().await?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::GetAgentUpdateSettings(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::ReadProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let settings = management_source()?.agent_update_settings().await?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSettingsResponse { settings })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SetAgentUpdateSettings(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let result = management_source()?
+                .set_agent_update_settings(request.settings)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                "agent_updates:settings".to_string(),
+                "Managed Agent update settings updated from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let settings = result?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSettingsResponse { settings })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::CheckAllAgentUpdates(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = management_source()?
+                .check_all_agent_updates(request.reason)
+                .await?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::UpdateAllAgents(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let result = management_source()?.update_all_agents().await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                "agent_updates:all".to_string(),
+                "Update all managed Agents requested from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = result?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::UpdateAgent(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let agent_id = request.agent_id.clone();
+            let result = management_source()?.update_agent(request.agent_id).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("agent_updates:{agent_id}"),
+                "Managed Agent update requested from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = result?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::RollbackAgent(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let agent_id = request.agent_id.clone();
+            let result = management_source()?.rollback_agent(request.agent_id).await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("agent_updates:{agent_id}"),
+                "Managed Agent rollback requested from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = result?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::SkipAgentVersion(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let agent_id = request.agent_id.clone();
+            let result = management_source()?
+                .skip_agent_version(request.agent_id, request.version)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("agent_updates:{agent_id}"),
+                "Managed Agent version skipped from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = result?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::CancelPendingAgentUpdate(request) => {
+            let auth = authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let agent_id = request.agent_id.clone();
+            let result = management_source()?
+                .cancel_pending_agent_update(request.agent_id)
+                .await;
+            audit_provider_mutation(
+                runtime,
+                &auth,
+                format!("agent_updates:{agent_id}"),
+                "Pending managed Agent update cancelled from a paired device",
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = result?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteProviderRequest::DismissCompletedAgentUpdates(request) => {
+            authorize_provider_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateProviderSettings,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let snapshot = management_source()?
+                .dismiss_completed_agent_updates()
+                .await?;
+            serde_json::to_value(vibex_core::RemoteAgentUpdateSnapshotResponse { snapshot })
+                .map_err(remote_payload_encode_error)
+        }
+        _ => unreachable!("dispatch_provider_request routed an unexpected variant"),
+    }
+}
+
 fn remote_runtime_probe_source(
     state: &RemoteRouterState,
 ) -> VibexResult<&Arc<dyn RemoteAgentRuntimeProbeSource>> {
@@ -6078,7 +7856,13 @@ async fn dispatch_agent_request(
         | RemoteAgentRequest::FetchTimelineItem(..)
         | RemoteAgentRequest::FetchTurnIndex(..)
         | RemoteAgentRequest::GetTimelineDisplaySettings(..)
+        | RemoteAgentRequest::SetTimelineDisplaySettings(..)
         | RemoteAgentRequest::GetComposerDraft(..)
+        | RemoteAgentRequest::SetComposerDraft(..)
+        | RemoteAgentRequest::GetAgentToolPreferences(..)
+        | RemoteAgentRequest::SetAgentToolEnabled(..)
+        | RemoteAgentRequest::ScanLocalHistory(..)
+        | RemoteAgentRequest::ImportLocalHistory(..)
         | RemoteAgentRequest::ResolveOpaqueLocator(..)
         | RemoteAgentRequest::ListRuntimeOptions(..)
         | RemoteAgentRequest::ListAuthContexts(..)
@@ -6963,7 +8747,17 @@ async fn dispatch_agent_request_part_2(
                 correlation_id,
             )?;
             let mut item = manager.fetch_timeline_item(request.request).await?;
-            inline_remote_timeline_item_image_attachments(&mut item).await;
+            let workspace_root = if needs_remote_tool_image_workspace_root(&item) {
+                manager
+                    .get_session(&item.session_id)
+                    .await
+                    .ok()
+                    .map(|session| session.workspace_root)
+            } else {
+                None
+            };
+            inline_remote_timeline_item_image_attachments(&mut item, workspace_root.as_deref())
+                .await;
             serde_json::to_value(RemoteAgentTimelineItemFetchResponse { item })
                 .map_err(remote_payload_encode_error)
         }
@@ -6993,6 +8787,20 @@ async fn dispatch_agent_request_part_2(
             serde_json::to_value(RemoteAgentTimelineDisplaySettingsResponse { settings })
                 .map_err(remote_payload_encode_error)
         }
+        RemoteAgentRequest::SetTimelineDisplaySettings(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let settings = remote_timeline_display_settings(state)?
+                .set_timeline_display_settings(request.settings)
+                .await?;
+            serde_json::to_value(RemoteAgentTimelineDisplaySettingsResponse { settings })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteAgentRequest::GetComposerDraft(request) => {
             authorize_agent_action(
                 &manager,
@@ -7005,6 +8813,84 @@ async fn dispatch_agent_request_part_2(
                 .composer_draft(&request.session_id)
                 .await?;
             serde_json::to_value(RemoteAgentComposerDraftResponse { draft })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::SetComposerDraft(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            remote_composer_drafts(state)?
+                .set_composer_draft(&request.session_id, request.draft.clone())
+                .await?;
+            serde_json::to_value(RemoteAgentComposerDraftResponse {
+                draft: request.draft,
+            })
+            .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::GetAgentToolPreferences(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let preferences = manager.agent_tool_preferences();
+            serde_json::to_value(vibex_core::RemoteAgentToolPreferencesResponse { preferences })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::SetAgentToolEnabled(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            manager.set_agent_tool_enabled(
+                request.request.agent_id.as_str(),
+                request.request.tool,
+                request.request.enabled,
+            );
+            let preferences = manager.agent_tool_preferences();
+            serde_json::to_value(vibex_core::RemoteAgentToolPreferencesResponse { preferences })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ScanLocalHistory(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::ReadAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = manager.scan_local_history().await?;
+            serde_json::to_value(vibex_core::RemoteAgentScanLocalHistoryResponse { result })
+                .map_err(remote_payload_encode_error)
+        }
+        RemoteAgentRequest::ImportLocalHistory(request) => {
+            authorize_agent_action(
+                &manager,
+                request.auth,
+                RemoteActionClass::MutateAgentSession,
+                Some(request_id),
+                correlation_id,
+            )?;
+            let result = manager.import_local_history(request.selections).await?;
+            if !result.sessions.is_empty() {
+                state.catalog.record(
+                    result
+                        .sessions
+                        .iter()
+                        .map(|s| CatalogChangeKind::SessionUpserted(s.id.clone()))
+                        .chain([CatalogChangeKind::Workspaces]),
+                );
+            }
+            serde_json::to_value(vibex_core::RemoteAgentImportLocalHistoryResponse { result })
                 .map_err(remote_payload_encode_error)
         }
         RemoteAgentRequest::ResolveOpaqueLocator(request) => {
@@ -8279,6 +10165,9 @@ fn resolved_browse_roots(roots: &[PathBuf]) -> VibexResult<Vec<PathBuf>> {
     Ok(resolved)
 }
 
+const MAX_BROWSE_DIRECTORY_SCAN_ENTRIES: usize = 16_384;
+const MAX_BROWSE_DIRECTORY_RETURN_ENTRIES: usize = 2_048;
+
 /// Subdirectories of `root`, hidden entries excluded and sorted
 /// case-insensitively, so an authority-side browse reads exactly like the
 /// desktop's local picker.
@@ -8289,6 +10178,18 @@ fn resolved_browse_roots(roots: &[PathBuf]) -> VibexResult<Vec<PathBuf>> {
 fn list_browse_directories(
     root: &Path,
 ) -> VibexResult<Vec<vibex_core::RemoteWorkspaceDirectoryEntry>> {
+    list_browse_directories_with_limits(
+        root,
+        MAX_BROWSE_DIRECTORY_SCAN_ENTRIES,
+        MAX_BROWSE_DIRECTORY_RETURN_ENTRIES,
+    )
+}
+
+fn list_browse_directories_with_limits(
+    root: &Path,
+    max_scan_entries: usize,
+    max_return_entries: usize,
+) -> VibexResult<Vec<vibex_core::RemoteWorkspaceDirectoryEntry>> {
     let read_dir = std::fs::read_dir(root).map_err(|error| {
         VibexError::storage(
             "remote_directory_list_failed",
@@ -8297,7 +10198,7 @@ fn list_browse_directories(
         .with_diagnostic("error", error.to_string())
     })?;
     let mut entries = Vec::new();
-    for entry in read_dir.flatten() {
+    for entry in read_dir.take(max_scan_entries).flatten() {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -8330,6 +10231,7 @@ fn list_browse_directories(
             .cmp(&right.name.to_lowercase())
             .then_with(|| left.name.cmp(&right.name))
     });
+    entries.truncate(max_return_entries);
     Ok(entries)
 }
 
@@ -8581,6 +10483,7 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::FileRead(..)
         | RemoteWorkbenchRequest::FileSearch(..)
         | RemoteWorkbenchRequest::FileWrite(..)
+        | RemoteWorkbenchRequest::FileWriteBytes(..)
         | RemoteWorkbenchRequest::FileDelete(..)
         | RemoteWorkbenchRequest::FileRename(..)
         | RemoteWorkbenchRequest::FileCreateDirectory(..)
@@ -8589,7 +10492,8 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::GitDiff(..)
         | RemoteWorkbenchRequest::GitStage(..)
         | RemoteWorkbenchRequest::GitUnstage(..)
-        | RemoteWorkbenchRequest::GitRevert(..)) => {
+        | RemoteWorkbenchRequest::GitRevert(..)
+        | RemoteWorkbenchRequest::GitApplyPatch(..)) => {
             Box::pin(dispatch_workbench_request_part_1(
                 state,
                 runtime,
@@ -8606,6 +10510,8 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::GitBranchList(..)
         | RemoteWorkbenchRequest::GitBranchCreate(..)
         | RemoteWorkbenchRequest::GitBranchCheckout(..)
+        | RemoteWorkbenchRequest::GitBranchDelete(..)
+        | RemoteWorkbenchRequest::GitBranchRename(..)
         | RemoteWorkbenchRequest::GitMerge(..)
         | RemoteWorkbenchRequest::GitRebase(..)
         | RemoteWorkbenchRequest::GitStash(..)
@@ -8647,7 +10553,9 @@ async fn dispatch_workbench_request(
         | RemoteWorkbenchRequest::ProjectPortExportStatus(..)
         | RemoteWorkbenchRequest::ProjectPortDownloadChunk(..)
         | RemoteWorkbenchRequest::ProjectPortRelease(..)
-        | RemoteWorkbenchRequest::TerminalKill(..)) => {
+        | RemoteWorkbenchRequest::TerminalKill(..)
+        | RemoteWorkbenchRequest::BrowserRpc(..)
+        | RemoteWorkbenchRequest::ComputerRpc(..)) => {
             Box::pin(dispatch_workbench_request_part_3(
                 state,
                 runtime,
@@ -8904,6 +10812,63 @@ async fn dispatch_workbench_request_part_1(
             serde_json::to_value(RemoteFileWriteResponse { file })
                 .map_err(remote_payload_encode_error)
         }
+        RemoteWorkbenchRequest::FileWriteBytes(request) => {
+            use base64::Engine as _;
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                RemoteActionClass::MutateFile,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(request.request.bytes_base64.trim())
+                .map_err(|error| {
+                    VibexError::validation(
+                        "file_write_bytes_invalid_base64",
+                        "binary file payload is not valid base64",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                })?;
+            if decoded.len() > vibex_core::FILE_WRITE_BYTES_MAX_CHUNK_BYTES {
+                return Err(VibexError::capability(
+                    "file_write_bytes_chunk_too_large",
+                    "binary file write chunk exceeds maximum chunk size",
+                ));
+            }
+            let (conn, service) =
+                file_service_for_workspace(&runtime.db_path, &request.request.workspace_id)?;
+            let result = service.write_bytes(
+                &request.request.workspace_id,
+                &request.request.path,
+                &decoded,
+                request.request.offset,
+                request.request.truncate,
+                request.request.create_if_missing,
+                request.request.overwrite,
+            );
+            audit_workbench_mutation(
+                runtime,
+                &auth,
+                RemoteAuditTargetKind::WorkspaceFile,
+                "file_write_bytes",
+                format!(
+                    "Binary file write: {} ({} bytes @ {})",
+                    request.request.path,
+                    decoded.len(),
+                    request.request.offset
+                ),
+                result.is_ok(),
+                Some(request_id),
+                correlation_id,
+            )?;
+            let written = result?;
+            if request.request.offset == 0 {
+                RecentFileRepository::touch(&conn, &request.request.workspace_id, &written.path)?;
+            }
+            serde_json::to_value(vibex_core::RemoteFileWriteBytesResponse { result: written })
+                .map_err(remote_payload_encode_error)
+        }
         RemoteWorkbenchRequest::FileDelete(request) => {
             let auth = authorize_workbench_action(
                 runtime,
@@ -9067,6 +11032,18 @@ async fn dispatch_workbench_request_part_1(
             correlation_id,
             |root| vibex_git::revert(request.request.workspace_id.clone(), root, &request.request),
         ),
+        RemoteWorkbenchRequest::GitApplyPatch(request) => git_mutation_status(
+            runtime,
+            request.auth,
+            request.request.workspace_id.clone(),
+            "git_apply_patch",
+            format!("Git apply patch ({:?})", request.request.mode),
+            request_id,
+            correlation_id,
+            |root| {
+                vibex_git::apply_patch(request.request.workspace_id.clone(), root, &request.request)
+            },
+        ),
         _ => unreachable!("dispatch_workbench_request routed an unexpected variant"),
     }
 }
@@ -9206,6 +11183,51 @@ async fn dispatch_workbench_request_part_2(
                 },
             );
             // `ListWorkspaces` shows each workspace's branch.
+            if result.is_ok() {
+                state.catalog.record([CatalogChangeKind::Workspaces]);
+            }
+            result
+        }
+        RemoteWorkbenchRequest::GitBranchDelete(request) => {
+            let result = git_mutation_status(
+                runtime,
+                request.auth,
+                request.request.workspace_id.clone(),
+                "git_branch_delete",
+                format!("Git branch delete: {}", request.request.name),
+                request_id,
+                correlation_id,
+                |root| {
+                    vibex_git::branch_delete(&root, &request.request.name, request.request.force)?;
+                    vibex_git::status(request.request.workspace_id.clone(), root)
+                },
+            );
+            if result.is_ok() {
+                state.catalog.record([CatalogChangeKind::Workspaces]);
+            }
+            result
+        }
+        RemoteWorkbenchRequest::GitBranchRename(request) => {
+            let result = git_mutation_status(
+                runtime,
+                request.auth,
+                request.request.workspace_id.clone(),
+                "git_branch_rename",
+                format!(
+                    "Git branch rename: {} -> {}",
+                    request.request.old_name, request.request.new_name
+                ),
+                request_id,
+                correlation_id,
+                |root| {
+                    vibex_git::branch_rename(
+                        &root,
+                        &request.request.old_name,
+                        &request.request.new_name,
+                    )?;
+                    vibex_git::status(request.request.workspace_id.clone(), root)
+                },
+            );
             if result.is_ok() {
                 state.catalog.record([CatalogChangeKind::Workspaces]);
             }
@@ -9784,6 +11806,78 @@ async fn dispatch_workbench_request_part_3(
             TerminalSessionRepository::upsert(&conn, &terminal)?;
             serde_json::to_value(RemoteTerminalKillResponse { terminal })
                 .map_err(remote_payload_encode_error)
+        }
+        RemoteWorkbenchRequest::BrowserRpc(request) => {
+            let is_read = request.action.is_read_only();
+            let action_name = request.action.action_name();
+            let action_class = if is_read {
+                RemoteActionClass::ReadProject
+            } else {
+                RemoteActionClass::MutateTerminal
+            };
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.browser_source.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "remote_browser_unavailable",
+                    "embedded browser is not available on this service",
+                )
+            })?;
+            let result = source.execute(request.action).await;
+            if !is_read {
+                audit_workbench_mutation(
+                    runtime,
+                    &auth,
+                    RemoteAuditTargetKind::System,
+                    "browser_rpc",
+                    format!("Remote browser action: {action_name}"),
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
+        }
+        RemoteWorkbenchRequest::ComputerRpc(request) => {
+            let is_read = request.action.is_read_only();
+            let action_name = request.action.action_name();
+            let action_class = if is_read {
+                RemoteActionClass::ReadProject
+            } else {
+                RemoteActionClass::MutateTerminal
+            };
+            let auth = authorize_workbench_action(
+                runtime,
+                request.auth,
+                action_class,
+                Some(request_id.clone()),
+                correlation_id.clone(),
+            )?;
+            let source = state.computer_source.as_ref().ok_or_else(|| {
+                VibexError::capability(
+                    "computer_use_unavailable",
+                    "computer use is not available on this service",
+                )
+            })?;
+            let result = source.execute(request.action).await;
+            if !is_read {
+                audit_workbench_mutation(
+                    runtime,
+                    &auth,
+                    RemoteAuditTargetKind::System,
+                    "computer_rpc",
+                    format!("Remote computer action: {action_name}"),
+                    result.is_ok(),
+                    Some(request_id),
+                    correlation_id,
+                )?;
+            }
+            result
         }
         _ => unreachable!("dispatch_workbench_request routed an unexpected variant"),
     }
@@ -10697,55 +12791,288 @@ fn remote_host_local_image_path_and_mime(
     Some((path, mime))
 }
 
+async fn read_bounded_async_bytes<R>(
+    reader: R,
+    remaining_budget: u64,
+    initial_capacity: usize,
+) -> Option<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+
+    let mut bytes = Vec::with_capacity(initial_capacity);
+    tokio::io::AsyncReadExt::take(reader, remaining_budget.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    let byte_len = bytes.len() as u64;
+    if byte_len == 0 || byte_len > remaining_budget {
+        return None;
+    }
+    Some(bytes)
+}
+
+async fn read_bounded_remote_image_file(
+    file: tokio::fs::File,
+    remaining_budget: u64,
+) -> Option<Vec<u8>> {
+    let metadata = file.metadata().await.ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > remaining_budget {
+        return None;
+    }
+    let initial_capacity = usize::try_from(metadata.len().min(remaining_budget)).unwrap_or(0);
+    read_bounded_async_bytes(file, remaining_budget, initial_capacity).await
+}
+
+async fn open_non_symlink_regular_image_file(path: &Path) -> Option<tokio::fs::File> {
+    let lstat = tokio::fs::symlink_metadata(path).await.ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let fstat = file.metadata().await.ok()?;
+    if !fstat.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return None;
+        }
+    }
+    Some(file)
+}
+
+fn needs_remote_tool_image_workspace_root(item: &vibex_core::TimelineItem) -> bool {
+    match &item.payload {
+        vibex_core::TimelinePayload::ToolCall(_)
+        | vibex_core::TimelinePayload::FileOperation(_) => {
+            let has_local_uri_block = item.payload.raw_extension().is_some_and(|extension| {
+                extension.content_blocks.iter().any(|block| {
+                    block.is_image_block()
+                        && !block.has_inline_image_payload()
+                        && block
+                            .uri
+                            .as_deref()
+                            .is_some_and(|uri| !uri.trim().is_empty())
+                })
+            });
+            has_local_uri_block
+                || vibex_core::timeline_payload_image_read_reference(&item.payload).is_some()
+        }
+        _ => false,
+    }
+}
+
 /// Replaces host-local image attachment paths on a `UserMessage` detail item
-/// with `data:<mime>;base64,...` URIs so remote clients (SSH, LAN, Relay,
-/// mobile) can display pictures from sessions created locally on the host.
-async fn inline_remote_timeline_item_image_attachments(item: &mut vibex_core::TimelineItem) {
+/// and populates image `content_blocks` on `ToolCall` / `FileOperation` image
+/// reads so remote clients (SSH, LAN, Relay, mobile) can render pictures from
+/// sessions created locally on the host.
+async fn inline_remote_timeline_item_image_attachments(
+    item: &mut vibex_core::TimelineItem,
+    workspace_root: Option<&str>,
+) {
+    inline_remote_timeline_item_image_attachments_with_budget(
+        item,
+        workspace_root,
+        MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES,
+    )
+    .await;
+}
+
+async fn inline_remote_timeline_item_image_attachments_with_budget(
+    item: &mut vibex_core::TimelineItem,
+    workspace_root: Option<&str>,
+    max_inline_bytes: u64,
+) {
     use base64::Engine as _;
 
-    let vibex_core::TimelinePayload::UserMessage(message) = &mut item.payload else {
+    match &mut item.payload {
+        vibex_core::TimelinePayload::UserMessage(message) => {
+            let existing_inline_raw_bytes: u64 = message
+                .attachments
+                .iter()
+                .filter_map(|attachment| attachment.uri.as_deref().map(str::trim))
+                .filter(|uri| uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
+                .map(|uri| ((uri.len() as u64) * 3) / 4)
+                .sum();
+            let mut remaining_budget = max_inline_bytes.saturating_sub(existing_inline_raw_bytes);
+
+            for attachment in message.attachments.iter_mut() {
+                if remaining_budget == 0 {
+                    break;
+                }
+                let Some((path, mime)) = remote_host_local_image_path_and_mime(attachment) else {
+                    continue;
+                };
+                let Ok(file) = tokio::fs::File::open(&path).await else {
+                    continue;
+                };
+                let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await
+                else {
+                    continue;
+                };
+                let byte_len = bytes.len() as u64;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                remaining_budget = remaining_budget.saturating_sub(byte_len);
+                attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
+                if attachment
+                    .mime_type
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    attachment.mime_type = Some(mime);
+                }
+            }
+        }
+        vibex_core::TimelinePayload::ToolCall(_)
+        | vibex_core::TimelinePayload::FileOperation(_) => {
+            inline_remote_tool_call_image_blocks(
+                &mut item.payload,
+                workspace_root,
+                max_inline_bytes,
+            )
+            .await;
+        }
+        _ => {}
+    }
+}
+
+async fn inline_remote_tool_call_image_blocks(
+    payload: &mut vibex_core::TimelinePayload,
+    workspace_root: Option<&str>,
+    max_inline_bytes: u64,
+) {
+    use base64::Engine as _;
+
+    let existing_inline_raw_bytes: u64 = payload.raw_extension().map_or(0, |extension| {
+        extension
+            .content_blocks
+            .iter()
+            .map(vibex_core::AgentEventContentBlock::estimated_inline_media_raw_bytes)
+            .fold(0_u64, u64::saturating_add)
+    });
+    let mut remaining_budget = max_inline_bytes.saturating_sub(existing_inline_raw_bytes);
+
+    // 1. Preserve existing inline image blocks and safely inline any host-local
+    // URI references already present in `raw_extension.content_blocks`.
+    if let Some(extension) = payload.raw_extension_mut() {
+        for block in extension.content_blocks.iter_mut() {
+            if remaining_budget == 0 {
+                break;
+            }
+            if !block.is_image_block() || block.has_inline_image_payload() {
+                continue;
+            }
+            let Some(raw_uri) = block
+                .uri
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            else {
+                continue;
+            };
+            let Some((path, inferred_mime)) =
+                vibex_core::resolve_local_image_read_path(raw_uri, workspace_root)
+            else {
+                continue;
+            };
+            let Some(file) = open_non_symlink_regular_image_file(&path).await else {
+                continue;
+            };
+            let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await else {
+                continue;
+            };
+            let byte_len = bytes.len() as u64;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            if encoded.len() > vibex_core::RAW_EVENT_MEDIA_DATA_LIMIT {
+                continue;
+            }
+            remaining_budget = remaining_budget.saturating_sub(byte_len);
+            if block
+                .mime_type
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                block.mime_type = Some(inferred_mime.to_string());
+            }
+            block.data = Some(encoded);
+            block.uri = None;
+        }
+    }
+
+    let has_inline_image = payload.raw_extension().is_some_and(|extension| {
+        extension
+            .content_blocks
+            .iter()
+            .any(vibex_core::AgentEventContentBlock::has_inline_image_payload)
+    });
+    if has_inline_image || remaining_budget == 0 {
+        return;
+    }
+
+    // 2. Host-local fallback for successful image reads (`read` / `view_file` /
+    // `view_image` / `FileOperation(Read)`) whose `content_blocks` did not carry
+    // inline image bytes.
+    let Some(raw_ref) = vibex_core::timeline_payload_image_read_reference(payload) else {
         return;
     };
-    let existing_inline_raw_bytes: u64 = message
-        .attachments
-        .iter()
-        .filter_map(|attachment| attachment.uri.as_deref().map(str::trim))
-        .filter(|uri| uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:"))
-        .map(|uri| ((uri.len() as u64) * 3) / 4)
-        .sum();
-    let mut remaining_budget =
-        MAX_REMOTE_INLINE_ITEM_IMAGE_BYTES.saturating_sub(existing_inline_raw_bytes);
+    let Some((path, mime)) = vibex_core::resolve_local_image_read_path(&raw_ref, workspace_root)
+    else {
+        return;
+    };
+    let Some(file) = open_non_symlink_regular_image_file(&path).await else {
+        return;
+    };
+    let Some(bytes) = read_bounded_remote_image_file(file, remaining_budget).await else {
+        return;
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if encoded.len() > vibex_core::RAW_EVENT_MEDIA_DATA_LIMIT {
+        return;
+    }
+    let label = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(mime)
+        .to_string();
 
-    for attachment in message.attachments.iter_mut() {
-        if remaining_budget == 0 {
-            break;
-        }
-        let Some((path, mime)) = remote_host_local_image_path_and_mime(attachment) else {
-            continue;
-        };
-        let Ok(metadata) = tokio::fs::metadata(&path).await else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > remaining_budget {
-            continue;
-        }
-        let Ok(bytes) = tokio::fs::read(&path).await else {
-            continue;
-        };
-        let byte_len = bytes.len() as u64;
-        if byte_len == 0 || byte_len > remaining_budget {
-            continue;
-        }
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        remaining_budget = remaining_budget.saturating_sub(byte_len);
-        attachment.uri = Some(format!("data:{mime};base64,{encoded}"));
-        if attachment
-            .mime_type
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
+    let extension_slot = match payload {
+        vibex_core::TimelinePayload::ToolCall(tool) => &mut tool.raw_extension,
+        vibex_core::TimelinePayload::FileOperation(file) => &mut file.raw_extension,
+        _ => return,
+    };
+    let extension = extension_slot.get_or_insert_with(|| {
+        vibex_core::AgentEventRawExtension::new(
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            std::collections::BTreeMap::new(),
+            false,
+        )
+    });
+    if let Some(existing_empty) = extension
+        .content_blocks
+        .iter_mut()
+        .find(|block| block.is_image_block() && !block.has_inline_image_payload())
+    {
+        existing_empty.mime_type = Some(mime.to_string());
+        existing_empty.data = Some(encoded);
+        existing_empty.uri = None;
+        if existing_empty.summary.trim().is_empty()
+            || existing_empty.summary.eq_ignore_ascii_case("image")
+            || existing_empty.summary.eq_ignore_ascii_case(mime)
         {
-            attachment.mime_type = Some(mime);
+            existing_empty.summary = label;
         }
+    } else {
+        extension
+            .content_blocks
+            .push(vibex_core::AgentEventContentBlock::image_base64(label, mime, encoded).0);
     }
 }
 
@@ -14589,6 +16916,9 @@ mod tests {
                 team_service: None,
                 bot_service: None,
                 forge_service: None,
+                browser_source: None,
+                phone_source: None,
+                computer_source: None,
                 plugin_home_dir: None,
                 plugin_change_observer: None,
                 workbench: None,
@@ -17797,5 +20127,349 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&home_dir);
         cleanup_db(db_path);
+    }
+
+    #[tokio::test]
+    async fn inline_remote_timeline_item_image_attachments_enforces_single_open_budget() {
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll};
+
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            bytes_read: Arc<AtomicUsize>,
+        }
+
+        impl tokio::io::AsyncRead for CountingReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.pos >= self.data.len() {
+                    return Poll::Ready(Ok(()));
+                }
+                let remaining = self.data.len() - self.pos;
+                let to_copy = remaining.min(buf.remaining());
+                buf.put_slice(&self.data[self.pos..self.pos + to_copy]);
+                self.pos += to_copy;
+                self.bytes_read.fetch_add(to_copy, Ordering::Relaxed);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Streaming read helper stops at `remaining_budget + 1` even if a
+        // file grows past its initial metadata size mid-read.
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            data: vec![0x89; 4096],
+            pos: 0,
+            bytes_read: Arc::clone(&bytes_read),
+        };
+        assert!(
+            read_bounded_async_bytes(reader, 64, 32).await.is_none(),
+            "oversized stream must be rejected"
+        );
+        assert_eq!(
+            bytes_read.load(Ordering::Relaxed),
+            65,
+            "stream reader must not pull more than remaining_budget + 1 bytes"
+        );
+
+        // 2. Single-open file materializer enforces remaining budget, skips
+        // empty files and directories, and updates subsequent remaining budget.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first_path = dir.path().join("first.png");
+        let too_big_path = dir.path().join("too_big.png");
+        let empty_path = dir.path().join("empty.png");
+        let subdir_path = dir.path().join("dir.png");
+        let small_path = dir.path().join("small.png");
+
+        std::fs::write(&first_path, vec![1u8; 40]).expect("write first");
+        std::fs::write(&too_big_path, vec![2u8; 30]).expect("write too_big");
+        std::fs::write(&empty_path, []).expect("write empty");
+        std::fs::create_dir(&subdir_path).expect("create subdir");
+        std::fs::write(&small_path, vec![3u8; 20]).expect("write small");
+
+        let make_attachment = |path: &std::path::Path| vibex_core::MessageAttachment {
+            label: path.file_name().unwrap().to_string_lossy().into_owned(),
+            uri: Some(path.to_string_lossy().into_owned()),
+            mime_type: Some("image/png".to_string()),
+            inline_text_offset: None,
+        };
+
+        let mut item = vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: vibex_core::VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 0,
+            source: vibex_core::TimelineSource::User,
+            kind: vibex_core::TimelineItemKind::UserMessage,
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload: vibex_core::TimelinePayload::UserMessage(vibex_core::UserMessagePayload {
+                text: "images".to_string(),
+                attachments: vec![
+                    make_attachment(&first_path),
+                    make_attachment(&too_big_path),
+                    make_attachment(&empty_path),
+                    make_attachment(&subdir_path),
+                    make_attachment(&small_path),
+                ],
+                mentions: Vec::new(),
+                provenance: vibex_core::MessageProvenance::human_input(),
+                delivery: vibex_core::UserMessageDelivery::Prompt,
+            }),
+        };
+
+        inline_remote_timeline_item_image_attachments_with_budget(&mut item, None, 64).await;
+
+        let vibex_core::TimelinePayload::UserMessage(message) = &item.payload else {
+            panic!("expected UserMessage payload");
+        };
+        assert!(
+            message.attachments[0]
+                .uri
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with("data:image/png;base64,")),
+            "40-byte image within 64-byte budget should be inlined"
+        );
+        assert_eq!(
+            message.attachments[1].uri.as_deref(),
+            Some(too_big_path.to_string_lossy().as_ref()),
+            "30-byte image exceeding 24-byte remaining budget must be skipped"
+        );
+        assert_eq!(
+            message.attachments[2].uri.as_deref(),
+            Some(empty_path.to_string_lossy().as_ref()),
+            "empty image must be skipped"
+        );
+        assert_eq!(
+            message.attachments[3].uri.as_deref(),
+            Some(subdir_path.to_string_lossy().as_ref()),
+            "directory path must be skipped"
+        );
+        assert!(
+            message.attachments[4]
+                .uri
+                .as_deref()
+                .is_some_and(|uri| uri.starts_with("data:image/png;base64,")),
+            "20-byte image within remaining 24-byte budget should be inlined"
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_remote_tool_call_images_preserves_existing_blocks_and_falls_back_to_host_file()
+    {
+        use base64::Engine as _;
+
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let shots_dir = workspace.path().join("shots");
+        std::fs::create_dir_all(&shots_dir).expect("create shots dir");
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
+        let relative_img_path = shots_dir.join("ui.png");
+        std::fs::write(&relative_img_path, &png_bytes).expect("write png");
+
+        let make_tool_item = |payload: vibex_core::TimelinePayload| vibex_core::TimelineItem {
+            id: vibex_core::TimelineItemId::new(),
+            session_id: vibex_core::VibexSessionId::new(),
+            sequence: 1,
+            timestamp_ms: 1_000,
+            source: vibex_core::TimelineSource::Agent,
+            kind: payload.kind(),
+            correlation_id: None,
+            provider_correlation_id: None,
+            redaction_state: vibex_core::TimelineRedactionState::None,
+            execution_attribution: None,
+            payload_depth: vibex_core::TimelinePayloadDepth::Detail,
+            payload,
+        };
+
+        // 1. Existing inline image block in ToolCall.raw_extension.content_blocks is preserved.
+        let preset_b64 = base64::engine::general_purpose::STANDARD.encode(b"preset-bytes");
+        let mut preset_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+            vibex_core::ToolCallPayload {
+                tool_call_id: "read-preset".into(),
+                tool_name: "read".into(),
+                status: vibex_core::ToolCallStatus::Completed,
+                summary: "Read shots/ui.png".into(),
+                input_summary: Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                output_summary: None,
+                raw_extension: Some(vibex_core::AgentEventRawExtension::new(
+                    vec![
+                        vibex_core::AgentEventContentBlock::image_base64(
+                            "ui.png",
+                            "image/png",
+                            preset_b64.clone(),
+                        )
+                        .0,
+                    ],
+                    None,
+                    None,
+                    Vec::new(),
+                    std::collections::BTreeMap::new(),
+                    false,
+                )),
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut preset_item,
+            Some(&workspace.path().to_string_lossy()),
+            1024,
+        )
+        .await;
+        let vibex_core::TimelinePayload::ToolCall(preset_tool) = &preset_item.payload else {
+            panic!("expected ToolCall");
+        };
+        let preset_blocks = &preset_tool
+            .raw_extension
+            .as_ref()
+            .expect("raw_extension")
+            .content_blocks;
+        assert_eq!(preset_blocks.len(), 1);
+        assert_eq!(preset_blocks[0].data.as_deref(), Some(preset_b64.as_str()));
+
+        // 2. Host-local fallback resolves relative path against workspace_root and populates
+        // base64 image block (even updating an existing summary-only "image" block in place).
+        let mut fallback_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+            vibex_core::ToolCallPayload {
+                tool_call_id: "read-fallback".into(),
+                tool_name: "read".into(),
+                status: vibex_core::ToolCallStatus::Completed,
+                summary: "Read shots/ui.png".into(),
+                input_summary: Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                output_summary: None,
+                raw_extension: Some(vibex_core::AgentEventRawExtension::new(
+                    vec![vibex_core::AgentEventContentBlock::new("image", "image/png").0],
+                    Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                    None,
+                    vec![vibex_core::AgentEventLocation::new("shots/ui.png", None, None).0],
+                    std::collections::BTreeMap::new(),
+                    false,
+                )),
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut fallback_item,
+            Some(&workspace.path().to_string_lossy()),
+            1024,
+        )
+        .await;
+        let vibex_core::TimelinePayload::ToolCall(fallback_tool) = &fallback_item.payload else {
+            panic!("expected ToolCall");
+        };
+        let fallback_blocks = &fallback_tool
+            .raw_extension
+            .as_ref()
+            .expect("raw_extension")
+            .content_blocks;
+        assert_eq!(fallback_blocks.len(), 1);
+        assert_eq!(fallback_blocks[0].mime_type.as_deref(), Some("image/png"));
+        assert_eq!(fallback_blocks[0].summary, "ui.png");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(fallback_blocks[0].data.as_deref().expect("base64 data"))
+            .expect("valid base64");
+        assert_eq!(decoded, png_bytes);
+
+        // 3. Budget enforcement rejects files larger than max_inline_bytes.
+        let mut over_budget = make_tool_item(vibex_core::TimelinePayload::FileOperation(
+            vibex_core::FileOperationPayload {
+                operation: vibex_core::FileOperationKind::Read,
+                path: "shots/ui.png".into(),
+                summary: "Read shots/ui.png".into(),
+                old_text: None,
+                new_text: None,
+                patch: None,
+                raw_extension: None,
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut over_budget,
+            Some(&workspace.path().to_string_lossy()),
+            png_bytes.len() as u64 - 1,
+        )
+        .await;
+        assert!(
+            over_budget.payload.raw_extension().is_none(),
+            "file exceeding budget must not be inlined"
+        );
+
+        // 4. Failed ToolCall does NOT trigger host-local fallback.
+        let mut failed_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+            vibex_core::ToolCallPayload {
+                tool_call_id: "read-failed".into(),
+                tool_name: "read".into(),
+                status: vibex_core::ToolCallStatus::Failed,
+                summary: "Read shots/ui.png".into(),
+                input_summary: Some(r#"{"file_path":"shots/ui.png"}"#.into()),
+                output_summary: Some("permission denied".into()),
+                raw_extension: None,
+            },
+        ));
+        inline_remote_timeline_item_image_attachments_with_budget(
+            &mut failed_item,
+            Some(&workspace.path().to_string_lossy()),
+            1024,
+        )
+        .await;
+        assert!(failed_item.payload.raw_extension().is_none());
+
+        // 5. Symlink files are rejected by non-symlink regular-file safety checks.
+        #[cfg(unix)]
+        {
+            let link_path = shots_dir.join("linked.png");
+            std::os::unix::fs::symlink(&relative_img_path, &link_path).expect("create symlink");
+            let mut symlink_item = make_tool_item(vibex_core::TimelinePayload::ToolCall(
+                vibex_core::ToolCallPayload {
+                    tool_call_id: "read-symlink".into(),
+                    tool_name: "view_image".into(),
+                    status: vibex_core::ToolCallStatus::Completed,
+                    summary: "Viewed image".into(),
+                    input_summary: Some(r#"{"image_path":"shots/linked.png"}"#.into()),
+                    output_summary: None,
+                    raw_extension: None,
+                },
+            ));
+            inline_remote_timeline_item_image_attachments_with_budget(
+                &mut symlink_item,
+                Some(&workspace.path().to_string_lossy()),
+                1024,
+            )
+            .await;
+            assert!(
+                symlink_item.payload.raw_extension().is_none(),
+                "symlinked host image must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn list_browse_directories_caps_scanned_and_returned_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for index in 0..(MAX_BROWSE_DIRECTORY_RETURN_ENTRIES + 32) {
+            std::fs::create_dir(dir.path().join(format!("dir_{index:04}"))).unwrap();
+        }
+
+        let listed = list_browse_directories(dir.path()).expect("list directories");
+        assert_eq!(listed.len(), MAX_BROWSE_DIRECTORY_RETURN_ENTRIES);
+        assert_eq!(listed.first().map(|e| e.name.as_str()), Some("dir_0000"));
+        assert_eq!(
+            listed.last().map(|e| e.name.as_str()),
+            Some("dir_2047"),
+            "returned entries must be sorted before truncating to 2,048"
+        );
+
+        let scan_capped =
+            list_browse_directories_with_limits(dir.path(), 7, 100).expect("scan-capped listing");
+        assert_eq!(
+            scan_capped.len(),
+            7,
+            "directory scan cap must stop reading entries after max_scan_entries"
+        );
     }
 }

@@ -10,8 +10,8 @@
 //! (`transfer.json`), so it survives a restart of the source runtime.
 
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -28,7 +28,7 @@ use vibex_core::workspace_snapshot::WORKSPACE_SNAPSHOT_CHUNK_BYTES;
 use vibex_core::{ErrorCategory, VibexError, VibexResult};
 
 use crate::blob_pack::{chunk_count, hash_file, validate_part_id};
-use crate::fsutil::{io_error, remove_tree, sha256_hex};
+use crate::fsutil::{io_error, read_regular_file_nofollow_bounded, remove_tree, sha256_hex};
 use crate::{
     MANIFEST_FILE_NAME, PARTS_DIR_NAME, PackOptions, pack_workspace_snapshot, read_manifest,
     sweep_stale_staging_repos,
@@ -41,6 +41,7 @@ pub const GIT_STAGING_DIR_NAME: &str = "git";
 /// Directory under the staging root where swept transfers are deleted from.
 const EXPORTS_TRASH_DIR_NAME: &str = "exports-trash";
 const TRANSFER_RECORD: &str = "transfer.json";
+const MAX_TRANSFER_RECORD_BYTES: u64 = 64 * 1024;
 const SNAPSHOT_DIR_NAME: &str = "snapshot";
 /// A ready transfer's lease is written to disk at most this often.
 const PERSIST_ACTIVITY_EVERY_MS: i64 = 30_000;
@@ -184,7 +185,17 @@ pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> VibexResult<()> {
         ".{file_name}.{}.tmp",
         uuid::Uuid::new_v4().simple()
     ));
-    fs::write(&temp, bytes).map_err(|error| io_error("snapshot_write_failed", &temp, &error))?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| io_error("snapshot_write_failed", &temp, &error))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(io_error("snapshot_write_failed", &temp, &error));
+    }
+    drop(file);
     if let Err(error) = fs::rename(&temp, path) {
         let _ = fs::remove_file(&temp);
         return Err(io_error("snapshot_write_failed", path, &error));
@@ -646,10 +657,9 @@ fn write_record(dir: &Path, record: &TransferRecord) -> VibexResult<()> {
 }
 
 fn read_record(dir: &Path) -> Option<TransferRecord> {
-    let bytes = fs::read(dir.join(TRANSFER_RECORD)).ok()?;
-    if bytes.len() > 64 * 1024 {
-        return None;
-    }
+    let bytes =
+        read_regular_file_nofollow_bounded(&dir.join(TRANSFER_RECORD), MAX_TRANSFER_RECORD_BYTES)
+            .ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -1136,5 +1146,89 @@ mod tests {
             .collect();
         assert_eq!(left, std::slice::from_ref(&id));
         wait_ready(&restarted, &me, &id);
+    }
+
+    #[test]
+    fn write_file_atomic_replaces_content_and_cleans_up_tmp_on_rename_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("manifest.json");
+
+        write_file_atomic(&target, b"{\"v\":1}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":1}");
+        write_file_atomic(&target, b"{\"v\":2}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"v\":2}");
+
+        // Rename fails when the target path is an existing directory; temp file must be removed.
+        let occupied = temp.path().join("occupied-dir");
+        fs::create_dir_all(&occupied).unwrap();
+        let err = write_file_atomic(&occupied, b"{\"v\":3}")
+            .expect_err("rename over existing directory must fail");
+        assert_eq!(err.code, "snapshot_write_failed");
+
+        let leftovers: Vec<String> = fs::read_dir(temp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp files must not remain on disk: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn read_record_rejects_symlinks_non_regular_and_oversized_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let record = TransferRecord {
+            transfer_id: "tx-1".to_string(),
+            owner: owner("device-a", 1),
+            snapshot_id: uuid::Uuid::new_v4().hyphenated().to_string(),
+            created_at_ms: 1_000,
+            last_activity_ms: 1_000,
+            manifest_part: ProjectPortPartInfo {
+                part_id: PROJECT_PORT_MANIFEST_PART_ID.to_string(),
+                size: 128,
+                chunk_bytes: WORKSPACE_SNAPSHOT_CHUNK_BYTES,
+                chunk_count: 1,
+                sha256: sha256_hex(b"{}"),
+            },
+        };
+
+        let valid_dir = temp.path().join("valid");
+        fs::create_dir(&valid_dir).unwrap();
+        write_record(&valid_dir, &record).unwrap();
+        assert_eq!(
+            read_record(&valid_dir).map(|loaded| loaded.transfer_id),
+            Some("tx-1".to_string())
+        );
+
+        let oversize_dir = temp.path().join("oversize");
+        fs::create_dir(&oversize_dir).unwrap();
+        let mut padded = serde_json::to_vec(&record).unwrap();
+        padded.resize(MAX_TRANSFER_RECORD_BYTES as usize + 1, b' ');
+        fs::write(oversize_dir.join(TRANSFER_RECORD), &padded).unwrap();
+        assert!(read_record(&oversize_dir).is_none());
+
+        let non_regular_dir = temp.path().join("non-regular");
+        fs::create_dir_all(non_regular_dir.join(TRANSFER_RECORD)).unwrap();
+        assert!(read_record(&non_regular_dir).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let symlink_dir = temp.path().join("symlinked");
+            fs::create_dir(&symlink_dir).unwrap();
+            symlink(
+                valid_dir.join(TRANSFER_RECORD),
+                symlink_dir.join(TRANSFER_RECORD),
+            )
+            .unwrap();
+            assert!(
+                read_record(&symlink_dir).is_none(),
+                "symlinked transfer.json must be rejected"
+            );
+        }
     }
 }

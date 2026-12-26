@@ -13,6 +13,7 @@
 //!   enter the QuickJS sandbox and are scrubbed from error diagnostics.
 
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -20,7 +21,10 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Map, Value, json};
 use url::Url;
 use vibex_config_switch::PluginConfigService;
-use vibex_core::{PluginId, PluginOAuthContribution, is_valid_plugin_public_https_url};
+use vibex_core::{
+    PluginId, PluginOAuthContribution, is_cloud_metadata_host, is_valid_plugin_private_url,
+    is_valid_plugin_public_https_url, plugin_private_host_matches_pattern,
+};
 
 use super::sandbox::EffectivePluginGrants;
 
@@ -98,23 +102,172 @@ async fn read_proxy_response_bytes(
 /// - `*.example.com` matches `api.example.com` and `a.b.example.com`, but NEVER
 ///   matches bare `example.com` or suffix-spoofed `evilexample.com`.
 pub fn host_matches_pattern(pattern: &str, host: &str) -> bool {
-    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    let target = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if pat.is_empty() || target.is_empty() {
+    vibex_core::plugin_http_host_matches_pattern(pattern, host)
+}
+
+fn shared_proxy_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(8)
+            .user_agent("Vibex-Plugin-Proxy/0.2")
+            .build()
+            .map_err(|err| format!("network/client_init_failed: {err}"))
+    }) {
+        Ok(client) => Ok(client),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// Rejects any HTTP request path containing raw or percent-encoded `.` or `..`
+/// path segments, or encoded/raw path separators or NUL bytes inside a segment.
+fn is_safe_http_request_path(path: &str) -> bool {
+    if !path.starts_with('/') {
         return false;
     }
-    if let Some(suffix) = pat.strip_prefix("*.") {
-        if suffix.is_empty() || !suffix.contains('.') || suffix.contains('*') {
+    for raw_segment in path.split('/') {
+        if raw_segment.is_empty() {
+            continue;
+        }
+        let decoded = percent_encoding::percent_decode_str(raw_segment).decode_utf8_lossy();
+        if matches!(decoded.as_ref(), "." | "..")
+            || decoded.contains('/')
+            || decoded.contains('\\')
+            || decoded.contains('\0')
+        {
             return false;
         }
-        return target.len() > suffix.len() + 1
-            && target.ends_with(suffix)
-            && target.as_bytes()[target.len() - suffix.len() - 1] == b'.';
     }
-    if pat.contains('*') {
+    true
+}
+
+/// Matches a safe request `path` against an approved `prefix` strictly on a
+/// path-segment boundary so `/api/v1` cannot match `/api/v10/admin`.
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if !is_safe_http_request_path(path) {
         return false;
     }
-    pat == target
+    let prefix = prefix.trim();
+    if prefix.is_empty() || !prefix.starts_with('/') {
+        return false;
+    }
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    if prefix.ends_with('/') {
+        let bare = prefix.trim_end_matches('/');
+        if bare.is_empty() {
+            return false;
+        }
+        path == bare || path.starts_with(prefix)
+    } else {
+        path == prefix || path.starts_with(&format!("{prefix}/"))
+    }
+}
+
+fn template_references_oauth(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        if after[..end].trim().starts_with("oauth:") {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+fn template_references_secret_or_oauth(template: &str) -> bool {
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let token = &after[..end];
+        if token.strip_prefix("secret:").is_some() || token.trim().starts_with("oauth:") {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+fn push_scrub_token(out: &mut Vec<String>, val: String) {
+    if val.len() >= 6 {
+        out.push(val.clone());
+    }
+    let trimmed = val.trim();
+    if trimmed.len() >= 6 && trimmed != val {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Collects individual resolved `${secret:...}` and `${oauth:...}` values
+/// (length >= 6) so error diagnostics scrub raw tokens even when a server or
+/// transport error echoes the token without surrounding header boilerplate
+/// (e.g. `"sk-secret-123456"` from `"Bearer ${secret:api_key}"`).
+fn collect_template_secret_tokens(
+    svc: &PluginConfigService,
+    plugin_id: &PluginId,
+    template: &str,
+    out: &mut Vec<String>,
+) {
+    let mut rest = template;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            break;
+        };
+        let token = &after[..end];
+        if let Some(key) = token.strip_prefix("secret:") {
+            let key = key.trim();
+            if !key.is_empty()
+                && let Ok(Some(secret)) = svc.resolve_plugin_secret_plaintext(plugin_id, key)
+            {
+                push_scrub_token(out, secret);
+            }
+        } else if token.trim().starts_with("oauth:") {
+            if token.trim() == "oauth:access_token" {
+                if let Ok(Some(secret)) = svc.resolve_plugin_oauth_access_token(plugin_id) {
+                    push_scrub_token(out, secret);
+                }
+            } else {
+                let single = format!("${{{token}}}");
+                if let Ok(resolved) = svc.resolve_plugin_template_string(plugin_id, &single)
+                    && resolved != single
+                {
+                    push_scrub_token(out, resolved);
+                }
+            }
+        }
+        rest = &after[end + 1..];
+    }
+}
+
+/// Replaces all resolved secret strings (length >= 6) in `msg` with
+/// `"[REDACTED]"`, longest secrets first so composite values (e.g.
+/// `"Bearer <token>"`) and standalone tokens are both scrubbed cleanly.
+fn scrub_resolved_secrets(mut msg: String, resolved_secrets: &[String]) -> String {
+    if resolved_secrets.is_empty() {
+        return msg;
+    }
+    let mut ordered: Vec<&str> = resolved_secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| s.len() >= 6)
+        .collect();
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered.dedup();
+    for secret in ordered {
+        msg = msg.replace(secret, "[REDACTED]");
+    }
+    msg
 }
 
 /// Checks whether `(host, method, path)` is permitted by `grants`.
@@ -124,6 +277,9 @@ pub fn is_http_request_allowed(
     method: &str,
     path: &str,
 ) -> bool {
+    if !is_safe_http_request_path(path) {
+        return false;
+    }
     let host_lc = host.trim().to_ascii_lowercase();
     let method_uc = method.trim().to_ascii_uppercase();
     if grants
@@ -149,8 +305,58 @@ pub fn is_http_request_allowed(
             || rule
                 .path_prefixes
                 .iter()
-                .any(|prefix| path.starts_with(prefix.as_str()));
+                .any(|prefix| path_matches_prefix(path, prefix));
         if path_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether `(raw_url, host, port, path)` matches an explicitly granted
+/// enterprise/private host rule (`capabilities.network.privateHosts`), while
+/// unconditionally blocking cloud instance metadata endpoints.
+pub fn is_private_http_request_allowed(
+    home_dir: Option<&Path>,
+    plugin_id: &PluginId,
+    grants: &EffectivePluginGrants,
+    raw_url: &str,
+    host: &str,
+    port: Option<u16>,
+    path: &str,
+) -> bool {
+    if grants.allowed_private_hosts.is_empty()
+        || !is_safe_http_request_path(path)
+        || is_cloud_metadata_host(host)
+    {
+        return false;
+    }
+    if !is_valid_plugin_private_url(raw_url, grants.allow_insecure_private_http) {
+        return false;
+    }
+    let service = home_dir.map(|dir| PluginConfigService::new(dir, dir.join("vibex.db")));
+    for pattern in &grants.allowed_private_hosts {
+        let resolved_pat = if pattern.trim().starts_with("${setting:") {
+            let Some(svc) = &service else {
+                continue;
+            };
+            let expanded = svc
+                .resolve_plugin_template_string(plugin_id, pattern.trim())
+                .unwrap_or_default();
+            if let Ok(u) = Url::parse(expanded.trim())
+                && let Some(h) = u.host_str()
+            {
+                match u.port() {
+                    Some(p) => format!("{h}:{p}"),
+                    None => h.to_owned(),
+                }
+            } else {
+                expanded.trim().to_owned()
+            }
+        } else {
+            pattern.trim().to_owned()
+        };
+        if plugin_private_host_matches_pattern(&resolved_pat, host, port) {
             return true;
         }
     }
@@ -174,18 +380,17 @@ pub async fn execute_plugin_http_request(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "validation/missing_url: `url` string is required".to_owned())?;
 
-    if !is_valid_plugin_public_https_url(raw_url) {
-        return Err(
-            "permission/plugin_network_denied: `url` must be a public https:// URL without credentials or private/loopback host"
-                .to_owned(),
-        );
-    }
-
     let parsed = Url::parse(raw_url)
         .map_err(|err| format!("validation/invalid_url: failed to parse url: {err}"))?;
     let host = parsed
         .host_str()
         .ok_or_else(|| "validation/invalid_url: URL has no host".to_owned())?;
+    if is_cloud_metadata_host(host) {
+        return Err(
+            "permission/plugin_network_denied: cloud instance metadata endpoints are strictly forbidden"
+                .to_owned(),
+        );
+    }
     let method_str = params
         .get("method")
         .and_then(Value::as_str)
@@ -196,9 +401,21 @@ pub async fn execute_plugin_http_request(
         format!("validation/invalid_method: unsupported HTTP method `{method_str}`")
     })?;
 
-    if !is_http_request_allowed(grants, host, &method_str, parsed.path()) {
+    let allowed_public = is_valid_plugin_public_https_url(raw_url)
+        && is_http_request_allowed(grants, host, &method_str, parsed.path());
+    let allowed_private = !allowed_public
+        && is_private_http_request_allowed(
+            home_dir,
+            plugin_id,
+            grants,
+            raw_url,
+            host,
+            parsed.port_or_known_default(),
+            parsed.path(),
+        );
+    if !allowed_public && !allowed_private {
         return Err(format!(
-            "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved network capabilities",
+            "permission/plugin_network_denied: `{method_str} {host}{}` is not allowed by approved public or private network capabilities",
             parsed.path()
         ));
     }
@@ -210,7 +427,7 @@ pub async fn execute_plugin_http_request(
             headers
                 .values()
                 .filter_map(Value::as_str)
-                .any(|v| v.contains("${oauth:"))
+                .any(template_references_oauth)
         });
     if uses_oauth && let (Some(dir), Some(oauth_cfg)) = (home_dir, oauth) {
         super::oauth::ensure_fresh_plugin_oauth_access_token(dir, plugin_id, oauth_cfg).await?;
@@ -231,7 +448,7 @@ pub async fn execute_plugin_http_request(
                     let expanded = svc
                         .resolve_plugin_template_string(plugin_id, val_tmpl)
                         .unwrap_or_default();
-                    if val_tmpl.contains("${secret:") || val_tmpl.contains("${oauth:") {
+                    if template_references_secret_or_oauth(val_tmpl) {
                         if expanded.trim().is_empty()
                             || expanded.trim() == "Bearer"
                             || expanded.trim().ends_with("Bearer")
@@ -240,7 +457,13 @@ pub async fn execute_plugin_http_request(
                                 "auth/missing_credential: required credential for header `{raw_name}` is not configured"
                             ));
                         }
-                        resolved_secrets.push(expanded.clone());
+                        push_scrub_token(&mut resolved_secrets, expanded.clone());
+                        collect_template_secret_tokens(
+                            svc,
+                            plugin_id,
+                            val_tmpl,
+                            &mut resolved_secrets,
+                        );
                     }
                     expanded
                 } else {
@@ -301,26 +524,18 @@ pub async fn execute_plugin_http_request(
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(1_000, MAX_TIMEOUT_MS);
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_millis(timeout_ms))
-        .user_agent("Vibex-Plugin-Proxy/0.2")
-        .build()
-        .map_err(|err| format!("network/client_init_failed: {err}"))?;
+    let client = shared_proxy_http_client()?;
 
-    let mut req_builder = client.request(method, parsed).headers(header_map);
+    let mut req_builder = client
+        .request(method, parsed)
+        .timeout(Duration::from_millis(timeout_ms))
+        .headers(header_map);
     if let Some(body) = body_bytes {
         req_builder = req_builder.body(body);
     }
 
     let resp = req_builder.send().await.map_err(|err| {
-        let mut msg = format!("network/request_failed: {err}");
-        for secret in &resolved_secrets {
-            if secret.len() >= 6 {
-                msg = msg.replace(secret, "[REDACTED]");
-            }
-        }
-        msg
+        scrub_resolved_secrets(format!("network/request_failed: {err}"), &resolved_secrets)
     })?;
 
     let status = resp.status().as_u16();
@@ -336,7 +551,9 @@ pub async fn execute_plugin_http_request(
         }
     }
 
-    let bytes = read_proxy_response_bytes(resp, MAX_PROXY_RESPONSE_BYTES).await?;
+    let bytes = read_proxy_response_bytes(resp, MAX_PROXY_RESPONSE_BYTES)
+        .await
+        .map_err(|err| scrub_resolved_secrets(err, &resolved_secrets))?;
 
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let parsed_json = serde_json::from_str::<Value>(&text).ok();
@@ -386,6 +603,8 @@ mod tests {
                 methods: vec!["GET".to_owned(), "POST".to_owned()],
                 path_prefixes: vec!["/repos/".to_owned()],
             }],
+            allowed_private_hosts: Vec::new(),
+            allow_insecure_private_http: false,
             allowed_sockets: Vec::new(),
             allowed_open_url_schemes: Vec::new(),
             has_own_mcp_servers: false,
@@ -422,6 +641,277 @@ mod tests {
             "GET",
             "/user"
         ));
+    }
+
+    #[test]
+    fn is_http_request_allowed_enforces_segment_boundaries_and_rejects_traversal() {
+        let grants = EffectivePluginGrants {
+            clipboard: false,
+            notifications: false,
+            max_windows: 0,
+            allowed_host_rpcs: BTreeSet::new(),
+            allowed_http_hosts: vec!["*.allowed.example".to_owned()],
+            allowed_http_rules: vec![
+                PluginHttpRule {
+                    host: "api.example.com".to_owned(),
+                    methods: vec!["GET".to_owned()],
+                    path_prefixes: vec!["/api/v1".to_owned()],
+                },
+                PluginHttpRule {
+                    host: "slash.example.com".to_owned(),
+                    methods: vec!["GET".to_owned()],
+                    path_prefixes: vec!["/api/v2/".to_owned()],
+                },
+                PluginHttpRule {
+                    host: "root.example.com".to_owned(),
+                    methods: vec!["GET".to_owned()],
+                    path_prefixes: vec!["/".to_owned()],
+                },
+            ],
+            allowed_private_hosts: Vec::new(),
+            allow_insecure_private_http: false,
+            allowed_sockets: Vec::new(),
+            allowed_open_url_schemes: Vec::new(),
+            has_own_mcp_servers: false,
+            granted_keys: BTreeSet::new(),
+        };
+
+        // Segment-boundary checks for prefix without trailing slash (`/api/v1`).
+        assert!(is_http_request_allowed(
+            &grants,
+            "api.example.com",
+            "GET",
+            "/api/v1"
+        ));
+        assert!(is_http_request_allowed(
+            &grants,
+            "api.example.com",
+            "GET",
+            "/api/v1/"
+        ));
+        assert!(is_http_request_allowed(
+            &grants,
+            "api.example.com",
+            "GET",
+            "/api/v1/projects"
+        ));
+        assert!(!is_http_request_allowed(
+            &grants,
+            "api.example.com",
+            "GET",
+            "/api/v10/admin"
+        ));
+        assert!(!is_http_request_allowed(
+            &grants,
+            "api.example.com",
+            "GET",
+            "/api/v1_admin"
+        ));
+
+        // Segment-boundary checks for prefix with trailing slash (`/api/v2/`).
+        assert!(is_http_request_allowed(
+            &grants,
+            "slash.example.com",
+            "GET",
+            "/api/v2"
+        ));
+        assert!(is_http_request_allowed(
+            &grants,
+            "slash.example.com",
+            "GET",
+            "/api/v2/items"
+        ));
+        assert!(!is_http_request_allowed(
+            &grants,
+            "slash.example.com",
+            "GET",
+            "/api/v20/items"
+        ));
+
+        // Root `/` prefix allows safe paths and rejects traversal.
+        assert!(is_http_request_allowed(
+            &grants,
+            "root.example.com",
+            "GET",
+            "/"
+        ));
+        assert!(is_http_request_allowed(
+            &grants,
+            "root.example.com",
+            "GET",
+            "/anything/safe"
+        ));
+
+        // Raw & percent-encoded `.` / `..`, encoded slashes, backslashes, and NUL must be rejected.
+        for bad_path in [
+            "/api/v1/../admin",
+            "/api/v1/./items",
+            "/api/v1/%2e%2e/admin",
+            "/api/v1/%2E%2E/admin",
+            "/api/v1/.%2e/admin",
+            "/api/v1/%2e/items",
+            "/api/v1/foo%2f..%2fadmin",
+            "/api/v1/foo%5cbar",
+            "/api/v1/foo\\bar",
+            "/api/v1/foo%00bar",
+            "api/v1/no-leading-slash",
+        ] {
+            assert!(
+                !is_http_request_allowed(&grants, "api.example.com", "GET", bad_path),
+                "expected `{bad_path}` to be rejected on rule host"
+            );
+            assert!(
+                !is_http_request_allowed(&grants, "root.example.com", "GET", bad_path),
+                "expected `{bad_path}` to be rejected on root prefix host"
+            );
+            assert!(
+                !is_http_request_allowed(&grants, "svc.allowed.example", "GET", bad_path),
+                "expected `{bad_path}` to be rejected even on allowed_http_hosts"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_proxy_http_client_reuses_single_instance() {
+        let first = shared_proxy_http_client().expect("init shared client");
+        let second = shared_proxy_http_client().expect("reuse shared client");
+        assert!(std::ptr::eq(first, second));
+    }
+
+    #[test]
+    fn resolved_secret_tokens_are_scrubbed_from_bearer_templates_and_errors() {
+        use std::collections::BTreeMap;
+        use vibex_core::{
+            InstalledPlugin, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginAutoUpdatePolicy,
+            PluginCapabilities, PluginCategory, PluginContributes, PluginLifecycleState,
+            PluginManifest, PluginSecretSetRequest, PluginSourceKind, PluginTrustTier,
+        };
+
+        static SECRET_ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let secret_dir =
+            SECRET_ROOT.get_or_init(|| tempfile::tempdir().expect("http proxy test secret dir"));
+        vibex_config_switch::secrets::configure_provider_secret_store(
+            vibex_config_switch::secrets::ProviderSecretStoreConfig::host_file(secret_dir.path()),
+        );
+
+        let home = tempfile::tempdir().expect("http proxy home tempdir");
+        let plugin_id = PluginId::parse("acme.http-proxy-redact").expect("valid plugin id");
+        let db_path = home.path().join("vibex.db");
+        let mut conn = vibex_db::open_database(&db_path).expect("open db");
+        vibex_db::apply_migrations(&mut conn).expect("migrate db");
+
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: Some("1".to_owned()),
+            id: plugin_id.clone(),
+            slug: plugin_id.slug().to_owned(),
+            name: "Proxy Redact Test".to_owned(),
+            name_locales: BTreeMap::new(),
+            version: "1.0.0".to_owned(),
+            min_vibex_version: "0.2.0".to_owned(),
+            nsh_runtime_version: Some("0.11.0".to_owned()),
+            publisher: "acme".to_owned(),
+            license: "MIT".to_owned(),
+            description: "Proxy secret scrubbing test".to_owned(),
+            description_locales: BTreeMap::new(),
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
+            category: PluginCategory::NativeUi,
+            tags: Vec::new(),
+            icon: None,
+            icon_light: None,
+            icon_dark: None,
+            homepage: None,
+            repository: None,
+            contributes: PluginContributes::default(),
+            capabilities: PluginCapabilities::default(),
+        };
+        let installed = InstalledPlugin {
+            plugin_id: plugin_id.clone(),
+            slug: manifest.slug.clone(),
+            display_name: manifest.name.clone(),
+            source_kind: PluginSourceKind::LocalDirectory,
+            trust_tier: PluginTrustTier::LocalDev,
+            category: PluginCategory::NativeUi,
+            lifecycle_state: PluginLifecycleState::Enabled,
+            installed_version: manifest.version.clone(),
+            pinned_version: None,
+            auto_update_policy: PluginAutoUpdatePolicy::Manual,
+            expose_tools_to_agents: false,
+            idle_keep_forever: false,
+            source_uri: None,
+            created_by_session_id: None,
+            active_content_sha256: "0".repeat(64),
+            manifest,
+            last_used_at_ms: None,
+            last_error_code: None,
+            last_error_message: None,
+            installed_at_ms: 0,
+            updated_at_ms: 0,
+        };
+        vibex_db::PluginRepository::upsert_plugin(&conn, &installed).expect("seed plugin");
+        drop(conn);
+
+        let svc = PluginConfigService::new(home.path(), db_path);
+        svc.set_plugin_secret(PluginSecretSetRequest {
+            plugin_id: plugin_id.clone(),
+            setting_key: "api_key".to_owned(),
+            plaintext_value: Some("sk-secret-123456".to_owned()),
+        })
+        .expect("store api_key");
+        svc.set_plugin_secret(PluginSecretSetRequest {
+            plugin_id: plugin_id.clone(),
+            setting_key: "short_key".to_owned(),
+            plaintext_value: Some("tiny".to_owned()),
+        })
+        .expect("store short_key");
+        svc.store_plugin_oauth_tokens(
+            &plugin_id,
+            "ya29-oauth-token-987654",
+            None,
+            None,
+            None,
+            vec!["read".to_owned()],
+        )
+        .expect("store oauth token");
+
+        let mut secrets = Vec::new();
+        for tmpl in [
+            "Bearer ${secret:api_key}",
+            "Bearer ${oauth:access_token}",
+            "Token ${secret:short_key}",
+        ] {
+            assert!(template_references_secret_or_oauth(tmpl));
+            let expanded = svc
+                .resolve_plugin_template_string(&plugin_id, tmpl)
+                .expect("resolve template");
+            push_scrub_token(&mut secrets, expanded);
+            collect_template_secret_tokens(&svc, &plugin_id, tmpl, &mut secrets);
+        }
+
+        // Individual raw secret tokens must be redacted even without `"Bearer "` prefix.
+        let send_err = scrub_resolved_secrets(
+            "network/request_failed: upstream rejected token sk-secret-123456".to_owned(),
+            &secrets,
+        );
+        assert!(
+            !send_err.contains("sk-secret-123456"),
+            "leaked raw secret: {send_err}"
+        );
+        assert!(send_err.contains("[REDACTED]"));
+
+        // Full expanded Bearer header and OAuth raw token must both be scrubbed cleanly.
+        let read_err = scrub_resolved_secrets(
+            "network/read_body_failed: header Bearer sk-secret-123456 oauth ya29-oauth-token-987654 tiny"
+                .to_owned(),
+            &secrets,
+        );
+        assert!(!read_err.contains("sk-secret-123456"));
+        assert!(!read_err.contains("ya29-oauth-token-987654"));
+        assert!(
+            read_err.contains("tiny"),
+            "tokens shorter than 6 chars must not be scrubbed individually: {read_err}"
+        );
     }
 
     async fn spawn_raw_http_server<F, Fut>(handler: F) -> String

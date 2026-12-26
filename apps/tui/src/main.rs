@@ -195,9 +195,7 @@ fn run(arguments: Vec<String>) -> Result<ExitCode, Failure> {
     // interface: the lock is the host's business, and the interface is a client
     // that must not learn how to start a runtime.
     let handover = (seat.kind == SeatKind::Remote).then(vibex_tui::HandoverOffer::new);
-    if let Some(offer) = handover.clone() {
-        watch_home(&seat.home, offer);
-    }
+    let home_watch = handover.clone().map(|offer| watch_home(&seat.home, offer));
 
     let mut options = TuiOptions {
         seat: seat.kind,
@@ -213,6 +211,7 @@ fn run(arguments: Vec<String>) -> Result<ExitCode, Failure> {
     let previous_owner_id = seat.owner_instance_id().map(str::to_string);
     let seat_home = seat.home.clone();
     let result = vibex_tui::run(seat.facade.clone(), options);
+    drop(home_watch);
     runtime.block_on(seat.shutdown());
 
     // The reader asked to own the home. This process is a client of the runtime
@@ -260,20 +259,149 @@ enum Command {
     Status,
 }
 
+const HOME_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// RAII handle for the background home-lock polling thread.
+///
+/// Dropping or stopping the guard wakes the sleeping thread immediately and
+/// joins it so restarting into a child TUI never leaks a polling thread in the
+/// waiting parent process.
+struct HomeWatchGuard {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HomeWatchGuard {
+    fn stop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            *stopped = true;
+        }
+        cvar.notify_all();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for HomeWatchGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Publish whether the home this client is attached to has lost its runtime.
 ///
 /// Polling is the honest shape here: the lock is a file, the runtime that held
 /// it leaves no event behind, and a probe every few seconds costs one `flock`
 /// that writes nothing. The offer is withdrawn as readily as it is made, so a
 /// runtime that comes back takes the key away again.
-fn watch_home(home: &std::path::Path, offer: vibex_tui::HandoverOffer) {
+fn watch_home(home: &std::path::Path, offer: vibex_tui::HandoverOffer) -> HomeWatchGuard {
+    watch_home_with_interval(home, offer, HOME_WATCH_INTERVAL)
+}
+
+fn watch_home_with_interval(
+    home: &std::path::Path,
+    offer: vibex_tui::HandoverOffer,
+    interval: std::time::Duration,
+) -> HomeWatchGuard {
     let home = home.to_path_buf();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+    let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let thread_stop = std::sync::Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        let (lock, cvar) = &*thread_stop;
+        let mut stopped = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        while !*stopped {
+            let deadline = std::time::Instant::now() + interval;
+            loop {
+                if *stopped {
+                    return;
+                }
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let result = cvar
+                    .wait_timeout(stopped, remaining)
+                    .unwrap_or_else(|poison| poison.into_inner());
+                stopped = result.0;
+                if *stopped {
+                    return;
+                }
+                if result.1.timed_out() {
+                    break;
+                }
+            }
+            drop(stopped);
             offer.set_available(vibex_desktop_runtime::home_lock_is_free(&home));
+            stopped = lock.lock().unwrap_or_else(|poison| poison.into_inner());
         }
     });
+    HomeWatchGuard {
+        stop,
+        thread: Some(thread),
+    }
+}
+
+fn strip_seat_mode_flags(arguments: &[String]) -> Vec<String> {
+    arguments
+        .iter()
+        .filter(|arg| !matches!(arg.as_str(), "--local" | "--take-over" | "--remote"))
+        .cloned()
+        .collect()
+}
+
+fn authority_restart_args(arguments: &[String]) -> Vec<String> {
+    let mut args = strip_seat_mode_flags(arguments);
+    args.push("--take-over".to_string());
+    args
+}
+
+fn remote_restart_args(arguments: &[String]) -> Vec<String> {
+    let mut args = strip_seat_mode_flags(arguments);
+    args.push("--remote".to_string());
+    args
+}
+
+fn resolve_restart_executable(
+    appimage_env: Option<std::ffi::OsString>,
+    current_exe: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if let Some(raw) = appimage_env
+        && !raw.is_empty()
+        && raw.to_str().is_none_or(|text| !text.trim().is_empty())
+    {
+        let candidate = std::path::PathBuf::from(raw);
+        if candidate.is_absolute() && candidate.is_file() {
+            return candidate;
+        }
+    }
+    current_exe
+}
+
+fn build_restart_command(executable: &std::path::Path, args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new(executable);
+    vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd);
+    cmd.args(args);
+    cmd
+}
+
+fn restart_with_args(args: Vec<String>) -> Result<ExitCode, Failure> {
+    let current_exe = std::env::current_exe()
+        .map_err(|error| Failure::Message(format!("could not find this executable: {error}")))?;
+    let executable = resolve_restart_executable(std::env::var_os("APPIMAGE"), current_exe);
+    let status = build_restart_command(&executable, &args)
+        .status()
+        .map_err(|error| Failure::Message(format!("could not restart the client: {error}")))?;
+    Ok(if status.success() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
 }
 
 /// Restart this client so it resolves its seat again, preferring the home.
@@ -282,40 +410,13 @@ fn watch_home(home: &std::path::Path, offer: vibex_tui::HandoverOffer) {
 /// true when it was drawn, and a runtime that has started again since then must
 /// leave them with a working client rather than a refusal.
 fn restart_as_authority(arguments: &[String]) -> Result<ExitCode, Failure> {
-    let executable = std::env::current_exe()
-        .map_err(|error| Failure::Message(format!("could not find this executable: {error}")))?;
-    let status = std::process::Command::new(executable)
-        .args(arguments)
-        .arg("--take-over")
-        .status()
-        .map_err(|error| Failure::Message(format!("could not restart the client: {error}")))?;
-    Ok(if status.success() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    restart_with_args(authority_restart_args(arguments))
 }
 
 /// Restart this client in remote-attach mode after yielding authority of the
 /// home to a successor runtime.
 fn restart_as_remote(arguments: &[String]) -> Result<ExitCode, Failure> {
-    let executable = std::env::current_exe()
-        .map_err(|error| Failure::Message(format!("could not find this executable: {error}")))?;
-    let filtered = arguments
-        .iter()
-        .filter(|arg| !matches!(arg.as_str(), "--local" | "--take-over" | "--remote"))
-        .cloned()
-        .collect::<Vec<_>>();
-    let status = std::process::Command::new(executable)
-        .args(filtered)
-        .arg("--remote")
-        .status()
-        .map_err(|error| Failure::Message(format!("could not restart the client: {error}")))?;
-    Ok(if status.success() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    restart_with_args(remote_restart_args(arguments))
 }
 
 fn usage() -> String {
@@ -427,6 +528,239 @@ mod tests {
         match run(vec!["--wat".to_string()]) {
             Err(Failure::Message(text)) => assert!(text.contains("USAGE")),
             other => panic!("expected a usage error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn strip_seat_mode_flags_removes_prior_mode_flags_and_duplicates() {
+        let raw = vec![
+            "tui".to_string(),
+            "--home".to_string(),
+            "/var/lib/vibex".to_string(),
+            "--remote".to_string(),
+            "--channel".to_string(),
+            "preview".to_string(),
+            "--local".to_string(),
+            "--take-over".to_string(),
+            "--theme".to_string(),
+            "nord".to_string(),
+            "--take-over".to_string(),
+        ];
+        assert_eq!(
+            strip_seat_mode_flags(&raw),
+            vec![
+                "tui",
+                "--home",
+                "/var/lib/vibex",
+                "--channel",
+                "preview",
+                "--theme",
+                "nord",
+            ]
+        );
+        assert_eq!(
+            authority_restart_args(&raw),
+            vec![
+                "tui",
+                "--home",
+                "/var/lib/vibex",
+                "--channel",
+                "preview",
+                "--theme",
+                "nord",
+                "--take-over",
+            ]
+        );
+        assert_eq!(
+            remote_restart_args(&raw),
+            vec![
+                "tui",
+                "--home",
+                "/var/lib/vibex",
+                "--channel",
+                "preview",
+                "--theme",
+                "nord",
+                "--remote",
+            ]
+        );
+        // Repeated handover/yield cycles must not accumulate seat flags.
+        let cycled = authority_restart_args(&remote_restart_args(&authority_restart_args(&raw)));
+        assert_eq!(
+            cycled
+                .iter()
+                .filter(|arg| arg.as_str() == "--take-over")
+                .count(),
+            1
+        );
+        assert!(
+            !cycled
+                .iter()
+                .any(|arg| arg == "--local" || arg == "--remote")
+        );
+    }
+
+    #[test]
+    fn home_watch_guard_terminates_promptly_on_drop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let offer = vibex_tui::HandoverOffer::new();
+        let guard = watch_home_with_interval(
+            dir.path(),
+            offer.clone(),
+            std::time::Duration::from_secs(30),
+        );
+        // Let the worker enter the timed condvar wait.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        let started = std::time::Instant::now();
+        drop(guard);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "HomeWatchGuard drop waited for the full polling interval instead of waking immediately"
+        );
+        assert!(
+            !offer.is_available(),
+            "stopping before the first interval elapsed should not run a redundant probe"
+        );
+    }
+
+    #[test]
+    fn home_watch_guard_polls_while_alive_and_stops_after_drop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let offer = vibex_tui::HandoverOffer::new();
+        let guard = watch_home_with_interval(
+            dir.path(),
+            offer.clone(),
+            std::time::Duration::from_millis(15),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !offer.is_available() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            offer.is_available(),
+            "watch_home should publish availability when the home lock is free"
+        );
+
+        drop(guard);
+        offer.set_available(false);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !offer.is_available(),
+            "dropped HomeWatchGuard must not continue polling the home lock"
+        );
+    }
+
+    #[test]
+    fn resolve_restart_executable_prefers_valid_absolute_appimage_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let appimage = dir.path().join("Vibex.AppImage");
+        std::fs::write(&appimage, b"appimage").unwrap();
+        let dir_candidate = dir.path().join("appimage-dir");
+        std::fs::create_dir_all(&dir_candidate).unwrap();
+        let current_exe = dir.path().join("usr/bin/vibex");
+
+        assert_eq!(
+            resolve_restart_executable(
+                Some(appimage.clone().into_os_string()),
+                current_exe.clone()
+            ),
+            appimage
+        );
+        assert_eq!(
+            resolve_restart_executable(None, current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(Some(std::ffi::OsString::new()), current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(Some(std::ffi::OsString::from("   ")), current_exe.clone()),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(
+                Some(std::ffi::OsString::from("relative/Vibex.AppImage")),
+                current_exe.clone()
+            ),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(
+                Some(dir.path().join("missing.AppImage").into_os_string()),
+                current_exe.clone()
+            ),
+            current_exe
+        );
+        assert_eq!(
+            resolve_restart_executable(Some(dir_candidate.into_os_string()), current_exe.clone()),
+            current_exe
+        );
+    }
+
+    #[test]
+    fn restart_command_sanitizes_inherited_appimage_environment() {
+        let source = include_str!("main.rs");
+        let body = source
+            .split("fn build_restart_command(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn restart_with_args").next())
+            .expect("build_restart_command body");
+        assert!(
+            body.contains(
+                "vibex_core::process_environment::sanitize_inherited_appimage_environment(&mut cmd)"
+            ),
+            "build_restart_command must sanitize inherited AppImage environment"
+        );
+
+        let exe = std::path::Path::new("/opt/vibex/Vibex.AppImage");
+        let args = authority_restart_args(&["tui".to_string(), "--remote".to_string()]);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut cmd = build_restart_command(exe, &args);
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        let actual_args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            actual_args,
+            vec![
+                std::ffi::OsStr::new("tui"),
+                std::ffi::OsStr::new("--take-over")
+            ]
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::collections::BTreeMap;
+            use std::ffi::{OsStr, OsString};
+            use std::path::Path;
+
+            let app_dir = Path::new("/tmp/.mount_vibex-tui-test");
+            let inherited = BTreeMap::from([
+                (
+                    "PATH",
+                    OsString::from("/tmp/.mount_vibex-tui-test/usr/bin:/usr/bin"),
+                ),
+                (
+                    "LD_LIBRARY_PATH",
+                    OsString::from("/tmp/.mount_vibex-tui-test/usr/lib:/opt/host/lib"),
+                ),
+            ]);
+            vibex_core::process_environment::sanitize_appimage_environment(
+                &mut cmd,
+                app_dir,
+                |key| inherited.get(key).cloned(),
+            );
+            let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+            assert_eq!(
+                envs.get(OsStr::new("PATH")),
+                Some(&Some(OsStr::new("/usr/bin")))
+            );
+            assert_eq!(
+                envs.get(OsStr::new("LD_LIBRARY_PATH")),
+                Some(&Some(OsStr::new("/opt/host/lib")))
+            );
+            assert_eq!(envs.get(OsStr::new("APPIMAGE")), Some(&None));
+            assert_eq!(envs.get(OsStr::new("APPDIR")), Some(&None));
         }
     }
 }

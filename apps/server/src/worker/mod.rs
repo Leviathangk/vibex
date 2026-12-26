@@ -14,6 +14,8 @@
 
 mod config;
 mod engine;
+// `jobfs::write_private` is kept in `jobfs.rs` while `engine::write_meta` now uses atomic `write_private_new`.
+#[allow(dead_code)]
 mod jobfs;
 mod output;
 mod platform;
@@ -45,6 +47,7 @@ pub use platform::{HostPlatform, WorkerPlatform};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const WORKER_CLIENT_ID: &str = "vibex-compute-worker";
 const WORKER_STORE_FILE: &str = "runtimes.json";
+const WORKER_STORE_MAX_BYTES: u64 = 1024 * 1024;
 const WORKER_STORE_SCHEMA_VERSION: &str = "vibex-compute-worker-runtimes.v1";
 const WORKER_STATUS_SCHEMA_VERSION: &str = "vibex-compute-worker-status.v1";
 const WORKER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -505,13 +508,19 @@ impl WorkerStore {
     }
 
     pub fn load(&self) -> Result<Vec<WorkerRuntimeRecord>, VibexError> {
-        let raw = match std::fs::read(self.path()) {
+        let raw = match crate::read_regular_file_bounded(&self.path(), WORKER_STORE_MAX_BYTES) {
             Ok(raw) => raw,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => {
+            Err(crate::BoundedReadError::NotFound) => return Ok(Vec::new()),
+            Err(crate::BoundedReadError::NotRegularFile | crate::BoundedReadError::Io(_)) => {
                 return Err(VibexError::storage(
                     "worker_store_read_failed",
                     "the compute worker runtime list could not be read",
+                ));
+            }
+            Err(crate::BoundedReadError::TooLarge) => {
+                return Err(VibexError::storage(
+                    "worker_store_decode_failed",
+                    "the compute worker runtime list is not valid",
                 ));
             }
         };
@@ -599,7 +608,6 @@ fn create_private_dir(path: &Path) -> Result<(), VibexError> {
 /// created and is still narrowed by the umask, so the mode is also set
 /// explicitly on the open handle before anything is written.
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), VibexError> {
-    use std::io::Write as _;
     let write_failed = || {
         VibexError::storage(
             "worker_store_write_failed",
@@ -613,15 +621,31 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), VibexError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|_| write_failed())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| write_failed())?;
+    let file = options.open(path).map_err(|_| write_failed())?;
+    write_private_open_file(path, file, bytes).map_err(|_| write_failed())
+}
+
+fn write_private_open_file(
+    path: &Path,
+    mut file: std::fs::File,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(error) = result {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
     }
-    file.write_all(bytes).map_err(|_| write_failed())?;
-    file.sync_all().map_err(|_| write_failed())
+    Ok(())
 }
 
 fn resolve_worker_home(explicit: Option<PathBuf>) -> Result<PathBuf, VibexError> {
@@ -1016,3 +1040,132 @@ fn option_value(args: &[String], name: &str) -> Result<Option<String>, VibexErro
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod private_file_tests {
+    use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "vibex-worker-private-file-{label}-{}",
+            vibex_core::RequestId::new().as_str()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn write_private_file_writes_0600_and_rejects_existing_files_and_symlinks() {
+        let dir = scratch_dir("create-new");
+        let file_path = dir.join("runtimes.tmp");
+
+        write_private_file(&file_path, b"payload").expect("write new private file");
+        assert_eq!(std::fs::read(&file_path).expect("read written"), b"payload");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&file_path)
+                .expect("stat private file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // create_new(true) must reject overwriting an existing regular file without deleting it.
+        let existing_err = write_private_file(&file_path, b"overwrite")
+            .expect_err("existing regular file must be rejected");
+        assert_eq!(existing_err.code, "worker_store_write_failed");
+        assert_eq!(std::fs::read(&file_path).expect("still intact"), b"payload");
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("outside.txt");
+            std::fs::write(&target, b"keep-me").expect("write symlink target");
+            let live_link = dir.join("live-link.tmp");
+            std::os::unix::fs::symlink(&target, &live_link).expect("create live symlink");
+            assert!(write_private_file(&live_link, b"evil").is_err());
+            assert_eq!(std::fs::read(&target).expect("target intact"), b"keep-me");
+            assert!(
+                std::fs::symlink_metadata(&live_link)
+                    .expect("symlink untouched")
+                    .file_type()
+                    .is_symlink()
+            );
+
+            let dangling_link = dir.join("dangling-link.tmp");
+            std::os::unix::fs::symlink(dir.join("missing.txt"), &dangling_link)
+                .expect("create dangling symlink");
+            assert!(write_private_file(&dangling_link, b"evil").is_err());
+            assert!(!dir.join("missing.txt").exists());
+            assert!(
+                std::fs::symlink_metadata(&dangling_link)
+                    .expect("dangling symlink untouched")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_private_open_file_removes_partial_file_on_write_error() {
+        let dir = scratch_dir("cleanup-on-error");
+        let partial = dir.join("partial.tmp");
+
+        // Create the file, then reopen it read-only so write_all fails after open.
+        std::fs::File::create(&partial).expect("create partial file");
+        let read_only_handle = std::fs::File::open(&partial).expect("open read-only handle");
+
+        let err = write_private_open_file(&partial, read_only_handle, b"secret-data")
+            .expect_err("writing to read-only handle must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !partial.exists(),
+            "failed post-open write must remove the newly created partial file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_store_load_rejects_symlinks_dirs_and_oversized_files() {
+        let dir = scratch_dir("store-load-hardening");
+        let store = WorkerStore::new(dir.clone());
+        let store_path = store.path();
+
+        // Missing store returns empty Vec.
+        assert!(store.load().expect("missing store is empty").is_empty());
+
+        // Oversized file (> 1 MiB) maps to worker_store_decode_failed.
+        std::fs::write(&store_path, vec![b' '; WORKER_STORE_MAX_BYTES as usize + 1]).unwrap();
+        assert_eq!(store.load().unwrap_err().code, "worker_store_decode_failed");
+        std::fs::remove_file(&store_path).unwrap();
+
+        // Bad JSON maps to worker_store_decode_failed.
+        std::fs::write(&store_path, b"{not-json").unwrap();
+        assert_eq!(store.load().unwrap_err().code, "worker_store_decode_failed");
+        std::fs::remove_file(&store_path).unwrap();
+
+        // Directory at store path maps to worker_store_read_failed.
+        std::fs::create_dir(&store_path).unwrap();
+        assert_eq!(store.load().unwrap_err().code, "worker_store_read_failed");
+        std::fs::remove_dir(&store_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.join("outside-runtimes.json");
+            std::fs::write(
+                &outside,
+                format!(r#"{{"schemaVersion":"{WORKER_STORE_SCHEMA_VERSION}","runtimes":[]}}"#),
+            )
+            .unwrap();
+            symlink(&outside, &store_path).unwrap();
+            assert_eq!(store.load().unwrap_err().code, "worker_store_read_failed");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

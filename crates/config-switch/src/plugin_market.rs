@@ -3,9 +3,10 @@
 //! and version-switching engine for [`PluginConfigService`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,19 +20,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
 use vibex_core::{
-    InstalledPlugin, MarketIcon, PLUGIN_ADVISORIES_SCHEMA_VERSION, PLUGIN_CATALOG_MAX_AGE_MS,
-    PLUGIN_CATALOG_SCHEMA_VERSION, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES,
-    PLUGIN_MAX_THEME_ARCHIVE_BYTES, PluginActionKind, PluginActionStatus, PluginAdvisory,
-    PluginAutoUpdatePolicy, PluginCategory, PluginId, PluginInstallInspectRequest,
-    PluginInstallPlan, PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest,
-    PluginManifest, PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry,
-    PluginMarketSearchRequest, PluginMarketSearchResponse, PluginMarketSortOrder,
-    PluginMarketVersionInfo, PluginResolvedScreenshot, PluginSourceKind,
-    PluginSwitchVersionRequest, PluginThemePreviewPayload, PluginThemePreviewRequest,
-    PluginThemeSwatch, PluginTrustTier, PluginUpdateCandidate, PluginUpdateCheckResponse,
-    PluginUpdateRequest, PluginVersionRecord, VibexError, VibexResult, compute_plugin_update_delta,
-    extract_plugin_theme_swatch, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
-    is_valid_plugin_public_https_url, unix_timestamp_ms,
+    InstalledPlugin, MarketIcon, PLUGIN_ADVISORIES_SCHEMA_VERSION, PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES,
+    PLUGIN_BLOCKLIST_SCHEMA_VERSION, PLUGIN_CATALOG_MAX_AGE_MS, PLUGIN_CATALOG_SCHEMA_VERSION,
+    PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES, PLUGIN_MAX_THEME_ARCHIVE_BYTES,
+    PluginActionKind, PluginActionStatus, PluginAdvisory, PluginAdvisorySeverity,
+    PluginAutoUpdatePolicy, PluginBlockAction, PluginBlockMatch, PluginBlockTarget,
+    PluginBlocklist, PluginBlocklistDocument, PluginCategory, PluginId,
+    PluginInstallArchiveBytesRequest, PluginInstallInspectRequest, PluginInstallPlan,
+    PluginInstallRequest, PluginLifecycleState, PluginLocalAttachRequest, PluginManifest,
+    PluginMarketDetail, PluginMarketDetailRequest, PluginMarketEntry, PluginMarketSearchRequest,
+    PluginMarketSearchResponse, PluginMarketSortOrder, PluginMarketVersionInfo,
+    PluginResolvedScreenshot, PluginSourceKind, PluginSwitchVersionRequest,
+    PluginThemePreviewPayload, PluginThemePreviewRequest, PluginThemeSwatch, PluginTrustTier,
+    PluginUpdateCandidate, PluginUpdateCheckResponse, PluginUpdateRequest, PluginVersionRecord,
+    VibexError, VibexResult, compute_plugin_update_delta, extract_plugin_theme_swatch,
+    is_safe_plugin_relative_path, is_safe_plugin_svg_bytes, is_valid_plugin_public_https_url,
+    unix_timestamp_ms,
 };
 use vibex_db::PluginRepository;
 
@@ -43,11 +47,19 @@ use crate::plugin::{
     rewrite_markdown_relative_images, sha256_hex, sync_plugin_layer1_resources,
     theme_json_contains_slug, validate_plugin_theme_json,
 };
+use crate::plugin_mcp_pool::PluginMcpSessionPool;
 
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ADVISORIES_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BLOCKLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 1024;
 const MAX_README_FETCH_BYTES: usize = 256 * 1024;
+const MAX_README_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_THEME_SWATCH_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PREVIEW_MARKER_BYTES: usize = 64 * 1024;
+const MAX_PREVIEW_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_VERIFIED_CACHE_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_VERIFIED_CACHE_SIG_BYTES: usize = 16 * 1024;
 const MAX_REDIRECT_HOPS: usize = 5;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -56,6 +68,7 @@ const MAX_SEARCH_LIMIT: usize = 50;
 const CATALOG_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 const STALE_FALLBACK_RETRY_BACKOFF: Duration = Duration::from_secs(15);
 const ADVISORY_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
+const BLOCKLIST_MEMORY_CACHE_TTL: Duration = Duration::from_secs(300);
 
 fn shared_marketplace_http_client() -> VibexResult<&'static Client> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
@@ -95,24 +108,433 @@ struct CachedAdvisoriesEntry {
     fetched_at: Instant,
 }
 
+#[derive(Clone)]
+struct CachedBlocklistEntry {
+    blocklist: PluginBlocklist,
+    stale: bool,
+    fetched_at: Instant,
+}
+
 struct MarketCacheSlot {
     catalog: Mutex<Option<CachedCatalogEntry>>,
     advisories: Mutex<Option<CachedAdvisoriesEntry>>,
+    blocklist: Mutex<Option<CachedBlocklistEntry>>,
+}
+
+impl MarketCacheSlot {
+    fn is_expired_or_empty(&self) -> bool {
+        let catalog_expired = match self.catalog.try_lock() {
+            Ok(guard) => match &*guard {
+                None => true,
+                Some(cached) => {
+                    let ttl = if cached.stale {
+                        STALE_FALLBACK_RETRY_BACKOFF
+                    } else {
+                        CATALOG_MEMORY_CACHE_TTL
+                    };
+                    cached.fetched_at.elapsed() >= ttl
+                }
+            },
+            Err(_) => false,
+        };
+        if !catalog_expired {
+            return false;
+        }
+        let advisories_expired = match self.advisories.try_lock() {
+            Ok(guard) => match &*guard {
+                None => true,
+                Some(cached) => cached.fetched_at.elapsed() >= ADVISORY_MEMORY_CACHE_TTL,
+            },
+            Err(_) => false,
+        };
+        if !advisories_expired {
+            return false;
+        }
+        match self.blocklist.try_lock() {
+            Ok(guard) => match &*guard {
+                None => true,
+                Some(cached) => {
+                    let ttl = if cached.stale {
+                        STALE_FALLBACK_RETRY_BACKOFF
+                    } else {
+                        BLOCKLIST_MEMORY_CACHE_TTL
+                    };
+                    cached.fetched_at.elapsed() >= ttl
+                }
+            },
+            Err(_) => false,
+        }
+    }
+}
+
+const MARKET_CACHE_SLOT_SOFT_LIMIT: usize = 32;
+const MARKET_CACHE_SLOT_HARD_LIMIT: usize = 64;
+
+fn market_cache_slots() -> &'static Mutex<HashMap<MarketCacheKey, Arc<MarketCacheSlot>>> {
+    static SLOTS: OnceLock<Mutex<HashMap<MarketCacheKey, Arc<MarketCacheSlot>>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn market_cache_slot(key: &MarketCacheKey) -> Arc<MarketCacheSlot> {
-    static SLOTS: OnceLock<Mutex<HashMap<MarketCacheKey, Arc<MarketCacheSlot>>>> = OnceLock::new();
-    let map = SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let map = market_cache_slots();
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(key.clone())
-        .or_insert_with(|| {
-            Arc::new(MarketCacheSlot {
-                catalog: Mutex::new(None),
-                advisories: Mutex::new(None),
-            })
-        })
-        .clone()
+    if let Some(existing) = guard.get(key) {
+        return existing.clone();
+    }
+    if guard.len() >= MARKET_CACHE_SLOT_SOFT_LIMIT {
+        guard.retain(|_, slot| Arc::strong_count(slot) > 1 || !slot.is_expired_or_empty());
+    }
+    if guard.len() >= MARKET_CACHE_SLOT_HARD_LIMIT {
+        guard.retain(|_, slot| Arc::strong_count(slot) > 1);
+    }
+    let slot = Arc::new(MarketCacheSlot {
+        catalog: Mutex::new(None),
+        advisories: Mutex::new(None),
+        blocklist: Mutex::new(None),
+    });
+    guard.insert(key.clone(), slot.clone());
+    slot
+}
+
+static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_unique_cache_temp(path: &Path, file_name: &str) -> std::io::Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                        drop(file);
+                        let _ = fs::remove_file(&candidate);
+                        return Err(err);
+                    }
+                }
+                return Ok((candidate, file));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "failed to allocate unique temporary cache file for {}",
+            path.display()
+        ),
+    ))
+}
+
+#[cfg(not(windows))]
+fn rename_cache_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
+
+#[cfg(windows)]
+fn rename_cache_file_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0u64;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if fs::symlink_metadata(to).is_ok_and(|meta| meta.is_dir()) {
+                    return Err(err);
+                }
+                let retryable = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(32);
+                if !retryable || attempt >= 32 {
+                    return Err(err);
+                }
+                if err.kind() == std::io::ErrorKind::AlreadyExists {
+                    let _ = fs::remove_file(to);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(attempt.min(10)));
+            }
+        }
+    }
+}
+
+fn write_cache_file_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache path has no file name",
+            )
+        })?;
+    if let Some(parent) = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && *p != Path::new("."))
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let (tmp, mut file) = create_unique_cache_temp(path, &file_name)?;
+    let write_result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = rename_cache_file_replacing(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+#[derive(Debug)]
+enum BoundedFileReadError {
+    Io(std::io::Error),
+    TooLarge { max_bytes: usize },
+}
+
+impl std::fmt::Display for BoundedFileReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::TooLarge { max_bytes } => {
+                write!(f, "file exceeded {max_bytes}-byte safety ceiling")
+            }
+        }
+    }
+}
+
+fn read_opened_regular_file_bounded(
+    file: File,
+    fstat: &fs::Metadata,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedFileReadError::TooLarge { max_bytes });
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(BoundedFileReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedFileReadError::TooLarge { max_bytes });
+    }
+    Ok(bytes)
+}
+
+/// Reads an internal cache or plugin file without following symlinks, verifying
+/// `O_NOFOLLOW` and Unix `(dev, ino)` identity against `symlink_metadata`.
+fn read_regular_file_nofollow_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    let lstat = fs::symlink_metadata(path).map_err(BoundedFileReadError::Io)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        )));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(path).map_err(BoundedFileReadError::Io)?;
+    let fstat = file.metadata().map_err(BoundedFileReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedFileReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    read_opened_regular_file_bounded(file, &fstat, max_bytes)
+}
+
+/// Reads a user-supplied regular file (allowing symlinks chosen by the user)
+/// while enforcing a strict byte ceiling and Unix `(dev, ino)` match.
+fn read_user_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    let meta = fs::metadata(path).map_err(BoundedFileReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        )));
+    }
+    let file = File::open(path).map_err(BoundedFileReadError::Io)?;
+    let fstat = file.metadata().map_err(BoundedFileReadError::Io)?;
+    if !fstat.is_file() {
+        return Err(BoundedFileReadError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened handle is not a regular file",
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (meta.dev(), meta.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(BoundedFileReadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file changed concurrently while opening",
+            )));
+        }
+    }
+    read_opened_regular_file_bounded(file, &fstat, max_bytes)
+}
+
+/// Reads an installed plugin resource confined inside `install_dir` without
+/// symlink traversal or `canonicalize` -> `open` TOCTOU.
+fn read_confined_installed_file_nofollow_bounded(
+    install_dir: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if !is_safe_plugin_relative_path(rel_path) {
+        return None;
+    }
+    let candidate = install_dir.join(rel_path);
+    let lstat = fs::symlink_metadata(&candidate).ok()?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(install_dir).ok()?;
+    let canonical_file = fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    let canonical_meta = fs::symlink_metadata(&canonical_file).ok()?;
+    if canonical_meta.file_type().is_symlink() || !canonical_meta.file_type().is_file() {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(&candidate).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if !file_meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let opened_id = (file_meta.dev(), file_meta.ino());
+        if opened_id != (lstat.dev(), lstat.ino())
+            || opened_id != (canonical_meta.dev(), canonical_meta.ino())
+        {
+            return None;
+        }
+    }
+    read_opened_regular_file_bounded(file, &file_meta, max_bytes).ok()
+}
+
+fn read_local_archive_bytes(local_path: &Path) -> VibexResult<Vec<u8>> {
+    read_user_regular_file_bounded(local_path, PLUGIN_MAX_THEME_ARCHIVE_BYTES as usize).map_err(
+        |err| match err {
+            BoundedFileReadError::TooLarge { max_bytes } => VibexError::validation(
+                "plugin_archive_unsafe",
+                format!(
+                    "local archive `{}` exceeded {max_bytes}-byte safety ceiling",
+                    local_path.display()
+                ),
+            ),
+            BoundedFileReadError::Io(err) => VibexError::validation(
+                "plugin_archive_unreadable",
+                format!("failed to read archive `{}`: {err}", local_path.display()),
+            ),
+        },
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +547,62 @@ struct SignedCatalogDocument {
     generated_at_ms: i64,
     #[serde(default, deserialize_with = "deserialize_lenient_catalog_entries")]
     entries: Vec<SignedCatalogItem>,
+    /// Optional inline official marketplace blocklist rules shipped directly
+    /// inside `catalog.v1.json` and unioned with standalone signed
+    /// `blocklist.v1.json`.
+    #[serde(default)]
+    blocklist: PluginBlocklist,
+}
+
+fn match_catalog_item_blocklist(
+    blocklist: &PluginBlocklist,
+    item: &SignedCatalogItem,
+) -> Option<PluginBlockMatch> {
+    if blocklist.is_empty() {
+        return None;
+    }
+    let mut urls: Vec<&str> = Vec::new();
+    if let Some(repo) = item.entry.repository_url.as_deref() {
+        urls.push(repo);
+    }
+    if let Some(repo) = item.manifest.repository.as_deref() {
+        urls.push(repo);
+    }
+    if let Some(readme) = item.readme_url.as_deref() {
+        urls.push(readme);
+    }
+    for v in &item.versions {
+        if !v.download_url.trim().is_empty() {
+            urls.push(v.download_url.as_str());
+        }
+    }
+    blocklist.match_target(&PluginBlockTarget {
+        plugin_id: item.entry.plugin_id.as_str(),
+        publisher: Some(item.entry.publisher.as_str()),
+        manifest_publisher: Some(item.manifest.publisher.as_str()),
+        repository_urls: &urls,
+    })
+}
+
+fn match_manifest_blocklist(
+    blocklist: &PluginBlocklist,
+    manifest: &PluginManifest,
+    extra_urls: &[&str],
+) -> Option<PluginBlockMatch> {
+    if blocklist.is_empty() {
+        return None;
+    }
+    let mut urls: Vec<&str> = Vec::with_capacity(extra_urls.len() + 1);
+    if let Some(repo) = manifest.repository.as_deref() {
+        urls.push(repo);
+    }
+    urls.extend_from_slice(extra_urls);
+    blocklist.match_target(&PluginBlockTarget {
+        plugin_id: manifest.id.as_str(),
+        publisher: Some(manifest.publisher.as_str()),
+        manifest_publisher: Some(manifest.publisher.as_str()),
+        repository_urls: &urls,
+    })
 }
 
 /// Deserializes catalog plugin entries one by one so a single malformed or
@@ -163,6 +641,10 @@ struct SignedCatalogItem {
     manifest: PluginManifest,
     #[serde(default)]
     icon_url: Option<String>,
+    #[serde(default)]
+    icon_light_url: Option<String>,
+    #[serde(default)]
+    icon_dark_url: Option<String>,
     #[serde(default)]
     readme_url: Option<String>,
     #[serde(default)]
@@ -236,14 +718,19 @@ impl PluginConfigService {
         req: PluginMarketSearchRequest,
     ) -> VibexResult<PluginMarketSearchResponse> {
         let force_refresh = req.force_refresh;
-        let loaded = std::thread::scope(|s| {
+        let (loaded, standalone_blocklist) = std::thread::scope(|s| {
             let adv_handle = s.spawn(|| {
                 let _ = self.refresh_advisories_and_quarantine_cached(force_refresh);
             });
+            let bl_handle = s.spawn(|| self.load_verified_blocklist_cached(force_refresh));
             let cat_res = self.load_verified_catalog_cached(force_refresh);
             let _ = adv_handle.join();
-            cat_res
-        })?;
+            let blocklist = bl_handle.join().unwrap_or_default();
+            (cat_res, blocklist)
+        });
+        let loaded = loaded?;
+        let mut effective_blocklist = standalone_blocklist;
+        effective_blocklist.merge(&loaded.doc.blocklist);
 
         let query_lower = req.query.trim().to_ascii_lowercase();
         let publisher_filter = req
@@ -257,6 +744,9 @@ impl PluginConfigService {
             .entries
             .into_iter()
             .filter(|item| {
+                if match_catalog_item_blocklist(&effective_blocklist, item).is_some() {
+                    return false;
+                }
                 if let Some(cat) = req.category
                     && cat != PluginCategory::All
                     && item.entry.category != cat
@@ -325,16 +815,15 @@ impl PluginConfigService {
 
         match req.sort {
             PluginMarketSortOrder::Popular => matched.sort_by(|(_, a), (_, b)| {
-                b.stars
-                    .cmp(&a.stars)
-                    .then_with(|| b.downloads.cmp(&a.downloads))
+                b.downloads
+                    .cmp(&a.downloads)
                     .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
                     .then_with(|| a.plugin_id.cmp(&b.plugin_id))
             }),
             PluginMarketSortOrder::RecentlyUpdated => matched.sort_by(|(_, a), (_, b)| {
                 b.updated_at_ms
                     .cmp(&a.updated_at_ms)
-                    .then_with(|| b.stars.cmp(&a.stars))
+                    .then_with(|| b.downloads.cmp(&a.downloads))
                     .then_with(|| a.plugin_id.cmp(&b.plugin_id))
             }),
             PluginMarketSortOrder::Newest => matched.sort_by(|(a_first, a), (b_first, b)| {
@@ -383,6 +872,7 @@ impl PluginConfigService {
     ) -> VibexResult<PluginMarketDetail> {
         let loaded = self.load_verified_catalog_cached(false)?;
         let _ = self.refresh_advisories_and_quarantine_cached(false);
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
 
         let item = loaded
             .doc
@@ -398,6 +888,9 @@ impl PluginConfigService {
                     ),
                 )
             })?;
+        if let Some(hit) = match_catalog_item_blocklist(&blocklist, &item) {
+            return Err(hit.to_error(req.plugin_id.as_str()));
+        }
 
         let conn = self.open_migrated_db()?;
         let advisories = PluginRepository::list_advisories_for_plugin(&conn, &req.plugin_id)?;
@@ -435,7 +928,9 @@ impl PluginConfigService {
         let fetch_markdown_with_mirrors = |url: &str| -> Option<String> {
             let url_digest = sha256_hex(url.as_bytes());
             let cache_file = readme_cache_dir.join(format!("{}.md", &url_digest[..16]));
-            if let Ok(cached_raw) = fs::read_to_string(&cache_file)
+            if let Ok(cached_bytes) =
+                read_regular_file_nofollow_bounded(&cache_file, MAX_README_CACHE_BYTES)
+                && let Ok(cached_raw) = String::from_utf8(cached_bytes)
                 && !cached_raw.trim().is_empty()
             {
                 return Some(cached_raw);
@@ -450,8 +945,7 @@ impl PluginConfigService {
                         }),
                         None => raw,
                     };
-                    let _ = fs::create_dir_all(&readme_cache_dir);
-                    let _ = fs::write(&cache_file, &rendered);
+                    let _ = write_cache_file_atomic(&cache_file, rendered.as_bytes());
                     return Some(rendered);
                 }
             }
@@ -537,92 +1031,93 @@ impl PluginConfigService {
             return None;
         }
         let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
-        let theme_path = install_dir.join(theme_rel);
-        let raw = fs::read_to_string(&theme_path).ok()?;
-        let doc: Value = serde_json::from_str(&raw).ok()?;
+        let bytes = read_confined_installed_file_nofollow_bounded(
+            &install_dir,
+            theme_rel,
+            MAX_THEME_SWATCH_BYTES,
+        )?;
+        let doc: Value = serde_json::from_slice(&bytes).ok()?;
         extract_plugin_theme_swatch(&doc)
     }
 
-    fn load_installed_plugin_icon(&self, plugin_id: &PluginId) -> Option<MarketIcon> {
-        let conn = self.open_migrated_db().ok()?;
-        let plugin = PluginRepository::get_plugin(&conn, plugin_id).ok()??;
-        let icon_rel = plugin.manifest.icon.as_deref()?.trim();
+    fn load_confined_installed_icon_asset(
+        install_dir: &Path,
+        rel_path: Option<&str>,
+    ) -> Option<(String, Vec<u8>)> {
+        let icon_rel = rel_path?.trim();
         if icon_rel.is_empty() || !is_safe_plugin_relative_path(icon_rel) {
             return None;
         }
-        let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
-        let candidate = install_dir.join(icon_rel);
-        let meta = fs::symlink_metadata(&candidate).ok()?;
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || meta.len() == 0
-            || meta.len() > PLUGIN_MAX_ICON_BYTES
-        {
-            return None;
-        }
-        let canonical_root = fs::canonicalize(&install_dir).ok()?;
-        let canonical_file = fs::canonicalize(&candidate).ok()?;
-        if !canonical_file.starts_with(&canonical_root) {
-            return None;
-        }
-        let bytes = fs::read(&canonical_file).ok()?;
-        if bytes.is_empty() || (bytes.len() as u64) > PLUGIN_MAX_ICON_BYTES {
+        let bytes = read_confined_installed_file_nofollow_bounded(
+            install_dir,
+            icon_rel,
+            PLUGIN_MAX_ICON_BYTES as usize,
+        )?;
+        if bytes.is_empty() {
             return None;
         }
         let mime = sniff_icon_mime(&bytes)?;
         if mime == "image/svg+xml" && !is_safe_plugin_svg_bytes(&bytes) {
             return None;
         }
-        Some(MarketIcon {
-            mime: Some(mime.to_owned()),
-            bytes,
-        })
+        Some((mime.to_owned(), bytes))
     }
 
-    pub fn get_plugin_market_icon(&self, plugin_id: &PluginId) -> VibexResult<MarketIcon> {
-        // Prefer the locally installed package icon when present so Installed
-        // cards, Detail headers, offline installs, and LocalDev / AI-authored
-        // plugins render their own icon immediately without hitting the network.
-        if let Some(local_icon) = self.load_installed_plugin_icon(plugin_id) {
-            return Ok(local_icon);
-        }
-
-        let loaded = self.load_verified_catalog()?;
-        let item = loaded
-            .doc
-            .entries
-            .into_iter()
-            .find(|item| &item.entry.plugin_id == plugin_id)
-            .ok_or_else(|| {
-                VibexError::validation(
-                    "plugin_market_not_found",
-                    format!("plugin `{plugin_id}` was not found in the marketplace catalog"),
-                )
-            })?;
-
-        let Some(icon_url) = item.icon_url else {
-            return Ok(MarketIcon {
-                mime: None,
-                bytes: Vec::new(),
-            });
+    fn load_installed_plugin_icon(&self, plugin_id: &PluginId) -> Option<MarketIcon> {
+        let conn = self.open_migrated_db().ok()?;
+        let plugin = PluginRepository::get_plugin(&conn, plugin_id).ok()??;
+        let install_dir = self.resolve_plugin_install_dir(plugin_id).ok()??;
+        let default =
+            Self::load_confined_installed_icon_asset(&install_dir, plugin.manifest.icon.as_deref());
+        let light = Self::load_confined_installed_icon_asset(
+            &install_dir,
+            plugin.manifest.icon_light.as_deref(),
+        );
+        let dark = Self::load_confined_installed_icon_asset(
+            &install_dir,
+            plugin.manifest.icon_dark.as_deref(),
+        );
+        let (mime, bytes) = default
+            .or_else(|| dark.clone())
+            .or_else(|| light.clone())
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (light_mime, light_bytes) = light
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (dark_mime, dark_bytes) = dark
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let icon = MarketIcon {
+            mime,
+            bytes,
+            light_mime,
+            light_bytes,
+            dark_mime,
+            dark_bytes,
         };
+        (!icon.is_empty()).then_some(icon)
+    }
 
+    fn fetch_cached_catalog_icon_url(
+        &self,
+        plugin_id: &PluginId,
+        icon_url: &str,
+    ) -> VibexResult<(String, Vec<u8>)> {
         let url_digest = sha256_hex(icon_url.as_bytes());
         let icon_cache_dir = self.cache_root().join("icons");
         let cache_bin =
             icon_cache_dir.join(format!("{}-{}.bin", plugin_id.as_str(), &url_digest[..12]));
-        if let Ok(cached_bytes) = fs::read(&cache_bin)
+        if let Ok(cached_bytes) =
+            read_regular_file_nofollow_bounded(&cache_bin, PLUGIN_MAX_ICON_BYTES as usize)
             && let Some(mime) = sniff_icon_mime(&cached_bytes)
         {
-            return Ok(MarketIcon {
-                mime: Some(mime.to_owned()),
-                bytes: cached_bytes,
-            });
+            return Ok((mime.to_owned(), cached_bytes));
         }
 
         let mut last_err: Option<VibexError> = None;
         let mut fetched_bytes: Option<Vec<u8>> = None;
-        for candidate in raw_preview_mirror_bases(&icon_url) {
+        for candidate in raw_preview_mirror_bases(icon_url) {
             match self.fetch_public_bytes(&candidate, PLUGIN_MAX_ICON_BYTES as usize) {
                 Ok(b) => {
                     fetched_bytes = Some(b);
@@ -642,11 +1137,79 @@ impl PluginConfigService {
                 "marketplace icon did not match an allowed image format (png/jpeg/webp/gif/svg)",
             )
         })?;
-        let _ = fs::create_dir_all(&icon_cache_dir);
-        let _ = fs::write(&cache_bin, &bytes);
+        let _ = write_cache_file_atomic(&cache_bin, &bytes);
+        Ok((mime.to_owned(), bytes))
+    }
+
+    pub fn get_plugin_market_icon(&self, plugin_id: &PluginId) -> VibexResult<MarketIcon> {
+        // Prefer the locally installed package icon when present so Installed
+        // cards, Detail headers, offline installs, and LocalDev / AI-authored
+        // plugins render their own icon immediately without hitting the network.
+        if let Some(local_icon) = self.load_installed_plugin_icon(plugin_id) {
+            return Ok(local_icon);
+        }
+
+        let loaded = self.load_verified_catalog()?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
+        let item = loaded
+            .doc
+            .entries
+            .into_iter()
+            .find(|item| &item.entry.plugin_id == plugin_id)
+            .ok_or_else(|| {
+                VibexError::validation(
+                    "plugin_market_not_found",
+                    format!("plugin `{plugin_id}` was not found in the marketplace catalog"),
+                )
+            })?;
+        if let Some(hit) = match_catalog_item_blocklist(&blocklist, &item) {
+            return Err(hit.to_error(plugin_id.as_str()));
+        }
+
+        let default_res = item
+            .icon_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|url| self.fetch_cached_catalog_icon_url(plugin_id, url));
+        let light_opt = item
+            .icon_light_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|url| self.fetch_cached_catalog_icon_url(plugin_id, url).ok());
+        let dark_opt = item
+            .icon_dark_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|url| self.fetch_cached_catalog_icon_url(plugin_id, url).ok());
+
+        let default_opt = match default_res {
+            Some(Ok(v)) => Some(v),
+            Some(Err(err)) if light_opt.is_none() && dark_opt.is_none() => return Err(err),
+            _ => None,
+        };
+
+        let (mime, bytes) = default_opt
+            .or_else(|| dark_opt.clone())
+            .or_else(|| light_opt.clone())
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (light_mime, light_bytes) = light_opt
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+        let (dark_mime, dark_bytes) = dark_opt
+            .map(|(m, b)| (Some(m), b))
+            .unwrap_or((None, Vec::new()));
+
         Ok(MarketIcon {
-            mime: Some(mime.to_owned()),
+            mime,
             bytes,
+            light_mime,
+            light_bytes,
+            dark_mime,
+            dark_bytes,
         })
     }
 
@@ -665,8 +1228,7 @@ impl PluginConfigService {
         max_bytes: usize,
     ) -> VibexResult<Vec<u8>> {
         let archive_cache = self.cached_marketplace_archive_path(plugin_id, version);
-        if let Ok(cached) = fs::read(&archive_cache)
-            && cached.len() <= max_bytes
+        if let Ok(cached) = read_regular_file_nofollow_bounded(&archive_cache, max_bytes)
             && sha256_hex(&cached).eq_ignore_ascii_case(expected_sha256)
         {
             return Ok(cached);
@@ -682,11 +1244,8 @@ impl PluginConfigService {
                 .map_err(|_| first_err)?,
             Err(err) => return Err(err),
         };
-        if sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256)
-            && let Some(parent) = archive_cache.parent()
-            && fs::create_dir_all(parent).is_ok()
-        {
-            let _ = fs::write(&archive_cache, &bytes);
+        if sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha256) {
+            let _ = write_cache_file_atomic(&archive_cache, &bytes);
         }
         Ok(bytes)
     }
@@ -702,10 +1261,13 @@ impl PluginConfigService {
             .join(&version_info.version);
         let marker_path = preview_dir.join(".vibex-preview-sha256");
         let manifest_path = preview_dir.join("vibex-plugin.json");
-        if let Ok(marker) = fs::read_to_string(&marker_path)
+        if let Ok(marker_bytes) =
+            read_regular_file_nofollow_bounded(&marker_path, MAX_PREVIEW_MARKER_BYTES)
+            && let Ok(marker) = std::str::from_utf8(&marker_bytes)
             && marker.trim().eq_ignore_ascii_case(&version_info.sha256)
-            && let Ok(raw_manifest) = fs::read_to_string(&manifest_path)
-            && let Ok(manifest) = serde_json::from_str::<PluginManifest>(&raw_manifest)
+            && let Ok(manifest_bytes) =
+                read_regular_file_nofollow_bounded(&manifest_path, MAX_PREVIEW_MANIFEST_BYTES)
+            && let Ok(manifest) = serde_json::from_slice::<PluginManifest>(&manifest_bytes)
         {
             return Ok((preview_dir, manifest));
         }
@@ -740,7 +1302,7 @@ impl PluginConfigService {
             copy_dir_recursive(&staged.package_root, &preview_dir)?;
         }
         let _ = fs::remove_dir_all(&staged.stage_root);
-        let _ = fs::write(&marker_path, &version_info.sha256);
+        let _ = write_cache_file_atomic(&marker_path, version_info.sha256.as_bytes());
         Ok((preview_dir, manifest))
     }
 
@@ -818,10 +1380,7 @@ impl PluginConfigService {
             if require_safe_svg && !vibex_core::is_safe_plugin_svg_bytes(&bytes) {
                 continue;
             }
-            if let Some(parent) = dest.parent()
-                && fs::create_dir_all(parent).is_ok()
-                && fs::write(&dest, &bytes).is_ok()
-            {
+            if write_cache_file_atomic(&dest, &bytes).is_ok() {
                 staged_any = true;
             }
         }
@@ -833,6 +1392,7 @@ impl PluginConfigService {
         req: PluginThemePreviewRequest,
     ) -> VibexResult<PluginThemePreviewPayload> {
         let loaded = self.load_verified_catalog()?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
         let item = loaded
             .doc
             .entries
@@ -847,6 +1407,9 @@ impl PluginConfigService {
                     ),
                 )
             })?;
+        if let Some(hit) = match_catalog_item_blocklist(&blocklist, &item) {
+            return Err(hit.to_error(req.plugin_id.as_str()));
+        }
 
         let requested_slug = req.theme_slug.trim();
 
@@ -996,6 +1559,7 @@ impl PluginConfigService {
             )
         })?;
         let loaded = self.load_verified_catalog_cached(false)?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
         let item = loaded
             .doc
             .entries
@@ -1007,6 +1571,9 @@ impl PluginConfigService {
                     format!("plugin `{plugin_id}` was not found in the marketplace catalog"),
                 )
             })?;
+        if let Some(hit) = match_catalog_item_blocklist(&blocklist, &item) {
+            return Err(hit.to_error(plugin_id.as_str()));
+        }
 
         let selected_version = select_market_version(&item.versions, req.version.as_deref())?;
         let mut manifest = item.manifest.clone();
@@ -1063,12 +1630,7 @@ impl PluginConfigService {
                 PluginTrustTier::LocalDev,
             )
         } else if local_path.is_file() {
-            let bytes = fs::read(&local_path).map_err(|err| {
-                VibexError::validation(
-                    "plugin_archive_unreadable",
-                    format!("failed to read archive `{}`: {err}", local_path.display()),
-                )
-            })?;
+            let bytes = read_local_archive_bytes(&local_path)?;
             let staged = self.stage_archive_bytes(&bytes, None)?;
             (
                 staged.manifest.clone(),
@@ -1085,6 +1647,19 @@ impl PluginConfigService {
                 PluginTrustTier::Community,
             )
         };
+
+        let quarantine_only = local_path.is_dir();
+        let extra_urls: Vec<&str> = if local_path.is_dir() || local_path.is_file() {
+            Vec::new()
+        } else {
+            vec![trimmed]
+        };
+        self.assert_not_blocked_by_market_blocklist(
+            &manifest,
+            &extra_urls,
+            quarantine_only,
+            false,
+        )?;
 
         let existing = PluginRepository::get_plugin(conn, &manifest.id)?;
         let update_delta = existing
@@ -1124,12 +1699,7 @@ impl PluginConfigService {
                 });
             }
             let (archive_bytes, source_kind, trust_tier) = if local_path.is_file() {
-                let bytes = fs::read(&local_path).map_err(|err| {
-                    VibexError::validation(
-                        "plugin_archive_unreadable",
-                        format!("failed to read `{}`: {err}", local_path.display()),
-                    )
-                })?;
+                let bytes = read_local_archive_bytes(&local_path)?;
                 (
                     bytes,
                     PluginSourceKind::LocalDirectory,
@@ -1165,6 +1735,7 @@ impl PluginConfigService {
             )
         })?;
         let loaded = self.load_verified_catalog_cached(false)?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
         let item = loaded
             .doc
             .entries
@@ -1176,6 +1747,9 @@ impl PluginConfigService {
                     format!("plugin `{plugin_id}` was not found in the marketplace catalog"),
                 )
             })?;
+        if let Some(hit) = match_catalog_item_blocklist(&blocklist, &item) {
+            return Err(hit.to_error(plugin_id.as_str()));
+        }
         let version_info = select_market_version(&item.versions, req.version.as_deref())?;
         if version_info.withdrawn {
             return Err(VibexError::validation(
@@ -1239,6 +1813,76 @@ impl PluginConfigService {
         )
     }
 
+    /// Installs a plugin from raw `.vbxpkg` / `.vbx` / `.zip` / `.tar.gz`
+    /// archive bytes uploaded by a local or remote client.
+    pub fn install_plugin_archive_bytes(
+        &self,
+        req: PluginInstallArchiveBytesRequest,
+        idempotency_key: Option<&str>,
+    ) -> VibexResult<InstalledPlugin> {
+        let trimmed_b64 = req.archive_base64.trim();
+        if trimmed_b64.is_empty() {
+            return Err(VibexError::validation(
+                "plugin_archive_empty",
+                "plugin archive payload is empty",
+            ));
+        }
+        // Reject oversized base64 payloads before allocating decoded bytes.
+        let max_b64_len = PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(16);
+        if trimmed_b64.len() > max_b64_len {
+            return Err(VibexError::validation(
+                "plugin_archive_too_large",
+                format!(
+                    "plugin archive exceeds the maximum upload size of {} bytes",
+                    PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES
+                ),
+            ));
+        }
+        let archive_bytes = BASE64_STANDARD.decode(trimmed_b64).map_err(|_| {
+            VibexError::validation(
+                "plugin_archive_invalid_base64",
+                "plugin archive payload is not valid base64",
+            )
+        })?;
+        if archive_bytes.is_empty() {
+            return Err(VibexError::validation(
+                "plugin_archive_empty",
+                "plugin archive payload is empty",
+            ));
+        }
+        if archive_bytes.len() > PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES {
+            return Err(VibexError::validation(
+                "plugin_archive_too_large",
+                format!(
+                    "plugin archive exceeds the maximum upload size of {} bytes",
+                    PLUGIN_ARCHIVE_UPLOAD_MAX_BYTES
+                ),
+            ));
+        }
+        let sanitized_name = req
+            .file_name
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or("uploaded.vbxpkg");
+        self.install_from_verified_archive(
+            &archive_bytes,
+            None,
+            None,
+            None,
+            PluginSourceKind::LocalDirectory,
+            PluginTrustTier::LocalDev,
+            Some(format!("upload://{sanitized_name}")),
+            false,
+            &req.approved_permissions,
+            idempotency_key,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn install_from_verified_archive(
         &self,
@@ -1277,6 +1921,8 @@ impl PluginConfigService {
             ));
         }
         ensure_vibex_compatible(&staged.manifest)?;
+        let extra_urls: Vec<&str> = source_uri.as_deref().into_iter().collect();
+        self.assert_not_blocked_by_market_blocklist(&staged.manifest, &extra_urls, false, false)?;
 
         let mut conn = self.open_migrated_db()?;
         assert_not_blocked_by_advisory(&conn, &staged.manifest.id, &staged.manifest.version)?;
@@ -1378,7 +2024,9 @@ impl PluginConfigService {
     pub fn check_plugin_updates(&self) -> VibexResult<PluginUpdateCheckResponse> {
         let blocked_by_advisory = self.refresh_advisories_and_quarantine_cached(true)?;
         let loaded = self.load_verified_catalog_cached(true)?;
-        let candidates = self.compute_update_candidates_from_catalog(loaded.doc.entries)?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
+        let candidates =
+            self.compute_update_candidates_from_catalog(loaded.doc.entries, &blocklist)?;
 
         Ok(PluginUpdateCheckResponse {
             candidates,
@@ -1426,7 +2074,9 @@ impl PluginConfigService {
         }
 
         let loaded = self.load_verified_catalog_cached(true)?;
-        let candidates = self.compute_update_candidates_from_catalog(loaded.doc.entries)?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
+        let candidates =
+            self.compute_update_candidates_from_catalog(loaded.doc.entries, &blocklist)?;
 
         let mut applied_updates = Vec::new();
         let mut pending_candidates = Vec::new();
@@ -1465,6 +2115,7 @@ impl PluginConfigService {
     fn compute_update_candidates_from_catalog(
         &self,
         catalog_entries: Vec<SignedCatalogItem>,
+        blocklist: &PluginBlocklist,
     ) -> VibexResult<Vec<PluginUpdateCandidate>> {
         let conn = self.open_migrated_db()?;
         let installed_list = PluginRepository::list_plugins(&conn)?;
@@ -1472,6 +2123,7 @@ impl PluginConfigService {
 
         let catalog_by_id: BTreeMap<PluginId, SignedCatalogItem> = catalog_entries
             .into_iter()
+            .filter(|item| match_catalog_item_blocklist(blocklist, item).is_none())
             .map(|item| (item.entry.plugin_id.clone(), item))
             .collect();
 
@@ -1542,17 +2194,22 @@ impl PluginConfigService {
     }
 
     /// Reads already-verified marketplace catalog entries from memory or disk
-    /// cache without performing any network request.
+    /// cache without performing any network request, excluding entries matched
+    /// by the cached official marketplace blocklist.
     pub(crate) fn cached_market_entries(&self) -> Option<Vec<PluginMarketEntry>> {
+        let blocklist = self.cached_blocklist_offline();
         let slot = market_cache_slot(&self.market_cache_key());
         {
             let guard = slot.catalog.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = &*guard {
+                let mut merged = blocklist;
+                merged.merge(&cached.doc.blocklist);
                 return Some(
                     cached
                         .doc
                         .entries
                         .iter()
+                        .filter(|item| match_catalog_item_blocklist(&merged, item).is_none())
                         .map(|item| item.entry.clone())
                         .collect(),
                 );
@@ -1561,7 +2218,15 @@ impl PluginConfigService {
         self.read_verified_cache::<SignedCatalogDocument>("catalog.v1.json")
             .ok()
             .filter(|doc| doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION)
-            .map(|doc| doc.entries.into_iter().map(|item| item.entry).collect())
+            .map(|doc| {
+                let mut merged = blocklist;
+                merged.merge(&doc.blocklist);
+                doc.entries
+                    .into_iter()
+                    .filter(|item| match_catalog_item_blocklist(&merged, item).is_none())
+                    .map(|item| item.entry)
+                    .collect()
+            })
     }
 
     pub fn update_plugin(
@@ -1571,6 +2236,7 @@ impl PluginConfigService {
     ) -> VibexResult<InstalledPlugin> {
         let _ = self.refresh_advisories_and_quarantine_cached(false);
         let loaded = self.load_verified_catalog_cached(false)?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
         let mut conn = self.open_migrated_db()?;
         let installed = PluginRepository::get_plugin(&conn, &req.plugin_id)?.ok_or_else(|| {
             VibexError::validation(
@@ -1593,6 +2259,9 @@ impl PluginConfigService {
                     ),
                 )
             })?;
+        if let Some(hit) = match_catalog_item_blocklist(&blocklist, &item) {
+            return Err(hit.to_error(req.plugin_id.as_str()));
+        }
         let target = select_market_version(&item.versions, req.target_version.as_deref())?;
         if target.withdrawn {
             return Err(VibexError::validation(
@@ -1776,6 +2445,7 @@ impl PluginConfigService {
 
         // Otherwise download the historical release from the verified marketplace catalog.
         let loaded = self.load_verified_catalog_cached(false)?;
+        let blocklist = self.effective_blocklist_for_catalog(Some(&loaded.doc), false);
         let item = loaded
             .doc
             .entries
@@ -1790,6 +2460,9 @@ impl PluginConfigService {
                     ),
                 )
             })?;
+        if let Some(hit) = match_catalog_item_blocklist(&blocklist, &item) {
+            return Err(hit.to_error(req.plugin_id.as_str()));
+        }
         let target = select_market_version(&item.versions, Some(&req.target_version))?;
         if target.withdrawn {
             return Err(VibexError::validation(
@@ -2068,6 +2741,7 @@ impl PluginConfigService {
             }
         };
 
+        let blocklist = self.effective_blocklist_for_catalog(None, force_refresh);
         let conn = self.open_migrated_db()?;
         let installed = PluginRepository::list_plugins(&conn)?;
         let mut matched_advisories = Vec::new();
@@ -2088,10 +2762,47 @@ impl PluginConfigService {
                         Some(&format!("{}: {}", hit.advisory_id, hit.reason)),
                         now_ms,
                     )?;
+                    PluginMcpSessionPool::global().evict_plugin(&plugin.plugin_id);
                     let mut disabled = plugin.clone();
                     disabled.lifecycle_state = PluginLifecycleState::DisabledByAdvisory;
                     sync_plugin_layer1_resources(&conn, &disabled, None)?;
                     newly_quarantined.push(hit.clone());
+                }
+                continue;
+            }
+
+            let extra_urls: Vec<&str> = plugin.source_uri.as_deref().into_iter().collect();
+            if let Some(bl_hit) =
+                match_manifest_blocklist(&blocklist, &plugin.manifest, &extra_urls)
+                && bl_hit.action == PluginBlockAction::Quarantine
+            {
+                let synthetic_advisory = PluginAdvisory {
+                    advisory_id: format!("BLOCKLIST:{}", bl_hit.matched_value),
+                    plugin_id: plugin.plugin_id.clone(),
+                    affected_version_range: "*".to_owned(),
+                    severity: PluginAdvisorySeverity::Critical,
+                    reason: bl_hit.reason.clone(),
+                    reference_url: bl_hit.reference_url.clone(),
+                    fetched_at_ms: now_ms,
+                };
+                matched_advisories.push(synthetic_advisory.clone());
+                if plugin.lifecycle_state != PluginLifecycleState::DisabledByAdvisory {
+                    PluginRepository::set_lifecycle_state(
+                        &conn,
+                        &plugin.plugin_id,
+                        PluginLifecycleState::DisabledByAdvisory,
+                        Some("plugin_blocked_by_blocklist"),
+                        Some(&format!(
+                            "Blocked by official marketplace blocklist ({}): {}",
+                            bl_hit.matched_value, bl_hit.reason
+                        )),
+                        now_ms,
+                    )?;
+                    PluginMcpSessionPool::global().evict_plugin(&plugin.plugin_id);
+                    let mut disabled = plugin.clone();
+                    disabled.lifecycle_state = PluginLifecycleState::DisabledByAdvisory;
+                    sync_plugin_layer1_resources(&conn, &disabled, None)?;
+                    newly_quarantined.push(synthetic_advisory);
                 }
             }
         }
@@ -2100,6 +2811,179 @@ impl PluginConfigService {
             matched_advisories,
             newly_quarantined,
         })
+    }
+
+    /// Loads the Ed25519-signed official marketplace blocklist
+    /// (`blocklist.v1.json` + `blocklist.v1.json.sig`) with in-memory TTL and
+    /// anti-downgrade verified disk fallback.
+    pub fn load_verified_blocklist(&self, force_refresh: bool) -> PluginBlocklist {
+        self.load_verified_blocklist_cached(force_refresh)
+    }
+
+    fn load_verified_blocklist_cached(&self, force_refresh: bool) -> PluginBlocklist {
+        let slot = market_cache_slot(&self.market_cache_key());
+        let mut guard = slot.blocklist.lock().unwrap_or_else(|e| e.into_inner());
+        if !force_refresh
+            && let Some(cached) = &*guard
+            && cached.fetched_at.elapsed()
+                < if cached.stale {
+                    STALE_FALLBACK_RETRY_BACKOFF
+                } else {
+                    BLOCKLIST_MEMORY_CACHE_TTL
+                }
+        {
+            return cached.blocklist.clone();
+        }
+
+        if !force_refresh
+            && guard.is_none()
+            && let Some(doc) = self.read_verified_cache_if_fresh::<PluginBlocklistDocument>(
+                "blocklist.v1.json",
+                BLOCKLIST_MEMORY_CACHE_TTL,
+            )
+            && doc.schema_version == PLUGIN_BLOCKLIST_SCHEMA_VERSION
+        {
+            *guard = Some(CachedBlocklistEntry {
+                blocklist: doc.blocklist.clone(),
+                stale: false,
+                fetched_at: Instant::now(),
+            });
+            return doc.blocklist;
+        }
+
+        for base in &self.catalog_endpoints {
+            let trimmed = base.trim_end_matches('/');
+            let json_url = format!("{trimmed}/blocklist.v1.json");
+            let sig_url = format!("{trimmed}/blocklist.v1.json.sig");
+            if let Ok((raw_json, raw_sig, doc)) = self.fetch_signed_json::<PluginBlocklistDocument>(
+                &json_url,
+                &sig_url,
+                MAX_BLOCKLIST_BYTES,
+            ) && doc.schema_version == PLUGIN_BLOCKLIST_SCHEMA_VERSION
+            {
+                let _ = self.write_verified_cache("blocklist.v1.json", &raw_json, &raw_sig);
+                *guard = Some(CachedBlocklistEntry {
+                    blocklist: doc.blocklist.clone(),
+                    stale: false,
+                    fetched_at: Instant::now(),
+                });
+                return doc.blocklist;
+            }
+        }
+
+        // Anti-downgrade fallback: retain the last verified in-memory or
+        // on-disk blocklist when mirrors are unreachable or do not host
+        // `blocklist.v1.json` yet.
+        if let Some(cached) = &*guard {
+            return cached.blocklist.clone();
+        }
+        if let Ok(doc) = self.read_verified_cache::<PluginBlocklistDocument>("blocklist.v1.json")
+            && doc.schema_version == PLUGIN_BLOCKLIST_SCHEMA_VERSION
+        {
+            *guard = Some(CachedBlocklistEntry {
+                blocklist: doc.blocklist.clone(),
+                stale: true,
+                fetched_at: Instant::now(),
+            });
+            return doc.blocklist;
+        }
+
+        let empty = PluginBlocklist::default();
+        *guard = Some(CachedBlocklistEntry {
+            blocklist: empty.clone(),
+            stale: true,
+            fetched_at: Instant::now(),
+        });
+        empty
+    }
+
+    fn effective_blocklist_for_catalog(
+        &self,
+        catalog_doc: Option<&SignedCatalogDocument>,
+        force_refresh: bool,
+    ) -> PluginBlocklist {
+        let mut merged = self.load_verified_blocklist_cached(force_refresh);
+        if let Some(doc) = catalog_doc {
+            merged.merge(&doc.blocklist);
+        } else {
+            let inline = self.cached_catalog_inline_blocklist();
+            merged.merge(&inline);
+        }
+        merged
+    }
+
+    fn cached_catalog_inline_blocklist(&self) -> PluginBlocklist {
+        let slot = market_cache_slot(&self.market_cache_key());
+        if let Ok(guard) = slot.catalog.lock()
+            && let Some(cached) = &*guard
+        {
+            return cached.doc.blocklist.clone();
+        }
+        self.read_verified_cache::<SignedCatalogDocument>("catalog.v1.json")
+            .ok()
+            .filter(|doc| doc.schema_version == PLUGIN_CATALOG_SCHEMA_VERSION)
+            .map(|doc| doc.blocklist)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn cached_blocklist_offline(&self) -> PluginBlocklist {
+        let mut merged = {
+            let slot = market_cache_slot(&self.market_cache_key());
+            if let Ok(guard) = slot.blocklist.lock()
+                && let Some(cached) = &*guard
+            {
+                cached.blocklist.clone()
+            } else {
+                self.read_verified_cache::<PluginBlocklistDocument>("blocklist.v1.json")
+                    .ok()
+                    .filter(|doc| doc.schema_version == PLUGIN_BLOCKLIST_SCHEMA_VERSION)
+                    .map(|doc| doc.blocklist)
+                    .unwrap_or_default()
+            }
+        };
+        merged.merge(&self.cached_catalog_inline_blocklist());
+        merged
+    }
+
+    pub(crate) fn assert_not_blocked_by_market_blocklist(
+        &self,
+        manifest: &PluginManifest,
+        extra_urls: &[&str],
+        quarantine_only: bool,
+        force_refresh: bool,
+    ) -> VibexResult<()> {
+        let blocklist = if quarantine_only && !force_refresh {
+            self.cached_blocklist_offline()
+        } else {
+            self.effective_blocklist_for_catalog(None, force_refresh)
+        };
+        if let Some(hit) = match_manifest_blocklist(&blocklist, manifest, extra_urls)
+            && (!quarantine_only || hit.action == PluginBlockAction::Quarantine)
+        {
+            return Err(hit.to_error(manifest.id.as_str()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn assert_public_publish_not_blocked(
+        &self,
+        plugin_id: &PluginId,
+        manifest_publisher: Option<&str>,
+        github_handle: Option<&str>,
+        repo_urls: &[&str],
+        is_public: bool,
+    ) -> VibexResult<()> {
+        let blocklist = self.effective_blocklist_for_catalog(None, false);
+        if let Some(hit) = blocklist.match_target(&PluginBlockTarget {
+            plugin_id: plugin_id.as_str(),
+            publisher: github_handle,
+            manifest_publisher,
+            repository_urls: repo_urls,
+        }) && (is_public || hit.action == PluginBlockAction::Quarantine)
+        {
+            return Err(hit.to_error(plugin_id.as_str()));
+        }
+        Ok(())
     }
 
     fn fetch_signed_json<T: serde::de::DeserializeOwned>(
@@ -2143,7 +3027,11 @@ impl PluginConfigService {
         max_age: Duration,
     ) -> Option<T> {
         let path = self.cache_root().join(name);
-        let modified = fs::metadata(&path).ok()?.modified().ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let modified = meta.modified().ok()?;
         let elapsed = modified.elapsed().ok()?;
         if elapsed >= max_age {
             return None;
@@ -2155,20 +3043,26 @@ impl PluginConfigService {
         let dir = self.cache_root();
         fs::create_dir_all(&dir)
             .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
-        fs::write(dir.join(name), json)
+        write_cache_file_atomic(&dir.join(name), json)
             .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
-        fs::write(dir.join(format!("{name}.sig")), sig)
+        write_cache_file_atomic(&dir.join(format!("{name}.sig")), sig)
             .map_err(|err| VibexError::storage("plugin_cache_write_failed", err.to_string()))?;
         Ok(())
     }
 
     fn read_verified_cache<T: serde::de::DeserializeOwned>(&self, name: &str) -> VibexResult<T> {
         let dir = self.cache_root();
-        let json_bytes = fs::read(dir.join(name))
+        let json_bytes =
+            read_regular_file_nofollow_bounded(&dir.join(name), MAX_VERIFIED_CACHE_JSON_BYTES)
+                .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
+        let sig_bytes = read_regular_file_nofollow_bounded(
+            &dir.join(format!("{name}.sig")),
+            MAX_VERIFIED_CACHE_SIG_BYTES,
+        )
+        .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
+        let sig_text = std::str::from_utf8(&sig_bytes)
             .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
-        let sig_text = fs::read_to_string(dir.join(format!("{name}.sig")))
-            .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))?;
-        verify_ed25519_signature(&json_bytes, &sig_text, &self.catalog_public_key_b64)?;
+        verify_ed25519_signature(&json_bytes, sig_text, &self.catalog_public_key_b64)?;
         serde_json::from_slice(&json_bytes)
             .map_err(|err| VibexError::storage("plugin_cache_read_failed", err.to_string()))
     }
@@ -2617,6 +3511,7 @@ mod tests {
         }
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: None,
             id: PluginId::parse("acme.ink-mountain").unwrap(),
             slug: "ink-mountain".to_owned(),
             name: "Ink Mountain".to_owned(),
@@ -2633,6 +3528,8 @@ mod tests {
             category: PluginCategory::Theme,
             tags: vec!["theme".to_owned(), "dark".to_owned()],
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: Some("https://example.org/ink-mountain".to_owned()),
             repository: Some("https://github.com/acme/vibex-plugin-ink-mountain".to_owned()),
             contributes: PluginContributes {
@@ -2820,6 +3717,7 @@ mod tests {
             schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
             generated_at: None,
             generated_at_ms: now_ms,
+            blocklist: PluginBlocklist::default(),
             entries: vec![SignedCatalogItem {
                 entry: PluginMarketEntry {
                     plugin_id: m2.id.clone(),
@@ -2847,6 +3745,8 @@ mod tests {
                 },
                 manifest: m2.clone(),
                 icon_url: Some(format!("{base_url}/icon.svg")),
+                icon_light_url: None,
+                icon_dark_url: None,
                 readme_url: Some(format!("{base_url}/README.md")),
                 readme_locales: BTreeMap::new(),
                 screenshots: Vec::new(),
@@ -3225,6 +4125,7 @@ mod tests {
 
         let manifest = PluginManifest {
             schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION.to_owned(),
+            api_version: None,
             id: PluginId::parse("acme.holiday-pack").unwrap(),
             slug: "holiday-pack".to_owned(),
             name: "Holiday Pack".to_owned(),
@@ -3241,6 +4142,8 @@ mod tests {
             category: PluginCategory::Theme,
             tags: vec!["theme".to_owned()],
             icon: None,
+            icon_light: None,
+            icon_dark: None,
             homepage: Some("https://example.org/holiday-pack".to_owned()),
             repository: Some("https://github.com/acme/vibex-plugin-holiday-pack".to_owned()),
             contributes: PluginContributes {
@@ -3299,6 +4202,7 @@ mod tests {
             schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
             generated_at: None,
             generated_at_ms: now_ms,
+            blocklist: PluginBlocklist::default(),
             entries: vec![SignedCatalogItem {
                 entry: PluginMarketEntry {
                     plugin_id: manifest.id.clone(),
@@ -3326,6 +4230,8 @@ mod tests {
                 },
                 manifest: manifest.clone(),
                 icon_url: None,
+                icon_light_url: None,
+                icon_dark_url: None,
                 readme_url: Some(format!("{base_url}/raw/README.md")),
                 readme_locales: BTreeMap::new(),
                 screenshots: Vec::new(),
@@ -3446,6 +4352,7 @@ mod tests {
             schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
             generated_at: None,
             generated_at_ms: now_ms,
+            blocklist: PluginBlocklist::default(),
             entries: vec![SignedCatalogItem {
                 entry: PluginMarketEntry {
                     plugin_id: manifest.id.clone(),
@@ -3473,6 +4380,8 @@ mod tests {
                 },
                 manifest: manifest.clone(),
                 icon_url: None,
+                icon_light_url: None,
+                icon_dark_url: None,
                 readme_url: Some(format!("{base_url}/raw/README.md")),
                 readme_locales: BTreeMap::new(),
                 screenshots: Vec::new(),
@@ -3650,18 +4559,21 @@ mod tests {
         };
 
         // Intentionally unsorted order in catalog.v1.json:
-        // - community: stars=10, updated=now-1000, first_published=now-1000 (NEWEST)
-        // - official:  stars=50, updated=now-500,  first_published=now-50000 (RECENTLY UPDATED)
-        // - verified:  stars=90, updated=now-2000, first_published=now-80000 (MOST POPULAR)
+        // - community: downloads=5 (high stars=999 ignored), updated=now-1000, first_published=now-1000 (NEWEST)
+        // - official:  downloads=200, updated=now-500,  first_published=now-50000 (RECENTLY UPDATED)
+        // - verified:  downloads=500, updated=now-2000, first_published=now-80000 (MOST POPULAR)
         let catalog = SignedCatalogDocument {
             schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
             generated_at: None,
             generated_at_ms: now_ms,
+            blocklist: PluginBlocklist::default(),
             entries: vec![
                 SignedCatalogItem {
-                    entry: mk_entry(&m_com, PluginTrustTier::Community, 10, 5, now_ms - 1_000),
+                    entry: mk_entry(&m_com, PluginTrustTier::Community, 999, 5, now_ms - 1_000),
                     manifest: m_com.clone(),
                     icon_url: Some(format!("{base_url}/icon.svg")),
+                    icon_light_url: None,
+                    icon_dark_url: None,
                     readme_url: None,
                     readme_locales: BTreeMap::new(),
                     screenshots: Vec::new(),
@@ -3682,6 +4594,8 @@ mod tests {
                     entry: mk_entry(&m_off, PluginTrustTier::Official, 50, 200, now_ms - 500),
                     manifest: m_off.clone(),
                     icon_url: Some(format!("{base_url}/icon.svg")),
+                    icon_light_url: None,
+                    icon_dark_url: None,
                     readme_url: None,
                     readme_locales: BTreeMap::new(),
                     screenshots: Vec::new(),
@@ -3708,6 +4622,8 @@ mod tests {
                     ),
                     manifest: m_ver_v2.clone(),
                     icon_url: Some(format!("{base_url}/icon.svg")),
+                    icon_light_url: None,
+                    icon_dark_url: None,
                     readme_url: None,
                     readme_locales: BTreeMap::new(),
                     screenshots: Vec::new(),
@@ -4173,6 +5089,8 @@ mod tests {
             },
             manifest: m_latest.clone(),
             icon_url: None,
+            icon_light_url: None,
+            icon_dark_url: None,
             readme_url: None,
             readme_locales: BTreeMap::new(),
             screenshots: Vec::new(),
@@ -4208,6 +5126,7 @@ mod tests {
             schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
             generated_at: None,
             generated_at_ms: now_ms,
+            blocklist: PluginBlocklist::default(),
             entries: vec![
                 mk_item(
                     &m_off_v2,
@@ -4447,5 +5366,945 @@ mod tests {
             ""
         );
         assert!(doc.entries[0].manifest.validate_strict().is_ok());
+    }
+
+    #[test]
+    fn write_cache_file_atomic_handles_concurrent_writers_without_corruption_or_tmp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("icons");
+        let target = cache_dir.join("acme.demo-123456789abc.bin");
+        let png_header: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let payload_len = 8 + 16 * 1024;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        std::thread::scope(|scope| {
+            let mut writers = Vec::with_capacity(8);
+            for writer_id in 0..8u8 {
+                let target_ref = &target;
+                writers.push(scope.spawn(move || {
+                    let mut payload = Vec::with_capacity(payload_len);
+                    payload.extend_from_slice(&png_header);
+                    payload.resize(payload_len, b'A' + writer_id);
+                    for _ in 0..25 {
+                        write_cache_file_atomic(target_ref, &payload)
+                            .expect("atomic cache write should succeed");
+                    }
+                }));
+            }
+
+            for _ in 0..4 {
+                let target_ref = &target;
+                let done_ref = &done;
+                scope.spawn(move || {
+                    while !done_ref.load(Ordering::Acquire) {
+                        if let Ok(bytes) = fs::read(target_ref) {
+                            assert_eq!(bytes.len(), payload_len, "must never observe partial file");
+                            assert_eq!(sniff_icon_mime(&bytes), Some("image/png"));
+                            let tag = bytes[8];
+                            assert!(
+                                bytes[8..].iter().all(|&b| b == tag),
+                                "must never observe torn/interleaved payload"
+                            );
+                        }
+                    }
+                });
+            }
+
+            for writer in writers {
+                writer.join().expect("writer thread should not panic");
+            }
+            done.store(true, Ordering::Release);
+        });
+
+        let final_bytes = fs::read(&target).expect("final cached file exists");
+        assert_eq!(final_bytes.len(), payload_len);
+        assert_eq!(sniff_icon_mime(&final_bytes), Some("image/png"));
+        let tag = final_bytes[8];
+        assert!(final_bytes[8..].iter().all(|&b| b == tag));
+
+        let leftovers: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn market_cache_slot_evicts_idle_entries_to_stay_bounded() {
+        let test_tag = format!("bounded-slot-test-{}", std::process::id());
+        let make_key = |label: &str| MarketCacheKey {
+            cache_root: PathBuf::from(format!("/nonexistent/{test_tag}/{label}")),
+            endpoints: vec![format!("https://example.invalid/{label}")],
+            public_key_b64: test_tag.clone(),
+        };
+
+        let active_key = make_key("active");
+        let active_slot = market_cache_slot(&active_key);
+
+        // Phase 1: >64 empty idle keys trigger soft-limit eviction at 32.
+        for i in 0..80 {
+            let _ = market_cache_slot(&make_key(&format!("empty-{i}")));
+        }
+        {
+            let guard = market_cache_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(guard.contains_key(&active_key));
+            let empty_remaining = guard
+                .keys()
+                .filter(|k| k.public_key_b64 == test_tag && *k != &active_key)
+                .count();
+            assert!(
+                empty_remaining <= MARKET_CACHE_SLOT_SOFT_LIMIT,
+                "expected empty idle slots <= {MARKET_CACHE_SLOT_SOFT_LIMIT}, got {empty_remaining}"
+            );
+        }
+
+        // Phase 2: >64 fresh (non-expired) idle keys trigger hard-limit eviction at 64.
+        for i in 0..80 {
+            let slot = market_cache_slot(&make_key(&format!("fresh-{i}")));
+            *slot.advisories.lock().unwrap() = Some(CachedAdvisoriesEntry {
+                advisories: Vec::new(),
+                fetched_at: Instant::now(),
+            });
+        }
+        {
+            let guard = market_cache_slots()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(guard.contains_key(&active_key));
+            let total_test_keys = guard
+                .keys()
+                .filter(|k| k.public_key_b64 == test_tag)
+                .count();
+            assert!(
+                total_test_keys <= MARKET_CACHE_SLOT_HARD_LIMIT,
+                "expected bounded slots <= {MARKET_CACHE_SLOT_HARD_LIMIT}, got {total_test_keys}"
+            );
+        }
+
+        drop(active_slot);
+    }
+
+    #[test]
+    fn write_cache_file_atomic_enforces_0600_symlink_safety_and_cleanup_on_rename_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("market-cache");
+        let target = cache_dir.join("catalog.v1.json");
+
+        write_cache_file_atomic(&target, br#"{"schemaVersion":"1"}"#)
+            .expect("initial cache file write");
+        assert_eq!(fs::read(&target).unwrap(), br#"{"schemaVersion":"1"}"#);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "cache file must have 0600 permissions");
+        }
+
+        // Symlink at target path is replaced without overwriting the symlink target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let sentinel = dir.path().join("sentinel-cache.json");
+            fs::write(&sentinel, b"sentinel-untouched").unwrap();
+            fs::remove_file(&target).unwrap();
+            symlink(&sentinel, &target).unwrap();
+
+            write_cache_file_atomic(&target, br#"{"schemaVersion":"2"}"#)
+                .expect("atomic replace symlinked cache file");
+            assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel-untouched");
+            let meta = fs::symlink_metadata(&target).unwrap();
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::read(&target).unwrap(), br#"{"schemaVersion":"2"}"#);
+        }
+
+        // Blocking directory at target cleans up sibling temp file on rename failure.
+        let blocking_dir = cache_dir.join("blocked-cache.json");
+        fs::create_dir_all(&blocking_dir).unwrap();
+        let err = write_cache_file_atomic(&blocking_dir, b"{}")
+            .expect_err("renaming cache file over directory must fail");
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let leftovers: Vec<_> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn verified_cache_writes_atomically_and_reads_bounded_without_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let signing_key = SigningKey::from_bytes(&[41u8; 32]);
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().as_bytes());
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"))
+            .with_test_catalog_endpoints(Vec::new(), pub_b64);
+
+        let payload = br#"{"schemaVersion":"1","entries":[]}"#;
+        let sig_b64 = BASE64_STANDARD.encode(signing_key.sign(payload).to_bytes());
+        svc.write_verified_cache("catalog.v1.json", payload, sig_b64.as_bytes())
+            .expect("atomic verified cache write");
+
+        let cache_dir = svc.cache_root();
+        let json_path = cache_dir.join("catalog.v1.json");
+        let sig_path = cache_dir.join("catalog.v1.json.sig");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&json_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&sig_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let loaded: Value = svc
+            .read_verified_cache("catalog.v1.json")
+            .expect("read verified cache");
+        assert_eq!(loaded["schemaVersion"], "1");
+
+        // Oversized cache JSON and signature files are rejected without slurping.
+        File::create(&json_path)
+            .and_then(|file| file.set_len(MAX_VERIFIED_CACHE_JSON_BYTES as u64 + 1))
+            .unwrap();
+        let err = svc
+            .read_verified_cache::<Value>("catalog.v1.json")
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_cache_read_failed");
+
+        svc.write_verified_cache("catalog.v1.json", payload, sig_b64.as_bytes())
+            .unwrap();
+        File::create(&sig_path)
+            .and_then(|file| file.set_len(MAX_VERIFIED_CACHE_SIG_BYTES as u64 + 1))
+            .unwrap();
+        let err = svc
+            .read_verified_cache::<Value>("catalog.v1.json")
+            .unwrap_err();
+        assert_eq!(err.code, "plugin_cache_read_failed");
+
+        // Symlinked cache entries are rejected on read and replaced safely on write.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside_json = home.path().join("outside.json");
+            let outside_sig = home.path().join("outside.sig");
+            fs::write(&outside_json, payload).unwrap();
+            fs::write(&outside_sig, sig_b64.as_bytes()).unwrap();
+            fs::remove_file(&json_path).unwrap();
+            fs::remove_file(&sig_path).unwrap();
+            symlink(&outside_json, &json_path).unwrap();
+            symlink(&outside_sig, &sig_path).unwrap();
+
+            let err = svc
+                .read_verified_cache::<Value>("catalog.v1.json")
+                .unwrap_err();
+            assert_eq!(err.code, "plugin_cache_read_failed");
+            assert!(
+                svc.read_verified_cache_if_fresh::<Value>(
+                    "catalog.v1.json",
+                    Duration::from_secs(3600)
+                )
+                .is_none()
+            );
+
+            // Atomic write replaces the symlinks without modifying the outside targets.
+            let payload_v2 = br#"{"schemaVersion":"2","entries":[]}"#;
+            let sig_v2 = BASE64_STANDARD.encode(signing_key.sign(payload_v2).to_bytes());
+            svc.write_verified_cache("catalog.v1.json", payload_v2, sig_v2.as_bytes())
+                .expect("replace symlinked cache atomically");
+            assert_eq!(fs::read(&outside_json).unwrap(), payload);
+            assert_eq!(fs::read(&outside_sig).unwrap(), sig_b64.as_bytes());
+            let loaded_v2: Value = svc
+                .read_verified_cache("catalog.v1.json")
+                .expect("read replaced verified cache");
+            assert_eq!(loaded_v2["schemaVersion"], "2");
+        }
+    }
+
+    #[test]
+    fn bounded_plugin_readers_enforce_limits_confinement_and_symlink_policy() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Local archive reader enforces PLUGIN_MAX_THEME_ARCHIVE_BYTES without slurping,
+        // and allows user-supplied symlinks to regular files.
+        let valid_archive = dir.path().join("valid.vbxpkg");
+        fs::write(&valid_archive, b"PK\x03\x04demo").unwrap();
+        assert_eq!(
+            read_local_archive_bytes(&valid_archive).unwrap(),
+            b"PK\x03\x04demo"
+        );
+
+        let oversized_archive = dir.path().join("oversized.vbxpkg");
+        File::create(&oversized_archive)
+            .and_then(|file| file.set_len(PLUGIN_MAX_THEME_ARCHIVE_BYTES + 1))
+            .unwrap();
+        let err = read_local_archive_bytes(&oversized_archive).unwrap_err();
+        assert_eq!(err.code, "plugin_archive_unsafe");
+
+        let home = tempfile::tempdir().unwrap();
+        let svc = PluginConfigService::new(home.path(), home.path().join("vibex.db"));
+        let inspect_err = svc
+            .inspect_plugin_install(PluginInstallInspectRequest {
+                plugin_id: None,
+                version: None,
+                source_uri: Some(oversized_archive.to_string_lossy().into_owned()),
+            })
+            .unwrap_err();
+        assert_eq!(inspect_err.code, "plugin_archive_unsafe");
+        let install_err = svc
+            .install_plugin(
+                PluginInstallRequest {
+                    plugin_id: None,
+                    version: None,
+                    source_uri: Some(oversized_archive.to_string_lossy().into_owned()),
+                    approved_permissions: Vec::new(),
+                },
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(install_err.code, "plugin_archive_unsafe");
+
+        // Confined installed resource reader enforces root confinement, size limits, and nofollow.
+        let install_dir = dir.path().join("installed-plugin");
+        fs::create_dir_all(install_dir.join("themes")).unwrap();
+        fs::create_dir_all(install_dir.join("assets")).unwrap();
+        let theme_file = install_dir.join("themes/ink.json");
+        fs::write(&theme_file, b"{}").unwrap();
+        assert_eq!(
+            read_confined_installed_file_nofollow_bounded(
+                &install_dir,
+                "themes/ink.json",
+                MAX_THEME_SWATCH_BYTES
+            )
+            .as_deref(),
+            Some(b"{}".as_slice())
+        );
+
+        let oversized_theme = install_dir.join("themes/huge.json");
+        File::create(&oversized_theme)
+            .and_then(|file| file.set_len(MAX_THEME_SWATCH_BYTES as u64 + 1))
+            .unwrap();
+        assert!(
+            read_confined_installed_file_nofollow_bounded(
+                &install_dir,
+                "themes/huge.json",
+                MAX_THEME_SWATCH_BYTES
+            )
+            .is_none()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // User-supplied symlink to a local archive is allowed.
+            let user_link = dir.path().join("alias.vbxpkg");
+            symlink(&valid_archive, &user_link).unwrap();
+            assert_eq!(
+                read_local_archive_bytes(&user_link).unwrap(),
+                b"PK\x03\x04demo"
+            );
+
+            // Internal cache nofollow reader rejects symlinks.
+            assert!(
+                read_regular_file_nofollow_bounded(&user_link, PLUGIN_MAX_ICON_BYTES as usize)
+                    .is_err()
+            );
+
+            // Symlinked icon/theme inside installed plugin dir is rejected.
+            let outside_secret = dir.path().join("outside-theme.json");
+            fs::write(&outside_secret, b"{\"secret\":true}").unwrap();
+            symlink(&outside_secret, install_dir.join("themes/escaped.json")).unwrap();
+            assert!(
+                read_confined_installed_file_nofollow_bounded(
+                    &install_dir,
+                    "themes/escaped.json",
+                    MAX_THEME_SWATCH_BYTES
+                )
+                .is_none()
+            );
+
+            // Symlinked parent directory inside installed plugin dir is also rejected.
+            let outside_dir = dir.path().join("outside-dir");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+            symlink(&outside_dir, install_dir.join("escaped-assets")).unwrap();
+            assert!(
+                read_confined_installed_file_nofollow_bounded(
+                    &install_dir,
+                    "escaped-assets/icon.png",
+                    PLUGIN_MAX_ICON_BYTES as usize
+                )
+                .is_none()
+            );
+        }
+    }
+
+    fn blocklist_test_tempdir(prefix: &str) -> tempfile::TempDir {
+        let base = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("tmp"))
+            .filter(|p| p.is_dir() || fs::create_dir_all(p).is_ok())
+            .unwrap_or_else(std::env::temp_dir);
+        tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(base)
+            .expect("blocklist tempdir in ~/tmp")
+    }
+
+    #[test]
+    fn official_blocklist_hides_plugins_and_publishers_across_market_install_update_and_quarantine()
+    {
+        use vibex_core::{
+            PluginBlockedPluginRule, PluginBlockedPublisherRule, PluginBlockedRepositoryRule,
+        };
+
+        let dir = blocklist_test_tempdir("vibex-market-blocklist-");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let db_path = home.join("vibex.db");
+
+        let make_plugin_pkg =
+            |folder: &str, id: &str, slug: &str, publisher: &str, repo: &str, ver: &str| {
+                let root = dir.path().join(folder);
+                let mut m = write_sample_plugin_dir(&root, ver, false);
+                m.id = PluginId::parse(id).unwrap();
+                m.slug = slug.to_owned();
+                m.name = format!("Plugin {slug}");
+                m.publisher = publisher.to_owned();
+                m.repository = Some(repo.to_owned());
+                fs::write(
+                    root.join("vibex-plugin.json"),
+                    serde_json::to_vec_pretty(&m).unwrap(),
+                )
+                .unwrap();
+                let zip = build_zip_vbxpkg(&root);
+                let sha = sha256_hex(&zip);
+                (m, zip, sha)
+            };
+
+        let (m_clean, zip_clean, sha_clean) = make_plugin_pkg(
+            "clean",
+            "acme.clean-tool",
+            "clean-tool",
+            "acme",
+            "https://github.com/acme/vibex-plugin-clean-tool",
+            "1.0.0",
+        );
+        let (m_evil, zip_evil, sha_evil) = make_plugin_pkg(
+            "evil",
+            "evil.key-stealer",
+            "key-stealer",
+            "evil",
+            "https://github.com/evil/vibex-plugin-key-stealer",
+            "1.0.0",
+        );
+        let (m_spam, zip_spam, sha_spam) = make_plugin_pkg(
+            "spam",
+            "baduser.public-spam",
+            "public-spam",
+            "baduser",
+            "https://github.com/baduser/vibex-plugin-public-spam",
+            "1.0.0",
+        );
+        // Spoofed publisher name in manifest, but repository is owned by `baduser`.
+        let (m_spoof, zip_spoof, sha_spoof) = make_plugin_pkg(
+            "spoof",
+            "innocent.spoofed-pub",
+            "spoofed-pub",
+            "innocent",
+            "https://github.com/baduser/vibex-plugin-spoofed",
+            "1.0.0",
+        );
+        let (m_repo, zip_repo, sha_repo) = make_plugin_pkg(
+            "repo",
+            "shared.hijacked-tool",
+            "hijacked-tool",
+            "shared",
+            "https://github.com/shared-org/hijacked-tool",
+            "1.0.0",
+        );
+
+        let signing_key = SigningKey::from_bytes(&[73u8; 32]);
+        let pubkey_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let now_ms = unix_timestamp_ms();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let mk_item =
+            |m: &PluginManifest, dl_path: &str, sha: &str, size: usize| SignedCatalogItem {
+                entry: PluginMarketEntry {
+                    plugin_id: m.id.clone(),
+                    slug: m.slug.clone(),
+                    name: m.name.clone(),
+                    name_locales: BTreeMap::new(),
+                    publisher: m.publisher.clone(),
+                    trust_tier: PluginTrustTier::Community,
+                    category: PluginCategory::Theme,
+                    description: m.description.clone(),
+                    description_locales: BTreeMap::new(),
+                    latest_version: m.version.clone(),
+                    compatible_version: Some(m.version.clone()),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    repository_url: m.repository.clone(),
+                    homepage_url: m.homepage.clone(),
+                    license: Some("MIT".to_owned()),
+                    stars: 10,
+                    downloads: 50,
+                    has_native_ui: false,
+                    has_themes: true,
+                    has_mcp_servers: false,
+                    theme_swatch: None,
+                    updated_at_ms: now_ms,
+                },
+                manifest: m.clone(),
+                icon_url: Some(format!("{base_url}/icon.svg")),
+                icon_light_url: None,
+                icon_dark_url: None,
+                readme_url: Some(format!("{base_url}/README.md")),
+                readme_locales: BTreeMap::new(),
+                screenshots: Vec::new(),
+                versions: vec![PluginMarketVersionInfo {
+                    version: m.version.clone(),
+                    min_vibex_version: "0.2.0".to_owned(),
+                    nsh_runtime_version: None,
+                    download_url: format!("{base_url}/{dl_path}"),
+                    sha256: sha.to_owned(),
+                    size_bytes: size as u64,
+                    published_at_ms: now_ms,
+                    compatible: true,
+                    withdrawn: false,
+                    release_notes: None,
+                }],
+            };
+
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            blocklist: PluginBlocklist::default(),
+            entries: vec![
+                mk_item(&m_clean, "clean.vbxpkg", &sha_clean, zip_clean.len()),
+                mk_item(&m_evil, "evil.vbxpkg", &sha_evil, zip_evil.len()),
+                mk_item(&m_spam, "spam.vbxpkg", &sha_spam, zip_spam.len()),
+                mk_item(&m_spoof, "spoof.vbxpkg", &sha_spoof, zip_spoof.len()),
+                mk_item(&m_repo, "repo.vbxpkg", &sha_repo, zip_repo.len()),
+            ],
+        };
+        let cat_bytes = serde_json::to_vec(&catalog).unwrap();
+        let cat_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&cat_bytes).to_bytes())
+            .into_bytes();
+
+        let adv_doc = SignedAdvisoriesDocument {
+            schema_version: PLUGIN_ADVISORIES_SCHEMA_VERSION.to_owned(),
+            generated_at_ms: now_ms,
+            advisories: Vec::new(),
+        };
+        let adv_bytes = serde_json::to_vec(&adv_doc).unwrap();
+        let adv_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&adv_bytes).to_bytes())
+            .into_bytes();
+
+        let blocklist_doc = PluginBlocklistDocument {
+            schema_version: PLUGIN_BLOCKLIST_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            blocklist: PluginBlocklist {
+                blocked_plugins: vec![PluginBlockedPluginRule {
+                    plugin_id: "evil.key-stealer".to_owned(),
+                    reason: Some("Credential exfiltration malware".to_owned()),
+                    action: PluginBlockAction::Quarantine,
+                    blocked_at_ms: now_ms,
+                    reference_url: Some(
+                        "https://github.com/vibex-ai/vibex-plugins/issues/9".to_owned(),
+                    ),
+                }],
+                blocked_publishers: vec![PluginBlockedPublisherRule {
+                    publisher: "@BadUser".to_owned(),
+                    reason: Some("Malicious publisher banned from marketplace".to_owned()),
+                    action: PluginBlockAction::HideFromMarket,
+                    blocked_at_ms: now_ms,
+                    reference_url: None,
+                }],
+                blocked_repositories: vec![PluginBlockedRepositoryRule {
+                    repository: "shared-org/hijacked-tool".to_owned(),
+                    reason: Some("Compromised upstream repository".to_owned()),
+                    action: PluginBlockAction::HideFromMarket,
+                    blocked_at_ms: now_ms,
+                    reference_url: None,
+                }],
+            },
+        };
+        let bl_bytes = serde_json::to_vec(&blocklist_doc).unwrap();
+        let bl_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&bl_bytes).to_bytes())
+            .into_bytes();
+
+        let serve_blocklist = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let serve_blocklist_bg = serve_blocklist.clone();
+
+        let routes: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), cat_bytes),
+            ("/catalog.v1.json.sig".to_owned(), cat_sig),
+            ("/advisories.v1.json".to_owned(), adv_bytes),
+            ("/advisories.v1.json.sig".to_owned(), adv_sig),
+            ("/blocklist.v1.json".to_owned(), bl_bytes),
+            ("/blocklist.v1.json.sig".to_owned(), bl_sig),
+            ("/clean.vbxpkg".to_owned(), zip_clean),
+            ("/evil.vbxpkg".to_owned(), zip_evil),
+            ("/spam.vbxpkg".to_owned(), zip_spam.clone()),
+            ("/spoof.vbxpkg".to_owned(), zip_spoof),
+            ("/repo.vbxpkg".to_owned(), zip_repo),
+            (
+                "/icon.svg".to_owned(),
+                b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".to_vec(),
+            ),
+            ("/README.md".to_owned(), b"# Readme".to_vec()),
+        ]));
+        let routes_bg = routes.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let blocklist_enabled =
+                    serve_blocklist_bg.load(std::sync::atomic::Ordering::SeqCst);
+                let hidden = !blocklist_enabled
+                    && (path == "/blocklist.v1.json" || path == "/blocklist.v1.json.sig");
+                if !hidden && let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(&home, &db_path)
+            .with_test_catalog_endpoints(vec![base_url.clone()], pubkey_b64);
+
+        // Pre-blocklist: install both `acme.clean-tool` and `evil.key-stealer`.
+        svc.install_plugin(
+            PluginInstallRequest {
+                plugin_id: Some(m_clean.id.clone()),
+                version: Some("1.0.0".to_owned()),
+                source_uri: None,
+                approved_permissions: vec!["workspace.read".to_owned(), "storage".to_owned()],
+            },
+            None,
+        )
+        .expect("install clean plugin before blocklist");
+        svc.install_plugin(
+            PluginInstallRequest {
+                plugin_id: Some(m_evil.id.clone()),
+                version: Some("1.0.0".to_owned()),
+                source_uri: None,
+                approved_permissions: vec!["workspace.read".to_owned(), "storage".to_owned()],
+            },
+            None,
+        )
+        .expect("install evil plugin before blocklist");
+
+        // Now official operators publish signed `blocklist.v1.json`!
+        serve_blocklist.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // 1. Discover hides blacklisted plugin, publisher, spoofed-owner plugin, and repo.
+        let search = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                force_refresh: true,
+                ..Default::default()
+            })
+            .expect("search with blocklist active");
+        assert_eq!(search.total_matches, 1);
+        assert_eq!(search.entries.len(), 1);
+        assert_eq!(search.entries[0].plugin_id, m_clean.id);
+
+        // 2. Detail, Icon proxy, Install Inspection, and Install all refuse blocked items.
+        for blocked_id in [&m_evil.id, &m_spam.id, &m_spoof.id, &m_repo.id] {
+            let err = svc
+                .get_plugin_market_detail(PluginMarketDetailRequest {
+                    plugin_id: blocked_id.clone(),
+                    preferred_locale: None,
+                })
+                .expect_err("detail must refuse blocked plugin");
+            assert_eq!(err.code, "plugin_blocked_by_blocklist");
+        }
+        let icon_err = svc
+            .get_plugin_market_icon(&m_spam.id)
+            .expect_err("icon proxy must refuse blocked publisher");
+        assert_eq!(icon_err.code, "plugin_blocked_by_blocklist");
+
+        let inspect_err = svc
+            .inspect_plugin_install(PluginInstallInspectRequest {
+                plugin_id: Some(m_spoof.id.clone()),
+                version: None,
+                source_uri: None,
+            })
+            .expect_err("inspect must refuse spoofed publisher");
+        assert_eq!(inspect_err.code, "plugin_blocked_by_blocklist");
+
+        let install_err = svc
+            .install_plugin(
+                PluginInstallRequest {
+                    plugin_id: Some(m_spam.id.clone()),
+                    version: None,
+                    source_uri: None,
+                    approved_permissions: Vec::new(),
+                },
+                None,
+            )
+            .expect_err("install must refuse blocked publisher");
+        assert_eq!(install_err.code, "plugin_blocked_by_blocklist");
+
+        // 3. Direct archive sideloading of a blacklisted publisher is also refused.
+        let upload_err = svc
+            .install_plugin_archive_bytes(
+                PluginInstallArchiveBytesRequest {
+                    file_name: "public-spam.vbxpkg".to_owned(),
+                    archive_base64: BASE64_STANDARD.encode(&zip_spam),
+                    approved_permissions: Vec::new(),
+                },
+                None,
+            )
+            .expect_err("archive upload must refuse blocked publisher");
+        assert_eq!(upload_err.code, "plugin_blocked_by_blocklist");
+
+        // 4. Public publishing check rejects blacklisted user while permitting clean publisher.
+        let pub_err = svc
+            .assert_public_publish_not_blocked(
+                &m_spam.id,
+                Some("baduser"),
+                Some("baduser"),
+                &["https://github.com/baduser/vibex-plugin-public-spam"],
+                true,
+            )
+            .expect_err("public publish by blacklisted user must be rejected");
+        assert_eq!(pub_err.code, "plugin_blocked_by_blocklist");
+        svc.assert_public_publish_not_blocked(
+            &m_clean.id,
+            Some("acme"),
+            Some("acme"),
+            &["https://github.com/acme/vibex-plugin-clean-tool"],
+            true,
+        )
+        .expect("clean publisher public publish remains allowed");
+
+        // 5. Quarantine action disables already-installed `evil.key-stealer`
+        //    while leaving `acme.clean-tool` enabled.
+        let poll = svc
+            .poll_advisories_and_quarantine()
+            .expect("poll advisories and blocklist quarantine");
+        assert!(poll.checked_remote);
+        assert!(
+            poll.matched_advisories
+                .iter()
+                .any(|a| a.plugin_id == m_evil.id && a.advisory_id.starts_with("BLOCKLIST:"))
+        );
+        let evil_detail = svc.get_plugin_detail(&m_evil.id).expect("evil detail");
+        assert_eq!(
+            evil_detail.plugin.lifecycle_state,
+            PluginLifecycleState::DisabledByAdvisory
+        );
+        assert_eq!(
+            evil_detail.plugin.last_error_code.as_deref(),
+            Some("plugin_blocked_by_blocklist")
+        );
+        let clean_detail = svc.get_plugin_detail(&m_clean.id).expect("clean detail");
+        assert_eq!(
+            clean_detail.plugin.lifecycle_state,
+            PluginLifecycleState::Enabled
+        );
+
+        // 6. Anti-downgrade: even if `blocklist.v1.json` later becomes 404/unreachable,
+        //    verified disk cache keeps enforcing the blocklist.
+        serve_blocklist.store(false, std::sync::atomic::Ordering::SeqCst);
+        let search_offline_fallback = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                force_refresh: true,
+                ..Default::default()
+            })
+            .expect("search retains verified cached blocklist");
+        assert_eq!(search_offline_fallback.total_matches, 1);
+        assert_eq!(search_offline_fallback.entries[0].plugin_id, m_clean.id);
+    }
+
+    #[test]
+    fn official_blocklist_rejects_bad_signature_and_supports_inline_catalog_blocklist() {
+        use vibex_core::PluginBlockedPublisherRule;
+
+        let dir = blocklist_test_tempdir("vibex-market-blocklist-sig-");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let db_path = home.join("vibex.db");
+
+        let root = dir.path().join("p1");
+        let mut m1 = write_sample_plugin_dir(&root, "1.0.0", false);
+        m1.id = PluginId::parse("good.ok-plugin").unwrap();
+        m1.slug = "ok-plugin".to_owned();
+        m1.publisher = "good".to_owned();
+        m1.repository = Some("https://github.com/good/vibex-plugin-ok".to_owned());
+
+        let root2 = dir.path().join("p2");
+        let mut m2 = write_sample_plugin_dir(&root2, "1.0.0", false);
+        m2.id = PluginId::parse("troll.hidden-plugin").unwrap();
+        m2.slug = "hidden-plugin".to_owned();
+        m2.publisher = "troll".to_owned();
+        m2.repository = Some("https://github.com/troll/vibex-plugin-hidden".to_owned());
+
+        let signing_key = SigningKey::from_bytes(&[91u8; 32]);
+        let wrong_key = SigningKey::from_bytes(&[12u8; 32]);
+        let pubkey_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let now_ms = unix_timestamp_ms();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let mk_entry_item = |m: &PluginManifest| SignedCatalogItem {
+            entry: PluginMarketEntry {
+                plugin_id: m.id.clone(),
+                slug: m.slug.clone(),
+                name: m.name.clone(),
+                name_locales: BTreeMap::new(),
+                publisher: m.publisher.clone(),
+                trust_tier: PluginTrustTier::Community,
+                category: PluginCategory::Theme,
+                description: m.description.clone(),
+                description_locales: BTreeMap::new(),
+                latest_version: "1.0.0".to_owned(),
+                compatible_version: Some("1.0.0".to_owned()),
+                min_vibex_version: "0.2.0".to_owned(),
+                repository_url: m.repository.clone(),
+                homepage_url: m.homepage.clone(),
+                license: Some("MIT".to_owned()),
+                stars: 1,
+                downloads: 1,
+                has_native_ui: false,
+                has_themes: true,
+                has_mcp_servers: false,
+                theme_swatch: None,
+                updated_at_ms: now_ms,
+            },
+            manifest: m.clone(),
+            icon_url: None,
+            icon_light_url: None,
+            icon_dark_url: None,
+            readme_url: None,
+            readme_locales: BTreeMap::new(),
+            screenshots: Vec::new(),
+            versions: Vec::new(),
+        };
+
+        // Catalog itself embeds an inline official blocklist blocking `troll`.
+        let catalog = SignedCatalogDocument {
+            schema_version: PLUGIN_CATALOG_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            blocklist: PluginBlocklist {
+                blocked_publishers: vec![PluginBlockedPublisherRule {
+                    publisher: "troll".to_owned(),
+                    reason: Some("Hidden inline in catalog".to_owned()),
+                    action: PluginBlockAction::HideFromMarket,
+                    blocked_at_ms: now_ms,
+                    reference_url: None,
+                }],
+                ..Default::default()
+            },
+            entries: vec![mk_entry_item(&m1), mk_entry_item(&m2)],
+        };
+        let cat_bytes = serde_json::to_vec(&catalog).unwrap();
+        let cat_sig = BASE64_STANDARD
+            .encode(signing_key.sign(&cat_bytes).to_bytes())
+            .into_bytes();
+
+        // Forged standalone blocklist signed by `wrong_key` trying to hide `good`!
+        let forged_bl = PluginBlocklistDocument {
+            schema_version: PLUGIN_BLOCKLIST_SCHEMA_VERSION.to_owned(),
+            generated_at: None,
+            generated_at_ms: now_ms,
+            blocklist: PluginBlocklist {
+                blocked_publishers: vec![PluginBlockedPublisherRule {
+                    publisher: "good".to_owned(),
+                    reason: Some("Forged attack".to_owned()),
+                    action: PluginBlockAction::HideFromMarket,
+                    blocked_at_ms: now_ms,
+                    reference_url: None,
+                }],
+                ..Default::default()
+            },
+        };
+        let forged_bytes = serde_json::to_vec(&forged_bl).unwrap();
+        let forged_sig = BASE64_STANDARD
+            .encode(wrong_key.sign(&forged_bytes).to_bytes())
+            .into_bytes();
+
+        let routes: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(BTreeMap::from([
+            ("/catalog.v1.json".to_owned(), cat_bytes),
+            ("/catalog.v1.json.sig".to_owned(), cat_sig),
+            ("/blocklist.v1.json".to_owned(), forged_bytes),
+            ("/blocklist.v1.json.sig".to_owned(), forged_sig),
+        ]));
+        let routes_bg = routes.clone();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if let Some(body) = routes_bg.get(path) {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        });
+
+        let svc = PluginConfigService::new(&home, &db_path)
+            .with_test_catalog_endpoints(vec![base_url], pubkey_b64);
+
+        let search = svc
+            .search_plugin_market(PluginMarketSearchRequest {
+                force_refresh: true,
+                ..Default::default()
+            })
+            .expect("search succeeds");
+        // Forged blocklist hiding `good` was rejected; inline signed blocklist hiding `troll` applied!
+        assert_eq!(search.total_matches, 1);
+        assert_eq!(search.entries[0].plugin_id, m1.id);
     }
 }

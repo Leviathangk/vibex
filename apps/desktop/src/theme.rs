@@ -7,7 +7,10 @@ use gpui_component::{
     IconName, Theme, ThemeMode as ComponentThemeMode,
     highlighter::{HighlightTheme, HighlightThemeStyle},
 };
-use vibex_desktop_model::{AppearanceUiState, ThemeMode, ThemeSelection};
+use vibex_desktop_model::{
+    AppearanceUiState, SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+    SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT, ThemeMode, ThemeSelection,
+};
 use vibex_ui::{
     CODE_TYPOGRAPHY, GpuiThemeMode, INTERFACE_TYPOGRAPHY, RADII, SHADOWS_ENABLED, ThemeColorToken,
     ThemeDefinition, default_theme, semantic_token as catalog_token, theme_index,
@@ -389,6 +392,62 @@ pub fn reapply_installed_themes(home: &std::path::Path, window: Option<&mut Wind
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     let _ = reload_installed_themes(home);
+    let saved = LAST_APPLIED_APPEARANCE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some((appearance, backdrop)) = saved {
+        apply_appearance_inner(&appearance, backdrop, window, cx, false);
+    }
+}
+
+/// Loads enabled plugin themes received from a remote authority alongside the
+/// desktop's local user themes and immediately reapplies the active appearance.
+pub fn reapply_remote_plugin_themes(
+    home: &std::path::Path,
+    payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
+    *ACTIVE_LIVE_PREVIEW_PAIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    let mut registrations = Vec::new();
+    let mut visuals_batch = crate::plugin_theme_visuals::ThemeVisualsRegistry::default();
+    for payload in payloads {
+        match vibex_ui::load_plugin_themes_str(
+            payload.plugin_id.as_str(),
+            &payload.plugin_slug,
+            &payload.version,
+            &payload.theme_json,
+        ) {
+            Ok((compiled, errors)) => {
+                for error in &errors {
+                    tracing::warn!(
+                        plugin = %payload.plugin_id,
+                        code = error.stable_code(),
+                        "remote plugin theme entry skipped: {error}"
+                    );
+                }
+                crate::plugin_theme_visuals::collect_visuals_for_optional_source(
+                    &mut visuals_batch,
+                    None,
+                    &payload.contribution,
+                    &compiled,
+                );
+                registrations.extend(compiled);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %payload.plugin_id,
+                    code = error.stable_code(),
+                    "remote plugin theme file skipped: {error}"
+                );
+            }
+        }
+    }
+    crate::plugin_theme_visuals::replace_all_visuals(visuals_batch);
+    let _ = reload_user_and_plugin_themes(home, registrations);
     let saved = LAST_APPLIED_APPEARANCE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1251,24 +1310,22 @@ pub fn inline_sidebar_surface(
         return semantic_color("sidebar", is_dark);
     }
     let authored = semantic_color_for(&active_theme(model_mode(is_dark)), "sidebar");
-    let alpha = if has_wallpaper {
-        if appearance.high_contrast {
+    let percent = appearance.sidebar_frosted_glass_opacity_percent.clamp(
+        SIDEBAR_FROSTED_GLASS_MIN_OPACITY_PERCENT,
+        SIDEBAR_FROSTED_GLASS_MAX_OPACITY_PERCENT,
+    );
+    let base = f32::from(percent) / 100.0;
+    let alpha = if appearance.high_contrast {
+        let floor = if has_wallpaper {
             if is_dark { 0.78 } else { 0.74 }
         } else if is_dark {
-            0.50
+            0.88
         } else {
-            0.42
-        }
-    } else if appearance.high_contrast {
-        if is_dark { 0.88 } else { 0.90 }
-    } else if cfg!(target_os = "linux") {
-        // Slightly firmer tint on Linux so compositors without blur (such as
-        // GNOME Mutter or X11) stay softly translucent yet easily readable.
-        if is_dark { 0.72 } else { 0.78 }
-    } else if is_dark {
-        0.62
+            0.90
+        };
+        base.max(floor)
     } else {
-        0.68
+        base
     };
     authored.alpha(alpha)
 }
@@ -2070,17 +2127,29 @@ mod tests {
 
         let dark_os = inline_sidebar_surface(&appearance, false, true);
         let light_os = inline_sidebar_surface(&appearance, false, false);
-        assert!(dark_os.a > 0.5 && dark_os.a < 0.85);
-        assert!(light_os.a > 0.5 && light_os.a < 0.85);
+        assert!((dark_os.a - 0.65).abs() < 0.001);
+        assert!((light_os.a - 0.65).abs() < 0.001);
 
-        let dark_wp = inline_sidebar_surface(&appearance, true, true);
-        let light_wp = inline_sidebar_surface(&appearance, true, false);
-        assert!(dark_wp.a > 0.35 && dark_wp.a < dark_os.a);
-        assert!(light_wp.a > 0.35 && light_wp.a < light_os.a);
+        appearance.sidebar_frosted_glass_opacity_percent = 30;
+        let low_dark = inline_sidebar_surface(&appearance, false, true);
+        let low_wp = inline_sidebar_surface(&appearance, true, true);
+        assert!((low_dark.a - 0.30).abs() < 0.001);
+        assert!((low_wp.a - 0.30).abs() < 0.001);
 
+        appearance.sidebar_frosted_glass_opacity_percent = 90;
+        assert!((inline_sidebar_surface(&appearance, false, false).a - 0.90).abs() < 0.001);
+
+        // Out-of-range values clamp cleanly to the supported bounds.
+        appearance.sidebar_frosted_glass_opacity_percent = 5;
+        assert!((inline_sidebar_surface(&appearance, false, true).a - 0.20).abs() < 0.001);
+        appearance.sidebar_frosted_glass_opacity_percent = 120;
+        assert!((inline_sidebar_surface(&appearance, false, true).a - 0.95).abs() < 0.001);
+
+        appearance.sidebar_frosted_glass_opacity_percent = 40;
         appearance.high_contrast = true;
-        assert!(inline_sidebar_surface(&appearance, false, true).a > dark_os.a);
-        assert!(inline_sidebar_surface(&appearance, false, false).a > light_os.a);
+        assert!(inline_sidebar_surface(&appearance, false, true).a >= 0.88);
+        assert!(inline_sidebar_surface(&appearance, false, false).a >= 0.90);
+        assert!(inline_sidebar_surface(&appearance, true, true).a >= 0.78);
 
         appearance.sidebar_frosted_glass = false;
         assert!(!sidebar_window_blur_active(&appearance, false));

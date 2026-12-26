@@ -81,7 +81,10 @@ impl InterfacePreferences {
         let Some(path) = path else {
             return Self::default();
         };
-        let Ok(raw) = std::fs::read_to_string(path) else {
+        let Ok(raw) = crate::user_home::read_private_regular_utf8_bounded(
+            path,
+            crate::user_home::TUI_PREFS_MAX_BYTES,
+        ) else {
             return Self::default();
         };
         serde_json::from_str(&raw).unwrap_or_default()
@@ -94,14 +97,8 @@ impl InterfacePreferences {
         let Some(path) = path else {
             return;
         };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
         if let Ok(body) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, body);
+            let _ = crate::user_home::write_private_atomic(path, body.as_bytes());
         }
     }
 

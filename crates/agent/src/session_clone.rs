@@ -18,8 +18,8 @@
 //! adapter reports `NotFound` or `Unsupported`).
 
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -71,6 +71,7 @@ const ANTIGRAVITY_CONVERSATIONS_DIR_NAME: &str = "conversations";
 /// zstd matching.
 const MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_ANTIGRAVITY_SIDECAR_META_BYTES: usize = 64 * 1024;
+const MAX_CODEX_SESSION_INDEX_BYTES: usize = 16 * 1024 * 1024;
 const ANTIGRAVITY_ZSTD_COMPRESSION_LEVEL: i32 = 6;
 /// 128 MiB zstd window log (`1 << 27`) so repeated file snapshots spaced > 4 MiB
 /// apart across `steps` rows deduplicate cleanly.
@@ -966,21 +967,21 @@ fn export_claude_transcript(
         };
         for entry in projects.flatten() {
             let candidate = entry.path().join(&file_name);
-            if candidate.is_file() {
-                let Ok(metadata) = fs::metadata(&candidate) else {
-                    return NativeArtifactExport::Missing;
-                };
-                if metadata.len() as usize > MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION {
+            match read_non_symlink_regular_file_utf8_bounded(
+                &candidate,
+                MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION,
+            ) {
+                Ok(jsonl_utf8) => {
+                    if !jsonl_utf8.trim().is_empty() {
+                        return NativeArtifactExport::Exported(
+                            NativeSessionCloneArtifact::ClaudeTranscript { jsonl_utf8 },
+                        );
+                    }
+                }
+                Err(BoundedFileReadError::TooLarge) => {
                     return NativeArtifactExport::OmittedTooLarge;
                 }
-                let Ok(jsonl_utf8) = fs::read_to_string(&candidate) else {
-                    return NativeArtifactExport::Missing;
-                };
-                if !jsonl_utf8.trim().is_empty() {
-                    return NativeArtifactExport::Exported(
-                        NativeSessionCloneArtifact::ClaudeTranscript { jsonl_utf8 },
-                    );
-                }
+                Err(BoundedFileReadError::Io) => {}
             }
         }
     }
@@ -1083,7 +1084,9 @@ fn find_codex_rollout_in_home(
 
 fn lookup_codex_thread_title(codex_home: &Path, native_session_id: &str) -> Option<String> {
     let index_path = codex_home.join("session_index.jsonl");
-    let content = fs::read_to_string(index_path).ok()?;
+    let content =
+        read_non_symlink_regular_file_utf8_bounded(&index_path, MAX_CODEX_SESSION_INDEX_BYTES)
+            .ok()?;
     let mut found = None;
     for line in content.lines() {
         let Ok(val) = serde_json::from_str::<Value>(line) else {
@@ -1115,14 +1118,13 @@ fn export_codex_rollout(
         else {
             continue;
         };
-        let Ok(metadata) = fs::metadata(&rollout_path) else {
-            return NativeArtifactExport::Missing;
-        };
-        if metadata.len() as usize > MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION {
-            return NativeArtifactExport::OmittedTooLarge;
-        }
-        let Ok(rollout_jsonl_utf8) = fs::read_to_string(&rollout_path) else {
-            return NativeArtifactExport::Missing;
+        let rollout_jsonl_utf8 = match read_non_symlink_regular_file_utf8_bounded(
+            &rollout_path,
+            MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION,
+        ) {
+            Ok(content) => content,
+            Err(BoundedFileReadError::TooLarge) => return NativeArtifactExport::OmittedTooLarge,
+            Err(BoundedFileReadError::Io) => continue,
         };
         if rollout_jsonl_utf8.trim().is_empty() {
             continue;
@@ -1456,15 +1458,13 @@ fn export_antigravity_conversation_from_home(
         }
     }
 
-    let Ok(snapshot_meta) = fs::metadata(&snapshot_path) else {
-        return NativeArtifactExport::Missing;
-    };
-    let snapshot_len = snapshot_meta.len() as usize;
-    if snapshot_len > MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES {
-        return NativeArtifactExport::OmittedTooLarge;
-    }
-    let Ok(raw_bytes) = fs::read(&snapshot_path) else {
-        return NativeArtifactExport::Missing;
+    let raw_bytes = match read_non_symlink_regular_file_bytes_bounded(
+        &snapshot_path,
+        MAX_ANTIGRAVITY_DECOMPRESSED_DB_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(BoundedFileReadError::TooLarge) => return NativeArtifactExport::OmittedTooLarge,
+        Err(BoundedFileReadError::Io) => return NativeArtifactExport::Missing,
     };
     if raw_bytes.len() < SQLITE_HEADER_MAGIC.len()
         || &raw_bytes[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC
@@ -1478,17 +1478,16 @@ fn export_antigravity_conversation_from_home(
     let sqlite_zstd_base64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
 
     let sidecar_meta_path = conversations_dir.join(format!("{native_session_id}.meta"));
-    let sidecar_meta_json = fs::metadata(&sidecar_meta_path)
-        .ok()
-        .filter(|meta| {
-            meta.is_file() && (meta.len() as usize) <= MAX_ANTIGRAVITY_SIDECAR_META_BYTES
-        })
-        .and_then(|_| fs::read_to_string(&sidecar_meta_path).ok())
-        .filter(|raw| {
-            serde_json::from_str::<Value>(raw)
-                .map(|val| val.is_object())
-                .unwrap_or(false)
-        });
+    let sidecar_meta_json = read_non_symlink_regular_file_utf8_bounded(
+        &sidecar_meta_path,
+        MAX_ANTIGRAVITY_SIDECAR_META_BYTES,
+    )
+    .ok()
+    .filter(|raw| {
+        serde_json::from_str::<Value>(raw)
+            .map(|val| val.is_object())
+            .unwrap_or(false)
+    });
 
     NativeArtifactExport::Exported(NativeSessionCloneArtifact::AntigravityConversation {
         sqlite_zstd_base64,
@@ -2768,6 +2767,135 @@ fn stage_exported_native_artifact(
     })
 }
 
+#[cfg(unix)]
+const fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(target_os = "android", target_arch = "riscv64"))]
+    {
+        0x0040_0000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k"
+        )),
+        not(all(target_os = "android", target_arch = "riscv64"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0
+    }
+}
+
+fn open_non_symlink_regular_file(path: &Path) -> std::io::Result<(File, fs::Metadata)> {
+    let lstat = fs::symlink_metadata(path)?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink or non-regular file: {}", path.display()),
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = options.open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if lstat.dev() != fstat.dev() || lstat.ino() != fstat.ino() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file changed while opening: {}", path.display()),
+            ));
+        }
+    }
+    Ok((file, fstat))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundedFileReadError {
+    TooLarge,
+    Io,
+}
+
+fn read_non_symlink_regular_file_bytes_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedFileReadError> {
+    let (file, fstat) =
+        open_non_symlink_regular_file(path).map_err(|_| BoundedFileReadError::Io)?;
+    if fstat.len() > max_bytes as u64 {
+        return Err(BoundedFileReadError::TooLarge);
+    }
+    let capacity = usize::try_from(fstat.len().min(max_bytes as u64).min(64 * 1024)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| BoundedFileReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedFileReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
+fn read_non_symlink_regular_file_utf8_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, BoundedFileReadError> {
+    let bytes = read_non_symlink_regular_file_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|_| BoundedFileReadError::Io)
+}
+
 fn download_artifact_chunk_blocking(
     db_path: &Path,
     request: SessionCloneDownloadArtifactChunkRequest,
@@ -2777,14 +2905,16 @@ fn download_artifact_chunk_blocking(
     sweep_expired_staging_files(&staging_dir);
 
     let export_path = staging_dir.join(format!("{transfer_id}.export.json"));
-    let bytes = fs::read(&export_path).map_err(|error| {
+    let (mut file, fstat) = open_non_symlink_regular_file(&export_path).map_err(|error| {
         VibexError::validation(
             "session_clone_staged_artifact_not_found",
             "Staged session clone artifact was not found or has expired",
         )
         .with_diagnostic("error", error.to_string())
     })?;
-    let total_chunks = u32::try_from(bytes.len().div_ceil(SESSION_CLONE_ARTIFACT_CHUNK_BYTES))
+    let file_len = usize::try_from(fstat.len()).ok();
+    let total_chunks = file_len
+        .and_then(|len| u32::try_from(len.div_ceil(SESSION_CLONE_ARTIFACT_CHUNK_BYTES)).ok())
         .unwrap_or(MAX_SESSION_CLONE_ARTIFACT_CHUNKS + 1);
     if total_chunks == 0
         || total_chunks > MAX_SESSION_CLONE_ARTIFACT_CHUNKS
@@ -2795,12 +2925,38 @@ fn download_artifact_chunk_blocking(
             "Requested session clone artifact chunk index is out of range",
         ));
     }
+    let file_len = file_len.expect("file_len is valid when total_chunks is within range");
 
     let start = (request.chunk_index as usize) * SESSION_CLONE_ARTIFACT_CHUNK_BYTES;
     let end = start
         .saturating_add(SESSION_CLONE_ARTIFACT_CHUNK_BYTES)
-        .min(bytes.len());
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes[start..end]);
+        .min(file_len);
+    let expected_len = end.saturating_sub(start);
+    file.seek(SeekFrom::Start(start as u64)).map_err(|error| {
+        VibexError::validation(
+            "session_clone_staged_artifact_not_found",
+            "Staged session clone artifact was not found or has expired",
+        )
+        .with_diagnostic("error", error.to_string())
+    })?;
+    let mut chunk_buf = Vec::with_capacity(expected_len);
+    (&mut file)
+        .take(expected_len as u64)
+        .read_to_end(&mut chunk_buf)
+        .map_err(|error| {
+            VibexError::validation(
+                "session_clone_staged_artifact_not_found",
+                "Staged session clone artifact was not found or has expired",
+            )
+            .with_diagnostic("error", error.to_string())
+        })?;
+    if chunk_buf.len() != expected_len {
+        return Err(VibexError::validation(
+            "session_clone_staged_artifact_not_found",
+            "Staged session clone artifact was not found or has expired",
+        ));
+    }
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&chunk_buf);
     Ok(SessionCloneDownloadArtifactChunkResponse {
         transfer_id,
         chunk_index: request.chunk_index,
@@ -2874,14 +3030,35 @@ fn resolve_staged_native_artifact(
     let result = (|| {
         let mut assembled = Vec::new();
         for path in &chunk_paths {
-            let chunk = fs::read(path).map_err(|error| {
+            let (file, fstat) = open_non_symlink_regular_file(path).map_err(|error| {
                 VibexError::validation(
                     "session_clone_staged_chunk_missing",
                     "Uploaded session clone artifact chunk is missing",
                 )
                 .with_diagnostic("error", error.to_string())
             })?;
-            if assembled.len().saturating_add(chunk.len()) > MAX_STAGED_ARTIFACT_JSON_BYTES {
+            if fstat.len() > SESSION_CLONE_ARTIFACT_CHUNK_BYTES as u64 {
+                return Err(VibexError::validation(
+                    "session_clone_native_artifact_too_large",
+                    "Reassembled staged native artifact exceeds the safety byte limit",
+                ));
+            }
+            let cap = usize::try_from(fstat.len())
+                .unwrap_or(0)
+                .min(SESSION_CLONE_ARTIFACT_CHUNK_BYTES);
+            let mut chunk = Vec::with_capacity(cap);
+            file.take((SESSION_CLONE_ARTIFACT_CHUNK_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut chunk)
+                .map_err(|error| {
+                    VibexError::validation(
+                        "session_clone_staged_chunk_missing",
+                        "Uploaded session clone artifact chunk is missing",
+                    )
+                    .with_diagnostic("error", error.to_string())
+                })?;
+            if chunk.len() > SESSION_CLONE_ARTIFACT_CHUNK_BYTES
+                || assembled.len().saturating_add(chunk.len()) > MAX_STAGED_ARTIFACT_JSON_BYTES
+            {
                 return Err(VibexError::validation(
                     "session_clone_native_artifact_too_large",
                     "Reassembled staged native artifact exceeds the safety byte limit",
@@ -4155,6 +4332,331 @@ mod tests {
                     .join(format!("{upload_transfer_id}.upload.{chunk_index}.part"))
                     .exists()
             );
+        }
+    }
+
+    #[test]
+    fn download_artifact_chunk_seeks_per_chunk_and_rejects_symlinks_and_oversized_upload_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("clone.db");
+
+        // Stage a 3-chunk artifact and download chunks out of order to verify
+        // seek-based slicing matches exact byte ranges.
+        let payload = format!(
+            "{{\"type\":\"user\",\"text\":\"{}\"}}\n",
+            "z".repeat(SESSION_CLONE_ARTIFACT_CHUNK_BYTES * 2 + 123)
+        );
+        let original = NativeSessionCloneArtifact::ClaudeTranscript {
+            jsonl_utf8: payload,
+        };
+        let expected_bytes = serde_json::to_vec(&original).unwrap();
+        let staged = stage_exported_native_artifact(&db_path, &original).unwrap();
+        let NativeSessionCloneArtifact::StagedRef {
+            transfer_id,
+            total_bytes,
+            total_chunks,
+        } = staged
+        else {
+            panic!("expected StagedRef");
+        };
+        assert_eq!(total_bytes, expected_bytes.len());
+        assert_eq!(total_chunks, 3);
+
+        for chunk_index in [2_u32, 0, 1] {
+            let res = download_artifact_chunk_blocking(
+                &db_path,
+                SessionCloneDownloadArtifactChunkRequest {
+                    transfer_id: transfer_id.clone(),
+                    chunk_index,
+                },
+            )
+            .expect("chunk download must succeed");
+            assert_eq!(res.total_chunks, total_chunks);
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&res.data_base64)
+                .unwrap();
+            let start = (chunk_index as usize) * SESSION_CLONE_ARTIFACT_CHUNK_BYTES;
+            let end = (start + SESSION_CLONE_ARTIFACT_CHUNK_BYTES).min(expected_bytes.len());
+            assert_eq!(decoded, expected_bytes[start..end]);
+        }
+
+        let oob = download_artifact_chunk_blocking(
+            &db_path,
+            SessionCloneDownloadArtifactChunkRequest {
+                transfer_id: transfer_id.clone(),
+                chunk_index: total_chunks,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(oob.code, "session_clone_chunk_index_invalid");
+
+        // Oversized upload chunk (> SESSION_CLONE_ARTIFACT_CHUNK_BYTES) is rejected.
+        let staging_dir = session_clone_staging_dir(&db_path);
+        let huge_transfer = new_session_clone_transfer_id();
+        let huge_part = staging_dir.join(format!("{huge_transfer}.upload.0.part"));
+        let file = File::create(&huge_part).unwrap();
+        file.set_len((SESSION_CLONE_ARTIFACT_CHUNK_BYTES as u64) + 1)
+            .unwrap();
+        drop(file);
+        let huge_err = resolve_staged_native_artifact(&db_path, &huge_transfer, 1).unwrap_err();
+        assert_eq!(huge_err.code, "session_clone_native_artifact_too_large");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked export file is rejected by download_artifact_chunk_blocking.
+            let target = dir.path().join("outside.json");
+            fs::write(&target, &expected_bytes).unwrap();
+            let link_transfer = new_session_clone_transfer_id();
+            let export_link = staging_dir.join(format!("{link_transfer}.export.json"));
+            symlink(&target, &export_link).unwrap();
+            let link_err = download_artifact_chunk_blocking(
+                &db_path,
+                SessionCloneDownloadArtifactChunkRequest {
+                    transfer_id: link_transfer,
+                    chunk_index: 0,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(link_err.code, "session_clone_staged_artifact_not_found");
+
+            // Symlinked upload part is rejected by resolve_staged_native_artifact.
+            let upload_link_transfer = new_session_clone_transfer_id();
+            let part_link = staging_dir.join(format!("{upload_link_transfer}.upload.0.part"));
+            symlink(&target, &part_link).unwrap();
+            let part_err =
+                resolve_staged_native_artifact(&db_path, &upload_link_transfer, 1).unwrap_err();
+            assert_eq!(part_err.code, "session_clone_staged_chunk_missing");
+        }
+    }
+
+    #[test]
+    fn bounded_non_symlink_export_readers_enforce_caps_and_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Direct bounded reader tests: exact limit succeeds, limit+1 fails TooLarge,
+        // directory fails Io, and symlink fails Io.
+        let exact_path = dir.path().join("exact.txt");
+        fs::write(&exact_path, "12345").unwrap();
+        assert_eq!(
+            read_non_symlink_regular_file_utf8_bounded(&exact_path, 5),
+            Ok("12345".to_string())
+        );
+        assert_eq!(
+            read_non_symlink_regular_file_utf8_bounded(&exact_path, 4),
+            Err(BoundedFileReadError::TooLarge)
+        );
+        let sub_dir = dir.path().join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+        assert_eq!(
+            read_non_symlink_regular_file_bytes_bounded(&sub_dir, 1024),
+            Err(BoundedFileReadError::Io)
+        );
+
+        let profile_with_env = |agent_id: &str, key: &str, value: &Path| {
+            let acp_config = json!({"env": [{
+                "key": key,
+                "value": value.to_string_lossy(),
+            }]});
+            ProviderProfileRepository::from_create_request(ProviderProfileCreateRequest {
+                agent_id: Some(AgentId::parse(agent_id).unwrap()),
+                kind: ProviderKind::Acp,
+                display_name: "Test Profile".to_string(),
+                account_alias: None,
+                base_url: None,
+                default_model: None,
+                small_model: None,
+                large_model: None,
+                configured_models: Vec::new(),
+                reasoning_effort: None,
+                sandbox_defaults: None,
+                network_defaults: None,
+                permission_defaults: None,
+                provider_options: Some(vibex_core::ProviderOptions {
+                    schema_version: 1,
+                    entries: vec![vibex_core::ProviderBindingMetadata {
+                        key: "acp_config_json".to_string(),
+                        value: acp_config.to_string(),
+                    }],
+                }),
+                secret_references: Vec::new(),
+            })
+        };
+
+        // 1. export_claude_transcript: oversized file maps to OmittedTooLarge.
+        let claude_home = dir.path().join("claude-home");
+        let claude_proj = claude_home.join("projects").join("proj-a");
+        fs::create_dir_all(&claude_proj).unwrap();
+        let claude_profile = profile_with_env("claude", "CLAUDE_CONFIG_DIR", &claude_home);
+        let huge_claude_id = "claude-huge-session";
+        let huge_claude_file =
+            File::create(claude_proj.join(format!("{huge_claude_id}.jsonl"))).unwrap();
+        huge_claude_file
+            .set_len((MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION as u64) + 1)
+            .unwrap();
+        drop(huge_claude_file);
+        assert!(matches!(
+            export_claude_transcript(huge_claude_id, Some(&claude_profile)),
+            NativeArtifactExport::OmittedTooLarge
+        ));
+
+        // 2. lookup_codex_thread_title: valid file returns title; oversized (>16 MiB) returns None.
+        let codex_home = dir.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let codex_id = "codex-thread-1";
+        fs::write(
+            codex_home.join("session_index.jsonl"),
+            format!("{{\"id\":\"{codex_id}\",\"thread_name\":\"Bounded Title\"}}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            lookup_codex_thread_title(&codex_home, codex_id).as_deref(),
+            Some("Bounded Title")
+        );
+        let huge_index = File::create(codex_home.join("session_index.jsonl")).unwrap();
+        huge_index
+            .set_len((MAX_CODEX_SESSION_INDEX_BYTES as u64) + 1)
+            .unwrap();
+        drop(huge_index);
+        assert_eq!(lookup_codex_thread_title(&codex_home, codex_id), None);
+
+        // 3. export_codex_rollout: oversized rollout maps to OmittedTooLarge.
+        let codex_sessions_dir = codex_home.join("sessions").join("2026").join("01");
+        fs::create_dir_all(&codex_sessions_dir).unwrap();
+        let codex_profile = profile_with_env("codex", "CODEX_HOME", &codex_home);
+        let huge_codex_id = "codex-huge-rollout";
+        let huge_rollout =
+            File::create(codex_sessions_dir.join(format!("rollout-2026-{huge_codex_id}.jsonl")))
+                .unwrap();
+        huge_rollout
+            .set_len((MAX_NATIVE_ARTIFACT_BYTES_PER_SESSION as u64) + 1)
+            .unwrap();
+        drop(huge_rollout);
+        let fake_db = dir.path().join("db").join("vibex.db");
+        assert!(matches!(
+            export_codex_rollout(
+                &fake_db,
+                &VibexSessionId::new(),
+                huge_codex_id,
+                dir.path(),
+                Some(&codex_profile),
+            ),
+            NativeArtifactExport::OmittedTooLarge
+        ));
+
+        // 4. export_antigravity_conversation_from_home: oversized sidecar meta is omitted.
+        let agy_home = dir.path().join("agy-home");
+        let agy_conv_dir = agy_home
+            .join(ANTIGRAVITY_CLI_DIR_NAME)
+            .join(ANTIGRAVITY_CONVERSATIONS_DIR_NAME);
+        fs::create_dir_all(&agy_conv_dir).unwrap();
+        let agy_id = "agy-bounded-meta";
+        let agy_db = agy_conv_dir.join(format!("{agy_id}.db"));
+        {
+            let conn = Connection::open(&agy_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE steps (step_idx INTEGER PRIMARY KEY, step_json TEXT);
+                 INSERT INTO steps (step_idx, step_json) VALUES (0, '{\"kind\":\"user\"}');",
+            )
+            .unwrap();
+        }
+        let oversized_meta = File::create(agy_conv_dir.join(format!("{agy_id}.meta"))).unwrap();
+        oversized_meta
+            .set_len((MAX_ANTIGRAVITY_SIDECAR_META_BYTES as u64) + 1)
+            .unwrap();
+        drop(oversized_meta);
+        match export_antigravity_conversation_from_home(dir.path(), &agy_home, agy_id) {
+            NativeArtifactExport::Exported(
+                NativeSessionCloneArtifact::AntigravityConversation {
+                    sidecar_meta_json, ..
+                },
+            ) => {
+                assert_eq!(
+                    sidecar_meta_json, None,
+                    "oversized sidecar .meta must be omitted"
+                );
+            }
+            _ => panic!("expected Exported AntigravityConversation"),
+        }
+
+        // 5. Unix symlink rejection across Claude transcript, Codex rollout, Codex index,
+        //    and Antigravity sidecar meta.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let outside = dir.path().join("outside-secret.jsonl");
+            fs::write(
+                &outside,
+                "{\"id\":\"sym-codex\",\"thread_name\":\"Leaked\",\"type\":\"user\",\"text\":\"secret\"}\n",
+            )
+            .unwrap();
+
+            assert!(read_non_symlink_regular_file_bytes_bounded(&outside, 1024).is_ok());
+            let direct_link = dir.path().join("direct-link.txt");
+            symlink(&outside, &direct_link).unwrap();
+            assert_eq!(
+                read_non_symlink_regular_file_bytes_bounded(&direct_link, 1024),
+                Err(BoundedFileReadError::Io)
+            );
+
+            // Symlinked Claude transcript is refused.
+            let sym_claude_id = "claude-symlink-session";
+            symlink(&outside, claude_proj.join(format!("{sym_claude_id}.jsonl"))).unwrap();
+            assert!(matches!(
+                export_claude_transcript(sym_claude_id, Some(&claude_profile)),
+                NativeArtifactExport::Missing
+            ));
+
+            // Symlinked Codex session_index.jsonl is refused.
+            let sym_codex_home = dir.path().join("codex-sym-home");
+            let sym_codex_sessions = sym_codex_home.join("sessions").join("2026");
+            fs::create_dir_all(&sym_codex_sessions).unwrap();
+            symlink(&outside, sym_codex_home.join("session_index.jsonl")).unwrap();
+            assert_eq!(
+                lookup_codex_thread_title(&sym_codex_home, "sym-codex"),
+                None
+            );
+
+            // Symlinked Codex rollout is refused.
+            let sym_codex_profile = profile_with_env("codex", "CODEX_HOME", &sym_codex_home);
+            let sym_codex_id = "codex-symlink-rollout";
+            symlink(
+                &outside,
+                sym_codex_sessions.join(format!("rollout-2026-{sym_codex_id}.jsonl")),
+            )
+            .unwrap();
+            assert!(matches!(
+                export_codex_rollout(
+                    &fake_db,
+                    &VibexSessionId::new(),
+                    sym_codex_id,
+                    dir.path(),
+                    Some(&sym_codex_profile),
+                ),
+                NativeArtifactExport::Missing
+            ));
+
+            // Symlinked Antigravity sidecar .meta is ignored.
+            let secret_meta = dir.path().join("secret-meta.json");
+            fs::write(&secret_meta, "{\"cwd\":\"/secret\"}").unwrap();
+            let agy_meta_path = agy_conv_dir.join(format!("{agy_id}.meta"));
+            fs::remove_file(&agy_meta_path).unwrap();
+            symlink(&secret_meta, &agy_meta_path).unwrap();
+            match export_antigravity_conversation_from_home(dir.path(), &agy_home, agy_id) {
+                NativeArtifactExport::Exported(
+                    NativeSessionCloneArtifact::AntigravityConversation {
+                        sidecar_meta_json, ..
+                    },
+                ) => {
+                    assert_eq!(
+                        sidecar_meta_json, None,
+                        "symlinked sidecar .meta must be refused"
+                    );
+                }
+                _ => panic!("expected Exported AntigravityConversation"),
+            }
         }
     }
 }
