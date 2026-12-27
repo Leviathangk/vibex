@@ -1,24 +1,26 @@
-//! Zero-server Published Creator Console, `Create with AI` 3-card starter
+//! Zero-server Published Creator Console, `Create with AI` 4-card starter
 //! modal, GitHub OAuth 2.0 Device Flow dialog, and Native Publish Confirmation
 //! Card (`docs/specs/surfaces/plugins.md` §6).
 
 use std::sync::Arc;
 
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::prelude::*;
 use vibex_core::{
-    PluginCheckSeverity, PluginPublisherDeviceAuthState, PluginVisibility, PublishedPluginSummary,
+    PLUGIN_MAX_RELEASE_NOTES_CHARS, PluginCheckSeverity, PluginPublisherDeviceAuthState,
+    PluginVisibility, PublishedPluginSummary,
 };
 use vibex_nsh_ui::{
     NshLocale, NshTheme, accent_cta_btn, callout_banner, empty_state, format_bytes,
-    format_compact_number, ghost_btn, icons, modal_dialog_custom, muted_pill, secondary_btn,
-    section_card, setting_row, status_pill, text_field, toggle_switch, tonal_tile,
+    format_compact_number, ghost_btn, icon_btn, icons, markdown_view, modal_dialog_custom,
+    muted_pill, secondary_btn, section_card, setting_row, status_pill, text_field, toggle_switch,
+    tonal_tile, tonal_tooltip, with_alpha,
 };
 
 use crate::{
     bridge::{
         ManagementBridge, ManagementCommand, ManagementSnapshot, PluginCreateStarterTemplate,
-        PluginDeviceAuthView, PluginPublishModalState,
+        PluginDeviceAuthView, PluginPublishModalState, PluginsSlice,
     },
     i18n,
     plugins::PluginsLocalState,
@@ -42,20 +44,10 @@ pub fn render_published_workbench(
 
     let is_local = snap.plugins.is_local_authority;
     let b_pub = bridge.clone();
-    let b_ai = bridge.clone();
     let trailing = view()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(secondary_btn(
-            locale.tr("Create with AI", "用 AI 创建插件", "用 AI 建立外掛"),
-            Some(icons::sparkles()),
-            false,
-            true,
-            28.0,
-            theme,
-            move || b_ai.send(ManagementCommand::StartCreatePluginWithAi),
-        ))
         .child(accent_cta_btn(
             locale.tr("Publish plugin", "发布插件", "發佈外掛"),
             Some(icons::upload()),
@@ -119,7 +111,11 @@ pub fn render_published_workbench(
     } else {
         let b_connect = bridge.clone();
         section_card(
-            Some(locale.tr("Connect GitHub to publish", "连接 GitHub 即可零服务器发布", "連接 GitHub 即可零伺服器發佈")),
+            Some(locale.tr(
+                "Connect GitHub to publish",
+                "连接 GitHub 即可发布你的插件",
+                "連接 GitHub 即可發佈你的外掛",
+            )),
             None,
             None,
             vec![setting_row(
@@ -470,8 +466,9 @@ fn render_published_row(
         .into_element()
 }
 
-/// 3-card `Create with AI` Starter Modal (`Native UI`, `Theme`, `AI Workflow Bundle`).
+/// 4-card `Create with AI` Starter Modal (`Native Panel`, `Theme`, `Connector`, `AI Workflow Bundle`).
 pub fn render_create_with_ai_modal(
+    plugins: &PluginsSlice,
     local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
@@ -500,8 +497,18 @@ pub fn render_create_with_ai_modal(
             ),
         ),
         (
-            PluginCreateStarterTemplate::McpBundle,
+            PluginCreateStarterTemplate::Connector,
             icons::plug(),
+            locale.tr("Connector Plugin", "连接器插件", "連接器外掛"),
+            locale.tr(
+                "External API, webhook, and scheduled sync with secret-injected HTTP proxy.",
+                "外部服务 API、Webhook 与定时同步集成，支持密钥注入代理与 OAuth。",
+                "外部服務 API、Webhook 與排程同步整合，支援金鑰注入代理與 OAuth。",
+            ),
+        ),
+        (
+            PluginCreateStarterTemplate::McpBundle,
+            icons::layers(),
             locale.tr("AI Workflow Bundle", "AI 工作流能力包", "AI 工作流能力包"),
             locale.tr(
                 "Reusable Agent skills, prompts, and schema-validated lightweight tools.",
@@ -511,54 +518,92 @@ pub fn render_create_with_ai_modal(
         ),
     ];
 
-    let mut card_row = view().w_full().flex_row().gap(px(10.0));
-    for (tpl, icon_path, title, desc) in templates {
-        let is_selected = selected == tpl;
-        card_row = card_row.child(
-            button()
-                .on_press(move || local.create_template.set(tpl))
-                .flex_1()
-                .p(px(12.0))
-                .rounded(px(10.0))
-                .bg(if is_selected {
-                    theme.surface_subtle
-                } else {
-                    theme.surface_card
-                })
-                .border_1()
-                .border_color(if is_selected {
-                    theme.primary
-                } else {
-                    theme.card_border
-                })
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(svg(icon_path).size(px(15.0)).text_color(if is_selected {
-                            theme.primary
-                        } else {
-                            theme.fg_muted
-                        }))
-                        .child(
-                            text(title)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.fg),
-                        ),
-                )
-                .child(text(desc).text_size(px(11.5)).text_color(theme.fg_muted)),
-        );
+    let mut card_grid = view().w_full().flex_col().gap(px(10.0));
+    for chunk in templates.chunks(2) {
+        let mut row = view().w_full().flex_row().gap(px(10.0));
+        for &(tpl, ref icon_path, title, desc) in chunk {
+            let is_selected = selected == tpl;
+            row = row.child(
+                button()
+                    .on_press(move || local.create_template.set(tpl))
+                    .flex_1()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(if is_selected {
+                        theme.surface_subtle
+                    } else {
+                        theme.surface_card
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        theme.primary
+                    } else {
+                        theme.card_border
+                    })
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(svg(icon_path.clone()).size(px(15.0)).text_color(
+                                if is_selected {
+                                    theme.primary
+                                } else {
+                                    theme.fg_muted
+                                },
+                            ))
+                            .child(
+                                text(title)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.fg),
+                            ),
+                    )
+                    .child(text(desc).text_size(px(11.5)).text_color(theme.fg_muted)),
+            );
+        }
+        card_grid = card_grid.child(row);
     }
 
-    let body = view()
+    let (slug_placeholder, name_placeholder) = match selected {
+        PluginCreateStarterTemplate::NativeUi => ("my-awesome-plugin", "My Awesome Plugin"),
+        PluginCreateStarterTemplate::Theme => ("my-custom-theme", "My Custom Theme"),
+        PluginCreateStarterTemplate::Connector => ("my-service-connector", "My Service Connector"),
+        PluginCreateStarterTemplate::McpBundle => ("my-workflow-kit", "My Workflow Kit"),
+    };
+
+    let has_status =
+        plugins.create_ai_validation_error.is_some() || plugins.create_ai_conflict.is_some();
+    let slug_now = local.create_slug.get();
+    let slug_trimmed = slug_now.trim().to_ascii_lowercase();
+    let parent_now = local.create_parent_dir.get();
+    let effective_parent = if parent_now.trim().is_empty() {
+        plugins.create_ai_default_parent_dir.as_str()
+    } else {
+        parent_now.trim()
+    };
+    let preview_slug = if slug_trimmed.is_empty() {
+        slug_placeholder
+    } else {
+        slug_trimmed.as_str()
+    };
+    let target_dir_preview = if effective_parent.is_empty() {
+        format!("plugins/dev/{preview_slug}")
+    } else {
+        format!("{}/{preview_slug}", effective_parent.trim_end_matches('/'))
+    };
+
+    let b_clear_slug = bridge.clone();
+    let b_clear_dir = bridge.clone();
+    let b_pick_dir = bridge.clone();
+
+    let mut body = view()
         .w_full()
         .flex_col()
         .gap(px(12.0))
-        .child(card_row)
+        .child(card_grid)
         .child(
             view()
                 .w_full()
@@ -576,13 +621,18 @@ pub fn render_create_with_ai_modal(
                 )
                 .child(text_field(
                     local.create_slug,
-                    "my-awesome-plugin",
+                    slug_placeholder,
                     true,
                     false,
                     true,
                     None,
                     theme,
-                    move |v| local.create_slug.set(v),
+                    move |v| {
+                        local.create_slug.set(v);
+                        if has_status {
+                            b_clear_slug.send(ManagementCommand::ClearCreatePluginStatus);
+                        }
+                    },
                 )),
         )
         .child(
@@ -591,50 +641,187 @@ pub fn render_create_with_ai_modal(
                 .flex_col()
                 .gap(px(4.0))
                 .child(
-                    text(locale.tr("Display name", "显示名称", "顯示名稱"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
+                    text(locale.tr(
+                        "Display name (optional)",
+                        "显示名称（可选）",
+                        "顯示名稱（選填）",
+                    ))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
                 )
                 .child(text_field(
                     local.create_name,
-                    "My Awesome Plugin",
+                    name_placeholder,
                     false,
                     false,
-                    false,
+                    true,
                     None,
                     theme,
                     move |v| local.create_name.set(v),
                 )),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    text(locale.tr("Short description", "一句话简介", "一句話簡介"))
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg),
-                )
-                .child(text_field(
-                    local.create_description,
-                    locale.tr(
-                        "What this plugin helps you do in Vibex",
-                        "描述这个插件帮你解决什么问题",
-                        "描述這個外掛幫你解決什麼問題",
-                    ),
-                    false,
-                    false,
-                    false,
-                    None,
-                    theme,
-                    move |v| local.create_description.set(v),
-                )),
         );
 
-    let can_submit = !local.create_slug.get().trim().is_empty();
+    let location_block = if plugins.is_local_authority {
+        let dir_placeholder = if plugins.create_ai_default_parent_dir.is_empty() {
+            "plugins/dev".to_owned()
+        } else {
+            plugins.create_ai_default_parent_dir.clone()
+        };
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                text(locale.tr("Project location", "工程保存位置", "專案儲存位置"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(view().flex_1().min_w(px(0.0)).child(text_field(
+                        local.create_parent_dir,
+                        dir_placeholder,
+                        true,
+                        false,
+                        true,
+                        None,
+                        theme,
+                        move |v| {
+                            local.create_parent_dir.set(v);
+                            if has_status {
+                                b_clear_dir.send(ManagementCommand::ClearCreatePluginStatus);
+                            }
+                        },
+                    )))
+                    .child(secondary_btn(
+                        locale.tr("Browse", "选择目录", "選擇資料夾"),
+                        Some(icons::folder()),
+                        false,
+                        true,
+                        30.0,
+                        theme,
+                        move || b_pick_dir.send(ManagementCommand::PickCreatePluginParentFolder),
+                    )),
+            )
+            .child(
+                text(locale.tr_fmt(
+                    "Will be created at {path} when you send your first prompt.",
+                    "发送第一条需求时将在 {path} 创建插件工程；中途退出不会生成文件。",
+                    "送出第一則需求時將在 {path} 建立外掛專案；中途退出不會產生檔案。",
+                    &[("path", target_dir_preview)],
+                ))
+                .text_size(px(11.0))
+                .text_color(theme.fg_muted),
+            )
+    } else {
+        view()
+            .w_full()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                text(locale.tr("Project location", "工程保存位置", "專案儲存位置"))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.fg),
+            )
+            .child(
+                text(locale.tr_fmt(
+                    "Remote runtime managed directory: {path} (created when you send your first prompt).",
+                    "远程运行时托管目录：{path}（发送第一条需求时创建，中途退出不会生成文件）。",
+                    "遠端執行階段受管目錄：{path}（送出第一則需求時建立，中途退出不會產生檔案）。",
+                    &[("path", target_dir_preview)],
+                ))
+                .text_size(px(11.5))
+                .text_color(theme.fg_muted),
+            )
+    };
+    body = body.child(location_block);
+
+    if let Some(err) = plugins.create_ai_validation_error.as_deref() {
+        body = body.child(callout_banner(
+            icons::alert_triangle(),
+            err,
+            theme.danger,
+            None,
+            theme,
+        ));
+    }
+
+    if let Some(conflict) = plugins.create_ai_conflict.as_ref() {
+        let suggested_slug = conflict.suggested_slug.clone();
+        let b_use_suggested = bridge.clone();
+        let b_continue_existing = bridge.clone();
+        let mut actions = view().flex_row().items_center().flex_wrap().gap(px(8.0));
+        if conflict.can_continue_existing {
+            actions = actions.child(secondary_btn(
+                locale.tr(
+                    "Continue in existing folder",
+                    "继续开发已有目录",
+                    "繼續開發已有資料夾",
+                ),
+                Some(icons::folder()),
+                false,
+                true,
+                28.0,
+                theme,
+                move || {
+                    let parent_raw = local.create_parent_dir.get_untracked();
+                    let parent_dir =
+                        (!parent_raw.trim().is_empty()).then(|| parent_raw.trim().to_owned());
+                    b_continue_existing.send(ManagementCommand::EnterPluginAuthoringMode {
+                        template: local.create_template.get_untracked(),
+                        slug: local.create_slug.get_untracked().trim().to_owned(),
+                        name: local.create_name.get_untracked().trim().to_owned(),
+                        parent_dir,
+                        reuse_existing_dir: true,
+                    });
+                },
+            ));
+        }
+        actions = actions.child(secondary_btn(
+            locale.tr_fmt(
+                "Use {slug}",
+                "改用 {slug}",
+                "改用 {slug}",
+                &[("slug", suggested_slug.clone())],
+            ),
+            Some(icons::sparkles()),
+            false,
+            true,
+            28.0,
+            theme,
+            move || {
+                local.create_slug.set(suggested_slug.clone());
+                b_use_suggested.send(ManagementCommand::ClearCreatePluginStatus);
+            },
+        ));
+        body = body.child(
+            tonal_tile(theme)
+                .p(px(12.0))
+                .border_color(with_alpha(theme.warning, 0.45))
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    text(locale.tr_fmt(
+                        "Folder `{path}` already exists and is not empty. Continue working inside it or switch to a new slug.",
+                        "目录 `{path}` 已存在且非空。你可以直接继续开发该目录，或改用新的插件标识。",
+                        "資料夾 `{path}` 已存在且非空。你可以直接繼續開發該資料夾，或改用新的外掛識別碼。",
+                        &[("path", conflict.target_dir.clone())],
+                    ))
+                    .text_size(px(12.0))
+                    .text_color(theme.fg),
+                )
+                .child(actions),
+        );
+    }
+
+    let can_submit = !slug_trimmed.is_empty();
     let b_close = bridge.clone();
     let b_cancel = bridge.clone();
     let b_create = bridge;
@@ -661,20 +848,24 @@ pub fn render_create_with_ai_modal(
         ))
         .child(accent_cta_btn(
             locale.tr(
-                "Create & attach plugin",
-                "创建并挂载本地预览",
-                "建立並掛載本機預覽",
+                "Start plugin creation",
+                "进入插件创作模式",
+                "進入外掛創作模式",
             ),
             Some(icons::sparkles()),
             !can_submit,
             30.0,
             theme,
             move || {
-                b_create.send(ManagementCommand::ScaffoldPluginWithAi {
+                let parent_raw = local.create_parent_dir.get_untracked();
+                let parent_dir =
+                    (!parent_raw.trim().is_empty()).then(|| parent_raw.trim().to_owned());
+                b_create.send(ManagementCommand::EnterPluginAuthoringMode {
                     template: local.create_template.get_untracked(),
                     slug: local.create_slug.get_untracked().trim().to_owned(),
                     name: local.create_name.get_untracked().trim().to_owned(),
-                    description: local.create_description.get_untracked().trim().to_owned(),
+                    parent_dir,
+                    reuse_existing_dir: false,
                 })
             },
         ))
@@ -702,6 +893,7 @@ pub fn render_create_with_ai_modal(
 /// Publisher sign-in and connector plugin `device_code` OAuth flows).
 pub fn render_device_auth_modal(
     auth: &PluginDeviceAuthView,
+    local: PluginsLocalState,
     locale: NshLocale,
     theme: NshTheme,
     bridge: Arc<ManagementBridge>,
@@ -709,9 +901,19 @@ pub fn render_device_auth_modal(
     let b_close = bridge.clone();
     let b_cancel = bridge.clone();
     let b_open = bridge.clone();
+    let b_copy = bridge.clone();
     let b_poll = bridge;
     let verify_url = auth.verification_uri.clone();
     let device_id = auth.device_code_id.clone();
+    let code_to_copy = auth.user_code.clone();
+    let is_copied = local.device_code_copied.get().as_deref() == Some(auth.user_code.as_str());
+    let copy_notice = locale
+        .tr(
+            "Verification code copied to clipboard",
+            "验证码已复制到剪贴板",
+            "驗證碼已複製到剪貼簿",
+        )
+        .to_owned();
     let provider = auth
         .provider_name
         .as_deref()
@@ -784,11 +986,57 @@ pub fn render_device_auth_modal(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    text(auth.user_code.clone())
-                        .text_size(px(24.0))
-                        .font_family(SharedString::from("monospace"))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(theme.fg),
+                    view()
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.0))
+                        .child(view().w(px(28.0)).flex_shrink_0())
+                        .child(
+                            view().flex_shrink_0().child(
+                                text(auth.user_code.clone())
+                                    .text_size(px(24.0))
+                                    .font_family(SharedString::from("monospace"))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.fg),
+                            ),
+                        )
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .tooltip(tonal_tooltip(
+                                    if is_copied {
+                                        locale.tr("Copied", "已复制", "已複製")
+                                    } else {
+                                        locale.tr("Copy code", "复制验证码", "複製驗證碼")
+                                    },
+                                    theme,
+                                ))
+                                .child(icon_btn(
+                                    if is_copied {
+                                        icons::check()
+                                    } else {
+                                        icons::copy()
+                                    },
+                                    28.0,
+                                    15.0,
+                                    if is_copied {
+                                        theme.success
+                                    } else {
+                                        theme.fg_muted
+                                    },
+                                    false,
+                                    theme,
+                                    move || {
+                                        local.device_code_copied.set(Some(code_to_copy.clone()));
+                                        b_copy.send(ManagementCommand::CopyToClipboard {
+                                            text: code_to_copy.clone(),
+                                            notice: copy_notice.clone(),
+                                        });
+                                    },
+                                )),
+                        ),
                 )
                 .child(
                     text(auth.verification_uri.clone())
@@ -914,6 +1162,7 @@ pub fn render_publish_confirmation_modal(
     let b_pick = bridge.clone();
     let b_check = bridge.clone();
     let b_cancel = bridge.clone();
+    let b_open_link = bridge.clone();
     let b_commit = bridge;
 
     let mut body = view().w_full().flex_col().gap(px(12.0)).child(
@@ -1131,31 +1380,144 @@ pub fn render_publish_confirmation_modal(
         ));
     }
 
+    let is_preview = local.publish_notes_preview.get();
+    let notes_value = local.publish_release_notes.get();
+    let notes_char_count = notes_value.chars().count();
+    let notes_too_long = notes_char_count > PLUGIN_MAX_RELEASE_NOTES_CHARS;
+    let notes_editor = view()
+        .w_full()
+        .rounded(px(8.0))
+        .bg(theme.field_bg(true))
+        .border_1()
+        .border_color(if notes_too_long {
+            theme.danger
+        } else {
+            theme.input_border
+        })
+        .overflow_hidden()
+        .child(if is_preview {
+            scroll()
+                .w_full()
+                .min_h(px(128.0))
+                .max_h(px(220.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .child(markdown_view(
+                    notes_value,
+                    locale.tr("Nothing to preview yet", "暂无可预览内容", "尚無可預覽內容"),
+                    theme,
+                    move |url| {
+                        b_open_link.send(ManagementCommand::OpenExternalUrl { url });
+                    },
+                ))
+        } else {
+            scroll()
+                .w_full()
+                .min_h(px(128.0))
+                .max_h(px(220.0))
+                .px(px(10.0))
+                .py(px(8.0))
+                .child(
+                    input()
+                        .multiline(true)
+                        .value(local.publish_release_notes)
+                        .placeholder(locale.tr(
+                            "## What's new\n\n- Added ...\n- Fixed ...",
+                            "支持 Markdown 格式，例如：\n\n## 新增\n- ...\n\n## 修复\n- ...",
+                            "支援 Markdown 格式，例如：\n\n## 新增\n- ...\n\n## 修復\n- ...",
+                        ))
+                        .placeholder_color(theme.fg_muted)
+                        .caret_color(theme.primary)
+                        .font_family(SharedString::from("monospace"))
+                        .text_size(px(12.5))
+                        .line_height(px(18.5))
+                        .text_color(theme.fg)
+                        .w_full()
+                        .min_h(px(112.0))
+                        .on_change(move |v: &str| local.publish_release_notes.set(v.to_owned())),
+                )
+        });
+
     body = body.child(
         view()
             .w_full()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(6.0))
             .child(
-                text(locale.tr("Release notes", "版本更新说明", "版本更新說明"))
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.fg),
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(locale.tr("Release notes", "版本更新说明", "版本更新說明"))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.fg),
+                            )
+                            .child(muted_pill("Markdown", false, theme)),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(ghost_btn(
+                                locale.tr("Write", "编辑", "編輯"),
+                                None,
+                                !is_preview,
+                                false,
+                                24.0,
+                                theme,
+                                move || local.publish_notes_preview.set(false),
+                            ))
+                            .child(ghost_btn(
+                                locale.tr("Preview", "预览", "預覽"),
+                                None,
+                                is_preview,
+                                false,
+                                24.0,
+                                theme,
+                                move || local.publish_notes_preview.set(true),
+                            )),
+                    ),
             )
-            .child(text_field(
-                local.publish_release_notes,
-                locale.tr(
-                    "Describe what is new in this release",
-                    "简要说明本版本新增内容或修复项",
-                    "簡要說明本版本新增內容或修復項",
-                ),
-                false,
-                false,
-                false,
-                None,
-                theme,
-                move |v| local.publish_release_notes.set(v),
-            )),
+            .child(notes_editor)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        text(locale.tr(
+                            "Supports Markdown headings, lists, links, and code blocks",
+                            "支持 Markdown 标题、列表、链接与代码块",
+                            "支援 Markdown 標題、清單、連結與程式碼區塊",
+                        ))
+                        .text_size(px(11.0))
+                        .text_color(theme.fg_muted),
+                    )
+                    .child(
+                        text(format!(
+                            "{notes_char_count} / {PLUGIN_MAX_RELEASE_NOTES_CHARS}"
+                        ))
+                        .text_size(px(11.0))
+                        .font_family(SharedString::from("monospace"))
+                        .text_color(if notes_too_long {
+                            theme.danger
+                        } else {
+                            theme.fg_muted
+                        }),
+                    ),
+            ),
     );
 
     if let Some(done) = modal.published_result.as_ref() {
@@ -1229,7 +1591,7 @@ pub fn render_publish_confirmation_modal(
         .child(accent_cta_btn(
             commit_label,
             Some(icons::upload()),
-            !can_publish || modal.busy,
+            !can_publish || modal.busy || notes_too_long,
             30.0,
             theme,
             move || {

@@ -6539,12 +6539,17 @@ fn spawn_gateway_events(
         .agent_manager
         .as_ref()
         .map(|mgr| mgr.database_path());
-    let colleague_bot_event_origin =
+    let colleague_bot_event_origins =
         if crate::peer_requires_colleague_event_isolation(db_path, auth) {
-            Some(match db_path {
-                Some(path) => crate::resolve_verified_peer_origin_from_db(path, auth),
-                None => format!("peer:device:{}", auth.device_id.as_str()),
-            })
+            let fallback_device_origin = format!("peer:device:{}", auth.device_id.as_str());
+            let mut origins = Vec::with_capacity(2);
+            if let Some(path) = db_path {
+                origins.push(crate::resolve_verified_peer_origin_from_db(path, auth));
+            }
+            if !origins.iter().any(|o| o == &fallback_device_origin) {
+                origins.push(fallback_device_origin);
+            }
+            Some(origins)
         } else {
             None
         };
@@ -6569,7 +6574,7 @@ fn spawn_gateway_events(
             subscriptions,
             device_role,
             permission_level,
-            colleague_bot_event_origin,
+            colleague_bot_event_origins,
         ),
         relay_cleanup: None,
     }
@@ -6825,7 +6830,10 @@ fn timeline_domain_event(
 /// on the `"bot"` domain event channel: forwards only `peer_collaboration_updated`
 /// frames explicitly addressed to `verified_origin`, dropping all private local
 /// Bot events (`needs_you_updated`, `bot_updated`, `memory_changed`, other peers).
-fn bot_event_allowed_for_colleague_peer(event: &RemoteEventV2, verified_origin: &str) -> bool {
+fn bot_event_allowed_for_colleague_peer(
+    event: &RemoteEventV2,
+    verified_origins: &[String],
+) -> bool {
     if event.channel != "bot" {
         return true;
     }
@@ -6842,7 +6850,7 @@ fn bot_event_allowed_for_colleague_peer(event: &RemoteEventV2, verified_origin: 
         .get("event")
         .and_then(|inner| inner.get("targetOriginInstanceId"))
         .and_then(JsonValue::as_str)
-        .is_some_and(|target| target == verified_origin)
+        .is_some_and(|target| verified_origins.iter().any(|origin| target == origin))
 }
 
 fn spawn_domain_events(
@@ -6851,7 +6859,7 @@ fn spawn_domain_events(
     subscriptions: Arc<Mutex<GatewaySubscriptions>>,
     device_role: RemoteDeviceRole,
     permission_level: RemoteDevicePermissionLevel,
-    colleague_bot_event_origin: Option<String>,
+    colleague_bot_event_origins: Option<Vec<String>>,
 ) -> JoinHandle<()> {
     let mut events = state.domain_events.subscribe();
     tokio::spawn(async move {
@@ -6868,9 +6876,11 @@ fn spawn_domain_events(
                     };
                     if let Some(event) = event
                         && domain_event_permitted(device_role, permission_level, &event.channel)
-                        && colleague_bot_event_origin.as_deref().is_none_or(|origin| {
-                            bot_event_allowed_for_colleague_peer(&event, origin)
-                        })
+                        && colleague_bot_event_origins
+                            .as_deref()
+                            .is_none_or(|origins| {
+                                bot_event_allowed_for_colleague_peer(&event, origins)
+                            })
                         && send_json(&outbound, RemoteJsonMessageV2::Event(event))
                             .await
                             .is_err()
@@ -7641,13 +7651,18 @@ async fn handle_active_binary(
                     )
                 })?
                 .write_bytes(&terminal_id, &frame.payload);
-            audit_terminal_binary_input(
-                &connection,
-                &auth,
-                &terminal_id,
-                frame.header.request_id.clone(),
-                write_result.is_ok(),
-            )?;
+            if !write_result.is_ok()
+                || frame.header.request_id.is_some()
+                || should_audit_streaming_terminal_input(&auth.device_id, &terminal_id)
+            {
+                audit_terminal_binary_input(
+                    &connection,
+                    &auth,
+                    &terminal_id,
+                    frame.header.request_id.clone(),
+                    write_result.is_ok(),
+                )?;
+            }
             write_result?;
             sequences.insert(key, frame.header.sequence);
             if let Some(request_id) = frame.header.request_id {
@@ -7781,6 +7796,37 @@ async fn handle_active_binary(
             "remote_binary_direction_invalid",
             "client sent a server-only or unknown binary frame kind",
         )),
+    }
+}
+
+fn should_audit_streaming_terminal_input(
+    device_id: &vibex_core::DeviceId,
+    terminal_id: &TerminalId,
+) -> bool {
+    const WINDOW_MS: i64 = 15_000;
+    static WINDOWS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), i64>>,
+    > = std::sync::OnceLock::new();
+    let now_ms = unix_timestamp_ms();
+    let map = WINDOWS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 256 {
+        guard.retain(|_, last| now_ms.saturating_sub(*last) < WINDOW_MS * 4);
+    }
+    let key = (
+        device_id.as_str().to_string(),
+        terminal_id.as_str().to_string(),
+    );
+    match guard.get_mut(&key) {
+        Some(last) if now_ms.saturating_sub(*last) < WINDOW_MS => false,
+        Some(last) => {
+            *last = now_ms;
+            true
+        }
+        None => {
+            guard.insert(key, now_ms);
+            true
+        }
     }
 }
 
@@ -18532,6 +18578,35 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_empty(),
             "stop_zero_config_listener must clear zero_config_lan_sessions even when poisoned"
+        );
+    }
+
+    #[test]
+    fn streaming_terminal_input_audit_is_throttled_per_device_and_terminal() {
+        let dev_a = vibex_core::DeviceId::new();
+        let dev_b = vibex_core::DeviceId::new();
+        let term_1 = TerminalId::new();
+        let term_2 = TerminalId::new();
+
+        assert!(
+            should_audit_streaming_terminal_input(&dev_a, &term_1),
+            "first keystroke on a (device, terminal) pair must be audited"
+        );
+        assert!(
+            !should_audit_streaming_terminal_input(&dev_a, &term_1),
+            "burst keystrokes inside the 15s window must skip redundant SQLite audit rows"
+        );
+        assert!(
+            !should_audit_streaming_terminal_input(&dev_a, &term_1),
+            "subsequent burst keystrokes must stay throttled"
+        );
+        assert!(
+            should_audit_streaming_terminal_input(&dev_a, &term_2),
+            "a different terminal on the same device must track its own audit window"
+        );
+        assert!(
+            should_audit_streaming_terminal_input(&dev_b, &term_1),
+            "a different device on the same terminal must track its own audit window"
         );
     }
 }

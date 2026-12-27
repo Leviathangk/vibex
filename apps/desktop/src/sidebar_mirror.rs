@@ -687,11 +687,28 @@ pub struct MirrorUpsertOutcome {
     pub cache_changed: bool,
 }
 
+/// Recent live activity hint persisted alongside the stripped sidebar cache so
+/// desktop restarts can immediately display running / needs-attention badges
+/// while remote runtimes finish reconnecting (ignored if older than 10 min).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SidebarLiveActivityHint {
+    saved_at_ms: i64,
+    #[serde(default)]
+    running_session_ids: BTreeSet<VibexSessionId>,
+    #[serde(default)]
+    attention_session_ids: BTreeSet<VibexSessionId>,
+}
+
+const LIVE_ACTIVITY_HINT_MAX_AGE_MS: i64 = 10 * 60 * 1000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SidebarCacheFile {
     schema_version: u32,
     mirrors: BTreeMap<String, RuntimeSidebarMirror>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    live_activity_hints: BTreeMap<String, SidebarLiveActivityHint>,
 }
 
 /// Fetches an L1 sidebar summary snapshot for a remote runtime without loading
@@ -990,10 +1007,15 @@ impl SidebarMirrorRegistry {
         }
         mirror.sanitize_side_chats();
         let (visual_changed, cache_changed) = match self.mirrors.get(&mirror.runtime_id) {
-            Some(prev) => (
-                !prev.visually_equivalent_to(&mirror),
-                !prev.cache_equivalent_to(&mirror),
-            ),
+            Some(prev) => {
+                let activity_transitioned = prev.running_session_count
+                    != mirror.running_session_count
+                    || prev.attention_session_ids != mirror.attention_session_ids;
+                (
+                    !prev.visually_equivalent_to(&mirror),
+                    !prev.cache_equivalent_to(&mirror) || activity_transitioned,
+                )
+            }
             None => (true, true),
         };
         self.mirrors.insert(mirror.runtime_id.clone(), mirror);
@@ -1007,6 +1029,43 @@ impl SidebarMirrorRegistry {
             visual_changed,
             cache_changed,
         }
+    }
+
+    /// Applies an authoritative live `AgentSession` update directly onto an
+    /// existing background remote mirror so running / needs-attention / title
+    /// transitions show up immediately (~20ms) instead of waiting for the next
+    /// paced mirror poll.
+    pub fn patch_session_live(&mut self, runtime_id: &str, session: &AgentSession) -> bool {
+        let Some(mirror) = self.mirrors.get_mut(runtime_id) else {
+            return false;
+        };
+        let next = SidebarSessionMirror::from_session(session);
+        let Some(existing) = mirror.sessions.iter_mut().find(|s| s.id == session.id) else {
+            return false;
+        };
+        if *existing == next {
+            return false;
+        }
+        let activity_changed = existing.is_running != next.is_running
+            || existing.needs_attention != next.needs_attention
+            || existing.state != next.state;
+        *existing = next;
+        mirror.running_session_count = mirror
+            .sessions
+            .iter()
+            .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+            .count();
+        mirror.attention_session_ids = mirror
+            .sessions
+            .iter()
+            .filter(|s| s.is_visible_on_sidebar() && s.needs_attention)
+            .map(|s| s.id.clone())
+            .collect();
+        self.revision = self.revision.wrapping_add(1);
+        if activity_changed {
+            self.dirty = true;
+        }
+        true
     }
 
     /// Updates only the organization snapshot (and derived `session_groups`) of
@@ -1159,6 +1218,38 @@ impl SidebarMirrorRegistry {
             return None;
         }
         let path = self.cache_path.clone()?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut live_activity_hints = BTreeMap::new();
+        for (id, mirror) in &self.mirrors {
+            if !mirror.is_live {
+                continue;
+            }
+            let running_session_ids: BTreeSet<VibexSessionId> = mirror
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                .map(|s| s.id.clone())
+                .collect();
+            let attention_session_ids: BTreeSet<VibexSessionId> = mirror
+                .sessions
+                .iter()
+                .filter(|s| s.is_visible_on_sidebar() && s.needs_attention)
+                .map(|s| s.id.clone())
+                .collect();
+            if !running_session_ids.is_empty() || !attention_session_ids.is_empty() {
+                live_activity_hints.insert(
+                    id.clone(),
+                    SidebarLiveActivityHint {
+                        saved_at_ms: now_ms,
+                        running_session_ids,
+                        attention_session_ids,
+                    },
+                );
+            }
+        }
         let stripped: BTreeMap<String, RuntimeSidebarMirror> = self
             .mirrors
             .iter()
@@ -1167,6 +1258,7 @@ impl SidebarMirrorRegistry {
         let file = SidebarCacheFile {
             schema_version: SIDEBAR_CACHE_SCHEMA_VERSION,
             mirrors: stripped,
+            live_activity_hints,
         };
         let bytes = serde_json::to_vec(&file).ok()?;
         if bytes.len() > MAX_CACHE_FILE_BYTES {
@@ -1179,6 +1271,15 @@ impl SidebarMirrorRegistry {
     pub fn flush_now(&mut self) {
         if let Some((path, bytes)) = self.take_cache_payload_for_flush() {
             let _ = write_cache_atomic(&path, &bytes);
+        }
+    }
+
+    /// Forces a final cache flush on clean exit so the latest live running and
+    /// needs-attention hints are captured for instant restore on next launch.
+    pub fn flush_on_exit(&mut self) {
+        if !self.mirrors.is_empty() {
+            self.dirty = true;
+            self.flush_now();
         }
     }
 
@@ -1195,6 +1296,11 @@ impl SidebarMirrorRegistry {
         if parsed.schema_version != SIDEBAR_CACHE_SCHEMA_VERSION {
             return;
         }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let hints = parsed.live_activity_hints;
         self.mirrors = parsed
             .mirrors
             .into_iter()
@@ -1202,6 +1308,36 @@ impl SidebarMirrorRegistry {
                 let mut cleaned = mirror.strip_transient_for_cache();
                 cleaned.sanitize_bot_homes();
                 cleaned.sanitize_side_chats();
+                if let Some(hint) = hints.get(&id)
+                    && now_ms.saturating_sub(hint.saved_at_ms) <= LIVE_ACTIVITY_HINT_MAX_AGE_MS
+                {
+                    for session in &mut cleaned.sessions {
+                        if !session.is_visible_on_sidebar() {
+                            continue;
+                        }
+                        if hint.running_session_ids.contains(&session.id) {
+                            session.is_running = true;
+                            session.state = "running".to_string();
+                        }
+                        if hint.attention_session_ids.contains(&session.id) {
+                            session.needs_attention = true;
+                            if !session.is_running && session.state == "idle" {
+                                session.state = "needs_input".to_string();
+                            }
+                        }
+                    }
+                    cleaned.running_session_count = cleaned
+                        .sessions
+                        .iter()
+                        .filter(|s| s.is_visible_on_sidebar() && s.is_running)
+                        .count();
+                    cleaned.attention_session_ids = cleaned
+                        .sessions
+                        .iter()
+                        .filter(|s| s.is_visible_on_sidebar() && s.needs_attention)
+                        .map(|s| s.id.clone())
+                        .collect();
+                }
                 (id, cleaned)
             })
             .collect();
@@ -2161,6 +2297,7 @@ mod tests {
             let payload = serde_json::to_vec(&SidebarCacheFile {
                 schema_version: SIDEBAR_CACHE_SCHEMA_VERSION,
                 mirrors,
+                live_activity_hints: BTreeMap::new(),
             })
             .expect("encode seed cache");
             fs::write(&real_cache, &payload).expect("write external cache");
@@ -2172,5 +2309,65 @@ mod tests {
                 "symlinked sidebar cache file must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn live_activity_hints_survive_disk_reload_and_patch_session_live_updates_immediately() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut registry = SidebarMirrorRegistry::new(Some(temp.path()));
+        let running = sample_session("run1", 500, true, false);
+        let attention = sample_session("attn1", 400, false, true);
+        let run_id = running.id.clone();
+        let attn_id = attention.id.clone();
+        registry.upsert(sample_mirror("ssh-live", vec![running, attention]));
+        registry.flush_on_exit();
+
+        // Fresh process reload restores recent live activity hints so the
+        // sidebar does not briefly show running remote tasks as idle.
+        let mut reloaded = SidebarMirrorRegistry::new(Some(temp.path()));
+        let cached = reloaded.get("ssh-live").expect("reloaded mirror");
+        assert!(!cached.is_live);
+        assert_eq!(cached.running_session_count, 1);
+        assert!(cached.attention_session_ids.contains(&attn_id));
+        assert!(
+            cached
+                .sessions
+                .iter()
+                .find(|s| s.id == run_id)
+                .is_some_and(|s| s.is_running)
+        );
+        // `strip_transient_for_cache()` itself remains pure and still strips
+        // transient fields so streaming never causes disk-write storms.
+        assert_eq!(cached.strip_transient_for_cache().running_session_count, 0);
+
+        // Live WebSocket `SessionUpdated` patch flips running -> idle in place.
+        let before_rev = reloaded.revision();
+        let now_idle = AgentSession {
+            id: run_id.clone(),
+            title: "Session run1 updated".to_string(),
+            project_id: ProjectId::parse("project_1").unwrap(),
+            workspace_id: WorkspaceId::parse("workspace_1").unwrap(),
+            workspace_root: "/home/dev/vibex".to_string(),
+            workspace_mode: WorkspaceMode::CurrentCheckout,
+            agent_id: AgentId::parse("codex").unwrap(),
+            state: AgentSessionState::Idle,
+            safety: AgentSessionSafety::workspace_write_ask_on_risk(),
+            created_at_ms: 100,
+            updated_at_ms: 900,
+            last_message_at_ms: 900,
+            archived_at_ms: None,
+            deleted_at_ms: None,
+            tools: SessionToolSettings::default(),
+            transport: Default::default(),
+            terminal: None,
+        };
+        assert!(reloaded.patch_session_live("ssh-live", &now_idle));
+        assert_ne!(reloaded.revision(), before_rev);
+        assert!(reloaded.is_dirty());
+        let updated = reloaded.get("ssh-live").unwrap();
+        assert_eq!(updated.running_session_count, 0);
+        let row = updated.sessions.iter().find(|s| s.id == run_id).unwrap();
+        assert!(!row.is_running);
+        assert_eq!(row.title, "Session run1 updated");
     }
 }

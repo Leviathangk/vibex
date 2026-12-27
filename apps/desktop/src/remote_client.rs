@@ -206,6 +206,12 @@ impl DesktopRemoteCredential {
             .is_some_and(|relay| relay.url == self.record.server_url)
     }
 
+    /// True when the runtime has a direct loopback endpoint (such as an SSH
+    /// or WSL tunnel) rather than being reachable only via Relay.
+    pub fn is_loopback_direct(&self) -> bool {
+        !self.is_relay_only() && is_loopback_server_url(&self.record.server_url)
+    }
+
     /// The address a reader is shown for this runtime, or `None` when the
     /// only address is the built-in Relay. That origin is the same for every
     /// user, so it identifies nothing and must not read as the peer's host.
@@ -272,6 +278,9 @@ impl DesktopRemoteCredential {
                 }
                 let mut relay_config = config.clone();
                 relay_config.base_url = relay.url.clone();
+                // The pinned certificate belongs to the host's direct LAN/SSH
+                // listener, never to the Relay origin.
+                relay_config.pinned_tls_certificate_der = None;
                 relay_config.validate()?;
                 Ok(RelayClientConfig {
                     relay_url: relay.url.clone(),
@@ -279,7 +288,7 @@ impl DesktopRemoteCredential {
                     local_peer_id: relay.local_peer_id.clone(),
                     pc_peer_id: relay.pc_peer_id.clone(),
                     pc_public_key: Some(relay.pc_public_key.clone()),
-                    remote: config.clone(),
+                    remote: relay_config,
                 })
             })
             .transpose()?;
@@ -465,13 +474,35 @@ pub async fn claim_desktop_pairing_offer(
     )?;
     let (server_url, response) = match route {
         PairingClaimRoute::Direct { claim_base_url, .. } => {
-            let response = claim_pairing_offer(
+            match claim_pairing_offer(
                 claim_base_url.clone(),
                 request.clone(),
                 allow_insecure_local_dev,
             )
-            .await?;
-            (claim_base_url, response)
+            .await
+            {
+                Ok(response) => (claim_base_url, response),
+                Err(direct_err)
+                    if direct_err.kind == vibex_backend::BackendErrorKind::Offline
+                        && relay.is_some() =>
+                {
+                    let relay_ref = relay.as_ref().ok_or_else(invalid_relay_offer)?;
+                    let response = claim_pairing_offer_via_relay(
+                        relay_ref.url.clone(),
+                        relay_ref.room_id.clone(),
+                        RelayPeerId::new(),
+                        relay_ref.pc_peer_id.clone(),
+                        relay_ref.pc_public_key.clone(),
+                        request.clone(),
+                        identity.clone(),
+                        allow_insecure_local_dev,
+                    )
+                    .await
+                    .map_err(|_| direct_err)?;
+                    (relay_ref.url.clone(), response)
+                }
+                Err(direct_err) => return Err(direct_err),
+            }
         }
         PairingClaimRoute::Relay(_) => {
             let relay = relay.as_ref().ok_or_else(invalid_relay_offer)?;
@@ -831,6 +862,12 @@ pub struct DesktopRuntimeRegistry {
     pub active_runtime_id: String,
     #[serde(default)]
     pub runtimes: Vec<RegisteredRuntime>,
+    /// Restricted Bot Peer Link pairings kept strictly isolated from personal
+    /// `SameOwner` remote development runtimes (`runtimes`), so pairing a host
+    /// that is also registered via SSH/Tailnet never downgrades or overwrites
+    /// its personal workspace credentials.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colleague_links: Vec<RegisteredRuntime>,
 }
 
 impl Default for DesktopRuntimeRegistry {
@@ -839,6 +876,7 @@ impl Default for DesktopRuntimeRegistry {
             schema_version: DESKTOP_RUNTIMES_SCHEMA_VERSION.to_string(),
             active_runtime_id: LOCAL_RUNTIME_ID.to_string(),
             runtimes: Vec::new(),
+            colleague_links: Vec::new(),
         }
     }
 }
@@ -857,6 +895,17 @@ impl DesktopRuntimeRegistry {
                 return Err(BackendError::failed(
                     "desktop_runtimes_invalid",
                     "a stored runtime id does not match its pinned server identity",
+                ));
+            }
+        }
+        for colleague in &self.colleague_links {
+            colleague.credential.validate()?;
+            let expected = colleague.credential.expected_server_id.as_str();
+            let valid_id = colleague.id == expected || colleague.id == format!("peer-{expected}");
+            if colleague.id.trim().is_empty() || !valid_id {
+                return Err(BackendError::failed(
+                    "desktop_runtimes_invalid",
+                    "a stored Bot Link peer id does not match its pinned server identity",
                 ));
             }
         }
@@ -889,6 +938,46 @@ impl DesktopRuntimeRegistry {
         self.runtimes.iter_mut().find(|runtime| runtime.id == id)
     }
 
+    pub fn colleague(&self, id: &str) -> Option<&RegisteredRuntime> {
+        self.colleague_links.iter().find(|runtime| runtime.id == id)
+    }
+
+    pub fn colleague_mut(&mut self, id: &str) -> Option<&mut RegisteredRuntime> {
+        self.colleague_links
+            .iter_mut()
+            .find(|runtime| runtime.id == id)
+    }
+
+    pub fn remote_or_colleague(&self, id: &str) -> Option<&RegisteredRuntime> {
+        self.colleague(id).or_else(|| self.remote(id))
+    }
+
+    pub fn remote_or_colleague_mut(&mut self, id: &str) -> Option<&mut RegisteredRuntime> {
+        if self.colleague_links.iter().any(|r| r.id == id) {
+            self.colleague_mut(id)
+        } else {
+            self.remote_mut(id)
+        }
+    }
+
+    /// Computes a collision-free slot id for a Bot Link colleague pairing.
+    /// Uses `peer-<server_id>` when a personal `SameOwner` runtime already
+    /// occupies `<server_id>` in `runtimes`.
+    pub fn colleague_slot_id(&self, server_id: &str) -> String {
+        if let Some(existing) = self
+            .colleague_links
+            .iter()
+            .find(|r| r.credential.expected_server_id == server_id)
+        {
+            return existing.id.clone();
+        }
+        if self.runtimes.iter().any(|r| r.id == server_id) {
+            format!("peer-{server_id}")
+        } else {
+            server_id.to_string()
+        }
+    }
+
     pub fn set_active(&mut self, id: &str) {
         self.active_runtime_id = id.to_string();
     }
@@ -896,11 +985,24 @@ impl DesktopRuntimeRegistry {
     /// Adds a freshly paired runtime, or refreshes the grant of one that is
     /// already registered. Returns the runtime id either way so the caller can
     /// switch to it.
-    pub fn upsert(&mut self, credential: DesktopRemoteCredential, now_ms: i64) -> String {
+    pub fn upsert(&mut self, mut credential: DesktopRemoteCredential, now_ms: i64) -> String {
         let id = credential.expected_server_id.clone();
         match self.remote_mut(&id) {
             Some(existing) => {
                 // Keep the operator's rename across a re-pair.
+                //
+                // If this server already has a loopback direct route (such as an
+                // SSH tunnel with a pinned TLS certificate) and a relay-only
+                // pairing arrives for the same `server_id`, preserve the direct
+                // loopback URL and pin while adopting the fresh device grant and
+                // adding the Relay route as fallback.
+                if existing.credential.is_loopback_direct() && credential.is_relay_only() {
+                    credential.record.server_url = existing.credential.record.server_url.clone();
+                    credential.pinned_tls_certificate_der =
+                        existing.credential.pinned_tls_certificate_der.clone();
+                    credential.allow_insecure_local_dev =
+                        existing.credential.allow_insecure_local_dev;
+                }
                 existing.credential = credential;
             }
             None => self.runtimes.push(RegisteredRuntime {
@@ -918,22 +1020,25 @@ impl DesktopRuntimeRegistry {
     }
 
     /// Registers or refreshes a colleague Bot Peer Link runtime pinned strictly
-    /// to [`vibex_core::PeerTrustTier::RestrictedPeer`].
+    /// to [`vibex_core::PeerTrustTier::RestrictedPeer`] inside the dedicated
+    /// `colleague_links` collection, never touching personal `SameOwner`
+    /// runtimes in `runtimes`.
     pub fn upsert_colleague(
         &mut self,
         credential: DesktopRemoteCredential,
         default_preset: vibex_core::BotPeerLinkPreset,
         now_ms: i64,
     ) -> String {
-        let id = credential.expected_server_id.clone();
-        match self.remote_mut(&id) {
+        let server_id = credential.expected_server_id.clone();
+        let id = self.colleague_slot_id(&server_id);
+        match self.colleague_mut(&id) {
             Some(existing) => {
                 existing.credential = credential;
                 existing.trust_tier = vibex_core::PeerTrustTier::RestrictedPeer;
                 existing.default_peer_link_preset = default_preset;
                 existing.auto_connect = true;
             }
-            None => self.runtimes.push(RegisteredRuntime {
+            None => self.colleague_links.push(RegisteredRuntime {
                 id: id.clone(),
                 display_name: None,
                 credential,
@@ -945,6 +1050,12 @@ impl DesktopRuntimeRegistry {
             }),
         }
         id
+    }
+
+    pub fn remove_colleague(&mut self, id: &str) -> bool {
+        let before = self.colleague_links.len();
+        self.colleague_links.retain(|runtime| runtime.id != id);
+        self.colleague_links.len() != before
     }
 
     /// Removes a runtime. The embedded runtime is not removable, and removing
@@ -1400,6 +1511,31 @@ fn write_private(path: &Path, bytes: &[u8]) -> BackendResult<()> {
     }
 
     Ok(())
+}
+
+/// Returns `true` when `server_url` addresses a loopback host (`127.0.0.1`,
+/// `localhost`, or `[::1]`), such as an SSH or WSL tunnel endpoint.
+pub(crate) fn is_loopback_server_url(server_url: &str) -> bool {
+    let Some((_, rest)) = server_url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|end| &host_port[..=end])
+            .unwrap_or(host_port)
+    } else {
+        host_port
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
 
 #[cfg(test)]
@@ -2293,5 +2429,64 @@ mod tests {
                 "symlinked runtime registry file must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn upsert_relay_only_preserves_existing_loopback_direct_ssh_route_and_pin() {
+        let mut registry = DesktopRuntimeRegistry::default();
+        let (mut ssh_cred, _) = sample_record();
+        ssh_cred.expected_server_id = "srv-dev".to_string();
+        ssh_cred.record.server_url = "https://127.0.0.1:43883".to_string();
+        ssh_cred.pinned_tls_certificate_der = Some(base64_url(&certificate_envelope()));
+        ssh_cred.relay = None;
+
+        registry.upsert(ssh_cred.clone(), 1_000);
+
+        let (mut relay_cred, _) = sample_record();
+        relay_cred.expected_server_id = "srv-dev".to_string();
+        relay_cred.record.server_url = vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string();
+        relay_cred.pinned_tls_certificate_der = None;
+        relay_cred.relay = Some(DesktopRemoteRelay {
+            url: vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string(),
+            room_id: vibex_core::RelayRoomId::new(),
+            local_peer_id: vibex_core::RelayPeerId::new(),
+            pc_peer_id: vibex_core::RelayPeerId::new(),
+            pc_public_key: "host-relay-pub".to_string(),
+        });
+        assert!(relay_cred.is_relay_only());
+
+        registry.upsert(relay_cred.clone(), 2_000);
+
+        let merged = &registry.remote("srv-dev").expect("runtime").credential;
+        assert!(
+            !merged.is_relay_only(),
+            "loopback SSH runtime must not become relay-only when relay pairing arrives"
+        );
+        assert_eq!(merged.record.server_url, "https://127.0.0.1:43883");
+        assert_eq!(
+            merged.pinned_tls_certificate_der,
+            ssh_cred.pinned_tls_certificate_der
+        );
+        assert_eq!(merged.record.auth, relay_cred.record.auth);
+        assert_eq!(merged.relay, relay_cred.relay);
+
+        let transport = merged
+            .transport_config()
+            .expect("merged SSH direct + Relay fallback credential must validate");
+        assert_eq!(transport.direct_candidates.len(), 1);
+        assert_eq!(
+            transport.direct_candidates[0].url,
+            "https://127.0.0.1:43883"
+        );
+        assert!(transport.direct_candidates[0].tls_certificate_der.is_some());
+        let relay_cfg = transport.relay.expect("relay fallback preserved");
+        assert_eq!(
+            relay_cfg.relay_url,
+            vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN
+        );
+        assert!(
+            relay_cfg.remote.pinned_tls_certificate_der.is_none(),
+            "relay fallback transport must not inherit the direct loopback TLS pin"
+        );
     }
 }

@@ -41,7 +41,7 @@ use vibex_core::{
     FetchTimelineItemRequest, FetchTimelineRequest, FilePreviewKind, FileReadRequest,
     FileSearchRequest, FileTreeRequest, ForkAgentSessionRequest, GitBranchCheckoutRequest,
     GitChangeKind, GitCommitDetailRequest, GitCommitRequest, GitDiffRequest, GitHistoryRequest,
-    GitManagedWorktreeRecord, GitManagedWorktreeStatus, GitRemoteActionKind,
+    GitManagedWorktreeRecord, GitManagedWorktreeStatus, GitPullStrategy, GitRemoteActionKind,
     GitRemoteActionRequest, GitStageRequest, GitStatusSummary, GitWorktreeArchiveRequest,
     GitWorktreeConflictResolveRequest, GitWorktreeConflictVersion, GitWorktreeCreateRequest,
     GitWorktreeDiscardRequest, GitWorktreeMergeRequest, GitWorktreeOperationRequest,
@@ -80,7 +80,8 @@ use vibex_mobile_ui::{
         FileEntry, FileGlyph, FilePreview, FilePreviewKindView, FileSearchRow, SearchOptions,
     },
     screens::git::{
-        BranchRow, CommitDetailPreview, CommitRow, GitChangeRow, GitDiffPreview, GitRemoteActivity,
+        BranchRow, CommitDetailPreview, CommitRow, GitChangeRow, GitDiffPreview,
+        GitPullStrategyKind, GitRemoteActivity, GitRemoteSyncPrompt, GitRemoteSyncPromptKind,
         WorktreeConflictRow, WorktreeOperationRow, WorktreeRow,
     },
     screens::new_session::{
@@ -203,6 +204,41 @@ fn remove_regular_staged_file(path: &std::path::Path) {
     }
 }
 
+/// Encodes picked files into `data:<mime>;base64,...` URIs on the background
+/// blocking pool so multi-MB photos or attachments never stall the UI thread.
+async fn encode_picked_files_off_thread(
+    files: Vec<nsh_core::picker::PickedFile>,
+) -> (Vec<(String, String, String)>, Option<String>) {
+    let mut raw_items = Vec::with_capacity(files.len());
+    let mut too_large = None;
+    for file in files {
+        if file.status == PickedStatus::TooLarge {
+            too_large = Some(file.name);
+            continue;
+        }
+        raw_items.push((file.name, file.mime, file.data.bytes().to_vec()));
+    }
+    if raw_items.is_empty() {
+        return (Vec::new(), too_large);
+    }
+    let encoded = crate::runtime::handle()
+        .spawn_blocking(move || {
+            raw_items
+                .into_iter()
+                .map(|(name, mime, bytes)| {
+                    let uri = format!(
+                        "data:{mime};base64,{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    );
+                    (name, mime, uri)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+    (encoded, too_large)
+}
+
 /// How many whole turns one mobile timeline page asks for.
 ///
 /// Matches desktop's turn-windowed reads so a running or tool-heavy turn does
@@ -301,9 +337,9 @@ fn save_last_active_target(host_id: &str, target: &LastActiveTarget) {
 /// How long the open transcript's live growth waits before it is kept on disk.
 const LIVE_TIMELINE_SAVE_DELAY: Duration = Duration::from_secs(5);
 /// Coalescing window for pure streaming timeline deltas (`AgentMessageDelta`
-/// and non-final `Reasoning`), capping full-timeline re-projections at ~30 Hz
+/// and non-final `Reasoning`), capping full-timeline re-projections at ~42 Hz
 /// while keeping the leading delta and all structural events immediate.
-const STREAMING_PUBLISH_COALESCE_DELAY: Duration = Duration::from_millis(33);
+const STREAMING_PUBLISH_COALESCE_DELAY: Duration = Duration::from_millis(24);
 
 /// Maximum sessions kept warm in memory across session switches.
 const SESSION_MEMORY_CACHE_LIMIT: usize = 32;
@@ -337,17 +373,32 @@ const COMMIT_DETAIL_CACHE_LIMIT: usize = 16;
 
 /// Maximum forward pages read during an incremental timeline delta sync before
 /// falling back to the newest turn window.
-const MOBILE_TIMELINE_DELTA_MAX_PAGES: usize = 3;
+const MOBILE_TIMELINE_DELTA_MAX_PAGES: usize = 4;
 
 /// Maximum items accumulated during an incremental timeline delta sync before
 /// falling back to the newest turn window.
-const MOBILE_TIMELINE_DELTA_MAX_ITEMS: usize = 600;
+const MOBILE_TIMELINE_DELTA_MAX_ITEMS: usize = 800;
+
+/// Maximum trailing-turn length for which incremental resume rewinds all the
+/// way to the trailing `UserMessage` boundary; longer live turns anchor near
+/// the active tail so completed tool calls are not re-downloaded.
+const MOBILE_TIMELINE_TURN_RESUME_MAX_ITEMS: usize = 96;
+
+/// Settled items kept before the earliest in-progress item (or tail) when
+/// anchoring an incremental resume inside a long live or mid-turn window.
+const MOBILE_TIMELINE_TAIL_ANCHOR_LOOKBACK: usize = 8;
+
+/// Minimum items held before a single-turn window starting at sequence 1 uses
+/// a verified mid-turn tail anchor instead of a full page fallback.
+const MOBILE_TIMELINE_MID_TURN_MIN_ITEMS: usize = 16;
 
 /// One session's cached transcript window (persisted on disk).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CachedTimeline {
     saved_at_ms: i64,
+    #[serde(default)]
+    synced_updated_at_ms: Option<i64>,
     has_older: bool,
     #[serde(default)]
     leading_turn_start: Option<vibex_core::TimelineTurnStart>,
@@ -405,6 +456,14 @@ struct CachedWorkspaceState {
     git_status_stale: bool,
     git_branches_stale: bool,
     git_history_stale: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RestoredSessionCache {
+    from_memory: bool,
+    timeline_fresh: bool,
+    runtime_fresh: bool,
+    synced_updated_at_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -478,7 +537,17 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 /// Periodic idle heartbeats keep the transport's 45s budget so they never tear
 /// down a link behind a slow RPC, whereas an explicit resume probe checks
 /// whether a backgrounded TCP mapping silently died and must fail over fast.
-const RESUME_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const RESUME_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Tight liveness-probe timeout used when the OS reports a network-path change
+/// while the connection appears online, failing over quickly if the old path died
+/// without tearing down connections that survived the handoff.
+const NETWORK_CHANGE_PROBE_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+/// Minimum spacing between consecutive network-change-driven reconnect resets
+/// while already `Connecting`, preventing rapid OS handoff bursts from
+/// repeatedly aborting an in-flight handshake on the new interface.
+const NETWORK_RETRY_DEBOUNCE: Duration = Duration::from_millis(400);
 
 /// Backoff before retrying a reconciliation read after a transient RPC timeout
 /// or concurrency limit on an otherwise open WebSocket. (Catalog reads use the
@@ -977,6 +1046,7 @@ pub struct SessionService {
     git_amend: Signal<bool>,
     git_push_after: Signal<bool>,
     git_remote_busy: Signal<Option<GitRemoteActivity>>,
+    git_remote_sync_prompt: Signal<Option<GitRemoteSyncPrompt>>,
     git_branches: Signal<Vec<BranchRow>>,
     git_branch_menu: Signal<bool>,
     git_history_ref: Rc<RefCell<Option<String>>>,
@@ -1017,6 +1087,13 @@ pub struct SessionService {
     /// is still in flight, so a background `reload_sessions` cannot drop it or
     /// switch the active page away before the desktop answers.
     pending_created_session: Rc<RefCell<Option<SessionSummary>>>,
+    /// Reactive `AgentSession` mirror of `pending_created_session` so the left
+    /// sidebar tree renders the newly created session and its running state
+    /// immediately before `create_session` returns.
+    pending_created_record: Signal<Option<AgentSession>>,
+    /// Session whose paused turn was just resumed via `continue_turn` before
+    /// the desktop broadcasts `SessionUpdated(Running)`.
+    optimistic_continuing_session: Signal<Option<String>>,
     /// Per-turn `virtual_list` render keys adopted from optimistic pending turns
     /// for the active session, cleared when switching sessions.
     adopted_turn_keys: Rc<RefCell<BTreeMap<String, AdoptedTurnKeys>>>,
@@ -1076,12 +1153,19 @@ pub struct SessionService {
     /// Whether the transcript has older history, and a read of it is running.
     has_older: Signal<bool>,
     loading_older: Signal<bool>,
+    /// Whether cached transcript rows are shown while newer authoritative history is still loading.
+    timeline_syncing: Signal<bool>,
     /// The service lives until its runtime is replaced.
     alive: Rc<Cell<bool>>,
     /// A retry asked for by the page, consumed by the connection loop.
     retry_now: Rc<Cell<bool>>,
     /// An immediate liveness probe requested on foreground resume while Online.
     probe_now: Rc<Cell<bool>>,
+    /// Requests a non-disruptive Direct-route upgrade check when on Relay after
+    /// a network change (for example returning home onto Wi-Fi).
+    check_direct_upgrade: Rc<Cell<bool>>,
+    /// Timestamp of the last network-change-triggered retry while `Connecting`.
+    last_network_retry_at: Rc<Cell<Option<std::time::Instant>>>,
     /// Wakes `connection_loop` promptly on manual retry, foreground resume, or shutdown.
     connection_wake: Arc<Notify>,
     /// Single-flight, debounced, paced catalog reads (`refresh()` and
@@ -1120,6 +1204,10 @@ pub struct SessionService {
     reload_full_pending: Rc<Cell<bool>>,
     /// Whether the active session observed a live timeline sequence gap.
     active_has_live_gap: Rc<Cell<bool>>,
+    /// Whether the displayed timeline has not yet been confirmed against the authority.
+    timeline_unverified: Rc<Cell<bool>>,
+    /// Authoritative settled `updated_at_ms` corresponding to the currently held timeline.
+    active_synced_updated_at_ms: Rc<Cell<Option<i64>>>,
     /// Bounded in-memory cache of visited sessions (timeline, row details,
     /// runtime state, token usage).
     session_cache: Rc<RefCell<BTreeMap<String, CachedSessionState>>>,
@@ -1275,9 +1363,15 @@ pub struct SessionService {
     on_device_renamed: Rc<dyn Fn(&str)>,
     /// Tells the pairing store what kind of runtime the peer reported.
     on_server_kind: Rc<dyn Fn(RemoteServerKind)>,
-    /// Hold-to-talk voice recognition state bridged from the platform host.
+    /// Hold-to-talk voice recognition state bridged from the platform host
+    /// and paired desktop runtime STT fallback.
+    voice_system_available: Rc<Cell<bool>>,
+    voice_mic_available: Rc<Cell<bool>>,
+    desktop_speech_available: Rc<Cell<bool>>,
     voice_available: Signal<bool>,
     voice_listening: Signal<bool>,
+    voice_transcribing: Signal<bool>,
+    voice_transcribe_gen: Rc<Cell<u64>>,
     voice_partial: Signal<String>,
     voice_recording_ms: Signal<u64>,
     voice_level: Signal<u8>,
@@ -1315,9 +1409,31 @@ pub struct SessionService {
 
 type ActivityDetailsCache = BTreeMap<String, (i64, Vec<ActivityDetail>)>;
 
-/// `(last sequence, item count, has older)` of the transcript last written to
-/// the on-disk cache for one key.
-type TimelineCacheFingerprint = (i64, usize, bool);
+/// `(first sequence, last sequence, item count, has older, synced updated_at_ms, last timestamp, in-progress count)`
+/// of the transcript last written to the on-disk cache for one key.
+type TimelineCacheFingerprint = (i64, i64, usize, bool, Option<i64>, i64, usize);
+
+fn timeline_cache_fingerprint(
+    items: &[vibex_core::TimelineItem],
+    has_older: bool,
+    synced_updated_at_ms: Option<i64>,
+) -> Option<TimelineCacheFingerprint> {
+    let first = items.first()?;
+    let last = items.last()?;
+    let in_progress = items
+        .iter()
+        .filter(|item| timeline_item_is_in_progress(item))
+        .count();
+    Some((
+        first.sequence,
+        last.sequence,
+        items.len(),
+        has_older,
+        synced_updated_at_ms,
+        last.timestamp_ms,
+        in_progress,
+    ))
+}
 
 impl SessionService {
     /// Builds the service for a connected runtime and loads its sessions.
@@ -1531,6 +1647,7 @@ impl SessionService {
             git_amend: signal(false),
             git_push_after: signal(false),
             git_remote_busy: signal(None),
+            git_remote_sync_prompt: signal(None),
             git_branches: signal(Vec::new()),
             git_branch_menu: signal(false),
             git_history_ref: Rc::new(RefCell::new(None)),
@@ -1558,6 +1675,8 @@ impl SessionService {
             pending_turn: signal(None),
             pending_turn_seq: Rc::new(Cell::new(0)),
             pending_created_session: Rc::new(RefCell::new(None)),
+            pending_created_record: signal(None),
+            optimistic_continuing_session: signal(None),
             adopted_turn_keys: Rc::new(RefCell::new(BTreeMap::new())),
             new_workspaces: signal(Vec::new()),
             new_runtime_options: Rc::new(RefCell::new(Vec::new())),
@@ -1596,9 +1715,12 @@ impl SessionService {
             connection_error: signal(None),
             has_older: signal(false),
             loading_older: signal(false),
+            timeline_syncing: signal(false),
             alive,
             retry_now: Rc::new(Cell::new(false)),
             probe_now: Rc::new(Cell::new(false)),
+            check_direct_upgrade: Rc::new(Cell::new(false)),
+            last_network_retry_at: Rc::new(Cell::new(None)),
             connection_wake: Arc::new(Notify::new()),
             refresh: Rc::new(RefCell::new(RefreshScheduler::default())),
             refresh_wake: Arc::new(Notify::new()),
@@ -1618,6 +1740,8 @@ impl SessionService {
             reload_dirty: Rc::new(Cell::new(false)),
             reload_full_pending: Rc::new(Cell::new(false)),
             active_has_live_gap: Rc::new(Cell::new(false)),
+            timeline_unverified: Rc::new(Cell::new(false)),
+            active_synced_updated_at_ms: Rc::new(Cell::new(None)),
             session_cache: Rc::new(RefCell::new(BTreeMap::new())),
             workspace_cache: Rc::new(RefCell::new(BTreeMap::new())),
             file_preview_cache: Rc::new(RefCell::new(BTreeMap::new())),
@@ -1711,8 +1835,13 @@ impl SessionService {
             on_runtime_renamed,
             on_device_renamed,
             on_server_kind,
+            voice_system_available: Rc::new(Cell::new(crate::host::voice_available())),
+            voice_mic_available: Rc::new(Cell::new(crate::host::voice_microphone_available())),
+            desktop_speech_available: Rc::new(Cell::new(false)),
             voice_available: signal(crate::host::voice_available()),
             voice_listening: signal(false),
+            voice_transcribing: signal(false),
+            voice_transcribe_gen: Rc::new(Cell::new(0)),
             voice_partial: signal(String::new()),
             voice_recording_ms: signal(0),
             voice_level: signal(0),
@@ -1824,8 +1953,13 @@ impl SessionService {
         if !self.alive.get() || self.foreground.replace(foreground) == foreground {
             return;
         }
-        if foreground && self.refresh.borrow_mut().promote_queued() {
-            self.refresh_wake.notify_one();
+        if foreground {
+            if self.refresh.borrow_mut().promote_queued() {
+                self.refresh_wake.notify_one();
+            }
+            if self.connection.get_untracked() == ConnectionState::Online {
+                self.refresh_desktop_speech_status();
+            }
         }
         self.sync_live_subscription();
     }
@@ -1839,13 +1973,40 @@ impl SessionService {
         self.connection_wake.notify_one();
     }
 
-    /// Tears down any socket bound to a previous network interface and retries
-    /// immediately on the currently active network.
+    /// Handles an OS network-interface transition without tearing down healthy
+    /// connections unnecessarily.
+    ///
+    /// - When `Online`: schedules an immediate tight liveness probe plus a
+    ///   non-disruptive Relay -> Direct upgrade check so surviving links never
+    ///   flash a reconnect banner and dead Wi-Fi sockets fail over in ~1.2 s.
+    /// - When `Connecting`: debounces rapid OS callback bursts so an already
+    ///   restarted handshake on the new interface is not repeatedly aborted.
+    /// - When `Offline`: wakes the connection loop immediately for a fresh retry.
     pub fn network_changed(&self) {
         if !self.alive.get() {
             return;
         }
-        self.retry();
+        let now = std::time::Instant::now();
+        match self.connection.get_untracked() {
+            ConnectionState::Online => {
+                self.probe_now.set(true);
+                self.check_direct_upgrade.set(true);
+                self.connection_wake.notify_one();
+            }
+            ConnectionState::Connecting => {
+                if self.last_network_retry_at.get().is_some_and(|prev| {
+                    now.saturating_duration_since(prev) < NETWORK_RETRY_DEBOUNCE
+                }) {
+                    return;
+                }
+                self.last_network_retry_at.set(Some(now));
+                self.retry();
+            }
+            ConnectionState::Offline => {
+                self.last_network_retry_at.set(Some(now));
+                self.retry();
+            }
+        }
     }
 
     /// The shell's bindings and callbacks.
@@ -1964,6 +2125,7 @@ impl SessionService {
             connection_error: self.connection_error,
             has_older: self.has_older,
             loading_older: self.loading_older,
+            timeline_syncing: self.timeline_syncing,
             on_retry: {
                 let service = self.clone();
                 Rc::new(move || service.retry())
@@ -2090,6 +2252,7 @@ impl SessionService {
             git_amend: self.git_amend,
             git_push_after: self.git_push_after,
             git_remote_busy: self.git_remote_busy,
+            git_remote_sync_prompt: self.git_remote_sync_prompt,
             git_branches: self.git_branches,
             git_branch_menu: self.git_branch_menu,
             on_prime_git: {
@@ -2166,6 +2329,18 @@ impl SessionService {
             on_git_pull: {
                 let service = self.clone();
                 Rc::new(move || service.git_remote(GitRemoteActionKind::Pull))
+            },
+            on_git_pull_with_strategy: {
+                let service = self.clone();
+                Rc::new(move |strategy| service.git_pull_with_strategy(strategy))
+            },
+            on_git_pull_and_push: {
+                let service = self.clone();
+                Rc::new(move |strategy| service.git_pull_and_push(strategy))
+            },
+            on_dismiss_git_remote_sync_prompt: {
+                let service = self.clone();
+                Rc::new(move || service.git_remote_sync_prompt.set(None))
             },
             on_git_fetch: {
                 let service = self.clone();
@@ -2339,6 +2514,7 @@ impl SessionService {
                         if force_full {
                             service.reload_full(&id);
                         } else {
+                            service.timeline_unverified.set(true);
                             service.reload(&id);
                         }
                         service.refresh_runtime_forced(&id, true);
@@ -2818,6 +2994,7 @@ impl SessionService {
             voice: Some(VoiceComposerHost {
                 available: self.voice_available,
                 listening: self.voice_listening,
+                transcribing: self.voice_transcribing,
                 partial: self.voice_partial,
                 recording_ms: self.voice_recording_ms,
                 level: self.voice_level,
@@ -3112,13 +3289,19 @@ impl SessionService {
     async fn connection_loop(&self) {
         let mut delay = RECONNECT_MIN_MS;
         let mut refusal_strikes = 0u32;
+        let mut silent_route_upgrade = false;
         while self.alive.get() {
             if self.retry_now.replace(false) {
                 delay = RECONNECT_MIN_MS;
                 refusal_strikes = 0;
+                silent_route_upgrade = false;
             }
             self.probe_now.set(false);
-            self.connection.set(ConnectionState::Connecting);
+            self.check_direct_upgrade.set(false);
+            if !silent_route_upgrade {
+                self.connection.set(ConnectionState::Connecting);
+            }
+            silent_route_upgrade = false;
             // Name where the open transcript stopped, so a runtime that
             // replays (`event_replay_v1`) sends what it missed with the
             // handshake instead of answering with a resync.
@@ -3252,6 +3435,7 @@ impl SessionService {
                     // Start catching up the open conversation in parallel with
                     // the session/sidebar listing so the visible chat updates
                     // as soon as the socket reconnects.
+                    self.timeline_unverified.set(true);
                     self.reload(&session_id);
                     kicked_active_reload = true;
                 }
@@ -3341,6 +3525,7 @@ impl SessionService {
                 self.probe_now.set(false);
                 self.connection.set(ConnectionState::Online);
                 self.connection_error.set(None);
+                self.refresh_desktop_speech_status();
                 // The handshake queued one `ResyncRequired` per topic it had a
                 // cursor for before the catalog read above started; that read
                 // and the transcript reload below answer them.
@@ -3350,7 +3535,8 @@ impl SessionService {
                 self.sync_live_subscription();
                 // A session opened from the kept catalogue reads the metadata
                 // an ordinary open would have, and clears its unread flag.
-                if self.opened_from_cache.replace(false)
+                let was_opened_from_cache = self.opened_from_cache.replace(false);
+                if was_opened_from_cache
                     && let Some(active) = self.active.get_untracked()
                     && let Ok(session_id) = VibexSessionId::parse(&active)
                 {
@@ -3359,6 +3545,24 @@ impl SessionService {
                     if !self.is_bot_session(&active) {
                         self.refresh_token_usage(&session_id);
                     }
+                }
+                if replayed && !kicked_active_reload && !self.lag_plan.borrow().timeline {
+                    let was_unverified = self.timeline_unverified.replace(false);
+                    if let Some(active) = self.active.get_untracked() {
+                        let settled_ts = self.active_session_settled_updated_at_ms(&active);
+                        self.active_synced_updated_at_ms.set(settled_ts);
+                        if settled_ts.is_some()
+                            && let Ok(session_id) = VibexSessionId::parse(&active)
+                        {
+                            self.save_cached_timeline(&session_id, self.has_older.get_untracked());
+                        }
+                    }
+                    self.update_timeline_syncing();
+                    if was_opened_from_cache || was_unverified {
+                        self.publish();
+                    }
+                } else {
+                    self.update_timeline_syncing();
                 }
                 // On reconnect, incrementally catch up the open session if it
                 // remained active across the disconnect and was not already
@@ -3376,6 +3580,7 @@ impl SessionService {
             let mut got_event = false;
             let mut force_disconnect = false;
             let mut immediate_reconnect = false;
+            let mut idle_heartbeat_ticks = 0u32;
             let mut subscription = subscription;
             // A socket that goes quiet is not a socket that is gone: a carrier
             // NAT, a router, or a tunnel in between can drop the mapping while
@@ -3450,18 +3655,25 @@ impl SessionService {
                 let Some(heartbeat_mode) = heartbeat_mode else {
                     continue;
                 };
-                // Due a ping (either periodic or an immediate foreground resume
-                // probe). Foreground resume probes use a tight budget so a
-                // silently dead TCP socket fails over in seconds instead of
-                // blocking behind the 45s periodic heartbeat timeout.
+                if heartbeat_mode == HeartbeatMode::Periodic {
+                    idle_heartbeat_ticks = idle_heartbeat_ticks.wrapping_add(1);
+                }
+                let network_probe = self.check_direct_upgrade.get();
+                // Due a ping (either periodic or an immediate foreground/network
+                // probe). Foreground and network-change probes use a tight budget
+                // so a silently dead TCP socket fails over in ~1.2-1.5s instead
+                // of blocking behind the 45s periodic heartbeat timeout.
                 let web = self.web.clone();
                 let mut beat_task = crate::runtime::handle().spawn(async move {
                     match heartbeat_mode {
                         HeartbeatMode::Periodic => web.transport().heartbeat().await,
                         HeartbeatMode::ResumeProbe => {
-                            web.transport()
-                                .heartbeat_with_timeout(RESUME_PROBE_TIMEOUT)
-                                .await
+                            let budget = if network_probe {
+                                NETWORK_CHANGE_PROBE_TIMEOUT
+                            } else {
+                                RESUME_PROBE_TIMEOUT
+                            };
+                            web.transport().heartbeat_with_timeout(budget).await
                         }
                     }
                 });
@@ -3486,6 +3698,7 @@ impl SessionService {
                     Some(Ok(Err(error))) => {
                         log::warn!("heartbeat failed: {} ({})", error.code, error.message);
                         if heartbeat_mode == HeartbeatMode::ResumeProbe {
+                            force_disconnect = true;
                             immediate_reconnect = true;
                         }
                         break;
@@ -3493,6 +3706,7 @@ impl SessionService {
                     Some(Err(error)) => {
                         log::warn!("heartbeat task failed: {error}");
                         if heartbeat_mode == HeartbeatMode::ResumeProbe {
+                            force_disconnect = true;
                             immediate_reconnect = true;
                         }
                         break;
@@ -3506,6 +3720,39 @@ impl SessionService {
                         // A scope update that failed earlier is tried again
                         // on a live socket, on its retry schedule.
                         self.redrive_live_subscription(std::time::Instant::now());
+
+                        // Non-disruptive Relay -> Direct LAN upgrade check: when
+                        // the phone returns to a local network (or every ~60s of
+                        // foreground idle heartbeats while pinned on Relay),
+                        // probe Direct candidates without touching the live Relay
+                        // socket, and seamlessly hand off only after a Direct
+                        // candidate answers and no mutation is in flight.
+                        let check_upgrade = self.check_direct_upgrade.replace(false)
+                            || (heartbeat_mode == HeartbeatMode::Periodic
+                                && self.foreground.get()
+                                && idle_heartbeat_ticks.is_multiple_of(4));
+                        if check_upgrade && !self.web.has_active_disconnect_guards() {
+                            let web = self.web.clone();
+                            let can_upgrade = crate::runtime::handle()
+                                .spawn(async move { web.transport().can_upgrade_to_direct().await })
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or(false);
+                            if can_upgrade
+                                && self.alive.get()
+                                && !self.retry_now.get()
+                                && !self.web.has_active_disconnect_guards()
+                            {
+                                log::info!(
+                                    "direct route became reachable while on Relay; upgrading seamlessly"
+                                );
+                                force_disconnect = true;
+                                immediate_reconnect = true;
+                                silent_route_upgrade = true;
+                                break;
+                            }
+                        }
                     }
                 }
                 heartbeat = timer(HEARTBEAT_INTERVAL);
@@ -3521,7 +3768,9 @@ impl SessionService {
                     .spawn(async move { web.transport().disconnect().await })
                     .await;
             }
-            self.connection.set(ConnectionState::Connecting);
+            if !silent_route_upgrade {
+                self.connection.set(ConnectionState::Connecting);
+            }
             if self.retry_now.get() || immediate_reconnect {
                 delay = RECONNECT_MIN_MS;
                 continue;
@@ -3668,7 +3917,28 @@ impl SessionService {
                     }
                 };
                 self.reconcile_cached_sessions_from_listing(&sessions);
-                let pending = self.pending_turn.get_untracked();
+                if let Some(continuing_id) = self.optimistic_continuing_session.get_untracked()
+                    && sessions
+                        .iter()
+                        .find(|session| session.id.as_str() == continuing_id)
+                        .is_none_or(|session| session.state != AgentSessionState::Idle)
+                {
+                    self.optimistic_continuing_session.set(None);
+                    self.sync_bot_optimistic_running_session();
+                }
+                let mut pending = self.pending_turn.get_untracked();
+                if let Some(current_pending) = pending.as_ref()
+                    && self.active.get_untracked().as_deref()
+                        != Some(current_pending.session_id.as_str())
+                    && sessions.iter().any(|session| {
+                        session.id.as_str() == current_pending.session_id
+                            && session.state != AgentSessionState::Idle
+                    })
+                {
+                    self.pending_turn.set(None);
+                    self.sync_bot_optimistic_running_session();
+                    pending = None;
+                }
                 let pending_created = self.pending_created_session.borrow().clone();
                 let mut rows = sessions
                     .iter()
@@ -3707,8 +3977,12 @@ impl SessionService {
                         || self.bots.is_known_direct_topic(&active)
                 });
                 self.sessions.set(rows);
-                {
+                let previous_active_state = {
                     let mut states = self.session_states.borrow_mut();
+                    let previous_active = self
+                        .active
+                        .get_untracked()
+                        .and_then(|id| states.get(&id).copied());
                     let mut paused_turns = self.auto_continue_paused_turn_sessions.borrow_mut();
                     for session in &sessions {
                         if states.get(session.id.as_str()).is_some_and(|prev| {
@@ -3721,9 +3995,60 @@ impl SessionService {
                         .iter()
                         .map(|session| (session.id.as_str().to_owned(), session.state))
                         .collect();
-                }
+                    previous_active
+                };
                 self.session_records.set(sessions.clone());
                 self.bots.sync_sessions_and_unread();
+                if let Some(active_id) = self.active.get_untracked()
+                    && let Some(active_session) = sessions
+                        .iter()
+                        .find(|session| session.id.as_str() == active_id && !session.is_terminal())
+                    && !pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.session_id == active_id)
+                {
+                    let scope_missed_active = self
+                        .live_scope_applied
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|scope| !scope.includes_session(active_session.id.as_str()))
+                        && self.active_synced_updated_at_ms.get()
+                            != Some(active_session.updated_at_ms);
+                    let settled_with_unfinished_tail = matches!(
+                        previous_active_state,
+                        Some(AgentSessionState::Running | AgentSessionState::Initializing)
+                    ) && active_session.state
+                        == AgentSessionState::Idle
+                        && vibex_core::latest_timeline_turn_ended_normally(
+                            &self.model.borrow().items,
+                        ) == Some(false);
+                    if scope_missed_active || settled_with_unfinished_tail {
+                        if scope_missed_active {
+                            self.model.borrow_mut().mark_lagged();
+                        }
+                        self.timeline_unverified.set(true);
+                        self.reload(&active_session.id);
+                        self.update_timeline_syncing();
+                    } else if !matches!(
+                        active_session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    ) && !self.timeline_unverified.get()
+                        && !self.active_has_live_gap.get()
+                        && !self.model.borrow().needs_authoritative_refetch
+                        && self.reload_in_flight.borrow().as_deref()
+                            != Some(active_session.id.as_str())
+                        && vibex_core::latest_timeline_turn_ended_normally(
+                            &self.model.borrow().items,
+                        ) == Some(true)
+                    {
+                        self.active_synced_updated_at_ms
+                            .set(Some(active_session.updated_at_ms));
+                        self.save_cached_timeline(
+                            &active_session.id,
+                            self.has_older.get_untracked(),
+                        );
+                    }
+                }
                 // The transcript is projected from these records (the Agent
                 // that ran a turn is one of them), and it was projected before
                 // the first listing arrived: project it again so a turn's
@@ -3787,7 +4112,7 @@ impl SessionService {
                 }
                 if let Some(token) = catalog_commit {
                     self.backend.commit_session_catalog(token);
-                    self.persist_catalog();
+                    self.persist_catalog().await;
                 }
                 self.note_catalog_read_succeeded();
                 // A catalogue restored from disk can sync without a change
@@ -3805,6 +4130,7 @@ impl SessionService {
                     // Reconcile any messages or new-session creations whose RPC
                     // outcome became unknown before the connection came back.
                     self.reconcile_unknown_mutations();
+                    self.refresh_desktop_speech_status();
                 }
                 self.refresh_active_palettes();
                 self.schedule_recent_timeline_prefetch();
@@ -3877,7 +4203,7 @@ impl SessionService {
         spawn(async move {
             timer(LIVE_TIMELINE_SAVE_DELAY).await;
             service.live_timeline_save_scheduled.set(false);
-            if !service.alive.get() || service.model.borrow().needs_authoritative_refetch {
+            if !service.alive.get() || service.active_has_live_gap.get() {
                 return;
             }
             if let Some(active) = service.active.get_untracked()
@@ -3901,9 +4227,9 @@ impl SessionService {
     /// Keeps the committed catalogue for the next cold start, with the
     /// workspace list and sidebar organisation installed beside it. Called
     /// only after a commit: the revision on disk never runs ahead of what this
-    /// phone installed.
-    fn persist_catalog(&self) {
-        let Some(cache) = self.remote_cache.as_ref() else {
+    /// phone installed. Runs serialization and `fsync` off the UI thread.
+    async fn persist_catalog(&self) {
+        let Some(cache) = self.remote_cache.clone() else {
             return;
         };
         let Some(catalog) = self.backend.committed_session_catalog() else {
@@ -3914,7 +4240,10 @@ impl SessionService {
             self.workspace_records.get_untracked(),
             self.sidebar_snapshot.borrow().clone(),
         );
-        if let Err(error) = cache.save_catalog(&persisted) {
+        let written = crate::runtime::handle()
+            .spawn_blocking(move || cache.save_catalog(&persisted))
+            .await;
+        if let Ok(Err(error)) = written {
             log::warn!("the session catalogue could not be kept: {error}");
         }
     }
@@ -4001,17 +4330,17 @@ impl SessionService {
         if self.active.get_untracked().as_deref() != Some(id) || self.is_terminal_session(id) {
             return;
         }
-        let restored = self.restore_cached_session(&session_id);
-        self.conversation
-            .set(if self.model.borrow().items.is_empty() {
-                ConversationState::Loading
-            } else {
-                ConversationState::Ready
-            });
-        if !restored {
-            self.publish();
-        }
+        let _restored = self.restore_cached_session(&session_id);
+        let empty = self.model.borrow().items.is_empty();
+        self.conversation.set(if empty {
+            ConversationState::Loading
+        } else {
+            ConversationState::Ready
+        });
         self.opened_from_cache.set(true);
+        self.timeline_unverified.set(true);
+        self.update_timeline_syncing();
+        self.publish();
     }
 
     /// Where the open transcript continues from, for a handshake to replay
@@ -4422,6 +4751,16 @@ impl SessionService {
                     self.clear_paused_turn_auto_continue(session.id.as_str());
                 }
                 self.record_sidebar_session(&session);
+                if self
+                    .optimistic_continuing_session
+                    .get_untracked()
+                    .as_deref()
+                    == Some(session.id.as_str())
+                    && session.state != AgentSessionState::Idle
+                {
+                    self.optimistic_continuing_session.set(None);
+                    self.sync_bot_optimistic_running_session();
+                }
                 let mut row = self
                     .workspace_records
                     .with(|workspaces| summary(&session, workspaces));
@@ -4429,16 +4768,26 @@ impl SessionService {
                     session.state,
                     AgentSessionState::Running | AgentSessionState::Initializing
                 );
+                let is_active_session =
+                    self.active.get_untracked().as_deref() == Some(session.id.as_str());
                 if let Some(pending) = self.pending_turn.get_untracked()
                     && pending.session_id == session.id.as_str()
                 {
-                    if is_placeholder_session_title(&session) && !pending.title.trim().is_empty() {
-                        row.title = pending.title.clone();
-                    }
-                    if !live_state
-                        && !self.has_response_after(&pending.session_id, pending.baseline_sequence)
-                    {
-                        row.state = SessionState::Running;
+                    if !is_active_session && session.state != AgentSessionState::Idle {
+                        self.pending_turn.set(None);
+                        self.sync_bot_optimistic_running_session();
+                    } else {
+                        if is_placeholder_session_title(&session)
+                            && !pending.title.trim().is_empty()
+                        {
+                            row.title = pending.title.clone();
+                        }
+                        if !live_state
+                            && !self
+                                .has_response_after(&pending.session_id, pending.baseline_sequence)
+                        {
+                            row.state = SessionState::Running;
+                        }
                     }
                 }
                 self.sessions.update(|sessions| {
@@ -4450,7 +4799,10 @@ impl SessionService {
                         sessions.insert(0, row);
                     }
                 });
-                if self.active.get_untracked().as_deref() == Some(session.id.as_str())
+                if self.is_bot_session(session.id.as_str()) {
+                    self.bots.sync_sessions_and_unread();
+                }
+                if is_active_session
                     && let Ok(session_id) = VibexSessionId::parse(session.id.as_str())
                 {
                     if session.is_terminal() {
@@ -4458,6 +4810,15 @@ impl SessionService {
                     } else {
                         if live_state {
                             self.sending.set(false);
+                        } else if !self.timeline_unverified.get()
+                            && !self.active_has_live_gap.get()
+                            && !self.model.borrow().needs_authoritative_refetch
+                            && self.reload_in_flight.borrow().as_deref()
+                                != Some(session.id.as_str())
+                        {
+                            self.active_synced_updated_at_ms
+                                .set(Some(session.updated_at_ms));
+                            self.save_cached_timeline(&session_id, self.has_older.get_untracked());
                         }
                         self.publish();
                         if !live_state || self.token_usage.get_untracked().is_none() {
@@ -4891,15 +5252,33 @@ impl SessionService {
             && self.session_states.borrow().contains_key(&active)
             && let Ok(session_id) = VibexSessionId::parse(&active)
         {
-            // Live items published before the runtime accepted the new scope
-            // never reached this phone: re-read the trailing turn.
-            {
-                let mut model = self.model.borrow_mut();
-                if model.session_id.as_ref() == Some(&session_id) {
-                    model.mark_lagged();
+            // When switching between sessions while staying in the foreground,
+            // `SessionUpdated` / `sidebar` events continue arriving for every
+            // session. Skip re-reading a settled session whose cached timeline
+            // already matches the catalog's authoritative `updated_at_ms` (or
+            // whose authoritative reload is already in flight).
+            let settled_ts = self.active_session_settled_updated_at_ms(&active);
+            let already_synced_settled = !transition.panels_stale
+                && !self.timeline_unverified.get()
+                && !self.active_has_live_gap.get()
+                && !self.model.borrow().needs_authoritative_refetch
+                && !self.model.borrow().items.is_empty()
+                && settled_ts.is_some()
+                && self.active_synced_updated_at_ms.get() == settled_ts;
+            let settled_reload_in_flight = !transition.panels_stale
+                && settled_ts.is_some()
+                && self.reload_in_flight.borrow().as_deref() == Some(active.as_str());
+            if !already_synced_settled && !settled_reload_in_flight {
+                // Live items published before the runtime accepted the new scope
+                // never reached this phone: re-read the trailing turn.
+                {
+                    let mut model = self.model.borrow_mut();
+                    if model.session_id.as_ref() == Some(&session_id) {
+                        model.mark_lagged();
+                    }
                 }
+                self.reload(&session_id);
             }
-            self.reload(&session_id);
         }
     }
 
@@ -4990,6 +5369,7 @@ impl SessionService {
         self.git_diff.set(None);
         self.git_error.set(None);
         self.git_remote_busy.set(None);
+        self.git_remote_sync_prompt.set(None);
         self.git_branch_menu.set(false);
         self.git_message.set(String::new());
         self.git_committing.set(false);
@@ -5066,19 +5446,30 @@ impl SessionService {
         } else {
             self.conversation.set(ConversationState::Loading);
         }
-        if self
-            .pending_turn
-            .get_untracked()
-            .is_some_and(|pending| pending.session_id == session_id.as_str())
+        // Skip redundant remote RPCs when switching to a warm, settled session
+        // whose authoritative `updated_at_ms` has not moved since its last sync.
+        if restored.timeline_fresh {
+            self.timeline_unverified.set(false);
+            self.active_synced_updated_at_ms
+                .set(restored.synced_updated_at_ms);
+        } else {
+            self.timeline_unverified.set(true);
+            self.reload(&session_id);
+        }
+        self.update_timeline_syncing();
+        if has_cached_items
+            || self
+                .pending_turn
+                .get_untracked()
+                .is_some_and(|pending| pending.session_id == session_id.as_str())
         {
             self.publish();
         }
-        // Queue the transcript read first so it does not sit behind metadata
-        // RPCs on the single Relay WebSocket stream.
-        self.reload(&session_id);
-        self.refresh_runtime(&session_id);
+        if !restored.runtime_fresh {
+            self.refresh_runtime(&session_id);
+        }
         self.refresh_composer_draft(&session_id);
-        if !restored
+        if !restored.from_memory
             && self.token_usage.get_untracked().is_none()
             && !self.is_bot_session(session_id.as_str())
         {
@@ -5108,6 +5499,9 @@ impl SessionService {
             .set(self.timeline_generation.get().wrapping_add(1));
         self.pending_live_events.borrow_mut().clear();
         self.active_has_live_gap.set(false);
+        self.timeline_unverified.set(false);
+        self.timeline_syncing.set(false);
+        self.active_synced_updated_at_ms.set(None);
         *self.model.borrow_mut() = TimelineModel::default();
         self.adopted_turn_keys.borrow_mut().clear();
         self.turn_disclosures.borrow_mut().clear();
@@ -6079,13 +6473,69 @@ impl SessionService {
         }
     }
 
-    pub fn sync_voice_available(&self, available: bool) {
+    fn recompute_voice_available(&self) {
+        let online = self.connection.get_untracked() == ConnectionState::Online;
+        let available = effective_voice_available(
+            self.voice_system_available.get(),
+            self.voice_mic_available.get(),
+            online,
+            self.desktop_speech_available.get(),
+        );
         if self.voice_available.get_untracked() != available {
             self.voice_available.set(available);
         }
     }
 
+    pub fn sync_voice_capabilities(
+        &self,
+        system_speech_available: bool,
+        microphone_available: bool,
+    ) {
+        self.voice_system_available.set(system_speech_available);
+        self.voice_mic_available.set(microphone_available);
+        self.recompute_voice_available();
+    }
+
+    pub fn refresh_desktop_speech_status(&self) {
+        if !self.alive.get() {
+            return;
+        }
+        let service = self.clone();
+        detach(async move {
+            let available = match service.web.speech_status().await {
+                Ok(status) => status.available,
+                Err(_) => false,
+            };
+            if !service.alive.get() {
+                return;
+            }
+            service.desktop_speech_available.set(available);
+            service.recompute_voice_available();
+        });
+    }
+
+    fn prepare_desktop_speech(&self) {
+        if !self.alive.get()
+            || self.connection.get_untracked() != ConnectionState::Online
+            || !self.desktop_speech_available.get()
+        {
+            return;
+        }
+        let service = self.clone();
+        detach(async move {
+            let _ = service.web.prepare_speech().await;
+        });
+    }
+
+    fn desktop_stt_fallback_ready(&self) -> bool {
+        self.connection.get_untracked() == ConnectionState::Online
+            && self.desktop_speech_available.get()
+    }
+
     pub fn start_voice_input(&self) {
+        if self.voice_transcribing.get_untracked() {
+            return;
+        }
         self.error.set(None);
         self.voice_cancelled.set(false);
         self.voice_auto_send.set(false);
@@ -6093,8 +6543,15 @@ impl SessionService {
         self.voice_recording_ms.set(0);
         self.voice_level.set(0);
         self.voice_last_partial.borrow_mut().clear();
-        if crate::host::request_voice_start() {
+        let allow_desktop_fallback = self.desktop_stt_fallback_ready();
+        if crate::host::request_voice_start(allow_desktop_fallback) {
             self.voice_listening.set(true);
+            // When the device lacks a usable system recognizer, audio recording
+            // starts immediately; pre-warm the desktop speech worker on press so
+            // cold model loading completes while the user is still speaking.
+            if allow_desktop_fallback && !self.voice_system_available.get() {
+                self.prepare_desktop_speech();
+            }
         } else {
             self.voice_listening.set(false);
             self.fail_text(copy::text(
@@ -6117,6 +6574,9 @@ impl SessionService {
         self.voice_cancelled.set(true);
         self.voice_auto_send.set(false);
         self.voice_listening.set(false);
+        self.voice_transcribe_gen
+            .set(self.voice_transcribe_gen.get().wrapping_add(1));
+        self.voice_transcribing.set(false);
         self.voice_partial.set(String::new());
         self.voice_recording_ms.set(0);
         self.voice_level.set(0);
@@ -6135,6 +6595,12 @@ impl SessionService {
                     self.voice_partial.set(text);
                 }
             }
+            crate::host::VoiceEvent::FallbackRecording => {
+                if self.voice_cancelled.get() || !self.voice_listening.get_untracked() {
+                    return;
+                }
+                self.prepare_desktop_speech();
+            }
             crate::host::VoiceEvent::Recording { elapsed_ms, level } => {
                 if self.voice_cancelled.get() || !self.voice_listening.get_untracked() {
                     return;
@@ -6150,18 +6616,10 @@ impl SessionService {
                 self.voice_last_partial.borrow_mut().clear();
                 let auto_send = self.voice_auto_send.replace(false);
                 if self.voice_cancelled.replace(false) {
-                    let _ = std::fs::remove_file(&clip.path);
+                    remove_regular_staged_file(std::path::Path::new(&clip.path));
                     return;
                 }
-                self.receive_shared_attachments(vec![clip]);
-                if auto_send
-                    && self.active.get_untracked().is_some()
-                    && !self.editing.get_untracked()
-                    && !self.sending.get_untracked()
-                {
-                    let draft = self.draft.get_untracked();
-                    self.send(&draft);
-                }
+                self.transcribe_recorded_voice_clip(clip, auto_send);
             }
             crate::host::VoiceEvent::Final(text) => {
                 self.voice_listening.set(false);
@@ -6209,6 +6667,131 @@ impl SessionService {
                 }
             }
         }
+    }
+
+    fn transcribe_recorded_voice_clip(&self, clip: crate::host::SharedAttachment, auto_send: bool) {
+        if !self.desktop_stt_fallback_ready() {
+            remove_regular_staged_file(std::path::Path::new(&clip.path));
+            self.fail_text(copy::text(
+                "Desktop speech recognition is unavailable.",
+                "桌面端语音识别当前不可用，请在桌面端「设置 › 语音输入」中开启。",
+                "桌面端語音辨識目前不可用，請在桌面端「設定 › 語音輸入」中開啟。",
+            ));
+            return;
+        }
+        let generation = self.voice_transcribe_gen.get().wrapping_add(1);
+        self.voice_transcribe_gen.set(generation);
+        self.voice_transcribing.set(true);
+
+        let service = self.clone();
+        detach(async move {
+            let path = std::path::PathBuf::from(&clip.path);
+            let encoded = crate::runtime::handle()
+                .spawn_blocking(move || {
+                    let result =
+                        read_bounded_regular_file(&path, crate::host::MAX_SHARED_ATTACHMENT_BYTES);
+                    remove_regular_staged_file(&path);
+                    result.map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+                })
+                .await;
+
+            if !service.alive.get() || service.voice_transcribe_gen.get() != generation {
+                return;
+            }
+
+            let wav_base64 = match encoded {
+                Ok(Ok(b64)) => b64,
+                Ok(Err(BoundedReadError::TooLarge)) => {
+                    service.voice_transcribing.set(false);
+                    service.fail_text(copy::text(
+                        "Voice recording is too long to transcribe.",
+                        "录音过长，无法转写。",
+                        "錄音過長，無法轉寫。",
+                    ));
+                    return;
+                }
+                Ok(Err(BoundedReadError::Io(err))) => {
+                    service.voice_transcribing.set(false);
+                    service.fail_text(&format!(
+                        "{}: {err}",
+                        copy::text(
+                            "Reading voice recording failed",
+                            "读取录音文件失败",
+                            "讀取錄音檔案失敗",
+                        )
+                    ));
+                    return;
+                }
+                Err(_) => {
+                    service.voice_transcribing.set(false);
+                    service.fail_text(copy::text(
+                        "Voice transcription was interrupted.",
+                        "语音转写已中断。",
+                        "語音轉寫已中斷。",
+                    ));
+                    return;
+                }
+            };
+
+            let result = service
+                .web
+                .transcribe_audio(vibex_core::TranscribeAudioRequest {
+                    wav_base64,
+                    model: None,
+                    language: "auto".to_string(),
+                    provider_profile_id: None,
+                })
+                .await;
+
+            if !service.alive.get() || service.voice_transcribe_gen.get() != generation {
+                return;
+            }
+            service.voice_transcribing.set(false);
+
+            match result {
+                Ok(resp) => {
+                    let trimmed = resp.text.trim();
+                    if trimmed.is_empty() {
+                        service.fail_text(copy::text(
+                            "No speech detected.",
+                            "未检测到有效语音。",
+                            "未偵測到有效語音。",
+                        ));
+                    } else {
+                        service.apply_voice_transcript(trimmed, auto_send);
+                    }
+                }
+                Err(err) => match err.code.as_str() {
+                    "speech_not_enabled" => {
+                        service.desktop_speech_available.set(false);
+                        service.recompute_voice_available();
+                        service.fail_text(copy::text(
+                            "Speech recognition is disabled on desktop. Enable it in Desktop Settings > Speech.",
+                            "桌面端未开启语音识别，请在桌面端「设置 › 语音输入」中开启。",
+                            "桌面端未開啟語音辨識，請在桌面端「設定 › 語音輸入」中開啟。",
+                        ));
+                    }
+                    "speech_model_downloading" => {
+                        service.fail_text(copy::text(
+                            "Desktop is downloading the offline speech model. Try again once installation finishes.",
+                            "桌面端正在下载离线语音模型，安装完成后请重试。",
+                            "桌面端正在下載離線語音模型，安裝完成後請重試。",
+                        ));
+                    }
+                    _ => {
+                        service.fail_text(&format!(
+                            "{}: {}",
+                            copy::text(
+                                "Voice transcription failed",
+                                "语音转写失败",
+                                "語音轉寫失敗"
+                            ),
+                            error_text(&err),
+                        ));
+                    }
+                },
+            }
+        });
     }
 
     fn apply_voice_transcript(&self, text: &str, auto_send: bool) {
@@ -6610,6 +7193,9 @@ impl SessionService {
         self.session_states
             .borrow_mut()
             .insert(session_id.as_str().to_owned(), AgentSessionState::Running);
+        self.optimistic_continuing_session
+            .set(Some(session_id.as_str().to_owned()));
+        self.sync_bot_optimistic_running_session();
         self.sessions.update(|sessions| {
             if let Some(row) = sessions
                 .iter_mut()
@@ -6623,6 +7209,15 @@ impl SessionService {
         let service = self.clone();
         let backend = self.backend.clone();
         let rollback = move |service: &SessionService, id: &str| {
+            if service
+                .optimistic_continuing_session
+                .get_untracked()
+                .as_deref()
+                == Some(id)
+            {
+                service.optimistic_continuing_session.set(None);
+                service.sync_bot_optimistic_running_session();
+            }
             if let Some(prev) = previous_agent_state {
                 service
                     .session_states
@@ -8037,11 +8632,6 @@ impl SessionService {
             let same_session = model.session_id.as_ref() == Some(session_id);
             let mut effective_leading_turn_start = page.leading_turn_start;
             let mut next_items = page.items;
-            let page_start = next_items
-                .iter()
-                .filter(|item| item.session_id == *session_id && item.sequence >= 0)
-                .map(|item| item.sequence)
-                .min();
             let page_end = next_items
                 .iter()
                 .filter(|item| item.session_id == *session_id && item.sequence >= 0)
@@ -8062,25 +8652,19 @@ impl SessionService {
                     // Preserve already-loaded older history when the held window
                     // connects to or overlaps the fresh page without leaving a
                     // hole in the middle.
-                    let mut older_prefix = Vec::new();
-                    if let Some(ps) = page_start
-                        && model.items.first().is_some_and(|first| first.sequence < ps)
-                        && model.items.iter().any(|item| {
-                            item.session_id == *session_id && item.sequence >= ps.saturating_sub(1)
-                        })
-                    {
-                        older_prefix.extend(
-                            model
-                                .items
-                                .iter()
-                                .filter(|item| item.session_id == *session_id && item.sequence < ps)
-                                .cloned(),
+                    let (merged_items, merged_has_older, merged_leading_turn_start) =
+                        merge_preserved_older_prefix(
+                            session_id,
+                            &model.items,
+                            self.has_older.get_untracked(),
+                            model.leading_turn_start,
+                            next_items,
+                            effective_has_older,
+                            effective_leading_turn_start,
                         );
-                        if !older_prefix.is_empty() {
-                            effective_has_older = self.has_older.get_untracked();
-                            effective_leading_turn_start = model.leading_turn_start;
-                        }
-                    }
+                    next_items = merged_items;
+                    effective_has_older = merged_has_older;
+                    effective_leading_turn_start = merged_leading_turn_start;
                     // Preserve live items strictly above `page_end` so a running
                     // turn streaming over WebSocket while `fetch_page` was in
                     // flight never disappears.
@@ -8100,14 +8684,8 @@ impl SessionService {
                             live_tail_has_gap = true;
                         }
                     }
-                    if !older_prefix.is_empty() || !live_tail.is_empty() {
-                        let mut merged = Vec::with_capacity(
-                            older_prefix.len() + next_items.len() + live_tail.len(),
-                        );
-                        merged.extend(older_prefix);
-                        merged.extend(next_items);
-                        merged.extend(live_tail);
-                        next_items = merged;
+                    if !live_tail.is_empty() {
+                        next_items.extend(live_tail);
                     }
                 }
             }
@@ -8139,6 +8717,25 @@ impl SessionService {
         }
         self.active_has_live_gap.set(live_tail_has_gap);
         self.has_older.set(effective_has_older);
+        if !live_tail_has_gap {
+            self.timeline_unverified.set(false);
+            let session_is_live = self
+                .session_states
+                .borrow()
+                .get(session_id.as_str())
+                .is_some_and(|state| {
+                    matches!(
+                        state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                });
+            self.active_synced_updated_at_ms.set(
+                (!session_is_live)
+                    .then(|| self.session_updated_at_ms(session_id.as_str()))
+                    .flatten(),
+            );
+        }
+        self.update_timeline_syncing();
         let settled_replace_token = {
             let mut slot = self.optimistic_replace.borrow_mut();
             if slot
@@ -8179,7 +8776,25 @@ impl SessionService {
             Ok(changed) => {
                 self.conversation.set(ConversationState::Ready);
                 self.active_has_live_gap.set(false);
-                if changed {
+                let was_unverified = self.timeline_unverified.replace(false);
+                let was_syncing = self.timeline_syncing.get_untracked();
+                let session_is_live = self
+                    .session_states
+                    .borrow()
+                    .get(session_id.as_str())
+                    .is_some_and(|state| {
+                        matches!(
+                            state,
+                            AgentSessionState::Running | AgentSessionState::Initializing
+                        )
+                    });
+                self.active_synced_updated_at_ms.set(
+                    (!session_is_live)
+                        .then(|| self.session_updated_at_ms(session_id.as_str()))
+                        .flatten(),
+                );
+                self.update_timeline_syncing();
+                if changed || was_unverified || was_syncing {
                     self.publish();
                     self.save_cached_timeline(session_id, self.has_older.get_untracked());
                     self.refresh_token_usage(session_id);
@@ -8203,6 +8818,21 @@ impl SessionService {
                 .iter()
                 .find(|session| session.id.as_str() == session_id)
                 .map(|session| session.updated_at_ms)
+        })
+    }
+
+    fn active_session_settled_updated_at_ms(&self, session_id: &str) -> Option<i64> {
+        self.session_records.with_untracked(|sessions| {
+            sessions
+                .iter()
+                .find(|session| session.id.as_str() == session_id)
+                .and_then(|session| {
+                    let is_live = matches!(
+                        session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    );
+                    (!is_live).then_some(session.updated_at_ms)
+                })
         })
     }
 
@@ -8256,14 +8886,32 @@ impl SessionService {
         if !items.is_empty() {
             self.save_cached_timeline(&session_id, has_older);
         }
+        let reload_pending = self.reload_in_flight.borrow().as_deref() == Some(session_id.as_str());
+        let session_is_live = self
+            .session_states
+            .borrow()
+            .get(session_id.as_str())
+            .is_some_and(|state| {
+                matches!(
+                    state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            });
+        let authoritative = !needs_refetch
+            && !self.active_has_live_gap.get()
+            && !self.timeline_unverified.get()
+            && !reload_pending;
+        let synced_updated_at_ms = (authoritative && !session_is_live)
+            .then(|| self.active_synced_updated_at_ms.get())
+            .flatten();
         let entry = CachedSessionState {
             touched_at_ms: unix_timestamp_ms(),
             has_older,
             leading_turn_start,
             items,
-            needs_authoritative_refetch: needs_refetch,
+            needs_authoritative_refetch: !authoritative,
             has_live_gap: self.active_has_live_gap.get(),
-            synced_updated_at_ms: self.session_updated_at_ms(session_id.as_str()),
+            synced_updated_at_ms,
             row_details: self.row_details.borrow().clone(),
             expanded_rows: self.expanded_rows.borrow().clone(),
             turn_disclosures: self.turn_disclosures.borrow().clone(),
@@ -8277,8 +8925,10 @@ impl SessionService {
     }
 
     /// Restores `session_id` from the in-memory LRU cache (preferred) or disk
-    /// cache. Returns `true` when restored from the in-memory session cache.
-    fn restore_cached_session(&self, session_id: &VibexSessionId) -> bool {
+    /// Restores `session_id` from the in-memory session cache or on-disk
+    /// timeline cache, reporting whether the transcript and runtime selection
+    /// are already authoritative and fresh enough to skip immediate refetch RPCs.
+    fn restore_cached_session(&self, session_id: &VibexSessionId) -> RestoredSessionCache {
         let cached = self
             .session_cache
             .borrow_mut()
@@ -8287,7 +8937,25 @@ impl SessionService {
                 entry.touched_at_ms = unix_timestamp_ms();
                 entry.clone()
             });
+        let (session_agent_id, session_settled_ts) =
+            self.session_records.with_untracked(|sessions| {
+                let record = sessions.iter().find(|session| session.id == *session_id);
+                let agent = record.map(|session| session.agent_id.clone());
+                let settled_ts = record.and_then(|session| {
+                    let is_live = matches!(
+                        session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    );
+                    (!is_live).then_some(session.updated_at_ms)
+                });
+                (agent, settled_ts)
+            });
         if let Some(cached) = cached {
+            let timeline_fresh = !cached.items.is_empty()
+                && !cached.needs_authoritative_refetch
+                && !cached.has_live_gap
+                && session_settled_ts.is_some()
+                && cached.synced_updated_at_ms == session_settled_ts;
             self.has_older.set(cached.has_older);
             self.active_has_live_gap.set(cached.has_live_gap);
             {
@@ -8305,18 +8973,14 @@ impl SessionService {
             *self.expanded_rows.borrow_mut() = cached.expanded_rows;
             *self.turn_disclosures.borrow_mut() = cached.turn_disclosures;
             self.token_usage.set(cached.token_usage);
-            let session_agent_id = self.session_records.with_untracked(|sessions| {
-                sessions
-                    .iter()
-                    .find(|session| session.id == *session_id)
-                    .map(|session| session.agent_id.clone())
-            });
+            let mut runtime_fresh = false;
             if let Some(runtime_state) = cached.runtime_state
                 && !cached.runtime_stale
                 && session_agent_id
                     .as_ref()
                     .is_none_or(|agent| *agent == runtime_state.desired.agent_id)
             {
+                runtime_fresh = true;
                 self.runtime_state.replace(Some(runtime_state.clone()));
                 if let Some(catalog) = self.runtime_catalog.get_untracked() {
                     self.rebuild_runtime_views(&runtime_state.desired, &catalog);
@@ -8324,11 +8988,31 @@ impl SessionService {
                     self.rebuild_runtime_summary(&runtime_state.desired, &[]);
                 }
             }
-            self.publish();
-            return true;
+            return RestoredSessionCache {
+                from_memory: true,
+                timeline_fresh,
+                runtime_fresh,
+                synced_updated_at_ms: timeline_fresh
+                    .then_some(cached.synced_updated_at_ms)
+                    .flatten(),
+            };
         }
-        self.load_cached_timeline(session_id);
-        false
+        let Some((has_items, has_in_progress, disk_synced_ts)) =
+            self.load_cached_timeline(session_id)
+        else {
+            return RestoredSessionCache::default();
+        };
+        let timeline_fresh = self.connection.get_untracked() == ConnectionState::Online
+            && has_items
+            && !has_in_progress
+            && session_settled_ts.is_some()
+            && disk_synced_ts == session_settled_ts;
+        RestoredSessionCache {
+            from_memory: false,
+            timeline_fresh,
+            runtime_fresh: false,
+            synced_updated_at_ms: timeline_fresh.then_some(disk_synced_ts).flatten(),
+        }
     }
 
     fn apply_live_to_cached_session(&self, live: vibex_core::TimelineLiveEvent) {
@@ -8452,6 +9136,8 @@ impl SessionService {
     /// have missed live items (Files, Git, and Runtime lag on their own topics).
     fn mark_timeline_caches_stale_after_lag(&self) {
         self.model.borrow_mut().mark_lagged();
+        self.timeline_unverified.set(true);
+        self.update_timeline_syncing();
         for entry in self.session_cache.borrow_mut().values_mut() {
             entry.needs_authoritative_refetch = true;
         }
@@ -8581,19 +9267,23 @@ impl SessionService {
         }
     }
 
-    fn load_cached_timeline(&self, session_id: &VibexSessionId) {
-        let Some(cached) = self
+    fn load_cached_timeline(
+        &self,
+        session_id: &VibexSessionId,
+    ) -> Option<(bool, bool, Option<i64>)> {
+        let cached = self
             .remote_cache
             .as_ref()
-            .and_then(|cache| cache.load_timeline::<CachedTimeline>(session_id.as_str()))
-        else {
-            return;
-        };
-        if let Some(last_seq) = cached.items.last().map(|item| item.sequence) {
-            self.disk_timeline_fingerprints.borrow_mut().insert(
-                self.cache_key(session_id),
-                (last_seq, cached.items.len(), cached.has_older),
-            );
+            .and_then(|cache| cache.load_timeline::<CachedTimeline>(session_id.as_str()))?;
+        let has_items = !cached.items.is_empty();
+        let has_in_progress = cached.items.iter().any(timeline_item_is_in_progress);
+        let synced_updated_at_ms = cached.synced_updated_at_ms;
+        if let Some(fingerprint) =
+            timeline_cache_fingerprint(&cached.items, cached.has_older, synced_updated_at_ms)
+        {
+            self.disk_timeline_fingerprints
+                .borrow_mut()
+                .insert(self.cache_key(session_id), fingerprint);
         }
         self.has_older.set(cached.has_older);
         self.model
@@ -8603,47 +9293,81 @@ impl SessionService {
                 cached.items,
                 cached.leading_turn_start,
             );
-        self.publish();
+        Some((has_items, has_in_progress, synced_updated_at_ms))
     }
 
     fn save_cached_timeline(&self, session_id: &VibexSessionId, has_older: bool) {
-        if self.active.get_untracked().as_deref() != Some(session_id.as_str()) {
+        let Some(cache) = self.remote_cache.clone() else {
+            return;
+        };
+        let (items, leading_turn_start, needs_refetch) = {
+            let model = self.model.borrow();
+            if model.session_id.as_ref() != Some(session_id) {
+                return;
+            }
+            (
+                model.items.clone(),
+                model.leading_turn_start,
+                model.needs_authoritative_refetch,
+            )
+        };
+        if self.active_has_live_gap.get() {
             return;
         }
-        let (items, leading_turn_start) = {
-            let model = self.model.borrow();
-            (model.items.clone(), model.leading_turn_start)
-        };
-        let Some(last_seq) = items.last().map(|item| item.sequence) else {
+        let session_is_live = self
+            .session_states
+            .borrow()
+            .get(session_id.as_str())
+            .is_some_and(|state| {
+                matches!(
+                    state,
+                    AgentSessionState::Running | AgentSessionState::Initializing
+                )
+            });
+        let reload_blocks_sync = self.reload_in_flight.borrow().as_deref()
+            == Some(session_id.as_str())
+            && self.reload_dirty.get();
+        let synced_updated_at_ms = (!session_is_live
+            && !needs_refetch
+            && !self.timeline_unverified.get()
+            && !reload_blocks_sync)
+            .then(|| self.active_synced_updated_at_ms.get())
+            .flatten();
+        let Some(fingerprint) = timeline_cache_fingerprint(&items, has_older, synced_updated_at_ms)
+        else {
             return;
         };
         let key = self.cache_key(session_id);
-        let fingerprint = (last_seq, items.len(), has_older);
         if self.disk_timeline_fingerprints.borrow().get(&key).copied() == Some(fingerprint) {
             return;
         }
-        let Some(cache) = self.remote_cache.as_ref() else {
-            return;
+        let sid_str = session_id.as_str().to_owned();
+        let payload = CachedTimeline {
+            saved_at_ms: unix_timestamp_ms(),
+            synced_updated_at_ms,
+            has_older,
+            leading_turn_start,
+            items,
         };
-        let saved = cache.save_timeline(
-            session_id.as_str(),
-            &CachedTimeline {
-                saved_at_ms: unix_timestamp_ms(),
-                has_older,
-                leading_turn_start,
-                items,
-            },
-        );
-        let Ok(evicted) = saved else {
-            return;
-        };
-        let mut fingerprints = self.disk_timeline_fingerprints.borrow_mut();
-        for evicted in evicted {
-            if let Ok(evicted) = VibexSessionId::parse(evicted) {
-                fingerprints.remove(&self.cache_key(&evicted));
+        let service = self.clone();
+        detach(async move {
+            let saved = crate::runtime::handle()
+                .spawn_blocking(move || cache.save_timeline(&sid_str, &payload))
+                .await;
+            let Ok(Ok(evicted)) = saved else {
+                return;
+            };
+            if !service.alive.get() {
+                return;
             }
-        }
-        fingerprints.insert(key, fingerprint);
+            let mut fingerprints = service.disk_timeline_fingerprints.borrow_mut();
+            for evicted in evicted {
+                if let Ok(evicted) = VibexSessionId::parse(evicted) {
+                    fingerprints.remove(&service.cache_key(&evicted));
+                }
+            }
+            fingerprints.insert(key, fingerprint);
+        });
     }
 
     /// Reads the session's live token counters when the display toggle is on.
@@ -8686,12 +9410,18 @@ impl SessionService {
 
     /// Reads the page above the transcript and splices it in.
     fn load_older(&self) {
-        if self.loading_older.get_untracked() || !self.has_older.get_untracked() {
+        if self.loading_older.get_untracked()
+            || !self.has_older.get_untracked()
+            || self.connection.get_untracked() != ConnectionState::Online
+        {
             return;
         }
         let Some(active) = self.active.get_untracked() else {
             return;
         };
+        if self.reload_in_flight.borrow().as_deref() == Some(active.as_str()) {
+            return;
+        }
         let Ok(session_id) = VibexSessionId::parse(active) else {
             return;
         };
@@ -8920,13 +9650,17 @@ impl SessionService {
                 is_working,
                 has_active_streaming,
             );
-            let predicted_input = vibex_desktop_model::predicted_session_input_from_items(
-                &model.items,
-            )
-            .map(|prediction| PredictedInputView {
-                item_id: SharedString::from(prediction.item_id),
-                text: SharedString::from(prediction.text),
-            });
+            let timeline_incomplete = self.timeline_unverified.get()
+                || self.active_has_live_gap.get()
+                || model.needs_authoritative_refetch
+                || self.conversation.get_untracked() == ConversationState::Loading;
+            let predicted_input = (!timeline_incomplete)
+                .then(|| vibex_desktop_model::predicted_session_input_from_items(&model.items))
+                .flatten()
+                .map(|prediction| PredictedInputView {
+                    item_id: SharedString::from(prediction.item_id),
+                    text: SharedString::from(prediction.text),
+                });
             drop(model_guard);
             self.commit_published_timeline(active, entries, None, None, predicted_input, false, 0);
             return;
@@ -9231,9 +9965,11 @@ impl SessionService {
             }
         }
         let latest_ended_normally = vibex_core::latest_timeline_turn_ended_normally(&model.items);
-        let needs_continue = if self.conversation.get_untracked() == ConversationState::Loading
-            && model.items.is_empty()
-        {
+        let timeline_incomplete = self.timeline_unverified.get()
+            || self.active_has_live_gap.get()
+            || model.needs_authoritative_refetch
+            || self.conversation.get_untracked() == ConversationState::Loading;
+        let needs_continue = if timeline_incomplete {
             false
         } else {
             effective_state.is_some_and(|state| {
@@ -9242,7 +9978,9 @@ impl SessionService {
         };
         let plan = plan_view(&model.items);
         let goal = goal_view(&model.items);
-        let predicted_input = vibex_desktop_model::predicted_session_input_from_items(&model.items)
+        let predicted_input = (!timeline_incomplete)
+            .then(|| vibex_desktop_model::predicted_session_input_from_items(&model.items))
+            .flatten()
             .map(|prediction| PredictedInputView {
                 item_id: SharedString::from(prediction.item_id),
                 text: SharedString::from(prediction.text),
@@ -9354,6 +10092,8 @@ impl SessionService {
                 if service.active.get_untracked().as_deref() == Some(armed_session.as_str())
                     && service.needs_continue.get_untracked()
                     && service.auto_continue.get_untracked()
+                    && !service.timeline_unverified.get()
+                    && !service.timeline_syncing.get_untracked()
                     && !service.auto_continue_blocked_for_session(&armed_session)
                 {
                     service.continue_turn();
@@ -11278,8 +12018,9 @@ impl SessionService {
             let mut request = PickRequest::new(true, 4);
             request.max_dimension = Some(nsh_core::geometry::DevicePixels(1600));
             let files = pick_images(request).await;
+            let encoded = encode_picked_files_off_thread(files).await;
             if service.alive.get() && service.active.get_untracked() == active {
-                service.accept_attachments(files);
+                service.accept_encoded_attachments(encoded, false);
             }
         });
     }
@@ -11291,7 +12032,10 @@ impl SessionService {
             let mut request = PickRequest::new(true, 4);
             request.max_dimension = Some(nsh_core::geometry::DevicePixels(1600));
             let files = pick_images(request).await;
-            service.accept_new_attachments(files);
+            let encoded = encode_picked_files_off_thread(files).await;
+            if service.alive.get() {
+                service.accept_encoded_attachments(encoded, true);
+            }
         });
     }
 
@@ -11302,48 +12046,11 @@ impl SessionService {
             let mut request = FilePickRequest::new(true, 4);
             request.max_size = Some(8 * 1024 * 1024);
             let files = pick_files(request).await;
-            service.accept_new_attachments(files);
-        });
-    }
-
-    fn accept_new_attachments(&self, files: Vec<nsh_core::picker::PickedFile>) {
-        let mut too_large = None;
-        for file in files {
-            if file.status == PickedStatus::TooLarge {
-                too_large = Some(file.name);
-                continue;
+            let encoded = encode_picked_files_off_thread(files).await;
+            if service.alive.get() {
+                service.accept_encoded_attachments(encoded, true);
             }
-            let seq = self.attachment_seq.get().wrapping_add(1);
-            self.attachment_seq.set(seq);
-            let mime_type = file.mime.clone();
-            let uri = format!(
-                "data:{};base64,{}",
-                mime_type,
-                base64::engine::general_purpose::STANDARD.encode(file.data.bytes())
-            );
-            self.new_attachments.update(|items| {
-                items.push(AttachmentItem {
-                    id: format!("new-attachment-{seq}"),
-                    label: file.name,
-                    mime_type,
-                    uri,
-                    thumbnail_uri: None,
-                });
-            });
-        }
-        if let Some(name) = too_large {
-            self.new_error.set(Some(
-                format!(
-                    "{name}: {}",
-                    copy::text(
-                        "too large to attach",
-                        "文件太大，无法附加",
-                        "檔案太大，無法附加",
-                    )
-                )
-                .into(),
-            ));
-        }
+        });
     }
 
     /// Picks documents and keeps them as attachments for the next message.
@@ -11355,33 +12062,37 @@ impl SessionService {
             let mut request = FilePickRequest::new(true, 4);
             request.max_size = Some(8 * 1024 * 1024);
             let files = pick_files(request).await;
+            let encoded = encode_picked_files_off_thread(files).await;
             if service.alive.get() && service.active.get_untracked() == active {
-                service.accept_attachments(files);
+                service.accept_encoded_attachments(encoded, false);
             }
         });
     }
 
-    /// Encodes what the picker returned as the `data:` URLs the runtime
-    /// materializes.
-    fn accept_attachments(&self, files: Vec<nsh_core::picker::PickedFile>) {
-        let mut too_large = None;
-        for file in files {
-            if file.status == PickedStatus::TooLarge {
-                too_large = Some(file.name);
-                continue;
-            }
+    /// Commits off-thread base64-encoded picked attachments into the target composer.
+    fn accept_encoded_attachments(
+        &self,
+        encoded: (Vec<(String, String, String)>, Option<String>),
+        for_new_session: bool,
+    ) {
+        let (items_to_add, too_large) = encoded;
+        for (name, mime_type, uri) in items_to_add {
             let seq = self.attachment_seq.get().wrapping_add(1);
             self.attachment_seq.set(seq);
-            let mime_type = file.mime.clone();
-            let uri = format!(
-                "data:{};base64,{}",
-                mime_type,
-                base64::engine::general_purpose::STANDARD.encode(file.data.bytes())
-            );
-            self.attachments.update(|items| {
+            let prefix = if for_new_session {
+                "new-attachment"
+            } else {
+                "attachment"
+            };
+            let target = if for_new_session {
+                self.new_attachments
+            } else {
+                self.attachments
+            };
+            target.update(|items| {
                 items.push(AttachmentItem {
-                    id: format!("attachment-{seq}"),
-                    label: file.name,
+                    id: format!("{prefix}-{seq}"),
+                    label: name,
                     mime_type,
                     uri,
                     thumbnail_uri: None,
@@ -11389,17 +12100,20 @@ impl SessionService {
             });
         }
         if let Some(name) = too_large {
-            self.error.set(Some(
-                format!(
-                    "{name}: {}",
-                    copy::text(
-                        "too large to attach",
-                        "文件太大，无法附加",
-                        "檔案太大，無法附加",
-                    )
+            let msg: SharedString = format!(
+                "{name}: {}",
+                copy::text(
+                    "too large to attach",
+                    "文件太大，无法附加",
+                    "檔案太大，無法附加",
                 )
-                .into(),
-            ));
+            )
+            .into();
+            if for_new_session {
+                self.new_error.set(Some(msg));
+            } else {
+                self.error.set(Some(msg));
+            }
         }
     }
 
@@ -12547,12 +13261,13 @@ impl SessionService {
         agent_id: &str,
         running: bool,
     ) {
+        let now_ms = unix_timestamp_ms();
         let id = session_id.as_str().to_owned();
         let row = SessionSummary {
             id: id.clone(),
             title: title.to_owned(),
             agent: agent_id.to_owned(),
-            meta: age(unix_timestamp_ms()),
+            meta: age(now_ms),
             state: if running {
                 SessionState::Running
             } else {
@@ -12568,7 +13283,33 @@ impl SessionService {
                 .filter(|branch| !branch.trim().is_empty())
                 .unwrap_or_default(),
         };
+        let record = AgentId::parse(agent_id)
+            .ok()
+            .map(|parsed_agent_id| AgentSession {
+                id: session_id.clone(),
+                project_id: workspace.project.id.clone(),
+                workspace_id: workspace.workspace.id.clone(),
+                agent_id: parsed_agent_id,
+                title: title.to_owned(),
+                state: if running {
+                    AgentSessionState::Running
+                } else {
+                    AgentSessionState::Idle
+                },
+                safety: vibex_core::AgentSessionSafety::workspace_write_ask_on_risk(),
+                workspace_root: workspace.workspace.root_path.clone(),
+                workspace_mode: workspace.workspace.mode,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                last_message_at_ms: now_ms,
+                archived_at_ms: None,
+                deleted_at_ms: None,
+                tools: Default::default(),
+                transport: Default::default(),
+                terminal: None,
+            });
         *self.pending_created_session.borrow_mut() = Some(row.clone());
+        self.pending_created_record.set(record);
         self.sessions.update(|sessions| {
             if let Some(existing) = sessions.iter_mut().find(|existing| existing.id == id) {
                 *existing = row;
@@ -12587,6 +13328,13 @@ impl SessionService {
             pending.take();
         }
         drop(pending);
+        if self.pending_created_record.with_untracked(|created| {
+            created
+                .as_ref()
+                .is_some_and(|s| s.id.as_str() == session_id)
+        }) {
+            self.pending_created_record.set(None);
+        }
         self.sessions
             .update(|sessions| sessions.retain(|row| row.id != session_id));
         if self.active.get_untracked().as_deref() == Some(session_id) {
@@ -12768,6 +13516,12 @@ impl SessionService {
         let filters = self.sidebar_session_filters.get();
         let sort = sidebar::to_desktop_session_sort(self.sidebar_session_sort.get());
         let excluded = self.bots.excluded_ids().get();
+        let pending = self.pending_turn.get();
+        let pending_running = pending.as_ref().is_some_and(|pending| {
+            !self.has_response_after(&pending.session_id, pending.baseline_sequence)
+        });
+        let pending_created = self.pending_created_record.get();
+        let continuing_session = self.optimistic_continuing_session.get();
         self.workspace_records.with(|workspaces| {
             self.session_records.with(|sessions| {
                 let visible_workspaces: Vec<WorkspaceSummary> = workspaces
@@ -12775,7 +13529,7 @@ impl SessionService {
                     .filter(|space| !excluded.is_bot_workspace(space))
                     .cloned()
                     .collect();
-                let visible_sessions: Vec<AgentSession> = sessions
+                let mut visible_sessions: Vec<AgentSession> = sessions
                     .iter()
                     .filter(|session| {
                         !excluded.is_bot_session(session)
@@ -12783,6 +13537,43 @@ impl SessionService {
                     })
                     .cloned()
                     .collect();
+                if let Some(created) = pending_created
+                    && !excluded.is_bot_session(&created)
+                    && !view.side_chat_session_ids.contains(created.id.as_str())
+                    && !visible_sessions
+                        .iter()
+                        .any(|session| session.id == created.id)
+                {
+                    visible_sessions.push(created);
+                }
+                if let Some(pending) = pending.as_ref()
+                    && let Some(session) = visible_sessions
+                        .iter_mut()
+                        .find(|session| session.id.as_str() == pending.session_id)
+                {
+                    if is_placeholder_session_title(session) && !pending.title.trim().is_empty() {
+                        session.title = pending.title.clone();
+                    }
+                    if pending_running
+                        && !matches!(
+                            session.state,
+                            AgentSessionState::Running | AgentSessionState::Initializing
+                        )
+                    {
+                        session.state = AgentSessionState::Running;
+                    }
+                }
+                if let Some(continuing_id) = continuing_session.as_deref()
+                    && let Some(session) = visible_sessions
+                        .iter_mut()
+                        .find(|session| session.id.as_str() == continuing_id)
+                    && !matches!(
+                        session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    )
+                {
+                    session.state = AgentSessionState::Running;
+                }
                 sidebar::project_rows(
                     view,
                     &visible_workspaces,
@@ -12883,11 +13674,15 @@ impl SessionService {
                     entry.push(side_chat_id.clone());
                 }
             }
+            let pending_created = self.pending_created_record.get();
             self.session_records.with(|sessions| {
-                let by_id = sessions
+                let mut by_id = sessions
                     .iter()
                     .map(|session| (session.id.as_str(), session))
                     .collect::<BTreeMap<_, _>>();
+                if let Some(created) = pending_created.as_ref() {
+                    by_id.entry(created.id.as_str()).or_insert(created);
+                }
                 rows.iter()
                     .enumerate()
                     .map(|(index, row)| {
@@ -14836,6 +15631,18 @@ impl SessionService {
         hit_offline
     }
 
+    fn sync_bot_optimistic_running_session(&self) {
+        let session_id = self
+            .pending_turn
+            .get_untracked()
+            .filter(|pending| {
+                !self.has_response_after(&pending.session_id, pending.baseline_sequence)
+            })
+            .map(|pending| pending.session_id)
+            .or_else(|| self.optimistic_continuing_session.get_untracked());
+        self.bots.set_optimistic_running_session(session_id);
+    }
+
     /// Appends an optimistic pending turn to an existing session immediately on
     /// send so the bubble, working header, and generating row appear before the
     /// runtime answers.
@@ -14881,6 +15688,7 @@ impl SessionService {
             previous_state,
             started_at_ms: unix_timestamp_ms(),
         }));
+        self.sync_bot_optimistic_running_session();
         self.publish();
         (token, baseline_sequence)
     }
@@ -14907,6 +15715,7 @@ impl SessionService {
             return;
         }
         self.pending_turn.set(None);
+        self.sync_bot_optimistic_running_session();
         let authoritative = self
             .session_states
             .borrow()
@@ -14973,6 +15782,7 @@ impl SessionService {
                 previous_state: None,
                 started_at_ms: unix_timestamp_ms(),
             }));
+            self.sync_bot_optimistic_running_session();
             token
         });
         // Open locally without firing premature backend reads: the session does
@@ -15019,6 +15829,12 @@ impl SessionService {
             {
                 pending.take();
             }
+        }
+        if self
+            .pending_created_record
+            .with_untracked(|created| created.as_ref().is_some_and(|s| s.id == session.id))
+        {
+            self.pending_created_record.set(None);
         }
         self.new_session_open.set(false);
         self.record_sidebar_session(&session);
@@ -15101,6 +15917,7 @@ impl SessionService {
                     pending.agent_id = session.agent_id.as_str().to_owned();
                 }
             });
+            self.sync_bot_optimistic_running_session();
         } else if has_prompt {
             let token = self.next_pending_turn_token();
             self.pending_turn.set(Some(PendingTurn {
@@ -15114,6 +15931,7 @@ impl SessionService {
                 previous_state: None,
                 started_at_ms: unix_timestamp_ms(),
             }));
+            self.sync_bot_optimistic_running_session();
         }
 
         // Update the drawer/header summary in place, keeping the reader's prompt
@@ -15214,6 +16032,7 @@ impl SessionService {
         let has_response = self.has_response_after(&pending.session_id, pending.baseline_sequence);
         if settled_state || has_response {
             self.pending_turn.set(None);
+            self.sync_bot_optimistic_running_session();
         }
     }
 
@@ -17234,15 +18053,27 @@ impl SessionService {
         });
     }
 
-    /// Stages or unstages one path and applies the status that comes back.
+    /// Stages or unstages one path with immediate optimistic feedback, then
+    /// reconciles against the authoritative status returned by the runtime.
     fn stage_path(&self, path: &str, stage: bool) {
         let generation = self.workbench_generation.get();
+        crate::settings::haptic(nsh_core::Haptic::Selection);
+        self.git_changes.update(|rows| {
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|row| !row.directory && row.path == path)
+            {
+                row.staged = stage;
+                row.unstaged = !stage;
+            }
+        });
         let service = self.clone();
         let git = self.git_backend.clone();
         let agent = self.backend.clone();
         let path = path.to_owned();
         detach(async move {
             let Some(workspace) = service.workspace(&agent).await else {
+                service.publish_git_changes();
                 return;
             };
             if !service.workbench_is_current(generation) {
@@ -17266,10 +18097,16 @@ impl SessionService {
             }
             match result {
                 Ok(Ok(status)) => service.apply_git_status(status),
-                Ok(Err(error)) => service.git_error.set(Some(error_text(&error))),
-                Err(error) => service.git_error.set(Some(
-                    format!("staging the path did not finish: {error}").into(),
-                )),
+                Ok(Err(error)) => {
+                    service.publish_git_changes();
+                    service.git_error.set(Some(error_text(&error)));
+                }
+                Err(error) => {
+                    service.publish_git_changes();
+                    service.git_error.set(Some(
+                        format!("staging the path did not finish: {error}").into(),
+                    ));
+                }
             }
         });
     }
@@ -17881,8 +18718,32 @@ impl SessionService {
         });
     }
 
+    fn git_remote_sync_prompt_for(
+        &self,
+        kind: GitRemoteSyncPromptKind,
+        error: &BackendError,
+    ) -> GitRemoteSyncPrompt {
+        self.git_branches
+            .with_untracked(|branches| git_remote_sync_prompt_from_error(kind, error, branches))
+    }
+
     /// Fetches, pulls or pushes the open workspace's branch.
     fn git_remote(&self, kind: GitRemoteActionKind) {
+        self.git_remote_with_strategy(kind, None);
+    }
+
+    fn git_pull_with_strategy(&self, strategy: GitPullStrategyKind) {
+        self.git_remote_with_strategy(
+            GitRemoteActionKind::Pull,
+            Some(to_git_pull_strategy(strategy)),
+        );
+    }
+
+    fn git_remote_with_strategy(
+        &self,
+        kind: GitRemoteActionKind,
+        pull_strategy: Option<GitPullStrategy>,
+    ) {
         if self.git_remote_busy.get_untracked().is_some() {
             return;
         }
@@ -17892,6 +18753,7 @@ impl SessionService {
             GitRemoteActionKind::Push => GitRemoteActivity::Push,
         };
         self.git_remote_busy.set(Some(activity));
+        self.git_remote_sync_prompt.set(None);
         self.git_error.set(None);
         let generation = self.workbench_generation.get();
         let service = self.clone();
@@ -17915,7 +18777,11 @@ impl SessionService {
                         kind,
                         remote: None,
                         branch: None,
-                        pull_strategy: None,
+                        pull_strategy: if kind == GitRemoteActionKind::Pull {
+                            pull_strategy
+                        } else {
+                            None
+                        },
                     }))
                     .await
                 })
@@ -17943,10 +18809,135 @@ impl SessionService {
                     // counts, which the Changes tab draws.
                     service.load_git_branches();
                 }
-                Ok(Err(error)) => service.git_error.set(Some(error_text(&error))),
+                Ok(Err(error)) => {
+                    if matches!(kind, GitRemoteActionKind::Pull | GitRemoteActionKind::Push) {
+                        if kind == GitRemoteActionKind::Pull {
+                            let ws = service.files_workspace.borrow().clone();
+                            service.invalidate_file_caches(ws.as_ref());
+                        }
+                        service.refresh_git();
+                        service.load_git_branches();
+                    }
+                    if kind == GitRemoteActionKind::Pull && error.code == "git_pull_diverged" {
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::DivergedPull,
+                            &error,
+                        );
+                        service.git_remote_sync_prompt.set(Some(prompt));
+                    } else if kind == GitRemoteActionKind::Push
+                        && error.code == "git_push_rejected_non_fast_forward"
+                    {
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::PushRejected,
+                            &error,
+                        );
+                        if prompt.upstream.is_some() {
+                            service.git_remote_sync_prompt.set(Some(prompt));
+                        } else {
+                            service.git_error.set(Some(error_text(&error)));
+                        }
+                    } else {
+                        service.git_error.set(Some(error_text(&error)));
+                    }
+                }
                 Err(error) => service.git_error.set(Some(
                     format!("the remote action did not finish: {error}").into(),
                 )),
+            }
+        });
+    }
+
+    /// Pulls with `strategy` (Rebase or Merge) and, when clean, immediately pushes.
+    fn git_pull_and_push(&self, strategy: GitPullStrategyKind) {
+        if self.git_remote_busy.get_untracked().is_some() {
+            return;
+        }
+        let pull_strategy = to_git_pull_strategy(strategy);
+        self.git_remote_busy.set(Some(GitRemoteActivity::Push));
+        self.git_remote_sync_prompt.set(None);
+        self.git_error.set(None);
+        let generation = self.workbench_generation.get();
+        let service = self.clone();
+        let git = self.git_backend.clone();
+        let agent = self.backend.clone();
+        detach(async move {
+            let Some(workspace) = service.workspace(&agent).await else {
+                if service.workbench_is_current(generation) {
+                    service.git_remote_busy.set(None);
+                }
+                return;
+            };
+            if !service.workbench_is_current(generation) {
+                service.git_remote_busy.set(None);
+                return;
+            }
+            let result = crate::runtime::handle()
+                .spawn(async move {
+                    if let Err(error) = git
+                        .git_remote_action(MutationRequest::new(GitRemoteActionRequest {
+                            workspace_id: workspace.clone(),
+                            kind: GitRemoteActionKind::Pull,
+                            remote: None,
+                            branch: None,
+                            pull_strategy: Some(pull_strategy),
+                        }))
+                        .await
+                    {
+                        return (false, Err(error));
+                    }
+                    let push = git
+                        .git_remote_action(MutationRequest::new(GitRemoteActionRequest {
+                            workspace_id: workspace,
+                            kind: GitRemoteActionKind::Push,
+                            remote: None,
+                            branch: None,
+                            pull_strategy: None,
+                        }))
+                        .await;
+                    (true, push)
+                })
+                .await;
+            if !service.workbench_is_current(generation) {
+                service.git_remote_busy.set(None);
+                return;
+            }
+            service.git_remote_busy.set(None);
+            let ws = service.files_workspace.borrow().clone();
+            service.invalidate_file_caches(ws.as_ref());
+            service.git_history_stale.set(true);
+            match result {
+                Ok((_, Ok(result))) => {
+                    if let Some(status) = result.status_after {
+                        service.apply_git_status(status);
+                    } else {
+                        service.refresh_git();
+                    }
+                    service.load_git_branches();
+                }
+                Ok((pull_succeeded, Err(error))) => {
+                    service.refresh_git();
+                    service.load_git_branches();
+                    if pull_succeeded && error.code == "git_push_rejected_non_fast_forward" {
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::PushRejected,
+                            &error,
+                        );
+                        if prompt.upstream.is_some() {
+                            service.git_remote_sync_prompt.set(Some(prompt));
+                        } else {
+                            service.git_error.set(Some(error_text(&error)));
+                        }
+                    } else {
+                        service.git_error.set(Some(error_text(&error)));
+                    }
+                }
+                Err(error) => {
+                    service.refresh_git();
+                    service.load_git_branches();
+                    service.git_error.set(Some(
+                        format!("pulling and pushing did not finish: {error}").into(),
+                    ));
+                }
             }
         });
     }
@@ -17961,6 +18952,7 @@ impl SessionService {
             return;
         }
         self.git_committing.set(true);
+        self.git_remote_sync_prompt.set(None);
         self.git_error.set(None);
         let amend = self.git_amend.get_untracked();
         let push_after = self.git_push_after.get_untracked();
@@ -18003,7 +18995,28 @@ impl SessionService {
                     service.git_branches_stale.set(true);
                     service.refresh_git();
                 }
-                Ok(Err(error)) => service.git_error.set(Some(error_text(&error))),
+                Ok(Err(error)) => {
+                    if push_after && error.code == "git_push_rejected_non_fast_forward" {
+                        service.git_message.set(String::new());
+                        service.git_amend.set(false);
+                        service.git_push_after.set(false);
+                        service.git_history_stale.set(true);
+                        service.git_branches_stale.set(true);
+                        service.refresh_git();
+                        service.load_git_branches();
+                        let prompt = service.git_remote_sync_prompt_for(
+                            GitRemoteSyncPromptKind::PushRejected,
+                            &error,
+                        );
+                        if prompt.upstream.is_some() {
+                            service.git_remote_sync_prompt.set(Some(prompt));
+                        } else {
+                            service.git_error.set(Some(error_text(&error)));
+                        }
+                    } else {
+                        service.git_error.set(Some(error_text(&error)));
+                    }
+                }
                 Err(error) => service
                     .git_error
                     .set(Some(format!("committing did not finish: {error}").into())),
@@ -18355,6 +19368,26 @@ impl SessionService {
         build_mobile_timeline_resume_plan(&model, session_id, session_is_live)
     }
 
+    fn update_timeline_syncing(&self) {
+        let syncing = self.active.get_untracked().is_some_and(|active| {
+            !self.is_terminal_session(&active)
+                && self.timeline_unverified.get()
+                && self.connection.get_untracked() != ConnectionState::Offline
+                && !self.model.borrow().items.is_empty()
+                && self
+                    .pending_turn
+                    .get_untracked()
+                    .as_ref()
+                    .is_none_or(|pending| pending.session_id != active)
+                && (self.reload_in_flight.borrow().as_deref() == Some(active.as_str())
+                    || self.opened_from_cache.get()
+                    || self.connection.get_untracked() == ConnectionState::Connecting)
+        });
+        if self.timeline_syncing.get_untracked() != syncing {
+            self.timeline_syncing.set(syncing);
+        }
+    }
+
     fn reload_with_mode(&self, session_id: &VibexSessionId, mode: TimelineReloadMode) {
         // A lagged stream may name a session the reader is not on; its page
         // must not replace the open transcript.
@@ -18374,11 +19407,13 @@ impl SessionService {
             if mode == TimelineReloadMode::Full {
                 self.reload_full_pending.set(true);
             }
+            self.update_timeline_syncing();
             return;
         }
         *self.reload_in_flight.borrow_mut() = Some(session_id.as_str().to_owned());
         self.reload_dirty.set(false);
         self.reload_full_pending.set(false);
+        self.update_timeline_syncing();
         let has_cached = !self.model.borrow().items.is_empty();
         let has_pending_turn = self
             .pending_turn
@@ -18396,6 +19431,7 @@ impl SessionService {
         // `Loading`, and the page would wait on a fetch that never started.
         detach(async move {
             struct ClearReloadInFlight {
+                service: SessionService,
                 slot: Rc<RefCell<Option<String>>>,
                 id: String,
             }
@@ -18405,9 +19441,14 @@ impl SessionService {
                     if slot.as_deref() == Some(self.id.as_str()) {
                         *slot = None;
                     }
+                    drop(slot);
+                    if self.service.alive.get() {
+                        self.service.update_timeline_syncing();
+                    }
                 }
             }
             let _guard = ClearReloadInFlight {
+                service: service.clone(),
                 slot: service.reload_in_flight.clone(),
                 id: session_id.as_str().to_owned(),
             };
@@ -18634,31 +19675,115 @@ impl SessionService {
                 }
                 // Promote a fresh on-disk window directly into memory without
                 // spending a remote RPC when the session has not changed.
-                if let Some(disk_cached) = service
-                    .remote_cache
-                    .as_ref()
-                    .and_then(|cache| cache.load_timeline::<CachedTimeline>(session_id.as_str()))
-                    .filter(|cached| {
-                        cached.saved_at_ms >= updated_at_ms && !cached.items.is_empty()
-                    })
+                let (session_is_live, session_settled) =
+                    service.session_records.with_untracked(|sessions| {
+                        sessions
+                            .iter()
+                            .find(|session| session.id == session_id)
+                            .map_or((false, false), |session| {
+                                let is_live = matches!(
+                                    session.state,
+                                    AgentSessionState::Running | AgentSessionState::Initializing
+                                );
+                                (is_live, !is_live && session.updated_at_ms == updated_at_ms)
+                            })
+                    });
+                let existing_snapshot = {
+                    let mem = service
+                        .session_cache
+                        .borrow()
+                        .get(session_id.as_str())
+                        .filter(|entry| !entry.items.is_empty())
+                        .map(|entry| {
+                            (
+                                entry.items.clone(),
+                                entry.has_older,
+                                entry.leading_turn_start,
+                                entry.needs_authoritative_refetch,
+                                entry.has_live_gap,
+                                entry.synced_updated_at_ms,
+                                true,
+                            )
+                        });
+                    if mem.is_some() {
+                        mem
+                    } else {
+                        service
+                            .remote_cache
+                            .as_ref()
+                            .and_then(|cache| {
+                                cache.load_timeline::<CachedTimeline>(session_id.as_str())
+                            })
+                            .filter(|cached| !cached.items.is_empty())
+                            .map(|cached| {
+                                (
+                                    cached.items,
+                                    cached.has_older,
+                                    cached.leading_turn_start,
+                                    false,
+                                    false,
+                                    cached.synced_updated_at_ms,
+                                    false,
+                                )
+                            })
+                    }
+                };
+                if session_settled
+                    && let Some((
+                        items,
+                        has_older,
+                        leading_turn_start,
+                        needs_refetch,
+                        has_live_gap,
+                        synced_ts,
+                        from_memory,
+                    )) = existing_snapshot.as_ref()
+                    && !needs_refetch
+                    && !has_live_gap
+                    && *synced_ts == Some(updated_at_ms)
                 {
-                    service.store_prefetched_timeline(
-                        &session_id,
-                        updated_at_ms,
-                        disk_cached.has_older,
-                        disk_cached.leading_turn_start,
-                        disk_cached.items,
-                        false,
-                    );
+                    if !*from_memory {
+                        service.store_prefetched_timeline(
+                            &session_id,
+                            updated_at_ms,
+                            *has_older,
+                            *leading_turn_start,
+                            items.clone(),
+                            false,
+                        );
+                    }
                     continue;
                 }
+                // Avoid spending background RPCs (or shrinking cached history)
+                // on a rapidly changing live session that already has cached
+                // rows ready to render when opened.
+                if session_is_live && existing_snapshot.is_some() {
+                    continue;
+                }
+                let resume = existing_snapshot.as_ref().and_then(
+                    |(items, _, leading_turn_start, needs_refetch, has_live_gap, _, _)| {
+                        if *has_live_gap {
+                            return None;
+                        }
+                        let mut temp = TimelineModel::default();
+                        temp.replace_authoritative_with_leading_turn_start(
+                            session_id.clone(),
+                            items.clone(),
+                            *leading_turn_start,
+                        );
+                        if *needs_refetch {
+                            temp.mark_lagged();
+                        }
+                        build_mobile_timeline_resume_plan(&temp, &session_id, session_is_live)
+                    },
+                );
                 let backend = service.backend.clone();
                 let fetch_id = session_id.clone();
                 let fetched = crate::runtime::handle()
                     .spawn(async move {
                         tokio::time::timeout(
                             OPEN_TIMEOUT,
-                            fetch_timeline_incremental_or_full(backend, fetch_id, None),
+                            fetch_timeline_incremental_or_full(backend, fetch_id, resume),
                         )
                         .await
                     })
@@ -18666,18 +19791,98 @@ impl SessionService {
                 if !service.alive.get() || service.timeline_prefetch_gen.get() != generation {
                     break;
                 }
-                if let Ok(Ok(Ok(TimelineFetchOutcome::Full(page)))) = fetched
-                    && page.omitted.is_none()
-                    && service.active.get_untracked().as_deref() != Some(session_id.as_str())
-                {
-                    service.store_prefetched_timeline(
-                        &session_id,
-                        updated_at_ms,
-                        page.has_older,
-                        page.leading_turn_start,
-                        page.items,
-                        true,
-                    );
+                if service.active.get_untracked().as_deref() != Some(session_id.as_str()) {
+                    match fetched {
+                        Ok(Ok(Ok(TimelineFetchOutcome::Delta {
+                            after_sequence,
+                            items: delta_items,
+                        }))) => {
+                            let base = service
+                                .session_cache
+                                .borrow()
+                                .get(session_id.as_str())
+                                .filter(|entry| !entry.items.is_empty())
+                                .map(|entry| {
+                                    (
+                                        entry.items.clone(),
+                                        entry.has_older,
+                                        entry.leading_turn_start,
+                                    )
+                                })
+                                .or_else(|| {
+                                    existing_snapshot.map(|(items, has_older, lead, _, _, _, _)| {
+                                        (items, has_older, lead)
+                                    })
+                                });
+                            if let Some((base_items, base_has_older, base_lead)) = base {
+                                let mut merged = TimelineModel::default();
+                                merged.replace_authoritative_with_leading_turn_start(
+                                    session_id.clone(),
+                                    base_items,
+                                    base_lead,
+                                );
+                                if merged
+                                    .apply_authoritative_tail(
+                                        &session_id,
+                                        after_sequence,
+                                        delta_items,
+                                    )
+                                    .is_ok()
+                                {
+                                    service.store_prefetched_timeline(
+                                        &session_id,
+                                        updated_at_ms,
+                                        base_has_older,
+                                        merged.leading_turn_start,
+                                        merged.items,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(Ok(Ok(TimelineFetchOutcome::Full(page)))) if page.omitted.is_none() => {
+                            let base = service
+                                .session_cache
+                                .borrow()
+                                .get(session_id.as_str())
+                                .filter(|entry| !entry.items.is_empty())
+                                .map(|entry| {
+                                    (
+                                        entry.items.clone(),
+                                        entry.has_older,
+                                        entry.leading_turn_start,
+                                    )
+                                })
+                                .or_else(|| {
+                                    existing_snapshot.map(|(items, has_older, lead, _, _, _, _)| {
+                                        (items, has_older, lead)
+                                    })
+                                });
+                            let (items, has_older, leading_turn_start) = match base {
+                                Some((base_items, base_has_older, base_lead)) => {
+                                    merge_preserved_older_prefix(
+                                        &session_id,
+                                        &base_items,
+                                        base_has_older,
+                                        base_lead,
+                                        page.items,
+                                        page.has_older,
+                                        page.leading_turn_start,
+                                    )
+                                }
+                                None => (page.items, page.has_older, page.leading_turn_start),
+                            };
+                            service.store_prefetched_timeline(
+                                &session_id,
+                                updated_at_ms,
+                                has_older,
+                                leading_turn_start,
+                                items,
+                                true,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 timer(TIMELINE_PREFETCH_PACE_DELAY).await;
             }
@@ -18693,28 +19898,52 @@ impl SessionService {
         items: Vec<vibex_core::TimelineItem>,
         persist_to_disk: bool,
     ) {
+        let settled_at_ts = self.session_records.with_untracked(|sessions| {
+            sessions
+                .iter()
+                .find(|session| session.id == *session_id)
+                .is_some_and(|session| {
+                    !matches!(
+                        session.state,
+                        AgentSessionState::Running | AgentSessionState::Initializing
+                    ) && session.updated_at_ms == updated_at_ms
+                })
+        });
+        let synced_updated_at_ms = settled_at_ts.then_some(updated_at_ms);
         if persist_to_disk
-            && let Some(last_seq) = items.last().map(|item| item.sequence)
-            && let Some(disk) = self.remote_cache.as_ref()
+            && let Some(fingerprint) =
+                timeline_cache_fingerprint(&items, has_older, synced_updated_at_ms)
+            && let Some(disk) = self.remote_cache.clone()
         {
             let key = self.cache_key(session_id);
-            let fingerprint = (last_seq, items.len(), has_older);
-            if self.disk_timeline_fingerprints.borrow().get(&key).copied() != Some(fingerprint)
-                && disk
-                    .save_timeline(
-                        session_id.as_str(),
-                        &CachedTimeline {
-                            saved_at_ms: unix_timestamp_ms().max(updated_at_ms),
-                            has_older,
-                            leading_turn_start,
-                            items: items.clone(),
-                        },
-                    )
-                    .is_ok()
-            {
-                self.disk_timeline_fingerprints
-                    .borrow_mut()
-                    .insert(key, fingerprint);
+            if self.disk_timeline_fingerprints.borrow().get(&key).copied() != Some(fingerprint) {
+                let sid_str = session_id.as_str().to_owned();
+                let payload = CachedTimeline {
+                    saved_at_ms: unix_timestamp_ms().max(updated_at_ms),
+                    synced_updated_at_ms,
+                    has_older,
+                    leading_turn_start,
+                    items: items.clone(),
+                };
+                let service = self.clone();
+                detach(async move {
+                    let saved = crate::runtime::handle()
+                        .spawn_blocking(move || disk.save_timeline(&sid_str, &payload))
+                        .await;
+                    let Ok(Ok(evicted)) = saved else {
+                        return;
+                    };
+                    if !service.alive.get() {
+                        return;
+                    }
+                    let mut fingerprints = service.disk_timeline_fingerprints.borrow_mut();
+                    for evicted in evicted {
+                        if let Ok(evicted) = VibexSessionId::parse(evicted) {
+                            fingerprints.remove(&service.cache_key(&evicted));
+                        }
+                    }
+                    fingerprints.insert(key, fingerprint);
+                });
             }
         }
         let mut cache = self.session_cache.borrow_mut();
@@ -18725,9 +19954,9 @@ impl SessionService {
                 has_older,
                 leading_turn_start,
                 items: Vec::new(),
-                needs_authoritative_refetch: false,
+                needs_authoritative_refetch: !settled_at_ts,
                 has_live_gap: false,
-                synced_updated_at_ms: Some(updated_at_ms),
+                synced_updated_at_ms,
                 row_details: BTreeMap::new(),
                 expanded_rows: BTreeSet::new(),
                 turn_disclosures: BTreeMap::new(),
@@ -18739,9 +19968,9 @@ impl SessionService {
         entry.has_older = has_older;
         entry.leading_turn_start = leading_turn_start;
         entry.items = items;
-        entry.needs_authoritative_refetch = false;
+        entry.needs_authoritative_refetch = !settled_at_ts;
         entry.has_live_gap = false;
-        entry.synced_updated_at_ms = Some(updated_at_ms);
+        entry.synced_updated_at_ms = synced_updated_at_ms;
         evict_oldest_entries(&mut cache, SESSION_MEMORY_CACHE_LIMIT, |e| e.touched_at_ms);
     }
 
@@ -18908,6 +20137,7 @@ where
 fn timeline_item_is_in_progress(item: &vibex_core::TimelineItem) -> bool {
     match &item.payload {
         TimelinePayload::AgentMessage(message) => !message.is_final,
+        TimelinePayload::Reasoning(reasoning) => !reasoning.is_final,
         TimelinePayload::ToolCall(tool) => matches!(
             tool.status,
             vibex_core::ToolCallStatus::Started | vibex_core::ToolCallStatus::Progress
@@ -18939,14 +20169,65 @@ fn timeline_item_is_in_progress(item: &vibex_core::TimelineItem) -> bool {
     }
 }
 
+/// Preserves already-loaded older items strictly below `page_items`'s oldest
+/// sequence whenever `existing_items` connects to or overlaps `page_items`
+/// without leaving a sequence hole.
+fn merge_preserved_older_prefix(
+    session_id: &VibexSessionId,
+    existing_items: &[vibex_core::TimelineItem],
+    existing_has_older: bool,
+    existing_leading_turn_start: Option<vibex_core::TimelineTurnStart>,
+    page_items: Vec<vibex_core::TimelineItem>,
+    page_has_older: bool,
+    page_leading_turn_start: Option<vibex_core::TimelineTurnStart>,
+) -> (
+    Vec<vibex_core::TimelineItem>,
+    bool,
+    Option<vibex_core::TimelineTurnStart>,
+) {
+    let page_start = page_items
+        .iter()
+        .filter(|item| item.session_id == *session_id && item.sequence >= 0)
+        .map(|item| item.sequence)
+        .min();
+    let Some(ps) = page_start else {
+        return (page_items, page_has_older, page_leading_turn_start);
+    };
+    if !existing_items
+        .first()
+        .is_some_and(|first| first.sequence < ps)
+        || !existing_items
+            .iter()
+            .any(|item| item.session_id == *session_id && item.sequence >= ps.saturating_sub(1))
+    {
+        return (page_items, page_has_older, page_leading_turn_start);
+    }
+    let older_prefix: Vec<_> = existing_items
+        .iter()
+        .filter(|item| item.session_id == *session_id && item.sequence < ps)
+        .cloned()
+        .collect();
+    if older_prefix.is_empty() {
+        return (page_items, page_has_older, page_leading_turn_start);
+    }
+    let mut merged = Vec::with_capacity(older_prefix.len() + page_items.len());
+    merged.extend(older_prefix);
+    merged.extend(page_items);
+    (merged, existing_has_older, existing_leading_turn_start)
+}
+
 /// Builds a forward-delta resume plan for `model` when it is safe to preserve
 /// already-loaded history and only pull items after a sequence cursor.
 ///
 /// - Settled sessions resume strictly above `authoritative_end_sequence`.
 /// - Sessions that were running, had an unfinished activity, or were flagged
-///   for authoritative refetch re-read from the trailing turn's `UserMessage`
-///   boundary (verifying that row's `(sequence, id)`), preserving all earlier
-///   settled turns without re-downloading them.
+///   for authoritative refetch prefer the trailing turn's `UserMessage`
+///   boundary (verifying that row's `(sequence, id)`) when it is nearby.
+/// - For huge running turns or mid-turn windows where rewinding to a leading
+///   `UserMessage` would re-download hundreds of completed activities (or no
+///   `UserMessage` sits inside the held window), anchors on a verified settled
+///   row just ahead of the earliest in-progress item (or tail) so already
+///   loaded history stays intact.
 fn build_mobile_timeline_resume_plan(
     model: &TimelineModel,
     session_id: &VibexSessionId,
@@ -18955,11 +20236,13 @@ fn build_mobile_timeline_resume_plan(
     if model.session_id.as_ref() != Some(session_id) || model.items.is_empty() {
         return None;
     }
-    let earliest_active_sequence = model
+    let earliest_active = model
         .items
         .iter()
-        .find(|item| timeline_item_is_in_progress(item))
-        .map(|item| item.sequence);
+        .enumerate()
+        .find(|(_, item)| timeline_item_is_in_progress(item))
+        .map(|(index, item)| (index, item.sequence));
+    let earliest_active_sequence = earliest_active.map(|(_, seq)| seq);
     let needs_boundary =
         model.needs_authoritative_refetch || session_is_live || earliest_active_sequence.is_some();
     if !needs_boundary {
@@ -18972,7 +20255,7 @@ fn build_mobile_timeline_resume_plan(
             max_items: MOBILE_TIMELINE_DELTA_MAX_ITEMS,
         });
     }
-    let boundary_index = model
+    let user_boundary_index = model
         .items
         .iter()
         .enumerate()
@@ -18982,7 +20265,37 @@ fn build_mobile_timeline_resume_plan(
                 && item.kind == vibex_core::TimelineItemKind::UserMessage
                 && earliest_active_sequence.is_none_or(|active| item.sequence <= active)
         })
-        .map(|(index, _)| index)?;
+        .map(|(index, _)| index);
+    let boundary_index = match user_boundary_index {
+        Some(index)
+            if model.items.len().saturating_sub(index) <= MOBILE_TIMELINE_TURN_RESUME_MAX_ITEMS =>
+        {
+            Some(index)
+        }
+        user_idx => {
+            let first_seq = model.items.first().map(|item| item.sequence).unwrap_or(0);
+            let has_substantial_prefix = user_idx.is_some()
+                || first_seq > 1
+                || model.items.len() >= MOBILE_TIMELINE_MID_TURN_MIN_ITEMS;
+            if !has_substantial_prefix {
+                None
+            } else {
+                let upper = earliest_active
+                    .map(|(index, _)| index)
+                    .unwrap_or(model.items.len());
+                let candidate = upper.saturating_sub(MOBILE_TIMELINE_TAIL_ANCHOR_LOOKBACK);
+                let min_index = user_idx.unwrap_or(1).max(1);
+                let clamped = candidate.max(min_index);
+                if clamped < upper {
+                    Some(clamped)
+                } else if upper > 1 {
+                    Some(upper - 1)
+                } else {
+                    user_idx
+                }
+            }
+        }
+    }?;
     let boundary = &model.items[boundary_index];
     let after_sequence = boundary.sequence.saturating_sub(1);
     if after_sequence <= 0 {
@@ -19315,6 +20628,7 @@ fn build_human_message_request(
     vibex_core::HumanAgentMessageRequest {
         mentions,
         side_chat_parent_session_id: None,
+        plugin_authoring_id: None,
         message: build_send_agent_message_request(
             session_id,
             selection,
@@ -19363,6 +20677,45 @@ fn worktree_operation_status_label(status: GitWorktreeOperationStatus) -> &'stat
         }
         GitWorktreeOperationStatus::Aborted => copy::text("Aborted", "已中止", "已中止"),
         GitWorktreeOperationStatus::Unknown => copy::text("Unknown", "未知", "未知"),
+    }
+}
+
+fn to_git_pull_strategy(strategy: GitPullStrategyKind) -> GitPullStrategy {
+    match strategy {
+        GitPullStrategyKind::FastForwardOnly => GitPullStrategy::FastForwardOnly,
+        GitPullStrategyKind::Rebase => GitPullStrategy::Rebase,
+        GitPullStrategyKind::Merge => GitPullStrategy::Merge,
+    }
+}
+
+fn git_remote_sync_prompt_from_error(
+    kind: GitRemoteSyncPromptKind,
+    error: &BackendError,
+    branches: &[BranchRow],
+) -> GitRemoteSyncPrompt {
+    let diag = |key: &str| {
+        error
+            .diagnostics
+            .iter()
+            .find(|entry| entry.key == key && !entry.value.trim().is_empty())
+            .map(|entry| entry.value.trim().to_owned())
+    };
+    let current = branches.iter().find(|branch| branch.current);
+    GitRemoteSyncPrompt {
+        kind,
+        branch: diag("branch").or_else(|| current.map(|branch| branch.name.clone())),
+        upstream: diag("upstream").or_else(|| {
+            current
+                .map(|branch| branch.detail.trim())
+                .filter(|detail| !detail.is_empty())
+                .map(str::to_owned)
+        }),
+        ahead: diag("ahead")
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| current.map(|branch| branch.ahead)),
+        behind: diag("behind")
+            .and_then(|value| value.parse::<u32>().ok())
+            .or_else(|| current.map(|branch| branch.behind)),
     }
 }
 
@@ -22994,6 +24347,15 @@ mod optimistic_send_tests {
             service.sessions.with_untracked(|rows| rows[0].state),
             SessionState::Running
         );
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running),
+            "left sidebar row must immediately show Running right after sending a message"
+        );
         let entries = service.timeline.get_untracked();
         assert!(
             entries
@@ -23068,6 +24430,15 @@ mod optimistic_send_tests {
                 .iter()
                 .any(|entry| entry.kind == EntryKind::Generating && entry.streaming)
         );
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running),
+            "left sidebar row must stay Running after UserMessage arrives before SessionUpdated(Running)"
+        );
 
         // 3. SessionUpdated(Running) settles pending_turn and releases sending.
         service.sending.set(true);
@@ -23075,15 +24446,39 @@ mod optimistic_send_tests {
         service.apply_event(BackendEvent::SessionUpdated(session.clone()));
         assert!(!service.sending.get_untracked());
         assert!(service.pending_turn.get_untracked().is_none());
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running)
+        );
 
         // 4. Failed send on next turn rolls back pending turn, restores state,
         //    and restores draft only if the user has not typed a new draft.
         session.state = AgentSessionState::Idle;
         service.apply_event(BackendEvent::SessionUpdated(session));
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Idle)
+        );
         service.draft.set("Retry me ".to_owned());
         let (failed_draft, failed_attachments) = service.clear_composer_for_send();
         let (failed_token, _) = service.begin_existing_pending_turn(&session_id, "Retry me", &[]);
         assert_ne!(failed_token, token);
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Running)
+        );
         assert!(
             service
                 .timeline
@@ -23102,6 +24497,14 @@ mod optimistic_send_tests {
         assert_eq!(
             service.sessions.with_untracked(|rows| rows[0].state),
             SessionState::Idle
+        );
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .and_then(|row| row.state),
+            Some(SessionState::Idle)
         );
         assert!(
             service
@@ -23391,6 +24794,19 @@ mod optimistic_send_tests {
 
         let token = service.begin_pending_turn(&session_id, &workspace, &draft, &selection);
         assert!(token.is_some());
+        assert_eq!(
+            service
+                .sidebar_rows("")
+                .into_iter()
+                .find(|row| row.kind == SidebarRowKind::Session && row.id == session_id.as_str())
+                .map(|row| (row.title, row.detail, row.state)),
+            Some((
+                "Inspect build".to_owned(),
+                "codex".to_owned(),
+                Some(SessionState::Running),
+            )),
+            "newly created session with prompt must immediately appear Running in the left sidebar"
+        );
         assert_eq!(
             service.active.get_untracked().as_deref(),
             Some(session_id.as_str())
@@ -26866,6 +28282,97 @@ mod terminal_lifecycle_tests {
         );
     }
 
+    #[test]
+    fn mobile_timeline_resume_plan_anchors_long_running_and_mid_turn_windows() {
+        let session_id = vibex_core::VibexSessionId::new();
+
+        // 1. Huge running turn (120 completed items + active tail after Turn 2 UserMessage):
+        //    anchors near the active tail instead of rewinding all the way to Turn 2's start.
+        let mut items = vec![
+            synthetic_timeline_item(
+                &session_id,
+                1,
+                vibex_core::TimelineItemKind::UserMessage,
+                "t1",
+            ),
+            synthetic_timeline_item(
+                &session_id,
+                2,
+                vibex_core::TimelineItemKind::AgentMessage,
+                "a1",
+            ),
+            synthetic_timeline_item(
+                &session_id,
+                3,
+                vibex_core::TimelineItemKind::UserMessage,
+                "t2",
+            ),
+        ];
+        for seq in 4..=123 {
+            items.push(synthetic_timeline_item(
+                &session_id,
+                seq,
+                vibex_core::TimelineItemKind::AgentMessage,
+                "completed step",
+            ));
+        }
+        let mut active_tail = synthetic_timeline_item(
+            &session_id,
+            124,
+            vibex_core::TimelineItemKind::AgentMessage,
+            "streaming",
+        );
+        if let vibex_core::TimelinePayload::AgentMessage(ref mut msg) = active_tail.payload {
+            msg.is_final = false;
+        }
+        items.push(active_tail);
+        let expected_anchor = items[123 - super::MOBILE_TIMELINE_TAIL_ANCHOR_LOOKBACK].clone();
+        let mut model = super::TimelineModel::default();
+        model.replace_authoritative(session_id.clone(), items);
+
+        let plan = super::build_mobile_timeline_resume_plan(&model, &session_id, true)
+            .expect("long running turn anchors near the active tail");
+        assert_eq!(plan.after_sequence, expected_anchor.sequence - 1);
+        assert_eq!(
+            plan.verify_first,
+            Some((expected_anchor.sequence, expected_anchor.id))
+        );
+
+        // 2. Mid-turn window without a leading UserMessage (sequences 601..=630):
+        //    still produces a verified incremental anchor instead of forcing a full page.
+        let mut mid_items: Vec<_> = (601..=629)
+            .map(|seq| {
+                synthetic_timeline_item(
+                    &session_id,
+                    seq,
+                    vibex_core::TimelineItemKind::AgentMessage,
+                    "step",
+                )
+            })
+            .collect();
+        let mut mid_active = synthetic_timeline_item(
+            &session_id,
+            630,
+            vibex_core::TimelineItemKind::AgentMessage,
+            "thinking",
+        );
+        if let vibex_core::TimelinePayload::AgentMessage(ref mut msg) = mid_active.payload {
+            msg.is_final = false;
+        }
+        mid_items.push(mid_active);
+        let expected_mid = mid_items[29 - super::MOBILE_TIMELINE_TAIL_ANCHOR_LOOKBACK].clone();
+        let mut mid_model = super::TimelineModel::default();
+        mid_model.replace_authoritative(session_id.clone(), mid_items);
+
+        let mid_plan = super::build_mobile_timeline_resume_plan(&mid_model, &session_id, true)
+            .expect("mid-turn live window builds a verified tail resume plan");
+        assert_eq!(mid_plan.after_sequence, expected_mid.sequence - 1);
+        assert_eq!(
+            mid_plan.verify_first,
+            Some((expected_mid.sequence, expected_mid.id))
+        );
+    }
+
     fn test_file_entry(
         workspace_id: &WorkspaceId,
         path: &str,
@@ -28249,6 +29756,7 @@ mod background_send_reconciliation_tests {
         execute_command_results: Vec<BackendResult<AgentCommandExecuteResult>>,
         sent_texts: Vec<String>,
         fetch_results: Vec<BackendResult<TimelinePage>>,
+        fetch_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         submission_results: Vec<BackendResult<MessageSubmissionState>>,
         submission_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
         create_results: Vec<BackendResult<AgentSession>>,
@@ -28266,6 +29774,7 @@ mod background_send_reconciliation_tests {
         catalog_committed: Option<vibex_backend::SessionCatalogSnapshot>,
         catalog_seeded: Option<vibex_backend::SessionCatalogSnapshot>,
         fetch_calls: usize,
+        fetch_requests: Vec<FetchTimelineRequest>,
         fetch_item_results: std::collections::BTreeMap<i64, Vec<BackendResult<TimelineItem>>>,
         fetch_item_calls: Vec<i64>,
         fetch_item_in_flight: usize,
@@ -28396,13 +29905,23 @@ mod background_send_reconciliation_tests {
         fn fetch_timeline(&self, request: FetchTimelineRequest) -> BackendFuture<'_, TimelinePage> {
             let state = self.state.clone();
             Box::pin(async move {
-                let mut guard = state.lock().unwrap();
-                guard.fetch_calls += 1;
-                if !guard.fetch_results.is_empty() {
-                    guard.fetch_results.remove(0)
-                } else {
-                    Ok(empty_timeline_page(request.session_id))
+                let (gate, result) = {
+                    let mut guard = state.lock().unwrap();
+                    guard.fetch_calls += 1;
+                    guard.fetch_requests.push(request.clone());
+                    let gate = guard.fetch_gate.take();
+                    let result = if !guard.fetch_results.is_empty() {
+                        guard.fetch_results.remove(0)
+                    } else {
+                        Ok(empty_timeline_page(request.session_id))
+                    };
+                    (gate, result)
+                };
+                if let Some((started, release)) = gate {
+                    started.notify_waiters();
+                    release.notified().await;
                 }
+                result
             })
         }
 
@@ -30027,6 +31546,7 @@ mod background_send_reconciliation_tests {
                 session_id.as_str(),
                 &super::CachedTimeline {
                     saved_at_ms: 1,
+                    synced_updated_at_ms: None,
                     has_older: false,
                     leading_turn_start: None,
                     items,
@@ -32234,6 +33754,416 @@ mod background_send_reconciliation_tests {
         app.wait_for("prefetch-ok").unwrap();
     }
 
+    #[component]
+    fn CachedPartialHistorySyncProbe() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let backend_state = backend.state.clone();
+        let (mut service, session_a, workspace) = build_service_with_session(Arc::new(backend));
+        let session_b = VibexSessionId::new();
+        let mut record_a = make_session(
+            session_a.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        record_a.updated_at_ms = 5_000;
+        let mut record_b = make_session(
+            session_b.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        record_b.updated_at_ms = 6_000;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::remote_cache::RemoteCache::at(
+            directory.path().join("host"),
+        ));
+        service.remote_cache = Some(cache.clone());
+        service.active.set(None);
+        service.session_records.set(vec![record_a, record_b]);
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_a.as_str().to_owned(), AgentSessionState::Idle);
+        service
+            .session_states
+            .borrow_mut()
+            .insert(session_b.as_str().to_owned(), AgentSessionState::Idle);
+        service.connection.set(ConnectionState::Online);
+        service.set_auto_continue(true);
+
+        let make_agent_item =
+            |session_id: &VibexSessionId, sequence: i64, text: &str, is_final: bool| {
+                let payload = TimelinePayload::AgentMessage(vibex_core::AgentMessagePayload {
+                    text: text.to_owned(),
+                    is_final,
+                });
+                TimelineItem {
+                    id: TimelineItemId::new(),
+                    session_id: session_id.clone(),
+                    sequence,
+                    timestamp_ms: 2_000,
+                    source: TimelineSource::Agent,
+                    kind: payload.kind(),
+                    correlation_id: None,
+                    provider_correlation_id: None,
+                    redaction_state: vibex_core::TimelineRedactionState::None,
+                    execution_attribution: None,
+                    payload_depth: Default::default(),
+                    payload,
+                }
+            };
+        let page_for = |session_id: &VibexSessionId, items: Vec<TimelineItem>| TimelinePage {
+            start_sequence: items.first().map(|item| item.sequence),
+            end_sequence: items.last().map(|item| item.sequence),
+            items,
+            ..empty_timeline_page(session_id.clone())
+        };
+
+        let user_item = make_user_timeline_item(&session_a, 1, "Start task");
+        let partial_agent = make_agent_item(&session_a, 2, "Partial cached reply", false);
+        let final_agent = make_agent_item(&session_a, 2, "Complete answer", true);
+        let paused_b_item = make_user_timeline_item(&session_b, 1, "Truly paused turn");
+
+        cache
+            .save_timeline(
+                session_a.as_str(),
+                &super::CachedTimeline {
+                    saved_at_ms: 2_000,
+                    synced_updated_at_ms: Some(2_000),
+                    has_older: false,
+                    leading_turn_start: None,
+                    items: vec![user_item.clone(), partial_agent],
+                },
+            )
+            .unwrap();
+        cache
+            .save_timeline(
+                session_b.as_str(),
+                &super::CachedTimeline {
+                    saved_at_ms: 3_000,
+                    synced_updated_at_ms: Some(3_000),
+                    has_older: false,
+                    leading_turn_start: None,
+                    items: vec![paused_b_item],
+                },
+            )
+            .unwrap();
+
+        let started_a = Arc::new(tokio::sync::Notify::new());
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut guard = backend_state.lock().unwrap();
+            guard.fetch_gate = Some((started_a.clone(), release_a.clone()));
+            guard
+                .fetch_results
+                .push(Ok(page_for(&session_a, vec![user_item, final_agent])));
+            guard
+                .fetch_results
+                .push(Ok(empty_timeline_page(session_b.clone())));
+        }
+
+        let check = service.clone();
+        spawn(async move {
+            let _directory = directory;
+            check.open(session_a.as_str());
+            started_a.notified().await;
+            let mid_sync_ok = check.conversation.get_untracked() == super::ConversationState::Ready
+                && check.timeline.with_untracked(|entries| {
+                    entries.iter().any(|e| e.body.contains("Start task"))
+                })
+                && check.timeline_syncing.get_untracked()
+                && !check.needs_continue.get_untracked()
+                && !check.auto_continue_armed.get();
+
+            release_a.notify_one();
+            for _ in 0..200 {
+                if check.reload_in_flight.borrow().is_none() {
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+            let settled_ok = !check.timeline_syncing.get_untracked()
+                && !check.needs_continue.get_untracked()
+                && check.timeline.with_untracked(|entries| {
+                    entries.iter().any(|e| e.body.contains("Complete answer"))
+                });
+
+            // Switching to session B must persist session A's authoritative
+            // timeline to disk (with synced_updated_at_ms = 5_000) via
+            // `stash_active_session` even after `active` moves to B, and
+            // suppress session B's paused banner until session B finishes syncing.
+            cache.remove_timeline(session_a.as_str());
+            check
+                .disk_timeline_fingerprints
+                .borrow_mut()
+                .remove(&check.cache_key(&session_a));
+            let started_b = Arc::new(tokio::sync::Notify::new());
+            let release_b = Arc::new(tokio::sync::Notify::new());
+            backend_state.lock().unwrap().fetch_gate = Some((started_b.clone(), release_b.clone()));
+            check.open(session_b.as_str());
+            started_b.notified().await;
+            let b_mid_sync_ok = check.timeline_syncing.get_untracked()
+                && !check.needs_continue.get_untracked()
+                && !check.auto_continue_armed.get();
+
+            release_b.notify_one();
+            for _ in 0..200 {
+                if check.reload_in_flight.borrow().is_none() {
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+            let mut persisted_a_ok = false;
+            for _ in 0..200 {
+                if let Some(saved) =
+                    cache.load_timeline::<super::CachedTimeline>(session_a.as_str())
+                    && saved.synced_updated_at_ms == Some(5_000)
+                    && saved.items.len() == 2
+                {
+                    persisted_a_ok = true;
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+            let b_settled_paused_ok =
+                !check.timeline_syncing.get_untracked() && check.needs_continue.get_untracked();
+
+            check.shutdown();
+            status.set(
+                if mid_sync_ok
+                    && settled_ok
+                    && b_mid_sync_ok
+                    && persisted_a_ok
+                    && b_settled_paused_ok
+                {
+                    "cached-partial-sync-ok".to_owned()
+                } else {
+                    format!(
+                        "cached-partial-sync-failed mid={mid_sync_ok} settled={settled_ok} \
+                         b_mid={b_mid_sync_ok} persisted_a={persisted_a_ok} \
+                         b_paused={b_settled_paused_ok}"
+                    )
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn cached_partial_history_shows_syncing_and_suppresses_false_continue_until_settled() {
+        let mut app = Headless::start(EngineConfig::new(
+            Root::of::<CachedPartialHistorySyncProbe>(),
+        ))
+        .unwrap();
+        app.wait_for("cached-partial-sync-ok").unwrap();
+    }
+
+    #[component]
+    fn DiskFreshnessAndPrefetchHistoryReuseView() -> impl IntoElement {
+        let status = signal("running".to_owned());
+        let backend = FakeReconcileAgentBackend::new(FakeReconcileAgentState::default());
+        let backend_state = backend.state.clone();
+        let (mut service, session_a, workspace) = build_service_with_session(Arc::new(backend));
+        let session_b = VibexSessionId::new();
+        let session_c = VibexSessionId::new();
+        let mut rec_a = make_session(
+            session_a.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        rec_a.updated_at_ms = 5_000;
+        let mut rec_b = make_session(
+            session_b.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        rec_b.updated_at_ms = 6_000;
+        let mut rec_c = make_session(
+            session_c.clone(),
+            workspace.workspace.id.clone(),
+            workspace.project.id.clone(),
+        );
+        rec_c.updated_at_ms = 7_000;
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Arc::new(crate::remote_cache::RemoteCache::at(
+            directory.path().join("host"),
+        ));
+        service.remote_cache = Some(cache.clone());
+        service.session_records.set(vec![rec_a, rec_b, rec_c]);
+        {
+            let mut states = service.session_states.borrow_mut();
+            states.insert(session_a.as_str().to_owned(), AgentSessionState::Idle);
+            states.insert(session_b.as_str().to_owned(), AgentSessionState::Idle);
+            states.insert(session_c.as_str().to_owned(), AgentSessionState::Idle);
+        }
+        service.connection.set(ConnectionState::Online);
+        service.foreground.set(true);
+
+        // Session B is settled and unchanged on disk (not in memory cache).
+        cache
+            .save_timeline(
+                session_b.as_str(),
+                &super::CachedTimeline {
+                    saved_at_ms: 6_000,
+                    synced_updated_at_ms: Some(6_000),
+                    has_older: false,
+                    leading_turn_start: None,
+                    items: (1..=4)
+                        .map(|seq| make_user_timeline_item(&session_b, seq, "kept-b"))
+                        .collect(),
+                },
+            )
+            .unwrap();
+
+        // Session C already loaded older history [1..=4] on disk, then updated to 7_000.
+        cache
+            .save_timeline(
+                session_c.as_str(),
+                &super::CachedTimeline {
+                    saved_at_ms: 4_000,
+                    synced_updated_at_ms: Some(4_000),
+                    has_older: false,
+                    leading_turn_start: None,
+                    items: (1..=4)
+                        .map(|seq| make_user_timeline_item(&session_c, seq, "older-c"))
+                        .collect(),
+                },
+            )
+            .unwrap();
+
+        // Script an incremental delta for session C (after_sequence=4 -> [5]).
+        let delta_c = TimelinePage {
+            items: vec![make_user_timeline_item(&session_c, 5, "new-c")],
+            start_sequence: Some(5),
+            end_sequence: Some(5),
+            has_older: true,
+            has_newer: false,
+            ..empty_timeline_page(session_c.clone())
+        };
+        backend_state
+            .lock()
+            .unwrap()
+            .fetch_results
+            .push(Ok(delta_c));
+
+        // Simulate being subscribed to session A in the foreground before switching to B.
+        *service.live_scope_applied.borrow_mut() =
+            Some(super::LiveScope::for_state(true, Some(session_a.as_str())));
+
+        let check = service.clone();
+        spawn(async move {
+            let _directory = directory;
+            // 1. Opening unchanged disk-cached session B + applying the foreground
+            //    live-scope transition must reuse disk history with 0 timeline RPCs.
+            check.open(session_b.as_str());
+            check.apply_live_scope(super::LiveScope::for_state(true, Some(session_b.as_str())));
+            let disk_reuse_ok = backend_state.lock().unwrap().fetch_calls == 0
+                && check.model.borrow().items.len() == 4
+                && !check.has_older.get_untracked()
+                && !check.timeline_syncing.get_untracked()
+                && !check.model.borrow().needs_authoritative_refetch;
+
+            // 2. Background prefetch for updated session C must send an incremental
+            //    delta request (`after_sequence == Some(4)`) and keep older [1..=4].
+            check.schedule_recent_timeline_prefetch();
+            for _ in 0..100 {
+                if check
+                    .session_cache
+                    .borrow()
+                    .get(session_c.as_str())
+                    .is_some_and(|entry| entry.items.len() == 5)
+                {
+                    break;
+                }
+                timer(Duration::from_millis(20)).await;
+            }
+            let prefetch_req_ok = {
+                let guard = backend_state.lock().unwrap();
+                guard.fetch_calls == 1
+                    && guard.fetch_requests.first().is_some_and(|req| {
+                        req.session_id == session_c && req.after_sequence == Some(4)
+                    })
+            };
+            let prefetch_mem_ok = check
+                .session_cache
+                .borrow()
+                .get(session_c.as_str())
+                .is_some_and(|entry| {
+                    entry.items.iter().map(|i| i.sequence).collect::<Vec<_>>()
+                        == vec![1, 2, 3, 4, 5]
+                        && !entry.has_older
+                        && entry.synced_updated_at_ms == Some(7_000)
+                });
+            let mut prefetch_disk_ok = false;
+            for _ in 0..100 {
+                if let Some(saved) =
+                    cache.load_timeline::<super::CachedTimeline>(session_c.as_str())
+                    && saved.items.len() == 5
+                    && !saved.has_older
+                    && saved.synced_updated_at_ms == Some(7_000)
+                {
+                    prefetch_disk_ok = true;
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+
+            // 3. Even if a session is flagged lagged (without a live gap), saving
+            //    contiguous loaded older history still persists to disk with
+            //    `synced_updated_at_ms = None`.
+            check.model.borrow_mut().mark_lagged();
+            check
+                .model
+                .borrow_mut()
+                .items
+                .insert(0, make_user_timeline_item(&session_b, 0, "prepended-older"));
+            check.save_cached_timeline(&session_b, false);
+            let mut lagged_save_ok = false;
+            for _ in 0..100 {
+                if let Some(saved) =
+                    cache.load_timeline::<super::CachedTimeline>(session_b.as_str())
+                    && saved.items.len() == 5
+                    && saved.synced_updated_at_ms.is_none()
+                {
+                    lagged_save_ok = true;
+                    break;
+                }
+                timer(Duration::from_millis(10)).await;
+            }
+
+            check.shutdown();
+            status.set(
+                if disk_reuse_ok
+                    && prefetch_req_ok
+                    && prefetch_mem_ok
+                    && prefetch_disk_ok
+                    && lagged_save_ok
+                {
+                    "disk-reuse-and-prefetch-ok".to_owned()
+                } else {
+                    format!(
+                        "disk-reuse-and-prefetch-failed disk={disk_reuse_ok} req={prefetch_req_ok} \
+                         mem={prefetch_mem_ok} persist={prefetch_disk_ok} lagged={lagged_save_ok}"
+                    )
+                },
+            );
+        });
+        view()
+            .size_full()
+            .child(dynamic(move || text(status.get())))
+    }
+
+    #[test]
+    fn disk_cached_settled_session_and_incremental_prefetch_reuse_loaded_history() {
+        let mut app = Headless::start(EngineConfig::new(Root::of::<
+            DiskFreshnessAndPrefetchHistoryReuseView,
+        >()))
+        .unwrap();
+        app.wait_for("disk-reuse-and-prefetch-ok").unwrap();
+    }
+
     #[test]
     fn resolve_user_attachments_hydrates_summary_markers_and_handles_failures() {
         use super::{
@@ -32992,4 +34922,27 @@ mod background_send_reconciliation_tests {
             Headless::start(EngineConfig::new(Root::of::<SafeAttachmentsGuardView>())).unwrap();
         app.wait_for("safe-attachments-ok").unwrap();
     }
+
+    #[test]
+    fn effective_voice_available_hides_button_without_system_or_desktop_stt() {
+        // Neither system recognition nor desktop STT -> hide button even if mic exists.
+        assert!(!super::effective_voice_available(false, true, true, false));
+        assert!(!super::effective_voice_available(false, false, true, true));
+        // Desktop STT enabled while offline -> hide button if no system recognizer.
+        assert!(!super::effective_voice_available(false, true, false, true));
+        // Desktop STT enabled while online with mic -> show button.
+        assert!(super::effective_voice_available(false, true, true, true));
+        // System recognition available -> always show button regardless of desktop STT.
+        assert!(super::effective_voice_available(true, false, false, false));
+        assert!(super::effective_voice_available(true, true, true, false));
+    }
+}
+
+fn effective_voice_available(
+    system_speech: bool,
+    microphone: bool,
+    online: bool,
+    desktop_speech: bool,
+) -> bool {
+    system_speech || (microphone && online && desktop_speech)
 }

@@ -676,7 +676,7 @@ fn start_host_poller(
         #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
         let mut last_capsule_status = session::CapsuleStatusSnapshot::idle();
         loop {
-            timer(Duration::from_millis(100)).await;
+            timer(Duration::from_millis(32)).await;
             #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
             {
                 let rev = phone_control::revision();
@@ -726,7 +726,10 @@ fn start_host_poller(
                 }
             }
             if let Some(service) = services.get_untracked() {
-                service.sync_voice_available(host::voice_available());
+                service.sync_voice_capabilities(
+                    host::voice_available(),
+                    host::voice_microphone_available(),
+                );
                 for event in host::take_voice_events() {
                     service.handle_voice_event(event);
                 }

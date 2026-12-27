@@ -76,11 +76,13 @@ public final class MainActivity extends Activity {
                 } else if (request == 5) {
                     openAppSettings();
                 } else if (request == 6 && voiceInput != null) {
-                    voiceInput.start(MainActivity.this);
+                    voiceInput.start(MainActivity.this, true);
                 } else if (request == 7 && voiceInput != null) {
                     voiceInput.stop();
                 } else if (request == 8 && voiceInput != null) {
                     voiceInput.cancel();
+                } else if (request == 9 && voiceInput != null) {
+                    voiceInput.start(MainActivity.this, false);
                 }
             }
             String updateUrl = NativeHost.nativeTakeUpdateUrl();
@@ -111,7 +113,7 @@ public final class MainActivity extends Activity {
             } else if (awake == 0) {
                 getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
-            handler.postDelayed(this, 80);
+            handler.postDelayed(this, 32);
         }
     };
 
@@ -125,7 +127,9 @@ public final class MainActivity extends Activity {
         NativeHost.nativeSetCameraAvailable(true);
         NativeHost.nativeSetDiscoveryAvailable(true);
         voiceInput = new ai.vibex.mobile.VoiceInputController(this);
-        NativeHost.nativeSetVoiceAvailable(voiceInput.isAvailable());
+        NativeHost.nativeSetVoiceCapabilities(
+                voiceInput.hasSystemSpeechRecognizer(),
+                voiceInput.hasMicrophone());
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.init(getApplicationContext());
         lanDiscovery = new LanDiscovery(this, NativeHost::nativeDiscoveryEvent);
@@ -239,10 +243,14 @@ public final class MainActivity extends Activity {
                         activeValidated = validated;
                     } else {
                         boolean transportChanged = mask != activeTransportMask;
-                        boolean becameValidated = validated && !activeValidated;
                         activeTransportMask = mask;
                         activeValidated = validated;
-                        notify = transportChanged || becameValidated;
+                        // Only notify when the underlying transport medium
+                        // actually changed on the same network handle (e.g. VPN
+                        // layered/unlayered). Doze/unlock validation flaps on an
+                        // unchanged active network must not trigger spurious
+                        // socket resets; `onResume` already wakes liveness probes.
+                        notify = transportChanged;
                     }
                 }
                 if (notify) {
@@ -252,17 +260,12 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onLost(Network network) {
-                boolean notify = false;
                 synchronized (networkLock) {
                     if (network.equals(activeNetwork)) {
                         activeNetwork = null;
                         activeTransportMask = -1;
                         activeValidated = false;
-                        notify = true;
                     }
-                }
-                if (notify) {
-                    NativeHost.nativeNetworkChanged();
                 }
             }
         };
@@ -891,6 +894,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         ConnectionService.ensureRunningIfDesired(this);
+        NativeHost.nativeConnectionWake();
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.attachActivity(this);
         ai.vibex.mobile.vscreen.core.PhoneRpcDispatcher.onActivityResumed();
     }

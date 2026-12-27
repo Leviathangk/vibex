@@ -16,6 +16,7 @@
 //  else before the next request makes sense.
 //
 
+import Network
 import UIKit
 import WebKit
 
@@ -30,6 +31,7 @@ enum HostRequest: Int32 {
     case voiceStart = 6
     case voiceStop = 7
     case voiceCancel = 8
+    case voiceStartSystemOnly = 9
 }
 
 @MainActor
@@ -38,6 +40,7 @@ final class HostBridge {
     private weak var presenter: UIViewController?
     private let discovery = LanDiscovery()
     private let camera = CameraCapture()
+    private let voice = VoiceInputController()
 
     /// Whether a scanner is already up: a second press of Scan while it is
     /// open must not stack a second full-screen camera.
@@ -45,6 +48,9 @@ final class HostBridge {
     private var takingPhoto = false
     private var pollTask: Task<Void, Never>?
     private weak var activeHtmlSheet: SandboxedHtmlSheetViewController?
+    private var pathMonitor: NWPathMonitor?
+    private let pathQueue = DispatchQueue(label: "ai.vibex.mobile.network")
+    private var lastNetworkSignature: String?
 
     /// The background task that keeps the process runnable while the app is
     /// away, and whether the app asked for one.
@@ -62,6 +68,36 @@ final class HostBridge {
         camera.onFailure = { reason in
             reason.withCString { vibex_mobile_camera_failed($0) }
         }
+        voice.onCapabilitiesChanged = { systemSpeech, microphone in
+            vibex_mobile_set_voice_capabilities(systemSpeech ? 1 : 0, microphone ? 1 : 0)
+        }
+        voice.onPartial = { text in
+            text.withCString { vibex_mobile_voice_partial($0) }
+        }
+        voice.onFinal = { text in
+            text.withCString { vibex_mobile_voice_final($0) }
+        }
+        voice.onRecording = { elapsedMs, level in
+            vibex_mobile_voice_recording(elapsedMs, level)
+        }
+        voice.onFallbackRecording = {
+            vibex_mobile_voice_fallback_recording()
+        }
+        voice.onAudioClip = { path, label, mimeType in
+            path.withCString { p in
+                label.withCString { l in
+                    mimeType.withCString { m in
+                        vibex_mobile_voice_audio_clip(p, l, m)
+                    }
+                }
+            }
+        }
+        voice.onError = { reason in
+            reason.withCString { vibex_mobile_voice_error($0) }
+        }
+        voice.onEnded = {
+            vibex_mobile_voice_ended()
+        }
     }
 
     /// Tells the app what this shell can do, then starts answering it.
@@ -74,15 +110,17 @@ final class HostBridge {
         vibex_mobile_set_scanner_available(1)
         vibex_mobile_set_camera_available(1)
         vibex_mobile_set_discovery_available(1)
+        voice.syncCapabilities()
         if let name = UIDevice.current.name.nilIfEmpty {
             name.withCString { vibex_mobile_set_device_name($0) }
         }
+        startNetworkMonitor()
         // One task, not one per poll: the queue is answered on the main actor
         // for as long as the shell runs.
         pollTask?.cancel()
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(200))
+                try? await Task.sleep(for: .milliseconds(40))
                 guard let self, !Task.isCancelled else { return }
                 self.poll()
             }
@@ -92,33 +130,74 @@ final class HostBridge {
     func stop() {
         pollTask?.cancel()
         pollTask = nil
+        voice.cancelIfActive()
+        stopNetworkMonitor()
         discovery.stop()
         endBackgroundTask()
     }
 
-    /// Answers one queued request and applies one pending state change.
+    private func startNetworkMonitor() {
+        stopNetworkMonitor()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            let interfaces = path.availableInterfaces
+                .filter { path.usesInterfaceType($0.type) }
+                .map { "\($0.type):\($0.name)" }
+                .sorted()
+                .joined(separator: ",")
+            let signature = "\(satisfied)|\(interfaces)"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let previous = self.lastNetworkSignature {
+                    if previous != signature {
+                        self.lastNetworkSignature = signature
+                        vibex_mobile_network_changed()
+                    }
+                } else {
+                    self.lastNetworkSignature = signature
+                }
+            }
+        }
+        pathMonitor = monitor
+        monitor.start(queue: pathQueue)
+    }
+
+    private func stopNetworkMonitor() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastNetworkSignature = nil
+    }
+
+    /// Answers queued requests and applies pending state changes.
     private func poll() {
         // An unknown code is the app asking for something this shell does not
         // know; it is left alone rather than guessed at.
-        switch HostRequest(rawValue: vibex_mobile_take_host_request()) ?? .none {
-        case .scan:
-            openScanner()
-        case .discoveryStart:
-            discovery.start()
-        case .discoveryStop:
-            discovery.stop()
-        case .camera:
-            openCamera()
-        case .appSettings:
-            openAppSettings()
-        case .voiceStart:
-            vibex_mobile_voice_ended()
-        case .voiceStop:
-            vibex_mobile_voice_ended()
-        case .voiceCancel:
-            vibex_mobile_voice_ended()
-        case .none:
-            break
+        while true {
+            let code = vibex_mobile_take_host_request()
+            guard code != 0 else { break }
+            switch HostRequest(rawValue: code) ?? .none {
+            case .scan:
+                openScanner()
+            case .discoveryStart:
+                discovery.start()
+            case .discoveryStop:
+                discovery.stop()
+            case .camera:
+                openCamera()
+            case .appSettings:
+                openAppSettings()
+            case .voiceStart:
+                voice.start(allowAudioFallback: true)
+            case .voiceStop:
+                voice.stop()
+            case .voiceCancel:
+                voice.cancel()
+            case .voiceStartSystemOnly:
+                voice.start(allowAudioFallback: false)
+            case .none:
+                break
+            }
         }
 
         if let rawPtr = vibex_mobile_take_html_sheet_json() {
@@ -284,6 +363,7 @@ final class HostBridge {
 
     /// The app went to the background with a connection: hold the task now.
     func didEnterBackground() {
+        voice.cancelIfActive()
         beginBackgroundTaskIfNeeded()
     }
 
@@ -292,6 +372,8 @@ final class HostBridge {
     /// the runtime is still connected.
     func willEnterForeground() {
         endBackgroundTask()
+        voice.syncCapabilities()
+        vibex_mobile_connection_wake()
     }
 }
 

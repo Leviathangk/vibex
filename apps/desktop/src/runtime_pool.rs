@@ -216,6 +216,39 @@ impl RuntimeConnectionPool {
             .count()
     }
 
+    pub fn online_clients(&self) -> Vec<(String, DesktopRemoteClient)> {
+        self.remotes
+            .iter()
+            .filter_map(|(id, slot)| {
+                slot.state
+                    .is_online()
+                    .then(|| slot.client.clone().map(|c| (id.clone(), c)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    pub fn reconnecting_runtime_ids(&self) -> Vec<String> {
+        self.remotes
+            .iter()
+            .filter(|(_, slot)| {
+                matches!(
+                    slot.state,
+                    RuntimeConnectionState::Reconnecting { .. }
+                        | RuntimeConnectionState::Offline { .. }
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn reset_reconnect_backoff(&mut self, runtime_id: &str) {
+        if let Some(slot) = self.remotes.get_mut(runtime_id) {
+            slot.reconnect_attempt = 0;
+            slot.reconnect_task = None;
+        }
+    }
+
     pub fn pending_home_conflict(
         &self,
         runtime_id: &str,
@@ -451,6 +484,12 @@ impl RuntimeConnectionPool {
         }
     }
 
+    pub fn take_client(&mut self, runtime_id: &str) -> Option<DesktopRemoteClient> {
+        self.remotes
+            .get_mut(runtime_id)
+            .and_then(|slot| slot.client.take())
+    }
+
     pub fn install_online_client(
         &mut self,
         runtime_id: &str,
@@ -458,7 +497,7 @@ impl RuntimeConnectionPool {
         route: RuntimeRouteBadge,
         client: DesktopRemoteClient,
         now_ms: i64,
-    ) {
+    ) -> Option<DesktopRemoteClient> {
         self.install_online_client_with_trust(
             runtime_id,
             kind,
@@ -467,7 +506,7 @@ impl RuntimeConnectionPool {
             vibex_core::PeerTrustTier::SameOwner,
             vibex_core::BotPeerLinkPreset::ReviewBeforeSend,
             now_ms,
-        );
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -480,7 +519,7 @@ impl RuntimeConnectionPool {
         trust_tier: vibex_core::PeerTrustTier,
         default_peer_link_preset: vibex_core::BotPeerLinkPreset,
         now_ms: i64,
-    ) {
+    ) -> Option<DesktopRemoteClient> {
         self.peer_pool.mark_online_with_trust(
             runtime_id,
             kind,
@@ -492,13 +531,18 @@ impl RuntimeConnectionPool {
             now_ms,
         );
         let slot = self.ensure_slot(runtime_id, kind);
-        slot.client = Some(client);
+        let displaced = slot.client.replace(client).filter(|old| {
+            slot.client
+                .as_ref()
+                .is_some_and(|new| !Arc::ptr_eq(&old.backend, &new.backend))
+        });
         slot.state = RuntimeConnectionState::Online { route };
         slot.last_online_at_ms = Some(now_ms);
         slot.last_error = None;
         slot.reconnect_attempt = 0;
         slot.reconnect_task = None;
         slot.connect_task = None;
+        displaced
     }
 
     pub fn mark_needs_attention(
@@ -520,14 +564,15 @@ impl RuntimeConnectionPool {
         runtime_id: &str,
         kind: RemoteRuntimeKind,
         last_error: Option<String>,
-    ) {
+    ) -> Option<DesktopRemoteClient> {
         self.peer_pool.mark_offline(runtime_id, kind);
         let slot = self.ensure_slot(runtime_id, kind);
         slot.connect_task = None;
         slot.sidebar_pump_task = None;
-        slot.client = None;
+        let retired = slot.client.take();
         slot.last_error = last_error.clone();
         slot.state = RuntimeConnectionState::Offline { last_error };
+        retired
     }
 
     pub fn mark_reconnecting(
@@ -688,13 +733,18 @@ pub fn rewrite_url_port(server_url: &str, new_port: u16) -> String {
 }
 
 /// Returns a cloned credential whose direct `server_url` points at
-/// `actual_local_port`, leaving server identity keys and relay routing intact.
+/// `actual_local_port`, leaving server identity keys, non-loopback/relay-only
+/// URLs, and relay routing intact.
 pub fn credential_with_local_port(
     credential: &DesktopRemoteCredential,
     actual_local_port: u16,
 ) -> DesktopRemoteCredential {
     let mut cloned = credential.clone();
-    cloned.record.server_url = rewrite_url_port(&cloned.record.server_url, actual_local_port);
+    if !cloned.is_relay_only()
+        && crate::remote_client::is_loopback_server_url(&cloned.record.server_url)
+    {
+        cloned.record.server_url = rewrite_url_port(&cloned.record.server_url, actual_local_port);
+    }
     cloned
 }
 
@@ -799,6 +849,21 @@ mod tests {
         let rewritten = credential_with_local_port(&rt.credential, 45678);
         assert_eq!(rewritten.record.server_url, "http://127.0.0.1:45678");
         assert_eq!(rewritten.expected_server_id, "srv-1");
+
+        let mut relay_only = rt.credential.clone();
+        relay_only.record.server_url = vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string();
+        relay_only.relay = Some(crate::remote_client::DesktopRemoteRelay {
+            url: vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN.to_string(),
+            room_id: vibex_core::RelayRoomId::new(),
+            local_peer_id: vibex_core::RelayPeerId::new(),
+            pc_peer_id: vibex_core::RelayPeerId::new(),
+            pc_public_key: "pub".to_string(),
+        });
+        let untouched = credential_with_local_port(&relay_only, 45678);
+        assert_eq!(
+            untouched.record.server_url,
+            vibex_core::REMOTE_OFFICIAL_RELAY_ORIGIN
+        );
     }
 
     #[test]

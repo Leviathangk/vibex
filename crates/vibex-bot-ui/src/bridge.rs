@@ -18,14 +18,14 @@ use vibex_core::{
     BotPeerMessageKind, BotRemoteDelegationRecord, BotRemoteGrant, BotRemoteGrantKind,
     BotReplyStyle, BotRoomMessage, BotRoomRecord, BotRoomReplyMode, BotRoomSharedItemRecord,
     BotSilhouetteSpec, BotSoulDriftResolution, BotStatusSnapshot, BotSuggestionStatus,
-    BotTodayDigest, BotUpNextSuggestion, BotWaitId, DiscoverablePeerBotSummary,
-    DismissUiSurfaceRequest, MessageAttachment, PeerInstanceSummary, PeerWorkspaceSummary,
-    PermissionResponseKind, ProjectId, QualifiedBotRef, ResolveElicitationRequest,
-    ResolvePeerInboundAction, RuntimeAuthSource, ScheduledTask, ScheduledTaskDailySchedule,
-    ScheduledTaskId, ScheduledTaskIntervalSchedule, ScheduledTaskOneShotSchedule,
-    ScheduledTaskSchedule, SessionRuntimeOptionCatalog, SessionRuntimeSelection,
-    SubmitUiSurfaceRequest, TimelineItem, UiSurfacePayload, UpsertBotRoomSharedItemRequest,
-    VibexSessionId, WorkspaceId,
+    BotTodayDigest, BotUpNextSuggestion, BotWaitId, DeviceId, DiscoverablePeerBotSummary,
+    DismissUiSurfaceRequest, InboundPeerLinkSummary, MessageAttachment, PeerDirectChatMessage,
+    PeerInstanceSummary, PeerWorkspaceSummary, PermissionResponseKind, ProjectId, QualifiedBotRef,
+    ResolveElicitationRequest, ResolvePeerInboundAction, RuntimeAuthSource, ScheduledTask,
+    ScheduledTaskDailySchedule, ScheduledTaskId, ScheduledTaskIntervalSchedule,
+    ScheduledTaskOneShotSchedule, ScheduledTaskSchedule, SessionRuntimeOptionCatalog,
+    SessionRuntimeSelection, SubmitUiSurfaceRequest, TimelineItem, UiSurfacePayload,
+    UpsertBotRoomSharedItemRequest, VibexSessionId, WorkspaceId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,6 +121,10 @@ pub enum BotSpaceViewTarget {
     None,
     Bot(BotId),
     Room(String),
+    PeerBot {
+        instance_id: String,
+        bot_id: BotId,
+    },
     NewGroup,
     CreateBot,
     MemoryDoc,
@@ -689,6 +693,12 @@ pub struct BotSpaceSnapshot {
     /// True while switching to an uncached Direct Bot session whose initial
     /// timeline history is still loading so the empty hero does not flash.
     pub direct_timeline_loading: bool,
+    /// True when the active Direct Bot session has older persisted timeline
+    /// history before `direct_timeline.first()` that can be loaded on scroll-up.
+    pub direct_timeline_has_older: bool,
+    /// True while an older-history page fetch is currently in flight for the
+    /// active Direct Bot session.
+    pub direct_timeline_loading_older: bool,
     pub direct_home_sessions: Vec<BotHomeSessionSummary>,
     pub direct_undo_previous_home_session_id: Option<VibexSessionId>,
     pub direct_offers: Vec<BotOfferCard>,
@@ -709,6 +719,11 @@ pub struct BotSpaceSnapshot {
     pub room_messages: Vec<BotRoomMessage>,
     /// Room ID whose initial (uncached) message history is currently loading.
     pub room_messages_loading_id: Option<String>,
+    /// True when the active Group Room may have older messages beyond the
+    /// currently loaded `room_messages` window.
+    pub room_messages_has_older: bool,
+    /// Room ID whose older-history expansion fetch is currently in flight.
+    pub room_messages_loading_older_id: Option<String>,
     pub room_streaming_replies: Vec<BotRoomStreamingReply>,
 
     pub projects: Vec<BotProjectChoice>,
@@ -780,6 +795,15 @@ pub struct BotSpaceSnapshot {
     /// Compact 1-step `Bot 互联` (`Bot Link`) dialog state hosted inside
     /// `BotMainRoot` and driven by the desktop runtime.
     pub colleague_link_dialog: BotColleagueLinkDialogState,
+    /// Direct human-to-peer-Bot chat turns for the currently open
+    /// `BotSpaceViewTarget::PeerBot` session.
+    pub peer_direct_messages: Vec<PeerDirectChatMessage>,
+    /// Whether a direct human-to-peer-Bot send is currently in flight.
+    pub peer_direct_sending: bool,
+    /// Active inbound `PeerBotOnly` devices connected to this runtime
+    /// (passive fallback visibility when reciprocal outbound linking was
+    /// unavailable).
+    pub inbound_peer_links: Vec<InboundPeerLinkSummary>,
     /// Currently active host-wide Bot Live Co-Pilot session snapshot (if any).
     pub active_live_copilot: Option<vibex_core::BotLiveCoPilotSnapshot>,
     /// Bot whose SayGo Companion Pill is still waiting for its first configured
@@ -864,15 +888,79 @@ pub struct BotIncomingLanLinkRequest {
     pub expires_at_ms: i64,
 }
 
+/// Remote transport method selectable when creating a Bot Link invite.
+///
+/// Mirrors the 5 connection entries in Remote Access settings (`官方中继服务`,
+/// `局域网配对`, `Tailscale Serve`, `自管 Direct HTTPS`, `自建 Relay`) and
+/// inherits their configured runtime status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BotLinkRemoteMethod {
+    #[default]
+    OfficialRelay,
+    LocalNetwork,
+    TailscaleServe,
+    DirectHttps,
+    SelfHostedRelay,
+}
+
+impl BotLinkRemoteMethod {
+    pub const ALL: [Self; 5] = [
+        Self::OfficialRelay,
+        Self::LocalNetwork,
+        Self::TailscaleServe,
+        Self::DirectHttps,
+        Self::SelfHostedRelay,
+    ];
+
+    /// Transport path segment used inside `vibex://open/<segment>#<fragment>`.
+    /// Returns `None` for `LocalNetwork`, which uses on-demand LAN discovery.
+    pub const fn invite_transport_segment(self) -> Option<&'static str> {
+        match self {
+            Self::OfficialRelay | Self::SelfHostedRelay => Some("self_hosted_relay"),
+            Self::TailscaleServe => Some("tailnet"),
+            Self::DirectHttps => Some("direct"),
+            Self::LocalNetwork => None,
+        }
+    }
+}
+
+/// Inherited runtime availability status for one [`BotLinkRemoteMethod`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotLinkMethodStatus {
+    /// Route is online and ready to generate pairing links.
+    Online,
+    /// Local-network pairing is available on demand via mDNS discovery.
+    OnDemand,
+    /// Route is currently starting, checking, or degraded.
+    Connecting,
+    /// Route is configured but currently in error/conflict/repair state.
+    Error,
+    /// Route has not been enabled in Remote Access settings.
+    #[default]
+    Disabled,
+}
+
+/// One selectable remote method row in the Bot Link invite tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotLinkRemoteMethodOption {
+    pub method: BotLinkRemoteMethod,
+    pub status: BotLinkMethodStatus,
+    pub origin: Option<String>,
+}
+
 /// Snapshot for the compact 1-step `Bot 互联` (`Link Bot`) dialog.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BotColleagueLinkDialogState {
     pub open: bool,
     pub invite_code: Option<String>,
-    pub invite_qr_rows: Vec<Vec<bool>>,
+    pub invite_launch_fragment: Option<String>,
+    pub invite_offer_methods: Vec<BotLinkRemoteMethod>,
     pub invite_expires_at_ms: Option<i64>,
     pub invite_busy: bool,
     pub invite_error: Option<String>,
+    pub remote_methods: Vec<BotLinkRemoteMethodOption>,
+    pub selected_invite_method: BotLinkRemoteMethod,
+    pub lan_window_active: bool,
     pub connect_busy: bool,
     pub connect_error: Option<String>,
     pub active_lan_peer_name: Option<String>,
@@ -1173,6 +1261,9 @@ impl BotSpaceSnapshot {
             bot_peer_link_overrides: self.bot_peer_link_overrides.clone(),
             room_shared_items: self.room_shared_items.clone(),
             colleague_link_dialog: self.colleague_link_dialog.clone(),
+            peer_direct_messages: self.peer_direct_messages.clone(),
+            peer_direct_sending: self.peer_direct_sending,
+            inbound_peer_links: self.inbound_peer_links.clone(),
             active_live_copilot: self.active_live_copilot.clone(),
             takeoff_pending_live_bot_id: self.takeoff_pending_live_bot_id.clone(),
             returning_live_bot_id: self.returning_live_bot_id.clone(),
@@ -1350,12 +1441,23 @@ pub enum BotSpaceCommand {
     },
     RefreshHomeSessions(BotId),
     DismissFreshChatUndo(BotId),
+    /// Loads the previous persisted timeline page for the active Direct Bot
+    /// session when scrolling near the top or filling an unscrollable viewport.
+    LoadOlderDirectTimeline {
+        bot_id: BotId,
+        session_id: VibexSessionId,
+    },
     SendRoomMessage {
         room_id: String,
         text: String,
         attachments: Vec<MessageAttachment>,
     },
     StopRoom(String),
+    /// Expands the loaded message window for a Multi-Bot Group Room so earlier
+    /// persisted messages can be scrolled into view.
+    LoadOlderRoomMessages {
+        room_id: String,
+    },
 
     PickComposerAttachments {
         scope_key: String,
@@ -1708,8 +1810,12 @@ pub enum BotSpaceCommand {
     CloseColleagueLinkDialog,
     /// Scans the office LAN via mDNS for colleagues advertising pairing.
     RefreshLanNearbyColleagues,
-    /// Generates a fresh 10-minute `PeerBotOnly` colleague pairing code + QR.
+    /// Generates a fresh 10-minute `PeerBotOnly` colleague pairing link.
     GenerateColleagueInvite,
+    /// Selects which configured remote method to use for the Bot Link invite.
+    SelectColleagueInviteMethod {
+        method: BotLinkRemoteMethod,
+    },
     /// Pairs with a peer using their pairing code/link and assigns the
     /// selected default `BotPeerLinkPreset`.
     ConnectColleagueByCode {
@@ -1736,6 +1842,27 @@ pub enum BotSpaceCommand {
     /// Disconnects and revokes a linked colleague instance.
     DisconnectColleague {
         instance_id: String,
+    },
+    /// Opens a dedicated human-to-peer-Bot direct chat session.
+    OpenPeerBotChat {
+        instance_id: String,
+        bot_id: BotId,
+    },
+    /// Sends a direct human question to a linked remote Bot.
+    SendPeerDirectMessage {
+        instance_id: String,
+        bot_id: BotId,
+        remote_bot_name: String,
+        text: String,
+    },
+    /// Clears local direct human-to-peer-Bot chat history for one remote Bot.
+    ClearPeerDirectChat {
+        instance_id: String,
+        bot_id: BotId,
+    },
+    /// Revokes an inbound one-way `PeerBotOnly` device grant.
+    RevokeInboundPeerLink {
+        device_id: DeviceId,
     },
     /// Updates one Bot's default 4-tier colleague link preset.
     SetBotPeerLinkPreset {

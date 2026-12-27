@@ -1499,6 +1499,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         connection_error,
         has_older,
         loading_older,
+        timeline_syncing: signal(false),
         runtime_summary,
         runtime_options,
         agent_readiness: signal(std::collections::BTreeMap::new()),
@@ -1713,6 +1714,7 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         git_amend,
         git_push_after,
         git_remote_busy,
+        git_remote_sync_prompt: signal(None),
         git_branches,
         git_branch_menu,
         on_open_git_branches: Rc::new(move || git_branch_menu.set(true)),
@@ -1737,6 +1739,13 @@ fn host_with(pending: Option<PendingPermission>, question: Option<PendingQuestio
         on_prime_git: Rc::new(|| {}),
         on_git_push: Rc::new(move || git_remote_busy.set(Some(GitRemoteActivity::Push))),
         on_git_pull: Rc::new(move || git_remote_busy.set(Some(GitRemoteActivity::Pull))),
+        on_git_pull_with_strategy: Rc::new(move |_| {
+            git_remote_busy.set(Some(GitRemoteActivity::Pull));
+        }),
+        on_git_pull_and_push: Rc::new(move |_| {
+            git_remote_busy.set(Some(GitRemoteActivity::Push));
+        }),
+        on_dismiss_git_remote_sync_prompt: Rc::new(|| {}),
         on_git_fetch: Rc::new(move || git_remote_busy.set(Some(GitRemoteActivity::Fetch))),
         git_history,
         git_show_history,
@@ -1908,6 +1917,16 @@ fn the_composer_opens_the_runtime_choices() {
             "a queued prompt offers {step}"
         );
     }
+    // Tapping the queue header collapses the list while keeping the count and
+    // top-level actions visible; tapping again expands it back.
+    app.press("id:queued-toggle-collapse").unwrap();
+    app.wait_for_gone("role:button[Send now]", std::time::Duration::from_secs(2))
+        .unwrap();
+    assert!(app.screen().shows("Queued · 1"));
+    assert!(!app.screen().matches("role:button[Remove]").unwrap());
+    app.press("id:queued-toggle-collapse").unwrap();
+    app.wait_for("role:button[Send now]").unwrap();
+    assert!(app.screen().matches("role:button[Remove]").unwrap());
     // The standalone Agent options button is gone: reasoning depth is shown on
     // the right side of the single runtime trigger pill instead.
     assert!(
@@ -2295,6 +2314,62 @@ fn short_non_scrollable_transcript_does_not_loop_when_load_older_fails() {
     std::thread::sleep(std::time::Duration::from_millis(120));
     assert!(app.screen().shows("older-attempts=1"));
     assert!(!app.screen().shows("older-attempts=2"));
+}
+
+#[component]
+fn ShortOlderSyncGatedShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let has_older = signal(true);
+    let loading = signal(false);
+    let syncing = signal(true);
+    let attempts = signal(0u32);
+    let mut latest = entry(
+        "s1:sync-latest",
+        EntryKind::Agent,
+        "Claude",
+        "Cached short tail",
+    );
+    latest.conclusion = true;
+    host.has_older = has_older;
+    host.loading_older = loading;
+    host.timeline_syncing = syncing;
+    host.timeline = signal(vec![latest]);
+    host.on_load_older = Rc::new(move || {
+        loading.set(true);
+        attempts.update(|count| *count += 1);
+    });
+    view()
+        .relative()
+        .size_full()
+        .child(session::session(host))
+        .child(
+            view()
+                .test_id("finish-sync")
+                .absolute()
+                .bottom(px(8.0))
+                .right(px(8.0))
+                .z_index(10)
+                .on_press(move || syncing.set(false))
+                .child(text(move || {
+                    format!("sync-older-attempts={}", attempts.get())
+                })),
+        )
+}
+
+#[test]
+fn short_non_scrollable_transcript_waits_for_sync_before_auto_loading_older() {
+    let mut config = EngineConfig::new(Root::of::<ShortOlderSyncGatedShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(900.0));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Cached short tail").unwrap();
+    app.wait_for("sync-older-attempts=0").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert!(
+        app.screen().shows("sync-older-attempts=0"),
+        "older history must not auto-load while initial sync is still in flight"
+    );
+    app.press("id:finish-sync").unwrap();
+    app.wait_for("sync-older-attempts=1").unwrap();
 }
 
 #[test]
@@ -8934,4 +9009,59 @@ fn viewed_image_activity_renders_ready_loading_failed_cards_and_opens_full_previ
         .unwrap();
     app.wait_for("text:file:///cache/full-abc.png").unwrap();
     app.wait_for("Attachment").unwrap();
+}
+
+#[component]
+fn TimelineSyncingNoticeShell() -> impl IntoElement {
+    let mut host = host_with(None, None);
+    let syncing = signal(true);
+    let needs_continue = signal(true);
+    host.timeline_syncing = syncing;
+    host.needs_continue = needs_continue;
+    host.timeline = signal(vec![TimelineEntry {
+        id: "cached-user-1".to_owned(),
+        kind: EntryKind::User,
+        body: "Cached message".to_owned(),
+        turn_id: "turn-1".to_owned(),
+        last_sequence: 1,
+        ..TimelineEntry::default()
+    }]);
+    view()
+        .flex_1()
+        .flex_col()
+        .child(
+            nsh_base::button()
+                .test_id("finish-sync")
+                .on_press(move || {
+                    syncing.set(false);
+                    needs_continue.set(false);
+                })
+                .child(text("Finish sync")),
+        )
+        .child(view().flex_1().min_h(px(0.0)).child(session::session(host)))
+}
+
+#[test]
+fn timeline_syncing_shows_loading_notice_and_hides_paused_continue_banner() {
+    let mut config = EngineConfig::new(Root::of::<TimelineSyncingNoticeShell>());
+    config.viewport = nsh_core::geometry::Size::new(px(390.0), px(844.0));
+    let mut app = Headless::start(config).unwrap();
+
+    app.wait_for("Cached message").unwrap();
+    app.wait_for("id:composer-loading-notice").unwrap();
+    app.wait_for("Loading conversation data…").unwrap();
+    assert!(
+        !app.screen().shows("The last turn was paused."),
+        "paused continue banner must stay hidden while syncing cached history"
+    );
+
+    app.press("id:finish-sync").unwrap();
+    assert!(
+        !app.screen().shows("Loading conversation data…"),
+        "loading notice must clear once sync completes"
+    );
+    assert!(
+        !app.screen().shows("The last turn was paused."),
+        "paused continue banner stays hidden after settled sync"
+    );
 }

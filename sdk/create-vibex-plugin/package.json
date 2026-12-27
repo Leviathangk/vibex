@@ -1,0 +1,38 @@
+{
+  "name": "create-vibex-plugin",
+  "version": "1.0.0",
+  "description": "Official project scaffolding CLI for Vibex plugins (TypeScript + TSX + esbuild + SourceMaps + Model Gateway Wasm filters).",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "create-vibex-plugin": "bin/create-vibex-plugin.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vibex-ai/vibex.git",
+    "directory": "sdk/create-vibex-plugin"
+  },
+  "homepage": "https://github.com/vibex-ai/vibex/tree/main/sdk/create-vibex-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/vibex-ai/vibex/issues"
+  },
+  "keywords": [
+    "vibex",
+    "vibex-ai",
+    "plugin",
+    "cli",
+    "scaffold",
+    "tsx",
+    "wasm"
+  ]
+}

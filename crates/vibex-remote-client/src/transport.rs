@@ -646,6 +646,10 @@ pub(crate) fn is_proxy_bypassed_remote_url(url: &Url) -> bool {
                 || host
                     .strip_suffix(".local")
                     .is_some_and(|prefix| !prefix.is_empty())
+                || host == "ts.net"
+                || host
+                    .strip_suffix(".ts.net")
+                    .is_some_and(|prefix| !prefix.is_empty())
         }
         None => false,
     }
@@ -1694,6 +1698,11 @@ pub trait RemoteTransport: BackendBound {
     fn set_phone_frame_ack_handler(&self, _handler: Option<PhoneFrameAckHandler>) {}
     fn is_relay_route(&self) -> bool {
         false
+    }
+    /// Non-disruptively checks whether an active Relay connection can upgrade
+    /// to a faster Direct (LAN / Tailnet) route without touching the live socket.
+    fn can_upgrade_to_direct(&self) -> BackendFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
     }
     /// The RPC concurrency gate of this connection, shared by every backend
     /// built over this transport or a clone of it. `None` lets each backend
@@ -5016,6 +5025,7 @@ async fn next_server_info<R>(reader: &mut R) -> BackendResult<RemoteServerInfoV2
 where
     R: WireReader,
 {
+    let mut last_close_reason: Option<RemoteCloseReason> = None;
     loop {
         match next_wire_with_timeout(reader, HANDSHAKE_STEP_TIMEOUT, "remote_handshake_timeout")
             .await?
@@ -5036,6 +5046,7 @@ where
                         if let Some(error) = handshake_close_error(&reason) {
                             return Err(error);
                         }
+                        last_close_reason = Some(reason);
                     }
                     _ => {}
                 }
@@ -5043,10 +5054,14 @@ where
             #[cfg(not(target_family = "wasm"))]
             Some(WireMessage::Ping(_)) => continue,
             Some(WireMessage::Closed) | None => {
-                return Err(BackendError::offline(
-                    "remote_socket_closed",
-                    "remote WebSocket closed during handshake",
-                ));
+                let message = match last_close_reason {
+                    Some(reason) if !reason.message.trim().is_empty() => format!(
+                        "remote WebSocket closed during handshake ({})",
+                        reason.message.trim()
+                    ),
+                    _ => "remote WebSocket closed during handshake".to_string(),
+                };
+                return Err(BackendError::offline("remote_socket_closed", message));
             }
             Some(WireMessage::Binary(_)) => {
                 return Err(BackendError::failed(
@@ -6121,6 +6136,10 @@ fn map_relay_error(error: RelayError) -> BackendError {
         RelayErrorCode::TrafficLimitExceeded => {
             BackendError::offline(error.code.as_str(), "relay traffic limit has been reached")
         }
+        RelayErrorCode::InvalidRoom => BackendError::offline(
+            error.code.as_str(),
+            "remote host is offline or not connected to this relay room",
+        ),
         RelayErrorCode::RateLimit
         | RelayErrorCode::BandwidthLimit
         | RelayErrorCode::QueueLimit
@@ -7991,6 +8010,23 @@ impl RemoteTransport for AutoRemoteTransport {
         })
     }
 
+    fn can_upgrade_to_direct(&self) -> BackendFuture<'_, bool> {
+        Box::pin(async move {
+            if self.active_route() != ActiveRemoteRoute::Relay
+                || self.config.direct_candidates.is_empty()
+            {
+                return Ok(false);
+            }
+            let Ok(probe) = DirectWebSocketTransport::new(self.config.remote.clone()) else {
+                return Ok(false);
+            };
+            Ok(probe
+                .probe_direct_candidates(self.config.direct_candidates.clone())
+                .await
+                .is_ok())
+        })
+    }
+
     fn state(&self) -> RemoteConnectionSnapshot {
         // The selected transport owns its live connection lifecycle. Keep the
         // Auto wrapper's snapshot for probing/fallback only, so terminal
@@ -8664,6 +8700,51 @@ mod tests {
             );
             assert!(!limited.message.contains("self-hosted"));
         }
+    }
+
+    #[test]
+    fn relay_invalid_room_reports_host_not_connected_to_room() {
+        let mapped = map_relay_error(RelayError::new(
+            RelayErrorCode::InvalidRoom,
+            "room does not exist",
+        ));
+        assert_eq!(mapped.code, RelayErrorCode::InvalidRoom.as_str());
+        assert_eq!(
+            mapped.message,
+            "remote host is offline or not connected to this relay room"
+        );
+    }
+
+    #[tokio::test]
+    async fn next_server_info_preserves_transient_handshake_close_reason() {
+        struct ScriptedReader(std::collections::VecDeque<Option<WireMessage>>);
+        impl WireReader for ScriptedReader {
+            fn next_wire(&mut self) -> BackendFuture<'_, Option<WireMessage>> {
+                let next = self.0.pop_front().flatten();
+                Box::pin(async move { Ok(next) })
+            }
+        }
+
+        let close_frame = serde_json::to_string(&RemoteJsonMessageV2::Control(
+            RemoteControlMessageV2::Close(RemoteCloseReason {
+                code: RemoteCloseCode::ProtocolError,
+                message: "RemoteGateway connection limit was reached".to_string(),
+                retry: RemoteRetryClass::Never,
+            }),
+        ))
+        .unwrap();
+        let mut reader = ScriptedReader(std::collections::VecDeque::from([
+            Some(WireMessage::Text(close_frame)),
+            Some(WireMessage::Closed),
+        ]));
+        let err = next_server_info(&mut reader).await.unwrap_err();
+        assert_eq!(err.code, "remote_socket_closed");
+        assert!(
+            err.message
+                .contains("RemoteGateway connection limit was reached"),
+            "close reason should not be discarded: {}",
+            err.message
+        );
     }
 
     /// Every backend on one connection must draw from one gate: clones of a
@@ -11281,6 +11362,36 @@ mod tests {
             cached_len <= MAX_PINNED_HTTP_CLIENT_CACHE,
             "pinned client cache must remain bounded, got {cached_len}"
         );
+    }
+
+    #[test]
+    fn is_proxy_bypassed_remote_url_bypasses_tailscale_magic_dns_and_local_hosts() {
+        for bypassed in [
+            "https://dev-home.tail525c5d.ts.net:8444/api/v2/pairing/claim",
+            "https://ts.net/api/v2/info",
+            "https://DEV-HOME.TAIL525C5D.TS.NET./api/v2/info",
+            "https://100.78.36.59:8444/api/v2/info",
+            "https://vibex-lan.local:1429/api/v2/info",
+            "http://127.0.0.1:1428/api/v2/info",
+            "https://localhost:8443/api/v2/info",
+        ] {
+            let url = Url::parse(bypassed).unwrap();
+            assert!(
+                is_proxy_bypassed_remote_url(&url),
+                "expected proxy bypass for {bypassed}"
+            );
+        }
+        for proxied in [
+            "https://relay.vibex-ai.dev/api/rooms/r1/pair",
+            "https://example.ts.net.invalid/api/v2/info",
+            "https://notts.net/api/v2/info",
+        ] {
+            let url = Url::parse(proxied).unwrap();
+            assert!(
+                !is_proxy_bypassed_remote_url(&url),
+                "expected system proxy eligibility for {proxied}"
+            );
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -830,6 +830,8 @@ pub struct SessionHost {
     /// Whether the transcript has older history, and a read of it is running.
     pub has_older: Signal<bool>,
     pub loading_older: Signal<bool>,
+    /// Whether cached transcript rows are shown while newer authoritative history is still loading.
+    pub timeline_syncing: Signal<bool>,
     /// Where the connection to the runtime stands.
     pub connection: Signal<ConnectionState>,
     /// Why the last connection attempt failed, when it did.
@@ -1090,6 +1092,7 @@ pub struct SessionHost {
     pub git_amend: Signal<bool>,
     pub git_push_after: Signal<bool>,
     pub git_remote_busy: Signal<Option<crate::screens::git::GitRemoteActivity>>,
+    pub git_remote_sync_prompt: Signal<Option<crate::screens::git::GitRemoteSyncPrompt>>,
     pub git_branches: Signal<Vec<crate::screens::git::BranchRow>>,
     pub git_branch_menu: Signal<bool>,
     pub on_open_git_branches: Action,
@@ -1116,6 +1119,9 @@ pub struct SessionHost {
     pub on_prime_git: Action,
     pub on_git_push: Action,
     pub on_git_pull: Action,
+    pub on_git_pull_with_strategy: Rc<dyn Fn(crate::screens::git::GitPullStrategyKind)>,
+    pub on_git_pull_and_push: Rc<dyn Fn(crate::screens::git::GitPullStrategyKind)>,
+    pub on_dismiss_git_remote_sync_prompt: Action,
     pub on_git_fetch: Action,
     pub git_history: Signal<Vec<crate::screens::git::CommitRow>>,
     pub git_show_history: Signal<bool>,
@@ -1165,6 +1171,7 @@ pub struct PhoneControlBannerHost {
 pub struct VoiceComposerHost {
     pub available: Signal<bool>,
     pub listening: Signal<bool>,
+    pub transcribing: Signal<bool>,
     pub partial: Signal<String>,
     pub recording_ms: Signal<u64>,
     pub level: Signal<u8>,
@@ -1480,9 +1487,19 @@ pub fn classify_voice_gesture(up_dy: f32) -> VoiceGestureZone {
 /// A connection that is not up yet (or came back down) shows the connecting
 /// page while there is no transcript to hold on to; once a transcript exists,
 /// the shell stays and a banner says the connection is being restored.
+/// Grace window before showing the yellow "Reconnecting..." strip over an
+/// already-rendered workspace shell, keeping fast sub-second cold-start
+/// handshakes and foreground/network reconnects visually seamless without
+/// shifting the transcript layout.
+const CONNECTING_BANNER_GRACE_MS: u64 = 1_200;
+
 pub fn session(host: SessionHost) -> impl IntoElement {
     let connection = host.connection;
     let timeline = host.timeline;
+    let sessions = host.sessions;
+    let sidebar_bots = host.bot.sidebar_bots;
+    let sidebar_rooms = host.bot.sidebar_rooms;
+    let bot_active_room = host.bot.room.active_room;
     let error = host.connection_error;
     let on_retry = host.on_retry.clone();
     let on_switch_runtime = host.on_switch_runtime.clone();
@@ -1495,12 +1512,21 @@ pub fn session(host: SessionHost) -> impl IntoElement {
             established.set(true);
         }
     });
+    let has_cached_shell = computed(move || {
+        !sessions.with(Vec::is_empty)
+            || !sidebar_bots.with(Vec::is_empty)
+            || !sidebar_rooms.with(Vec::is_empty)
+            || bot_active_room.with(Option::is_some)
+    });
     view().flex_1().bg(theme::block_page_adaptive()).child(
         when(
             move || {
+                let state = connection.get();
                 !established.get()
-                    && connection.get() != ConnectionState::Online
-                    && timeline.with(|timeline| timeline.is_empty())
+                    && state != ConnectionState::Online
+                    && timeline.with(Vec::is_empty)
+                    && bot_active_room.with(Option::is_none)
+                    && (state == ConnectionState::Offline || !has_cached_shell.get())
             },
             move || {
                 connecting_screen::connecting(connecting_screen::ConnectingHost {
@@ -1987,6 +2013,7 @@ fn workbench_surfaces(
         amend: host.git_amend,
         push_after: host.git_push_after,
         remote_busy: host.git_remote_busy,
+        remote_sync_prompt: host.git_remote_sync_prompt,
         branches: host.git_branches,
         branch_menu: host.git_branch_menu,
         on_open_branches: host.on_open_git_branches.clone(),
@@ -2010,6 +2037,9 @@ fn workbench_surfaces(
         on_toggle_push_after: host.on_toggle_git_push_after.clone(),
         on_push: host.on_git_push.clone(),
         on_pull: host.on_git_pull.clone(),
+        on_pull_with_strategy: host.on_git_pull_with_strategy.clone(),
+        on_pull_and_push: host.on_git_pull_and_push.clone(),
+        on_dismiss_remote_sync_prompt: host.on_dismiss_git_remote_sync_prompt.clone(),
         on_fetch: host.on_git_fetch.clone(),
         history: host.git_history,
         show_history: host.git_show_history,
@@ -2025,8 +2055,6 @@ fn workbench_surfaces(
         on_search_history: host.on_search_git_history.clone(),
         on_back: host.on_git_back.clone(),
         on_refresh: host.on_refresh_git.clone(),
-        branch_forge_card: host.forge.branch_card,
-        on_branch_forge_action: host.forge.on_branch_card_action.clone(),
     };
     let git_open = host.git_open;
     let files_open = host.files_open;
@@ -2095,13 +2123,49 @@ fn shell(
     let runtime_panel = signal(RuntimePanel::Model);
     let smart_card_sheet_model = signal(None::<crate::ui::smart_card::SmartCardModel>);
     let creating = host.new_session_open;
+    let connection_banner_visible = signal(connection.get_untracked() == ConnectionState::Offline);
+    {
+        let banner_gen = Rc::new(Cell::new(0u64));
+        let prev_conn = Rc::new(Cell::new(connection.get_untracked()));
+        effect(move || {
+            let state = connection.get();
+            let prev = prev_conn.replace(state);
+            let next_gen = banner_gen.get().wrapping_add(1);
+            banner_gen.set(next_gen);
+            match state {
+                ConnectionState::Online => {
+                    connection_banner_visible.set(false);
+                }
+                ConnectionState::Offline => {
+                    connection_banner_visible.set(true);
+                }
+                ConnectionState::Connecting => {
+                    if prev == ConnectionState::Offline {
+                        // Explicit Retry from an Offline banner keeps immediate feedback.
+                        connection_banner_visible.set(true);
+                    } else {
+                        let banner_gen = banner_gen.clone();
+                        set_timeout(
+                            std::time::Duration::from_millis(CONNECTING_BANNER_GRACE_MS),
+                            move || {
+                                if banner_gen.get() == next_gen
+                                    && connection.get_untracked() == ConnectionState::Connecting
+                                {
+                                    connection_banner_visible.set(true);
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+        });
+    }
     // Whether the group tabs take the bar's room above the transcript: the
     // connection strip below them uses the same answer, so the two never both
     // inset for the bar.
     let tabs_above_for_banner = group_tabs_visible(&host);
-    let sibling_strip_above = computed(move || {
-        tabs_above_for_banner.get() || connection.get() != ConnectionState::Online
-    });
+    let sibling_strip_above =
+        computed(move || tabs_above_for_banner.get() || connection_banner_visible.get());
     #[cfg(all(feature = "phone-control", not(target_os = "ios")))]
     let phone_control_above = {
         let state = host.phone_control.as_ref().map(|pc| pc.state);
@@ -2246,15 +2310,25 @@ fn shell(
         ))
         .child(when(
             move || repo_hub_open.get(),
-            move || crate::screens::forge::repo_hub_page(forge_host.clone()),
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0)))
+                    .child(crate::screens::forge::repo_hub_page(forge_host.clone()))
+            },
         ))
         .child(when(
             move || !repo_hub_open.get() && management_open.get(),
-            move || crate::screens::management::management_page(management_host.clone()),
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0))).child(
+                    crate::screens::management::management_page(management_host.clone()),
+                )
+            },
         ))
         .child(when(
             move || !repo_hub_open.get() && !management_open.get() && usage_open.get(),
-            move || crate::screens::usage::usage_page(usage_host.clone()),
+            move || {
+                crate::motion::bind_subpage_enter(view().flex_1().min_h(px(0.0)))
+                    .child(crate::screens::usage::usage_page(usage_host.clone()))
+            },
         ))
         .child(when(
             move || {
@@ -2310,7 +2384,7 @@ fn shell(
                 // there, and a strip in that band drew over them. In flow here,
                 // it is pushed below the bar by the same inset the tabs use,
                 // and it sits above the glass so the blur never touches it.
-                .child(when(move || connection.get() != ConnectionState::Online, {
+                .child(when(move || connection_banner_visible.get(), {
                     let tabs_above = tabs_above_for_banner;
                     move || {
                         view()
@@ -2421,6 +2495,7 @@ fn shell(
                                         tab,
                                         smart_card_sheet_model,
                                         phone_control_above,
+                                        connection_banner_visible,
                                     )
                                 }
                             }),
@@ -3199,8 +3274,7 @@ fn group_tabs(host: &SessionHost) -> impl IntoElement {
         move || visible.get(),
         move || {
             let on_select = on_select.clone();
-            scroll()
-                .horizontal()
+            pager::guard_horizontal_scroll(scroll().horizontal())
                 .scrollbar(false)
                 .flex_shrink_0()
                 .w_full()
@@ -3500,6 +3574,7 @@ fn phone_control_banner(
 }
 
 /// The transcript: a row per entry, or what to do when there is none.
+#[allow(clippy::too_many_arguments)]
 fn timeline_view(
     host: SessionHost,
     jump_to_message: Signal<Option<i64>>,
@@ -3508,16 +3583,16 @@ fn timeline_view(
     tab: Signal<WorkbenchTab>,
     smart_card_sheet_model: Signal<Option<crate::ui::smart_card::SmartCardModel>>,
     phone_control_above: Memo<bool>,
+    connection_banner_visible: Signal<bool>,
 ) -> impl IntoElement {
     // The strips above take the bar's room when one of them is shown; the list
     // takes it only when none is (see its `content_padding_top`).
     let tabs_above = group_tabs_visible(&host);
-    let connection = host.connection;
     let find_open = host.find_open;
     let bot_banner = host.bot.chat.banner;
     let bot_chat_active = computed(move || bot_banner.with(Option::is_some));
     let banner_above = computed(move || {
-        connection.get() != ConnectionState::Online
+        connection_banner_visible.get()
             || bot_banner.with(crate::screens::bot_chat::has_bot_chat_strip)
             || phone_control_above.get()
     });
@@ -3552,6 +3627,27 @@ fn timeline_view(
             } else {
                 visible_timeline(entries)
             }
+        })
+    });
+    let row_structure = computed(move || {
+        visible.with(|indices| {
+            source.with(|entries| {
+                indices
+                    .iter()
+                    .map(|&index| {
+                        entries.get(index).map_or((EntryKind::Notice, false), |e| {
+                            (e.kind, e.parent_id.is_some() && !starts_prose(e))
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let any_streaming = computed(move || {
+        source.with(|entries| {
+            entries.iter().any(|entry| {
+                entry.streaming && matches!(entry.kind, EntryKind::Agent | EntryKind::Reasoning)
+            })
         })
     });
     let position_for = move |predicate: &dyn Fn(&TimelineEntry) -> bool| {
@@ -3601,6 +3697,8 @@ fn timeline_view(
     });
     let has_older = host.has_older;
     let loading_older = host.loading_older;
+    let timeline_syncing = host.timeline_syncing;
+    let connection = host.connection;
     let on_load_older = host.on_load_older.clone();
     let show_older_row = computed(move || has_older.get() || loading_older.get());
     // The elapsed label on a running turn's fold counts, on the desktop, once a
@@ -3658,6 +3756,7 @@ fn timeline_view(
         jump: jump_to_message,
         entries: source,
         visible,
+        row_structure,
         tick: seconds_tick,
         reveal: reveal_row.clone(),
         clock: crate::ui::activity::ActivityClock::start(),
@@ -4044,6 +4143,8 @@ fn timeline_view(
             let _active_id = active.get();
             let more = has_older.get();
             let loading = loading_older.get();
+            let syncing = timeline_syncing.get();
+            let online = connection.get() == ConnectionState::Online;
             let _watch_rev = scroll_watch_rev.get();
             let visible_len = visible.with(|indices| {
                 let _first_id = indices.first().and_then(|&index| {
@@ -4056,7 +4157,8 @@ fn timeline_view(
                 auto_older_gen.set(auto_older_gen.get().wrapping_add(1));
                 return;
             }
-            if loading {
+            if loading || syncing || !online {
+                auto_older_gen.set(auto_older_gen.get().wrapping_add(1));
                 return;
             }
             let Some(node_at_schedule) = list_ref.node() else {
@@ -4078,7 +4180,11 @@ fn timeline_view(
                 if auto_older_gen.get() != generation {
                     return;
                 }
-                if !has_older.get_untracked() || loading_older.get_untracked() {
+                if !has_older.get_untracked()
+                    || loading_older.get_untracked()
+                    || timeline_syncing.get_untracked()
+                    || connection.get_untracked() != ConnectionState::Online
+                {
                     return;
                 }
                 let Some(current_node) = list_ref.node() else {
@@ -4323,19 +4429,23 @@ fn timeline_view(
                                             })
                                         })
                                     })
-                                    .estimated_item_size(px(72.0))
+                                    .estimated_item_size(px(108.0))
                                     .element_ref(&list_ref)
                                     .test_id("transcript")
                                     .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
                                     .alignment(ListAlignment::Bottom)
                                     .follow_end(px(120.0))
                                     .follow_end_animated(move || {
-                                        !crate::motion::reduce_motion() && !opening_settle.get()
+                                        !crate::motion::reduce_motion()
+                                            && !opening_settle.get()
+                                            && !any_streaming.get()
                                     })
                                     .load_more_at_start_threshold(0.35)
                                     .on_load_more_at_start(move || {
                                         if has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_start();
                                         }
@@ -4353,6 +4463,8 @@ fn timeline_view(
                                         if *range.start() == 0
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_prefetch();
                                         }
@@ -4437,6 +4549,8 @@ fn timeline_view(
                                         if event.offset.y.0 <= OLDER_TRIGGER
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_scroll();
                                         }
@@ -4451,6 +4565,8 @@ fn timeline_view(
                                         if offset.y.0 <= OLDER_TRIGGER
                                             && has_older.get_untracked()
                                             && !loading_older.get_untracked()
+                                            && !timeline_syncing.get_untracked()
+                                            && connection.get_untracked() == ConnectionState::Online
                                         {
                                             on_load_older_drag();
                                         }
@@ -5131,6 +5247,7 @@ struct TranscriptActions {
     jump: Signal<Option<i64>>,
     entries: Signal<Vec<TimelineEntry>>,
     visible: Memo<Vec<usize>>,
+    row_structure: Memo<Vec<(EntryKind, bool)>>,
     reveal: RevealRow,
     open_file: Rc<dyn Fn(&str)>,
     /// The clock every working mark in the transcript turns by.
@@ -5495,6 +5612,7 @@ struct BotBubbleGroup {
 fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
     let entries = actions.entries;
     let visible = actions.visible;
+    let row_structure = actions.row_structure;
     let entry = computed(move || {
         let row = at.index();
         visible.with(|indices| {
@@ -5504,19 +5622,11 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
         })
     });
     // The rail ties a run of calls together, and only that: it is drawn
-    // between two rows of the same fold that are both calls. A line into a
-    // paragraph — or out of one — says the paragraph is part of the call's run,
-    // which it is not.
+    // between two rows of the same fold that are both calls. Reading from
+    // `row_structure` (which dedupes by `PartialEq`) ensures streaming text
+    // deltas never wake historical rows' rail or bubble-grouping memos.
     let step_row = move |index: usize| {
-        visible.with(|indices| {
-            indices.get(index).is_some_and(|&index| {
-                entries.with(|entries| {
-                    entries
-                        .get(index)
-                        .is_some_and(|entry| entry.parent_id.is_some() && !starts_prose(entry))
-                })
-            })
-        })
+        row_structure.with(|items| items.get(index).is_some_and(|&(_, is_step)| is_step))
     };
     let rail = Rail {
         above: computed(move || {
@@ -5528,13 +5638,8 @@ fn entry_row(at: Position, actions: TranscriptActions) -> impl IntoElement {
             step_row(row) && step_row(row + 1)
         }),
     };
-    let kind_at = move |index: usize| {
-        visible.with(|indices| {
-            indices.get(index).and_then(|&entry_idx| {
-                entries.with(|entries| entries.get(entry_idx).map(|e| e.kind))
-            })
-        })
-    };
+    let kind_at =
+        move |index: usize| row_structure.with(|items| items.get(index).map(|&(kind, _)| kind));
     let bot_group = BotBubbleGroup {
         same_as_prev: computed(move || {
             let row = at.index();
@@ -5659,8 +5764,11 @@ fn entry_element(
     let expanded = computed(move || entry.with(|e| e.as_ref().is_some_and(|e| e.expanded)));
     let sequence = computed(move || entry.with(|e| e.as_ref().map_or(0, |e| e.last_sequence)));
     let prompt = computed(move || {
+        if !conclusion.get() || streaming.get() {
+            return None;
+        }
         let turn = turn_id.get();
-        entries.with(|entries| {
+        entries.with_untracked(|entries| {
             entries
                 .iter()
                 .find(|entry| entry.kind == EntryKind::User && entry.turn_id == turn)
@@ -8377,6 +8485,27 @@ fn composer_notice(
         .child(action::link(action_label, on_press))
 }
 
+fn composer_loading_notice(message: &'static str) -> impl IntoElement {
+    view()
+        .test_id("composer-loading-notice")
+        .w_full()
+        .min_h(px(theme::ROUND_CONTROL))
+        .px(px(surface::ROW_INSET))
+        .flex_row()
+        .items_center()
+        .gap(px(theme::SPACING_SM))
+        .rounded(px(theme::RADIUS_BUTTON))
+        .bg(theme::fill)
+        .child(crate::ui::activity::spinner(14.0, theme::text_muted))
+        .child(
+            text(message)
+                .flex_1()
+                .min_w(px(0.0))
+                .text_size(px(theme::font_caption()))
+                .text_color(theme::text_secondary),
+        )
+}
+
 fn is_wide_glyph(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -8834,6 +8963,9 @@ fn composer(
             .collect::<Vec<_>>()
     });
     let sending = host.sending;
+    let timeline = host.timeline;
+    let connection = host.connection;
+    let timeline_syncing = host.timeline_syncing;
     let send = host.on_send.clone();
     let commands = host.commands;
     let commands_status = host.commands_status;
@@ -8871,8 +9003,12 @@ fn composer(
     let editing_queued_in_composer = signal(None::<QueuedMessageView>);
     let scheduling_queued = signal(None::<QueuedMessageView>);
     let scheduling_custom_minutes = signal(String::new());
+    let queue_expanded = signal(true);
     effect(move || {
         let current_ids = queued.with(|list| list.iter().map(|item| item.id).collect::<Vec<_>>());
+        if current_ids.is_empty() {
+            queue_expanded.set(true);
+        }
         if let Some(target) = editing_queued.get_untracked()
             && !current_ids.contains(&target.id)
         {
@@ -8947,7 +9083,6 @@ fn composer(
                 if text.is_empty() && target.attachment_count == 0 {
                     return;
                 }
-                dismiss_keyboard();
                 on_edit_queued(target.id, text.to_owned());
                 editing_queued_in_composer.set(None);
                 draft.set(String::new());
@@ -8958,11 +9093,12 @@ fn composer(
             if text.is_empty() && attachments.with(|items| items.is_empty()) {
                 return;
             }
-            // Dismissing the keyboard ends any active IME composition before the
-            // service clears the draft so native inputs apply the empty value at
-            // once, and reveals the optimistic turn at the bottom of the list.
-            dismiss_keyboard();
+            // Keep the software keyboard up so follow-up prompts, Bot chats,
+            // and queued instructions can be typed continuously without
+            // collapsing and bouncing the viewport; scrolling the interactive
+            // transcript dismisses the keyboard naturally whenever desired.
             if editing.get_untracked() {
+                dismiss_keyboard();
                 on_replace_message(text);
             } else {
                 send(text);
@@ -9003,6 +9139,7 @@ fn composer(
     effect(move || {
         active.get();
         plan_open.set(false);
+        queue_expanded.set(true);
         add_open.set(false);
         editing_queued_in_composer.set(None);
     });
@@ -9028,6 +9165,23 @@ fn composer(
     };
     let voice_for_overlay = voice.clone();
     let voice_for_button = voice.clone();
+    let has_visible_cached_rows = computed(move || {
+        let is_bot = bot_chat_active.get();
+        timeline.with(|entries| {
+            if is_bot {
+                has_visible_bot_timeline(entries)
+            } else {
+                !visible_timeline(entries).is_empty()
+            }
+        })
+    });
+    let show_syncing_notice = computed(move || {
+        active.with(Option::is_some)
+            && timeline_syncing.get()
+            && connection.get() != ConnectionState::Offline
+            && !sending.get()
+            && has_visible_cached_rows.get()
+    });
     // The notices, the cards and the prompt card stand in one column. The
     // sheets the card raises are kept out of it: they take no room, and a gap
     // beside one would still be a gap.
@@ -9036,14 +9190,27 @@ fn composer(
         .child(when(
             {
                 let v = voice_for_overlay.clone();
-                move || voice_holding.get() || v.as_ref().is_some_and(|host| host.listening.get())
+                move || {
+                    voice_holding.get()
+                        || v.as_ref()
+                            .is_some_and(|host| host.listening.get() || host.transcribing.get())
+                }
             },
             move || {
                 let v = voice_for_overlay.clone();
                 voice_listening_overlay(v, voice_holding, voice_zone)
             },
         ))
-        .child(when(move || !bot_chat_active.get() && needs_continue.get(), {
+        .child(when(move || show_syncing_notice.get(), move || {
+            composer_loading_notice(copy::text(
+                "Loading conversation data…",
+                "正在加载会话数据…",
+                "正在載入工作階段資料…",
+            ))
+        }))
+        .child(when(
+            move || !bot_chat_active.get() && !show_syncing_notice.get() && needs_continue.get(),
+            {
             let on_continue_turn = on_continue_turn.clone();
             move || {
                 let on_continue_turn = on_continue_turn.clone();
@@ -9132,6 +9299,7 @@ fn composer(
             move || {
                 queue_card(
                     queued,
+                    queue_expanded,
                     queue_paused,
                     queue_manual,
                     on_toggle_queue_manual.clone(),
@@ -9163,6 +9331,7 @@ fn composer(
                     && !editing.get()
                     && editing_queued_in_composer.with(Option::is_none)
                     && !needs_continue.get()
+                    && !timeline_syncing.get()
                     && draft.with(String::is_empty)
                     && attachments.with(Vec::is_empty)
                     && predicted_input.with(|current| {
@@ -9507,6 +9676,7 @@ fn voice_hold_button(
     let on_cancel = voice.on_cancel.clone();
     let on_terminate_cancel = voice.on_cancel.clone();
     let listening = voice.listening;
+    let transcribing = voice.transcribing;
 
     view()
         .role(AccessibilityRole::Button)
@@ -9531,6 +9701,9 @@ fn voice_hold_button(
         .claim_touches(TouchClaim::on_start())
         .keep_touches(true)
         .on_responder_grant(move |_: &ResponderEvent| {
+            if transcribing.get_untracked() {
+                return;
+            }
             dismiss_keyboard();
             holding.set(true);
             zone.set(VoiceGestureZone::FillDraft);
@@ -9569,6 +9742,8 @@ fn voice_hold_button(
                 .text_color(move || {
                     if holding.get() || listening.get() {
                         theme::action_primary_label()
+                    } else if transcribing.get() {
+                        theme::muted_foreground()
                     } else {
                         theme::foreground()
                     }
@@ -9588,12 +9763,16 @@ fn voice_listening_overlay(
     let Some(voice) = voice else {
         return view().w(px(0.0)).h(px(0.0)).into_element();
     };
+    let listening = voice.listening;
+    let transcribing = voice.transcribing;
     let partial = voice.partial;
     let recording_ms = voice.recording_ms;
     let level = voice.level;
     let on_stop_send = voice.on_stop.clone();
     let on_stop_fill = voice.on_stop.clone();
     let on_cancel = voice.on_cancel.clone();
+
+    let is_transcribing = move || transcribing.get() && !holding.get() && !listening.get();
 
     let bar_weights: [f32; 5] = [0.42, 0.78, 1.0, 0.72, 0.45];
     let mut waveform = view().flex_row().items_center().gap(px(2.5)).h(px(18.0));
@@ -9646,10 +9825,16 @@ fn voice_listening_overlay(
         .px(px(14.0))
         .py(px(10.0))
         .shadow(theme::floating_pane_shadow())
-        .bg(move || match zone.get() {
-            VoiceGestureZone::Cancel => theme::accent_red(),
-            VoiceGestureZone::Send => theme::accent_success(),
-            VoiceGestureZone::FillDraft => theme::action_primary(),
+        .bg(move || {
+            if is_transcribing() {
+                theme::action_primary()
+            } else {
+                match zone.get() {
+                    VoiceGestureZone::Cancel => theme::accent_red(),
+                    VoiceGestureZone::Send => theme::accent_success(),
+                    VoiceGestureZone::FillDraft => theme::action_primary(),
+                }
+            }
         })
         .child(
             view()
@@ -9665,18 +9850,28 @@ fn voice_listening_overlay(
                         .gap(px(8.0))
                         .child(waveform)
                         .child(
-                            text(move || match zone.get() {
-                                VoiceGestureZone::Cancel => {
-                                    copy::text("Release to cancel", "松开取消", "放開取消")
-                                }
-                                VoiceGestureZone::Send => {
-                                    copy::text("Release to send", "松开发送", "放開發送")
-                                }
-                                VoiceGestureZone::FillDraft => {
-                                    if holding.get() {
-                                        copy::text("Release to fill", "松开填入", "放開填入")
-                                    } else {
-                                        copy::text("Listening", "正在录音", "正在錄音")
+                            text(move || {
+                                if is_transcribing() {
+                                    copy::text("Transcribing…", "正在转写…", "正在轉寫…")
+                                } else {
+                                    match zone.get() {
+                                        VoiceGestureZone::Cancel => {
+                                            copy::text("Release to cancel", "松开取消", "放開取消")
+                                        }
+                                        VoiceGestureZone::Send => {
+                                            copy::text("Release to send", "松开发送", "放開發送")
+                                        }
+                                        VoiceGestureZone::FillDraft => {
+                                            if holding.get() {
+                                                copy::text(
+                                                    "Release to fill",
+                                                    "松开填入",
+                                                    "放開填入",
+                                                )
+                                            } else {
+                                                copy::text("Listening", "正在录音", "正在錄音")
+                                            }
+                                        }
                                     }
                                 }
                             })
@@ -9685,7 +9880,7 @@ fn voice_listening_overlay(
                             .text_color(theme::action_primary_label),
                         )
                         .child(when(
-                            move || recording_ms.get() > 0,
+                            move || !is_transcribing() && recording_ms.get() > 0,
                             move || {
                                 text(move || {
                                     let secs = recording_ms.get() / 1000;
@@ -9750,33 +9945,44 @@ fn voice_listening_overlay(
                                     }),
                             ),
                     )
-                    .child(
-                        button()
-                            .on_press(move || on_stop_fill(false))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .bg(move || theme::action_primary_label().opacity(0.16))
-                            .child(
-                                text(copy::text("Insert", "填入", "填入"))
-                                    .text_size(px(theme::font_micro()))
-                                    .text_color(theme::action_primary_label),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .on_press(move || on_stop_send(true))
-                            .px(px(12.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .bg(theme::accent_success)
-                            .child(
-                                text(copy::text("Send", "发送", "傳送"))
-                                    .text_size(px(theme::font_micro()))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::action_primary_label),
-                            ),
-                    )
+                    .child(when(
+                        move || !is_transcribing(),
+                        move || {
+                            let on_stop_fill = on_stop_fill.clone();
+                            let on_stop_send = on_stop_send.clone();
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    button()
+                                        .on_press(move || on_stop_fill(false))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .bg(move || theme::action_primary_label().opacity(0.16))
+                                        .child(
+                                            text(copy::text("Insert", "填入", "填入"))
+                                                .text_size(px(theme::font_micro()))
+                                                .text_color(theme::action_primary_label),
+                                        ),
+                                )
+                                .child(
+                                    button()
+                                        .on_press(move || on_stop_send(true))
+                                        .px(px(12.0))
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .bg(theme::accent_success)
+                                        .child(
+                                            text(copy::text("Send", "发送", "傳送"))
+                                                .text_size(px(theme::font_micro()))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme::action_primary_label),
+                                        ),
+                                )
+                        },
+                    ))
             },
         ))
         .into_element()
@@ -9822,6 +10028,7 @@ fn parse_custom_schedule_minutes(raw: &str) -> Option<u64> {
 #[allow(clippy::too_many_arguments)]
 fn queue_card(
     queued: Signal<Vec<QueuedMessageView>>,
+    expanded: Signal<bool>,
     paused: Signal<bool>,
     manual: Signal<bool>,
     on_toggle_manual: Action,
@@ -9834,6 +10041,7 @@ fn queue_card(
     on_toggle_paused: Action,
 ) -> impl IntoElement {
     let clock = signal(queued_now_ms());
+    let expanded_memo = computed(move || expanded.get());
     spawn(async move {
         loop {
             nsh_core::element::timer(std::time::Duration::from_secs(1)).await;
@@ -9848,24 +10056,72 @@ fn queue_card(
             view()
                 .w_full()
                 .min_h(px(theme::TOUCH_TARGET))
-                .pl(px(surface::ROW_INSET))
+                .pl(px(theme::SPACING_MD))
                 .pr(px(theme::SPACING_XS))
                 .flex_row()
                 .items_center()
                 .child(
-                    text(move || {
-                        format!(
-                            "{} · {}",
-                            copy::text("Queued", "队列", "佇列"),
-                            queued.with(|queued| queued.len())
+                    button()
+                        .test_id("queued-toggle-collapse")
+                        .accessibility_label(move || {
+                            SharedString::from(if expanded.get() {
+                                copy::text("Collapse queue", "折叠队列", "摺疊佇列")
+                            } else {
+                                copy::text("Expand queue", "展开队列", "展開佇列")
+                            })
+                        })
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .min_h(px(theme::TOUCH_TARGET))
+                        .pr(px(theme::SPACING_SM))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(theme::SPACING_XS))
+                        .active(|style| style.opacity(0.65))
+                        .on_press(move || {
+                            crate::motion::tick();
+                            expanded.update(|open| *open = !*open);
+                        })
+                        .child(disclosure_chevron(expanded_memo))
+                        .child(
+                            text(move || {
+                                format!(
+                                    "{} · {}",
+                                    copy::text("Queued", "队列", "佇列"),
+                                    queued.with(|queued| queued.len())
+                                )
+                            })
+                            .flex_shrink_0()
+                            .text_size(px(theme::font_caption()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary),
                         )
-                    })
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .text_size(px(theme::font_caption()))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::text_secondary),
+                        .child(when(
+                            move || !expanded.get(),
+                            move || {
+                                text(move || {
+                                    queued.with(|list| {
+                                        list.first()
+                                            .map(|message| {
+                                                if message.attachment_count > 0 {
+                                                    format!(
+                                                        "{} (+{})",
+                                                        message.text, message.attachment_count
+                                                    )
+                                                } else {
+                                                    message.text.clone()
+                                                }
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(theme::font_micro()))
+                                .text_color(theme::text_muted)
+                            },
+                        )),
                 )
                 .child(action::link(
                     move || {
@@ -9892,282 +10148,305 @@ fn queue_card(
                     move || on_clear(),
                 )),
         )
-        .child(each(
-            move || queued.get(),
-            |message| message.id,
-            move |message, _| {
-                let id = message.with(|message| message.id);
-                let send = on_send.clone();
-                let remove = on_remove.clone();
-                let edit_text = on_edit.clone();
-                let edit_button = on_edit.clone();
-                let schedule_badge = on_schedule.clone();
-                let schedule_button = on_schedule.clone();
-                let dragging = signal(false);
-                view()
-                    .w_full()
-                    .pl(px(surface::ROW_INSET))
-                    .pr(px(theme::SPACING_XS))
-                    .pt(px(theme::SPACING_SM))
-                    .pb(px(theme::SPACING_XS))
-                    .flex_col()
-                    .gap(px(2.0))
-                    .border_t_1()
-                    .border_color(theme::hairline)
-                    .style_when(move || dragging.get(), |style| style.bg(theme::fill()))
-                    .on_long_press(move || {
-                        if !message.with_untracked(|item| item.pending) {
-                            dragging.set(true);
-                        }
-                    })
-                    .on_pan_end({
-                        let on_move = on_move.clone();
-                        move |event: &PanEvent| {
-                            if !dragging.get_untracked()
-                                || message.with_untracked(|item| item.pending)
-                            {
-                                dragging.set(false);
-                                return;
-                            }
-                            dragging.set(false);
-                            if event.translation.y.0 < -28.0 {
-                                on_move(id, -1);
-                            } else if event.translation.y.0 > 28.0 {
-                                on_move(id, 1);
-                            }
-                        }
-                    })
-                    .child(
-                        button()
-                            .disabled(move || message.with(|item| item.pending))
-                            .on_press(move || {
-                                let current = message.get_untracked();
-                                if !current.pending {
-                                    edit_text(current);
-                                }
-                            })
-                            .w_full()
-                            .min_w(px(0.0))
-                            .pr(px(theme::SPACING_SM))
-                            .flex_row()
-                            .items_center()
-                            .active(|style| style.opacity(0.6))
-                            .child(
-                                text(move || {
-                                    message.with(|message| {
-                                        if message.attachment_count > 0 {
-                                            format!(
-                                                "{} (+{})",
-                                                message.text, message.attachment_count
-                                            )
-                                        } else {
-                                            message.text.clone()
-                                        }
-                                    })
-                                })
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .text_size(px(theme::font_caption()))
-                                .text_color(theme::foreground),
-                            ),
-                    )
-                    .child(
+        .child(when(
+            move || expanded.get(),
+            move || {
+                let on_send = on_send.clone();
+                let on_remove = on_remove.clone();
+                let on_move = on_move.clone();
+                let on_edit = on_edit.clone();
+                let on_schedule = on_schedule.clone();
+                view().w_full().flex_col().child(each(
+                    move || queued.get(),
+                    |message| message.id,
+                    move |message, _| {
+                        let id = message.with(|message| message.id);
+                        let send = on_send.clone();
+                        let remove = on_remove.clone();
+                        let edit_text = on_edit.clone();
+                        let edit_button = on_edit.clone();
+                        let schedule_badge = on_schedule.clone();
+                        let schedule_button = on_schedule.clone();
+                        let dragging = signal(false);
                         view()
                             .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(when(
-                                move || message.with(|message| message.pending),
-                                move || {
-                                    view()
-                                        .test_id(&format!("queued-syncing-badge-{id}"))
-                                        .h(px(22.0))
-                                        .px(px(theme::SPACING_SM))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .rounded_full()
-                                        .bg(theme::fill)
-                                        .child(crate::ui::activity::spinner(
-                                            10.0,
-                                            theme::text_muted,
-                                        ))
-                                        .child(
-                                            text(copy::text("Syncing…", "同步中…", "同步中…"))
-                                                .text_size(px(theme::font_micro()))
-                                                .text_color(theme::text_muted),
-                                        )
-                                },
-                            ))
-                            .child(when(
-                                move || message.with(|message| message.scheduled_at_ms.is_some()),
-                                move || {
-                                    let schedule_badge = schedule_badge.clone();
-                                    button()
-                                        .test_id(&format!("queued-schedule-badge-{id}"))
-                                        .accessibility_label(copy::text(
-                                            "Change schedule",
-                                            "修改定时",
-                                            "修改定時",
-                                        ))
-                                        .disabled(move || message.with(|item| item.pending))
-                                        .on_press(move || {
-                                            let current = message.get_untracked();
-                                            if !current.pending {
-                                                schedule_badge(current);
-                                            }
-                                        })
-                                        .h(px(22.0))
-                                        .px(px(theme::SPACING_SM))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .rounded_full()
-                                        .bg(theme::fill)
-                                        .active(|style| style.opacity(0.6))
-                                        .child(
-                                            svg(icon!("clock"))
-                                                .size(px(12.0))
-                                                .flex_shrink_0()
-                                                .text_color(theme::primary),
-                                        )
-                                        .child(
-                                            text(move || {
-                                                let now = clock.get();
-                                                message.with(|message| {
-                                                    message
-                                                        .scheduled_at_ms
-                                                        .map(|at_ms| {
-                                                            format_queued_countdown(at_ms - now)
-                                                        })
-                                                        .unwrap_or_default()
-                                                })
-                                            })
-                                            .text_size(px(theme::font_micro()))
-                                            .text_color(theme::primary),
-                                        )
-                                },
-                            ))
-                            .child(view().flex_1())
-                            .child(
-                                row_action(
-                                    icon!("pencil"),
-                                    copy::text("Edit", "编辑", "編輯"),
-                                    move || {
-                                        let current = message.get_untracked();
-                                        if !current.pending {
-                                            edit_button(current);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                )
-                                .test_id(&format!("queued-edit-{id}")),
-                            )
+                            .pl(px(surface::ROW_INSET))
+                            .pr(px(theme::SPACING_XS))
+                            .pt(px(theme::SPACING_SM))
+                            .pb(px(theme::SPACING_XS))
+                            .flex_col()
+                            .gap(px(2.0))
+                            .border_t_1()
+                            .border_color(theme::hairline)
+                            .style_when(move || dragging.get(), |style| style.bg(theme::fill()))
+                            .on_long_press(move || {
+                                if !message.with_untracked(|item| item.pending) {
+                                    dragging.set(true);
+                                }
+                            })
+                            .on_pan_end({
+                                let on_move = on_move.clone();
+                                move |event: &PanEvent| {
+                                    if !dragging.get_untracked()
+                                        || message.with_untracked(|item| item.pending)
+                                    {
+                                        dragging.set(false);
+                                        return;
+                                    }
+                                    dragging.set(false);
+                                    if event.translation.y.0 < -28.0 {
+                                        on_move(id, -1);
+                                    } else if event.translation.y.0 > 28.0 {
+                                        on_move(id, 1);
+                                    }
+                                }
+                            })
                             .child(
                                 button()
-                                    .test_id(&format!("queued-schedule-{id}"))
-                                    .accessibility_label(copy::text("Schedule", "定时", "定時"))
                                     .disabled(move || message.with(|item| item.pending))
-                                    .style_when(
-                                        move || message.with(|item| item.pending),
-                                        |style| style.opacity(0.35),
-                                    )
                                     .on_press(move || {
                                         let current = message.get_untracked();
                                         if !current.pending {
-                                            schedule_button(current);
+                                            edit_text(current);
                                         }
                                     })
-                                    .size(px(theme::CHIP_HEIGHT))
-                                    .flex_shrink_0()
-                                    .rounded_full()
+                                    .w_full()
+                                    .min_w(px(0.0))
+                                    .pr(px(theme::SPACING_SM))
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .hit_slop(px(6.0))
-                                    .active(|style| style.bg(theme::row_pressed_bg()))
-                                    .child(svg(icon!("clock")).size(px(15.0)).text_color(
+                                    .active(|style| style.opacity(0.6))
+                                    .child(
+                                        text(move || {
+                                            message.with(|message| {
+                                                if message.attachment_count > 0 {
+                                                    format!(
+                                                        "{} (+{})",
+                                                        message.text, message.attachment_count
+                                                    )
+                                                } else {
+                                                    message.text.clone()
+                                                }
+                                            })
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_size(px(theme::font_caption()))
+                                        .text_color(theme::foreground),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w_full()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(when(
+                                        move || message.with(|message| message.pending),
                                         move || {
-                                            if message.with(|item| item.scheduled_at_ms.is_some()) {
-                                                theme::primary()
-                                            } else {
-                                                theme::text_muted()
-                                            }
+                                            view()
+                                                .test_id(&format!("queued-syncing-badge-{id}"))
+                                                .h(px(22.0))
+                                                .px(px(theme::SPACING_SM))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme::fill)
+                                                .child(crate::ui::activity::spinner(
+                                                    10.0,
+                                                    theme::text_muted,
+                                                ))
+                                                .child(
+                                                    text(copy::text(
+                                                        "Syncing…",
+                                                        "同步中…",
+                                                        "同步中…",
+                                                    ))
+                                                    .text_size(px(theme::font_micro()))
+                                                    .text_color(theme::text_muted),
+                                                )
                                         },
-                                    )),
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            message
+                                                .with(|message| message.scheduled_at_ms.is_some())
+                                        },
+                                        move || {
+                                            let schedule_badge = schedule_badge.clone();
+                                            button()
+                                                .test_id(&format!("queued-schedule-badge-{id}"))
+                                                .accessibility_label(copy::text(
+                                                    "Change schedule",
+                                                    "修改定时",
+                                                    "修改定時",
+                                                ))
+                                                .disabled(move || message.with(|item| item.pending))
+                                                .on_press(move || {
+                                                    let current = message.get_untracked();
+                                                    if !current.pending {
+                                                        schedule_badge(current);
+                                                    }
+                                                })
+                                                .h(px(22.0))
+                                                .px(px(theme::SPACING_SM))
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme::fill)
+                                                .active(|style| style.opacity(0.6))
+                                                .child(
+                                                    svg(icon!("clock"))
+                                                        .size(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme::primary),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        let now = clock.get();
+                                                        message.with(|message| {
+                                                            message
+                                                                .scheduled_at_ms
+                                                                .map(|at_ms| {
+                                                                    format_queued_countdown(
+                                                                        at_ms - now,
+                                                                    )
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })
+                                                    })
+                                                    .text_size(px(theme::font_micro()))
+                                                    .text_color(theme::primary),
+                                                )
+                                        },
+                                    ))
+                                    .child(view().flex_1())
+                                    .child(
+                                        row_action(
+                                            icon!("pencil"),
+                                            copy::text("Edit", "编辑", "編輯"),
+                                            move || {
+                                                let current = message.get_untracked();
+                                                if !current.pending {
+                                                    edit_button(current);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        )
+                                        .test_id(&format!("queued-edit-{id}")),
+                                    )
+                                    .child(
+                                        button()
+                                            .test_id(&format!("queued-schedule-{id}"))
+                                            .accessibility_label(copy::text(
+                                                "Schedule", "定时", "定時",
+                                            ))
+                                            .disabled(move || message.with(|item| item.pending))
+                                            .style_when(
+                                                move || message.with(|item| item.pending),
+                                                |style| style.opacity(0.35),
+                                            )
+                                            .on_press(move || {
+                                                let current = message.get_untracked();
+                                                if !current.pending {
+                                                    schedule_button(current);
+                                                }
+                                            })
+                                            .size(px(theme::CHIP_HEIGHT))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .hit_slop(px(6.0))
+                                            .active(|style| style.bg(theme::row_pressed_bg()))
+                                            .child(svg(icon!("clock")).size(px(15.0)).text_color(
+                                                move || {
+                                                    if message
+                                                        .with(|item| item.scheduled_at_ms.is_some())
+                                                    {
+                                                        theme::primary()
+                                                    } else {
+                                                        theme::text_muted()
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child({
+                                        let on_move = on_move.clone();
+                                        row_action(
+                                            icon!("chevron-up"),
+                                            copy::text("Move up", "上移", "上移"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    on_move(id, -1);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        )
+                                    })
+                                    .child({
+                                        let on_move = on_move.clone();
+                                        row_action(
+                                            icon!("chevron-down"),
+                                            copy::text("Move down", "下移", "下移"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    on_move(id, 1);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        )
+                                    })
+                                    .child(
+                                        row_action(
+                                            icon!("send"),
+                                            copy::text("Send now", "立即发送", "立即傳送"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    send(id);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        ),
+                                    )
+                                    .child(
+                                        row_action(
+                                            icon!("x"),
+                                            copy::text("Remove", "移除", "移除"),
+                                            move || {
+                                                if !message.with_untracked(|item| item.pending) {
+                                                    remove(id);
+                                                }
+                                            },
+                                        )
+                                        .disabled(move || message.with(|item| item.pending))
+                                        .style_when(
+                                            move || message.with(|item| item.pending),
+                                            |style| style.opacity(0.35),
+                                        ),
+                                    ),
                             )
-                            .child({
-                                let on_move = on_move.clone();
-                                row_action(
-                                    icon!("chevron-up"),
-                                    copy::text("Move up", "上移", "上移"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            on_move(id, -1);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                )
-                            })
-                            .child({
-                                let on_move = on_move.clone();
-                                row_action(
-                                    icon!("chevron-down"),
-                                    copy::text("Move down", "下移", "下移"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            on_move(id, 1);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                )
-                            })
-                            .child(
-                                row_action(
-                                    icon!("send"),
-                                    copy::text("Send now", "立即发送", "立即傳送"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            send(id);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                ),
-                            )
-                            .child(
-                                row_action(
-                                    icon!("x"),
-                                    copy::text("Remove", "移除", "移除"),
-                                    move || {
-                                        if !message.with_untracked(|item| item.pending) {
-                                            remove(id);
-                                        }
-                                    },
-                                )
-                                .disabled(move || message.with(|item| item.pending))
-                                .style_when(
-                                    move || message.with(|item| item.pending),
-                                    |style| style.opacity(0.35),
-                                ),
-                            ),
-                    )
+                    },
+                ))
             },
         ))
 }
@@ -10945,22 +11224,32 @@ pub(crate) fn runtime_sheet(
         })
     });
     let filtered = computed(move || {
-        let search = query.get().trim().to_lowercase();
+        let raw_query = query.get();
+        let trimmed = raw_query.trim();
         let agent = active_agent.get();
+        if trimmed.is_empty() {
+            return options.with(|options| {
+                options
+                    .iter()
+                    .filter(|option| agent.as_ref() == Some(&option.agent_id))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+        }
+        let search = trimmed.to_lowercase();
         options.with(|options| {
             options
                 .iter()
                 .filter(|option| {
                     agent.as_ref() == Some(&option.agent_id)
-                        && (search.is_empty()
-                            || [
-                                &option.model,
-                                &option.model_id,
-                                &option.source_label,
-                                &option.detail,
-                            ]
-                            .iter()
-                            .any(|text| text.to_lowercase().contains(&search)))
+                        && [
+                            &option.model,
+                            &option.model_id,
+                            &option.source_label,
+                            &option.detail,
+                        ]
+                        .iter()
+                        .any(|text| text.to_lowercase().contains(&search))
                 })
                 .cloned()
                 .collect::<Vec<_>>()
@@ -11092,8 +11381,7 @@ pub(crate) fn runtime_sheet(
                         .gap(px(theme::SPACING_SM))
                         .pb(px(theme::SPACING_SM))
                         .child(
-                            scroll()
-                                .horizontal()
+                            pager::guard_horizontal_scroll(scroll().horizontal())
                                 .scrollbar(false)
                                 .fading_edge_length(|| nsh_core::FadingEdge::both(px(16.0)))
                                 .w_full()

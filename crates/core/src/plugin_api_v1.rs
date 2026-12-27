@@ -65,6 +65,21 @@ pub struct PluginApiFeatureFlagsV1 {
     /// bytecode keyed by `BYTECODE_VERSION` + bundle SHA-256.
     #[serde(default)]
     pub host_bytecode_cache: bool,
+    /// Host pools warm headless QuickJS workers across background tool, webhook,
+    /// and scheduled invocations with idle TTL eviction.
+    #[serde(default)]
+    pub warm_background_workers: bool,
+    /// Host exposes full non-GUI `@vibex/api` v1 workspace/git/agent RPCs to
+    /// headless server and background workers.
+    #[serde(default)]
+    pub headless_rpc_parity: bool,
+    /// Host remaps runtime JS errors and stack frames through SourceMap v3.
+    #[serde(default)]
+    pub sourcemap_diagnostics: bool,
+    /// Host supports deterministic WebAssembly (`vibex:gateway/filter@1.0.0`)
+    /// filters on the Model Gateway Canonical IR pipeline.
+    #[serde(default)]
+    pub gateway_wasm_filters: bool,
 }
 
 impl PluginApiCapabilitiesV1 {
@@ -103,6 +118,10 @@ impl PluginApiCapabilitiesV1 {
                 compact_mobile_ui: false,
                 host_module_shims: true,
                 host_bytecode_cache: true,
+                warm_background_workers: true,
+                headless_rpc_parity: true,
+                sourcemap_diagnostics: true,
+                gateway_wasm_filters: true,
             },
         }
     }
@@ -133,6 +152,10 @@ impl PluginApiCapabilitiesV1 {
                 compact_mobile_ui: false,
                 host_module_shims: true,
                 host_bytecode_cache: true,
+                warm_background_workers: true,
+                headless_rpc_parity: true,
+                sourcemap_diagnostics: true,
+                gateway_wasm_filters: true,
             },
         }
     }
@@ -310,14 +333,32 @@ pub struct PluginApiScheduleTickV1 {
 // ---------------------------------------------------------------------------
 
 /// Revision tag folded into host-local bytecode cache keys whenever Vibex
-/// updates the injected `@vibex/api` or `@vibex/ui` shim source.
-pub const PLUGIN_VIRTUAL_SHIM_VERSION: &str = "1";
+/// updates the injected `@vibex/api`, `@vibex-ai/api`, or UI shim sources.
+pub const PLUGIN_VIRTUAL_SHIM_VERSION: &str = "2";
 
 /// Canonical bare ES module specifier for the Vibex host API facade.
 pub const PLUGIN_API_MODULE_SPECIFIER: &str = "@vibex/api";
 
 /// Canonical bare ES module specifier for the Vibex native UI facade.
 pub const PLUGIN_UI_MODULE_SPECIFIER: &str = "@vibex/ui";
+
+/// JSX/TSX runtime virtual module specifier for `@vibex/ui`.
+pub const PLUGIN_UI_JSX_RUNTIME_SPECIFIER: &str = "@vibex/ui/jsx-runtime";
+
+/// JSX/TSX dev runtime virtual module specifier for `@vibex/ui`.
+pub const PLUGIN_UI_JSX_DEV_RUNTIME_SPECIFIER: &str = "@vibex/ui/jsx-dev-runtime";
+
+/// Published npm-scoped alias for the Vibex host API facade (`@vibex-ai/api`).
+pub const PLUGIN_AI_API_MODULE_SPECIFIER: &str = "@vibex-ai/api";
+
+/// Published npm-scoped alias for the Vibex native UI facade (`@vibex-ai/ui`).
+pub const PLUGIN_AI_UI_MODULE_SPECIFIER: &str = "@vibex-ai/ui";
+
+/// Published npm-scoped JSX/TSX runtime specifier (`@vibex-ai/ui/jsx-runtime`).
+pub const PLUGIN_AI_UI_JSX_RUNTIME_SPECIFIER: &str = "@vibex-ai/ui/jsx-runtime";
+
+/// Published npm-scoped JSX/TSX dev runtime specifier (`@vibex-ai/ui/jsx-dev-runtime`).
+pub const PLUGIN_AI_UI_JSX_DEV_RUNTIME_SPECIFIER: &str = "@vibex-ai/ui/jsx-dev-runtime";
 
 /// Execution surface profile determining which `@vibex/ui` shim chunk is
 /// injected alongside `@vibex/api`.
@@ -691,14 +732,77 @@ export const Tree = __stub;
 export const createNavStack = (routes) => ({ routes: routes ?? [], push() {}, pop() {} });
 "#;
 
+/// Host-injected JSX/TSX automatic runtime for `@vibex/ui` and `@vibex-ai/ui`.
+pub const PLUGIN_UI_JSX_RUNTIME_SHIM_JS: &str = r#"export function Fragment(props) {
+  return props?.children ?? null;
+}
+
+export function jsx(type, props, key) {
+  const nextProps = key !== undefined ? { ...props, key } : props ?? {};
+  if (typeof type === "function") {
+    return type(nextProps);
+  }
+  return { __vibexElement: true, type, props: nextProps };
+}
+
+export const jsxs = jsx;
+export const jsxDEV = jsx;
+"#;
+
+const PLUGIN_AI_API_ALIAS_SHIM_JS: &str = r#"export * from "@vibex/api";
+export { default } from "@vibex/api";
+"#;
+
+const PLUGIN_AI_UI_ALIAS_SHIM_JS: &str = r#"export * from "@vibex/ui";
+"#;
+
+const PLUGIN_AI_UI_JSX_RUNTIME_ALIAS_SHIM_JS: &str = r#"export * from "@vibex/ui/jsx-runtime";
+"#;
+
 const DESKTOP_VIRTUAL_SHIMS: &[(&str, &str)] = &[
     (PLUGIN_API_MODULE_SPECIFIER, PLUGIN_API_SHIM_JS),
     (PLUGIN_UI_MODULE_SPECIFIER, PLUGIN_UI_DESKTOP_SHIM_JS),
+    (
+        PLUGIN_UI_JSX_RUNTIME_SPECIFIER,
+        PLUGIN_UI_JSX_RUNTIME_SHIM_JS,
+    ),
+    (
+        PLUGIN_UI_JSX_DEV_RUNTIME_SPECIFIER,
+        PLUGIN_AI_UI_JSX_RUNTIME_ALIAS_SHIM_JS,
+    ),
+    (PLUGIN_AI_API_MODULE_SPECIFIER, PLUGIN_AI_API_ALIAS_SHIM_JS),
+    (PLUGIN_AI_UI_MODULE_SPECIFIER, PLUGIN_AI_UI_ALIAS_SHIM_JS),
+    (
+        PLUGIN_AI_UI_JSX_RUNTIME_SPECIFIER,
+        PLUGIN_AI_UI_JSX_RUNTIME_ALIAS_SHIM_JS,
+    ),
+    (
+        PLUGIN_AI_UI_JSX_DEV_RUNTIME_SPECIFIER,
+        PLUGIN_AI_UI_JSX_RUNTIME_ALIAS_SHIM_JS,
+    ),
 ];
 
 const HEADLESS_VIRTUAL_SHIMS: &[(&str, &str)] = &[
     (PLUGIN_API_MODULE_SPECIFIER, PLUGIN_API_SHIM_JS),
     (PLUGIN_UI_MODULE_SPECIFIER, PLUGIN_UI_HEADLESS_SHIM_JS),
+    (
+        PLUGIN_UI_JSX_RUNTIME_SPECIFIER,
+        PLUGIN_UI_JSX_RUNTIME_SHIM_JS,
+    ),
+    (
+        PLUGIN_UI_JSX_DEV_RUNTIME_SPECIFIER,
+        PLUGIN_AI_UI_JSX_RUNTIME_ALIAS_SHIM_JS,
+    ),
+    (PLUGIN_AI_API_MODULE_SPECIFIER, PLUGIN_AI_API_ALIAS_SHIM_JS),
+    (PLUGIN_AI_UI_MODULE_SPECIFIER, PLUGIN_AI_UI_ALIAS_SHIM_JS),
+    (
+        PLUGIN_AI_UI_JSX_RUNTIME_SPECIFIER,
+        PLUGIN_AI_UI_JSX_RUNTIME_ALIAS_SHIM_JS,
+    ),
+    (
+        PLUGIN_AI_UI_JSX_DEV_RUNTIME_SPECIFIER,
+        PLUGIN_AI_UI_JSX_RUNTIME_ALIAS_SHIM_JS,
+    ),
 ];
 
 /// Returns the ordered `(module_specifier, es_module_source)` virtual shims
@@ -754,12 +858,20 @@ mod tests {
 
         let desktop_shims = plugin_virtual_shim_chunks(PluginUiShimProfile::Desktop);
         let headless_shims = plugin_virtual_shim_chunks(PluginUiShimProfile::Headless);
-        assert_eq!(desktop_shims.len(), 2);
-        assert_eq!(headless_shims.len(), 2);
+        assert_eq!(desktop_shims.len(), 8);
+        assert_eq!(headless_shims.len(), 8);
         assert_eq!(desktop_shims[0].0, PLUGIN_API_MODULE_SPECIFIER);
         assert_eq!(desktop_shims[1].0, PLUGIN_UI_MODULE_SPECIFIER);
+        assert_eq!(desktop_shims[2].0, PLUGIN_UI_JSX_RUNTIME_SPECIFIER);
+        assert_eq!(desktop_shims[3].0, PLUGIN_UI_JSX_DEV_RUNTIME_SPECIFIER);
+        assert_eq!(desktop_shims[4].0, PLUGIN_AI_API_MODULE_SPECIFIER);
+        assert_eq!(desktop_shims[5].0, PLUGIN_AI_UI_MODULE_SPECIFIER);
+        assert_eq!(desktop_shims[6].0, PLUGIN_AI_UI_JSX_RUNTIME_SPECIFIER);
+        assert_eq!(desktop_shims[7].0, PLUGIN_AI_UI_JSX_DEV_RUNTIME_SPECIFIER);
         assert_eq!(headless_shims[0].0, PLUGIN_API_MODULE_SPECIFIER);
         assert_eq!(headless_shims[1].0, PLUGIN_UI_MODULE_SPECIFIER);
+        assert_eq!(headless_shims[4].0, PLUGIN_AI_API_MODULE_SPECIFIER);
+        assert_eq!(headless_shims[5].0, PLUGIN_AI_UI_MODULE_SPECIFIER);
     }
 
     #[test]

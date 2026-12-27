@@ -110,14 +110,18 @@ pub struct PluginsLocalState {
     pub secret_reveals: Signal<BTreeMap<String, Signal<bool>>>,
     pub settings_drafts: Signal<BTreeMap<String, String>>,
     pub settings_errors: Signal<BTreeMap<String, String>>,
+    pub create_draft_nonce: Signal<u64>,
+    pub create_parent_dir_nonce: Signal<u64>,
     pub create_template: Signal<PluginCreateStarterTemplate>,
     pub create_slug: Signal<String>,
     pub create_name: Signal<String>,
-    pub create_description: Signal<String>,
+    pub create_parent_dir: Signal<String>,
+    pub device_code_copied: Signal<Option<String>>,
     pub publish_dir_nonce: Signal<u64>,
     pub publish_dir_input: Signal<String>,
     pub publish_visibility: Signal<PluginVisibility>,
     pub publish_release_notes: Signal<String>,
+    pub publish_notes_preview: Signal<bool>,
     pub publish_submit_pr: Signal<bool>,
 }
 
@@ -147,14 +151,18 @@ impl PluginsLocalState {
             secret_reveals: signal(BTreeMap::new()),
             settings_drafts: signal(BTreeMap::new()),
             settings_errors: signal(BTreeMap::new()),
+            create_draft_nonce: signal(0),
+            create_parent_dir_nonce: signal(0),
             create_template: signal(PluginCreateStarterTemplate::NativeUi),
             create_slug: signal(String::new()),
             create_name: signal(String::new()),
-            create_description: signal(String::new()),
+            create_parent_dir: signal(String::new()),
+            device_code_copied: signal(None),
             publish_dir_nonce: signal(0),
             publish_dir_input: signal(String::new()),
             publish_visibility: signal(PluginVisibility::Public),
             publish_release_notes: signal(String::new()),
+            publish_notes_preview: signal(false),
             publish_submit_pr: signal(true),
         }
     }
@@ -185,7 +193,27 @@ impl PluginsLocalState {
             self.publish_visibility.set(pub_modal.visibility);
             self.publish_release_notes
                 .set(pub_modal.release_notes.clone());
+            self.publish_notes_preview.set(false);
             self.publish_submit_pr.set(pub_modal.submit_registry_pr);
+        }
+        if self.create_draft_nonce.get_untracked() != plugins.create_ai_draft_nonce {
+            self.create_draft_nonce.set(plugins.create_ai_draft_nonce);
+            self.create_parent_dir_nonce
+                .set(plugins.create_ai_parent_dir_nonce);
+            self.create_template.set(plugins.create_ai_template_seed);
+            self.create_slug.set(plugins.create_ai_slug_seed.clone());
+            self.create_name.set(plugins.create_ai_name_seed.clone());
+            self.create_parent_dir
+                .set(plugins.create_ai_parent_dir_seed.clone());
+        } else if self.create_parent_dir_nonce.get_untracked() != plugins.create_ai_parent_dir_nonce
+        {
+            self.create_parent_dir_nonce
+                .set(plugins.create_ai_parent_dir_nonce);
+            self.create_parent_dir
+                .set(plugins.create_ai_parent_dir_seed.clone());
+        }
+        if plugins.device_auth.is_none() && self.device_code_copied.get_untracked().is_some() {
+            self.device_code_copied.set(None);
         }
         if self.last_detail_plugin_id.get_untracked() != plugins.selected_detail_id {
             self.last_detail_plugin_id
@@ -259,6 +287,7 @@ pub fn render_plugins_workbench_live(
         if let Some(auth) = snap.plugins.device_auth.as_ref() {
             root = root.child(publish::render_device_auth_modal(
                 auth,
+                local,
                 locale,
                 theme,
                 b_body.clone(),
@@ -274,6 +303,7 @@ pub fn render_plugins_workbench_live(
             ));
         } else if snap.plugins.create_ai_modal_open {
             root = root.child(publish::render_create_with_ai_modal(
+                &snap.plugins,
                 local,
                 locale,
                 theme,
@@ -1086,6 +1116,9 @@ fn render_discover_card(
     );
 
     let mut chips: Vec<&'static str> = Vec::new();
+    if entry.category == PluginCategory::Connector {
+        chips.push(locale.tr("Connector", "连接器", "連接器"));
+    }
     if entry.has_native_ui {
         chips.push(locale.tr("Panel", "原生面板", "原生面板"));
     }

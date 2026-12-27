@@ -285,6 +285,16 @@ pub enum PluginPermissionRiskTier {
     Operate,
 }
 
+/// Conflict reported when the target directory or slug already exists on disk
+/// while starting "Create plugin with AI".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginCreateConflictView {
+    pub slug: String,
+    pub target_dir: String,
+    pub suggested_slug: String,
+    pub can_continue_existing: bool,
+}
+
 /// Active transient theme live try-on state docked as a floating strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginThemePreviewBannerView {
@@ -305,6 +315,21 @@ pub struct PluginDiagnosticLogItem {
     pub message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRpcTraceItem {
+    pub timestamp_ms: i64,
+    pub method: String,
+    pub status: String,
+    pub duration_ms: u64,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginKvPreviewItem {
+    pub key: String,
+    pub value_preview: String,
+}
+
 /// Live per-plugin runtime sandbox metrics & recent redacted diagnostics.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginRuntimeDiagnosticsView {
@@ -315,7 +340,12 @@ pub struct PluginRuntimeDiagnosticsView {
     pub error_count: u64,
     pub reload_count: u64,
     pub last_error: Option<String>,
+    pub warm_worker_active: bool,
+    pub warm_worker_hits: u64,
+    pub warm_worker_misses: u64,
     pub recent_logs: Vec<PluginDiagnosticLogItem>,
+    pub rpc_traces: Vec<PluginRpcTraceItem>,
+    pub kv_entries: Vec<PluginKvPreviewItem>,
 }
 
 /// Starter template kind selected inside the `Create with AI` plugin modal.
@@ -324,6 +354,7 @@ pub enum PluginCreateStarterTemplate {
     #[default]
     NativeUi,
     Theme,
+    Connector,
     McpBundle,
 }
 
@@ -422,6 +453,15 @@ pub struct PluginsSlice {
     pub theme_preview: Option<PluginThemePreviewBannerView>,
     pub runtime_diagnostics: Option<PluginRuntimeDiagnosticsView>,
     pub create_ai_modal_open: bool,
+    pub create_ai_default_parent_dir: String,
+    pub create_ai_draft_nonce: u64,
+    pub create_ai_template_seed: PluginCreateStarterTemplate,
+    pub create_ai_slug_seed: String,
+    pub create_ai_name_seed: String,
+    pub create_ai_parent_dir_nonce: u64,
+    pub create_ai_parent_dir_seed: String,
+    pub create_ai_validation_error: Option<String>,
+    pub create_ai_conflict: Option<PluginCreateConflictView>,
     pub device_auth: Option<PluginDeviceAuthView>,
     pub publish_modal: Option<PluginPublishModalState>,
 }
@@ -472,6 +512,15 @@ impl Default for PluginsSlice {
             theme_preview: None,
             runtime_diagnostics: None,
             create_ai_modal_open: false,
+            create_ai_default_parent_dir: String::new(),
+            create_ai_draft_nonce: 0,
+            create_ai_template_seed: PluginCreateStarterTemplate::NativeUi,
+            create_ai_slug_seed: String::new(),
+            create_ai_name_seed: String::new(),
+            create_ai_parent_dir_nonce: 0,
+            create_ai_parent_dir_seed: String::new(),
+            create_ai_validation_error: None,
+            create_ai_conflict: None,
             device_auth: None,
             publish_modal: None,
         }
@@ -2578,11 +2627,14 @@ pub enum ManagementCommand {
     },
     StartCreatePluginWithAi,
     CloseCreatePluginWithAi,
-    ScaffoldPluginWithAi {
+    PickCreatePluginParentFolder,
+    ClearCreatePluginStatus,
+    EnterPluginAuthoringMode {
         template: PluginCreateStarterTemplate,
         slug: String,
         name: String,
-        description: String,
+        parent_dir: Option<String>,
+        reuse_existing_dir: bool,
     },
     StartPublisherDeviceAuth,
     PollPublisherDeviceAuth {
@@ -2625,6 +2677,10 @@ pub enum ManagementCommand {
     },
     ClearPluginDiagnostics {
         plugin_id: String,
+    },
+    SimulatePluginWebhook {
+        plugin_id: String,
+        hook_id: String,
     },
     FilterMarketByPublisher {
         publisher: String,

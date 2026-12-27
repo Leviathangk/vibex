@@ -160,6 +160,7 @@ fn the_host_answers_every_request_the_app_makes() {
         (6, "voiceStart"),
         (7, "voiceStop"),
         (8, "voiceCancel"),
+        (9, "voiceStartSystemOnly"),
     ] {
         let arm = format!("case .{name}:");
         assert!(
@@ -254,5 +255,27 @@ fn notifications_are_installed_before_the_app_is_attached() {
     assert!(
         install < attach,
         "install the notification center before mounting the app"
+    );
+}
+
+#[test]
+fn voice_input_declares_required_ios_privacy_keys_and_speech_framework() {
+    let plist =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("ios/Resources/Info.plist"))
+            .expect("the iOS Info.plist");
+    assert!(
+        plist.contains("<key>NSMicrophoneUsageDescription</key>"),
+        "Info.plist must declare NSMicrophoneUsageDescription"
+    );
+    assert!(
+        plist.contains("<key>NSSpeechRecognitionUsageDescription</key>"),
+        "Info.plist must declare NSSpeechRecognitionUsageDescription"
+    );
+
+    let project = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("ios/project.yml"))
+        .expect("the iOS project");
+    assert!(
+        project.contains("Speech.framework"),
+        "project.yml must link Speech.framework for SFSpeechRecognizer"
     );
 }
