@@ -113,10 +113,26 @@ function validateAppImageGraphicsBoundary(configPath, config) {
   );
 }
 
+function readAppSource() {
+  const chunks = [source("apps/desktop/src/app.rs")];
+  const subDir = path("apps/desktop/src/app");
+  if (existsSync(subDir)) {
+    const entries = readdirSync(subDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".rs")) {
+        chunks.push(readFileSync(join(subDir, entry.name), "utf8"));
+      }
+    }
+  }
+  return chunks.join("\n");
+}
+
 function validateStableIdentity() {
   assert(existsSync(path("apps/desktop/Cargo.toml")), "current desktop shell is missing");
   const runtime = source("crates/desktop-runtime/src/lib.rs");
-  const app = source("apps/desktop/src/app.rs");
+  const app = readAppSource();
   for (const value of [
     "dev.vibex.desktop",
     "dev.vibex.desktop.preview",
@@ -184,9 +200,17 @@ function validatePackaging() {
       !config.includes("../web/dist") && !config.includes("../mobile-wasm/dist"),
       `${channel} desktop package must not embed browser or mobile runtime assets`
     );
-    // The client answers from the channel it was compiled as, so the packaged
-    // binary opens its own desktop's home without an environment variable. The
-    // package command is what exports that channel to the build.
+    // Linux packages dispatch `vibex` and `vibex-tui` through the multicall
+    // `vibex-desktop` binary via launchers instead of bundling a second copy of
+    // the runtime. The binary still answers from the channel it was compiled as.
+    assert(
+      !/^\s*path\s*=\s*"vibex"\s*$/mu.test(config),
+      `${channel} Linux package still declares a duplicate standalone vibex binary`
+    );
+    assert(
+      config.includes('"packaging/vibex" = "/usr/bin/vibex"'),
+      `${channel} package does not install the vibex multicall launcher`
+    );
     assert(
       config.includes('"packaging/vibex-tui" = "/usr/bin/vibex-tui"'),
       `${channel} package does not install the vibex-tui launcher`
@@ -269,8 +293,21 @@ function validatePackaging() {
     assert(installerEnv.includes(required), `the PATH helper no longer uses ${required}`);
   }
   assert(
+    source("apps/desktop/packaging/vibex").includes("--vibex-cli") &&
+      source("apps/desktop/packaging/vibex").includes(".vibex-desktop-wrapped"),
+    "the Linux vibex multicall launcher stopped forwarding to vibex-desktop"
+  );
+  assert(
     source("apps/desktop/packaging/vibex-tui").includes('exec "$dir/vibex" "$@"'),
     "the Linux vibex-tui launcher stopped forwarding to the client beside it"
+  );
+  assert(
+    source("scripts/package-desktop-release.mjs").includes('withoutBinary(config, "vibex")'),
+    "macOS desktop packaging still bundles a duplicate standalone vibex binary"
+  );
+  assert(
+    source("scripts/sign-macos-app.mjs").includes("ensureMacosMulticallLinks("),
+    "macOS bundle signing does not create the Contents/MacOS/vibex multicall symlink"
   );
 
   const workflow = workflowSource(".github/workflows/release-candidate.yml");

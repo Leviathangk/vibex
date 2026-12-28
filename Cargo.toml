@@ -70,6 +70,9 @@ command-group = { version = "5.0.1", features = ["with-tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = { version = "1", features = ["serde"] }
+# `gpui-component` already resolves `similar` 2.7.0, so keep the workspace on
+# the same major line instead of compiling a duplicate 3.x copy.
+similar = "2.7"
 smallvec = "1"
 # The mobile client's nsh runtime logs through `log`, as nsh's own crates do.
 log = "0.4"
@@ -130,15 +133,15 @@ reqwest = { version = "0.13.4", features = ["json", "stream", "socks"] }
 rcgen = { version = "0.14.9", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 fs2 = "0.4.3"
-gpui = { package = "gpui-fast", version = "=0.1.24" }
-gpui_platform = { package = "gpui-fast-platform", version = "=0.1.24", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui = { package = "gpui-fast", version = "=0.1.25" }
+gpui_platform = { package = "gpui-fast-platform", version = "=0.1.25", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui_tokio = { package = "gpui-tokio", path = "crates/gpui-tokio" }
-gpui-component = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
-gpui-fps = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
-gpui-kit-assets = { version = "1.1.0", default-features = false, features = ["gpui-fast", "bundled"] }
+gpui-component = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
+gpui-fps = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
+gpui-kit-assets = { version = "1.2.0", default-features = false, features = ["gpui-fast", "bundled"] }
 # The kit's motion layer, which `Plot::hover` implementations sample. Same
 # version the component crate already resolves, so the graph keeps one copy.
-gpui-base = { version = "1.1.0", default-features = false, features = ["gpui-fast"] }
+gpui-base = { version = "1.2.0", default-features = false, features = ["gpui-fast"] }
 # The native mobile client's UI stack (Native Shell, nsh.dev). Every nsh crate
 # in the graph must stay on one version. `svg` draws the brand mark and icons
 # natively; `nsh-base` ships unstyled behavior only, so the app's look lives in
@@ -197,5 +200,79 @@ incremental = true
 opt-level = 2
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 strip = "symbols"
+
+# Keep frame-critical, text-shaping, terminal, JS-engine, crypto, and SQLite
+# hot paths at `opt-level = 3` while letting large UI state machines,
+# control-plane crates, `naga`, and the 35 `tree-sitter-*` grammar tables
+# optimize for size.
+[profile.release.package]
+# 1. Frame rendering, scene batching, layout, and vector geometry
+gpui-fast = { opt-level = 3 }
+gpui-fast-wgpu = { opt-level = 3 }
+gpui-fast-scheduler = { opt-level = 3 }
+gpui_sum_tree = { opt-level = 3 }
+taffy = { opt-level = 3 }
+lyon_geom = { opt-level = 3 }
+lyon_path = { opt-level = 3 }
+pathfinder_simd = { opt-level = 3 }
+nsh-gpu = { opt-level = 3 }
+
+# 2. Text shaping, glyph rasterization, SVG, and image/compression codecs
+cosmic-text = { opt-level = 3 }
+harfrust = { opt-level = 3 }
+skrifa = { opt-level = 3 }
+read-fonts = { opt-level = 3 }
+swash = { opt-level = 3 }
+tiny-skia = { opt-level = 3 }
+tiny-skia-path = { opt-level = 3 }
+resvg = { opt-level = 3 }
+usvg = { opt-level = 3 }
+image = { opt-level = 3 }
+png = { opt-level = 3 }
+zune-jpeg = { opt-level = 3 }
+zune-inflate = { opt-level = 3 }
+image-webp = { opt-level = 3 }
+moxcms = { opt-level = 3 }
+fdeflate = { opt-level = 3 }
+flate2 = { opt-level = 3 }
+zlib-rs = { opt-level = 3 }
+miniz_oxide = { opt-level = 3 }
+simd-adler32 = { opt-level = 3 }
+
+# 3. Terminal VT parsing, editor rope/diff, syntax runtime, and search
+alacritty_terminal = { opt-level = 3 }
+vte = { opt-level = 3 }
+tree-sitter = { opt-level = 3 }
+ropey = { opt-level = 3 }
+imara-diff = { opt-level = 3 }
+similar = { opt-level = 3 }
+memchr = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+regex-automata = { opt-level = 3 }
+simdutf8 = { opt-level = 3 }
+pulldown-cmark = { opt-level = 3 }
+
+# 4. Plugin JS VM and signal/filter kernels
+quickjs-jit-sys = { opt-level = 3 }
+quickjs-jit-core = { opt-level = 3 }
+quickjs-jit = { opt-level = 3 }
+filtra_kernels = { opt-level = 3 }
+
+# 5. TLS, Relay E2EE crypto, and snapshot compression
+aws-lc-sys = { opt-level = 3 }
+aws-lc-rs = { opt-level = 3 }
+chacha20 = { opt-level = 3 }
+poly1305 = { opt-level = 3 }
+chacha20poly1305 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+x25519-dalek = { opt-level = 3 }
+aes = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+
+# 6. Embedded SQLite C engine
+libsqlite3-sys = { opt-level = 3 }

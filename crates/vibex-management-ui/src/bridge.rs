@@ -372,6 +372,7 @@ pub struct PluginDeviceAuthView {
     pub expires_at_ms: i64,
     pub state: vibex_core::PluginPublisherDeviceAuthState,
     pub message: Option<String>,
+    pub polling: bool,
 }
 
 /// Active Native Publish Confirmation Card state.
@@ -384,6 +385,7 @@ pub struct PluginPublishModalState {
     pub submit_registry_pr: bool,
     pub report: Option<PluginCheckReport>,
     pub files: Vec<String>,
+    pub checking: bool,
     pub busy: bool,
     pub published_result: Option<vibex_core::PublishedPluginVersion>,
 }
@@ -450,6 +452,7 @@ pub struct PluginsSlice {
     pub import_path_seed: String,
     pub import_report: Option<PluginCheckReport>,
     pub published: Option<PublishedPluginsResponse>,
+    pub published_loading: bool,
     pub theme_preview: Option<PluginThemePreviewBannerView>,
     pub runtime_diagnostics: Option<PluginRuntimeDiagnosticsView>,
     pub create_ai_modal_open: bool,
@@ -509,6 +512,7 @@ impl Default for PluginsSlice {
             import_path_seed: String::new(),
             import_report: None,
             published: None,
+            published_loading: false,
             theme_preview: None,
             runtime_diagnostics: None,
             create_ai_modal_open: false,
@@ -2510,6 +2514,7 @@ pub enum ManagementCommand {
         sub_view: PluginsSubView,
     },
     RefreshPluginsInstalled,
+    RefreshPublishedPlugins,
     SearchPluginMarket {
         query: String,
         category: Option<PluginCategory>,
@@ -3333,11 +3338,7 @@ pub fn nearest_rank_percentile(mut samples: Vec<i64>, p: f64) -> Option<i64> {
 /// `Allow self-signed TLS` MUST be disabled (locked off) for catalogued
 /// non-local providers (`catalog_id.is_some() && category != Some("local")`).
 pub fn provider_tls_override_locked(catalog_id: Option<&str>, category: Option<&str>) -> bool {
-    let has_catalog = catalog_id.is_some_and(|id| !id.trim().is_empty());
-    let is_local = category
-        .map(str::trim)
-        .is_some_and(|cat| cat.eq_ignore_ascii_case("local"));
-    has_catalog && !is_local
+    vibex_core::provider_tls_override_locked(catalog_id, category)
 }
 
 /// Safe human-readable model label stripping internal `group/<route_id>/` routing prefix.

@@ -39,10 +39,11 @@ use serde_json::json;
 use vibex_backend::{BackendFacade, MutationRequest};
 use vibex_core::{
     InstalledPlugin, PLUGIN_MAX_ARCHIVE_BYTES, PLUGIN_MAX_ICON_BYTES, PluginCustomEditorPriority,
-    PluginDetailRequest, PluginHookRule, PluginId, PluginLifecycleState,
-    PluginPermissionsUpdateRequest, PluginSecretSetRequest, PluginSetEnabledRequest,
-    PluginSlotKind, PluginUiBundleRequest, PluginViewContribution, WorkspaceId,
-    is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
+    PluginDetailRequest, PluginHookRule, PluginId, PluginLifecycleState, PluginLocalAttachRequest,
+    PluginManifest, PluginPermissionsUpdateRequest, PluginSecretSetRequest,
+    PluginSetEnabledRequest, PluginSlotKind, PluginStarterTemplate, PluginUiBundleRequest,
+    PluginViewContribution, TimelineLiveEvent, TimelinePayload, ToolCallStatus, VibexSessionId,
+    WorkspaceId, is_safe_plugin_relative_path, is_safe_plugin_svg_bytes,
 };
 
 use crate::app::VibexWorkbench;
@@ -298,6 +299,98 @@ pub struct PluginSlotManager {
     pub loaded_hooks: HashMap<String, Vec<PluginHookRule>>,
     pub timeline_subscribers: HashSet<PluginSlotKey>,
     pub refresh_generation: u64,
+    pub(crate) live_theme_authoring: Option<LiveThemeAuthoringSession>,
+}
+
+/// Lifecycle phase of an AI theme-plugin authoring session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveThemeAuthoringStage {
+    /// Prompt was just submitted; Vibex keeps its pre-send skin untouched until
+    /// the AI actually begins working.
+    WaitingForAiStart,
+    /// AI is actively working on the theme plugin; Vibex has put on the starter
+    /// template (or existing theme) and live-updates step by step on every
+    /// valid edit.
+    ActivePreview,
+    /// AI finished a turn and the final generated theme has been persisted as
+    /// Vibex's active theme. Subsequent follow-up edits in the same session
+    /// continue live-updating unless the user manually switches themes.
+    Committed,
+}
+
+/// Tracks one active AI theme-plugin creation/refinement session so Vibex's
+/// skin evolves smoothly from unchanged -> template -> progressive live steps
+/// -> committed final theme.
+#[derive(Debug, Clone)]
+pub(crate) struct LiveThemeAuthoringSession {
+    pub session_id: VibexSessionId,
+    pub plugin_id: Option<PluginId>,
+    pub plugin_slug: String,
+    pub directory: Option<PathBuf>,
+    pub is_local: bool,
+    pub stage: LiveThemeAuthoringStage,
+    pub held_theme_pair: (String, String),
+    pub commit_generation: u64,
+    pub user_overrode_theme: bool,
+}
+
+pub(crate) fn timeline_payload_indicates_ai_work(payload: &TimelinePayload) -> bool {
+    matches!(
+        payload,
+        TimelinePayload::Reasoning(_)
+            | TimelinePayload::Plan(_)
+            | TimelinePayload::Goal(_)
+            | TimelinePayload::ToolCall(_)
+            | TimelinePayload::Command(_)
+            | TimelinePayload::FileOperation(_)
+            | TimelinePayload::AgentMessageDelta(_)
+            | TimelinePayload::AgentMessage(_)
+            | TimelinePayload::TodoUpdate(_)
+            | TimelinePayload::ImageGeneration(_)
+    )
+}
+
+fn read_validated_local_plugin_manifest(directory: &Path) -> Option<PluginManifest> {
+    const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+    let raw = crate::plugin_host::router::read_regular_file_utf8_bounded(
+        &directory.join("vibex-plugin.json"),
+        MAX_MANIFEST_BYTES,
+    )
+    .ok()?;
+    let manifest: PluginManifest = serde_json::from_str(&raw).ok()?;
+    let findings = manifest.validate();
+    if findings
+        .iter()
+        .any(|f| f.severity == vibex_core::PluginCheckSeverity::Error)
+    {
+        return None;
+    }
+    Some(manifest)
+}
+
+/// Computes the desired `"visibility"` boolean for each mounted slot of a
+/// plugin. Actively shown slots are always visible. When none of a plugin's
+/// mounted slots is actively shown but the plugin currently displays a live
+/// status bar badge, one kept-alive mount (preferring `RightRail`) stays
+/// visible so background timers/tickers continue updating the composer footer.
+fn resolve_plugin_mount_visibility(
+    slots: &[(PluginSlotKey, PluginSlotKind, bool)],
+    has_active_status_badge: bool,
+) -> Vec<(PluginSlotKey, bool)> {
+    let any_active = slots.iter().any(|(_, _, active)| *active);
+    let badge_keeper = if !any_active && has_active_status_badge {
+        slots
+            .iter()
+            .find(|(_, kind, _)| *kind == PluginSlotKind::RightRail)
+            .or_else(|| slots.first())
+            .map(|(key, _, _)| key)
+    } else {
+        None
+    };
+    slots
+        .iter()
+        .map(|(key, _, active)| (key.clone(), *active || badge_keeper == Some(key)))
+        .collect()
 }
 
 impl PluginSlotManager {
@@ -332,6 +425,7 @@ impl PluginSlotManager {
             loaded_hooks: HashMap::new(),
             timeline_subscribers: HashSet::new(),
             refresh_generation: 0,
+            live_theme_authoring: None,
         };
         (manager, ui_rx, watch_rx)
     }
@@ -1051,6 +1145,61 @@ impl PluginSlotManager {
         )
     }
 
+    /// Returns whether `key` is currently shown in any primary plugin slot.
+    pub fn is_slot_actively_shown(&self, key: &PluginSlotKey) -> bool {
+        self.active_right_rail.as_ref() == Some(key)
+            || self.closing_right_rail.as_ref() == Some(key)
+            || self.active_workbench_tab.as_ref() == Some(key)
+            || self.active_bot_stage.as_ref() == Some(key)
+            || self.active_bot_inspector.as_ref() == Some(key)
+            || self.active_settings_page.as_ref() == Some(key)
+    }
+
+    /// Returns whether `plugin_id` currently owns a non-empty status bar badge
+    /// rendered in the composer footer.
+    pub fn has_active_status_badge(&self, plugin_id: &PluginId) -> bool {
+        self.status_badges
+            .get(plugin_id.as_str())
+            .is_some_and(|badge| !badge.trim().is_empty())
+    }
+
+    /// Synchronizes `"visibility"` (`"visible"` / `"hidden"`) across all
+    /// mounted views of `plugin_id`.
+    ///
+    /// Actively shown slots are always visible. When a plugin currently owns a
+    /// live status bar badge (`vibex.ui.setStatusBadge`) and none of its
+    /// mounted slots is open, one kept-alive mount (preferring `RightRail`)
+    /// remains `"visible"` so background timers/tickers keep updating the
+    /// composer footer until the badge is cleared.
+    pub fn reconcile_plugin_visibility(&self, plugin_id: &PluginId, cx: &mut App) {
+        let mut plugin_keys: Vec<PluginSlotKey> = self
+            .mounts
+            .keys()
+            .filter(|k| &k.plugin_id == plugin_id)
+            .cloned()
+            .collect();
+        if plugin_keys.is_empty() {
+            return;
+        }
+        plugin_keys.sort_by(|a, b| a.view_id.cmp(&b.view_id));
+
+        let slots: Vec<(PluginSlotKey, PluginSlotKind, bool)> = plugin_keys
+            .into_iter()
+            .filter_map(|key| {
+                let kind = self.mounts.get(&key)?.read(cx).slot;
+                let active = self.is_slot_actively_shown(&key);
+                Some((key, kind, active))
+            })
+            .collect();
+        let resolved =
+            resolve_plugin_mount_visibility(&slots, self.has_active_status_badge(plugin_id));
+        for (key, should_be_visible) in resolved {
+            if let Some(mount) = self.mounts.get(&key) {
+                mount.update(cx, |m, cx| m.set_visible(should_be_visible, cx));
+            }
+        }
+    }
+
     /// Moves the active right-rail plugin into a transient closing state so the
     /// docked slide-out collapse animation keeps painting the plugin's own
     /// surface instead of flashing native Files/Git panels while closing.
@@ -1062,29 +1211,27 @@ impl PluginSlotManager {
     }
 
     /// Finalizes a pending right-rail plugin collapse once the docked slide-out
-    /// animation completes (either pausing visibility or disposing the mount).
+    /// animation completes (either reconciling visibility or disposing the
+    /// mount).
     pub fn finish_right_rail_close(&mut self, cx: &mut App) {
         let dispose = self.closing_dispose_right_rail;
         self.closing_dispose_right_rail = false;
         if let Some(key) = self.closing_right_rail.take() {
             if dispose {
                 self.dispose_slot_mount(&key, cx);
-            } else if let Some(mount) = self.mounts.get(&key) {
-                mount.update(cx, |m, cx| m.set_visible(false, cx));
+            } else {
+                self.reconcile_plugin_visibility(&key.plugin_id, cx);
             }
         }
     }
 
-    /// Pauses visibility (`visibility: "hidden"`) on the currently active
-    /// right-rail plugin mount without destroying its state, and clears any
-    /// closing transition immediately (used when switching directly to another
-    /// native right-rail panel).
+    /// Deactivates the currently active right-rail plugin mount without
+    /// destroying its state, and clears any closing transition immediately
+    /// (used when switching directly to another native right-rail panel).
     pub fn deactivate_right_rail(&mut self, cx: &mut App) {
         self.finish_right_rail_close(cx);
-        if let Some(key) = self.active_right_rail.take()
-            && let Some(mount) = self.mounts.get(&key)
-        {
-            mount.update(cx, |m, cx| m.set_visible(false, cx));
+        if let Some(key) = self.active_right_rail.take() {
+            self.reconcile_plugin_visibility(&key.plugin_id, cx);
         }
     }
 
@@ -1132,6 +1279,7 @@ impl PluginSlotManager {
             self.host
                 .tool_bridge
                 .register_live_channel(&key.plugin_id, replacement.read(cx).host_channel());
+            self.reconcile_plugin_visibility(&key.plugin_id, cx);
         } else {
             self.host
                 .tool_bridge
@@ -1472,7 +1620,6 @@ impl PluginSlotManager {
         let title = mount.read(cx).view_title.clone();
         let plugin_name = mount.read(cx).plugin_name.clone();
         let reload_key = key.clone();
-        let close_key = key.clone();
         let header_menus: Vec<PluginMenuActionItem> = self
             .menus_for_location("rightRail/header")
             .into_iter()
@@ -1516,8 +1663,8 @@ impl PluginSlotManager {
                     .ghost()
                     .xsmall()
                     .icon(Icon::new(IconName::Close))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.close_plugin_slot(&close_key, cx);
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_right_rail(cx);
                     })),
             );
 
@@ -1875,10 +2022,11 @@ impl PluginSlotManager {
                                             let _ = back_wb.update(cx, |this, cx| {
                                                 if let Some(active) =
                                                     this.plugin_slots.active_settings_page.take()
-                                                    && let Some(m) =
-                                                        this.plugin_slots.mounts.get(&active)
                                                 {
-                                                    m.update(cx, |m, cx| m.set_visible(false, cx));
+                                                    this.plugin_slots.reconcile_plugin_visibility(
+                                                        &active.plugin_id,
+                                                        cx,
+                                                    );
                                                 }
                                                 cx.notify();
                                             });
@@ -2399,14 +2547,20 @@ impl VibexWorkbench {
                     if !self.plugin_slots.open_workbench_tabs.contains(&key) {
                         self.plugin_slots.open_workbench_tabs.push(key.clone());
                     }
-                    if let Some(prev) = &self.plugin_slots.active_workbench_tab
-                        && prev != &key
-                        && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+                    let prev = self.plugin_slots.active_workbench_tab.replace(key.clone());
+                    if let Some(prev_key) = prev.as_ref()
+                        && prev_key != &key
                     {
-                        prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+                        self.plugin_slots
+                            .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
                     }
-                    self.plugin_slots.active_workbench_tab = Some(key);
-                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    mount.update(cx, |m, cx| {
+                        if prev.as_ref() != Some(&key) {
+                            m.reveal(cx);
+                        } else {
+                            m.set_visible(true, cx);
+                        }
+                    });
                     self.leave_management_for_plugin_slot(cx);
                     cx.notify();
                 }
@@ -2420,8 +2574,20 @@ impl VibexWorkbench {
                     window,
                     cx,
                 ) {
-                    self.plugin_slots.active_bot_stage = Some(key);
-                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    let prev = self.plugin_slots.active_bot_stage.replace(key.clone());
+                    if let Some(prev_key) = prev.as_ref()
+                        && prev_key != &key
+                    {
+                        self.plugin_slots
+                            .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+                    }
+                    mount.update(cx, |m, cx| {
+                        if prev.as_ref() != Some(&key) {
+                            m.reveal(cx);
+                        } else {
+                            m.set_visible(true, cx);
+                        }
+                    });
                     self.leave_management_for_plugin_slot(cx);
                     cx.notify();
                 }
@@ -2435,8 +2601,20 @@ impl VibexWorkbench {
                     window,
                     cx,
                 ) {
-                    self.plugin_slots.active_bot_inspector = Some(key);
-                    mount.update(cx, |m, cx| m.set_visible(true, cx));
+                    let prev = self.plugin_slots.active_bot_inspector.replace(key.clone());
+                    if let Some(prev_key) = prev.as_ref()
+                        && prev_key != &key
+                    {
+                        self.plugin_slots
+                            .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+                    }
+                    mount.update(cx, |m, cx| {
+                        if prev.as_ref() != Some(&key) {
+                            m.reveal(cx);
+                        } else {
+                            m.set_visible(true, cx);
+                        }
+                    });
                     self.leave_management_for_plugin_slot(cx);
                     cx.notify();
                 }
@@ -2451,8 +2629,20 @@ impl VibexWorkbench {
                         window,
                         cx,
                     ) {
-                        self.plugin_slots.active_settings_page = Some(key);
-                        mount.update(cx, |m, cx| m.set_visible(true, cx));
+                        let prev = self.plugin_slots.active_settings_page.replace(key.clone());
+                        if let Some(prev_key) = prev.as_ref()
+                            && prev_key != &key
+                        {
+                            self.plugin_slots
+                                .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+                        }
+                        mount.update(cx, |m, cx| {
+                            if prev.as_ref() != Some(&key) {
+                                m.reveal(cx);
+                            } else {
+                                m.set_visible(true, cx);
+                            }
+                        });
                         cx.notify();
                     }
                 } else {
@@ -2706,14 +2896,22 @@ impl VibexWorkbench {
             self.plugin_slots
                 .ensure_mount(&key, backend, tokio_handle, reduced_motion, window, cx)
         {
-            if let Some(prev) = &self.plugin_slots.active_right_rail
-                && prev != &key
-                && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+            let was_open_on_key = self.plugin_slots.active_right_rail.as_ref() == Some(&key)
+                && self.plugin_right_rail_open();
+            let prev = self.plugin_slots.active_right_rail.replace(key.clone());
+            if let Some(prev_key) = prev.as_ref()
+                && prev_key != &key
             {
-                prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+                self.plugin_slots
+                    .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
             }
-            self.plugin_slots.active_right_rail = Some(key);
-            mount.update(cx, |m, cx| m.set_visible(true, cx));
+            mount.update(cx, |m, cx| {
+                if !was_open_on_key {
+                    m.reveal(cx);
+                } else {
+                    m.set_visible(true, cx);
+                }
+            });
             self.open_right_rail_for_plugin(cx);
             self.leave_management_for_plugin_slot(cx);
             cx.notify();
@@ -2744,9 +2942,19 @@ impl VibexWorkbench {
             if !self.plugin_slots.open_workbench_tabs.contains(&key) {
                 self.plugin_slots.open_workbench_tabs.push(key.clone());
             }
-            self.plugin_slots.active_workbench_tab = Some(key);
+            let prev = self.plugin_slots.active_workbench_tab.replace(key.clone());
+            if let Some(prev_key) = prev.as_ref()
+                && prev_key != &key
+            {
+                self.plugin_slots
+                    .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
+            }
             mount.update(cx, |m, cx| {
-                m.set_visible(true, cx);
+                if prev.as_ref() != Some(&key) {
+                    m.reveal(cx);
+                } else {
+                    m.set_visible(true, cx);
+                }
                 m.push_host_event(
                     "customEditor.fileOpened",
                     json!({
@@ -2766,15 +2974,21 @@ impl VibexWorkbench {
         cx: &mut Context<Self>,
     ) {
         self.touch_plugin_last_used_async(key.plugin_id.clone(), cx);
-        if let Some(prev) = &self.plugin_slots.active_workbench_tab
-            && prev != &key
-            && let Some(prev_mount) = self.plugin_slots.mounts.get(prev)
+        let prev = self.plugin_slots.active_workbench_tab.replace(key.clone());
+        if let Some(prev_key) = prev.as_ref()
+            && prev_key != &key
         {
-            prev_mount.update(cx, |m, cx| m.set_visible(false, cx));
+            self.plugin_slots
+                .reconcile_plugin_visibility(&prev_key.plugin_id, cx);
         }
-        self.plugin_slots.active_workbench_tab = Some(key.clone());
         if let Some(mount) = self.plugin_slots.mounts.get(&key) {
-            mount.update(cx, |m, cx| m.set_visible(true, cx));
+            mount.update(cx, |m, cx| {
+                if prev.as_ref() != Some(&key) {
+                    m.reveal(cx);
+                } else {
+                    m.set_visible(true, cx);
+                }
+            });
         }
         cx.notify();
     }
@@ -2788,19 +3002,33 @@ impl VibexWorkbench {
     }
 
     pub(crate) fn close_plugin_slot(&mut self, key: &PluginSlotKey, cx: &mut Context<Self>) {
-        if self.plugin_slots.active_right_rail.as_ref() == Some(key)
-            && self.plugin_right_rail_open()
-        {
-            self.plugin_slots.begin_right_rail_close(true);
-            self.set_right_rail_panel_visible(false, cx);
+        let is_right_rail = self.plugin_slots.active_right_rail.as_ref() == Some(key)
+            || self.plugin_slots.closing_right_rail.as_ref() == Some(key)
+            || self
+                .plugin_slots
+                .mounts
+                .get(key)
+                .is_some_and(|mount| mount.read(cx).slot == PluginSlotKind::RightRail);
+        if is_right_rail {
+            if self.plugin_slots.active_right_rail.as_ref() == Some(key)
+                && self.plugin_right_rail_open()
+            {
+                self.plugin_slots.begin_right_rail_close(false);
+                self.set_right_rail_panel_visible(false, cx);
+                cx.notify();
+                return;
+            }
+            if self.plugin_slots.active_right_rail.as_ref() == Some(key) {
+                self.plugin_slots.deactivate_right_rail(cx);
+                self.set_right_rail_panel_visible(false, cx);
+            } else {
+                self.plugin_slots
+                    .reconcile_plugin_visibility(&key.plugin_id, cx);
+            }
             cx.notify();
             return;
         }
-        let was_active_right_rail = self.plugin_slots.active_right_rail.as_ref() == Some(key);
         self.plugin_slots.dispose_slot_mount(key, cx);
-        if was_active_right_rail {
-            self.set_right_rail_panel_visible(false, cx);
-        }
         cx.notify();
     }
 
@@ -2901,6 +3129,531 @@ impl VibexWorkbench {
         }
     }
 
+    pub(crate) fn begin_live_theme_authoring(
+        &mut self,
+        session_id: VibexSessionId,
+        draft: &crate::management::PluginAuthoringDraft,
+    ) {
+        if draft.template != PluginStarterTemplate::Theme {
+            return;
+        }
+        let held_theme_pair = crate::theme::current_displayed_theme_pair();
+        let directory = draft
+            .is_local
+            .then(|| PathBuf::from(&draft.target_dir_display))
+            .filter(|path| path.is_absolute());
+        self.plugin_slots.live_theme_authoring = Some(LiveThemeAuthoringSession {
+            session_id,
+            plugin_id: None,
+            plugin_slug: draft.slug.clone(),
+            directory,
+            is_local: draft.is_local,
+            stage: LiveThemeAuthoringStage::WaitingForAiStart,
+            held_theme_pair,
+            commit_generation: 0,
+            user_overrode_theme: false,
+        });
+    }
+
+    pub(crate) fn on_live_theme_authoring_scaffold_ready(
+        &mut self,
+        session_id: &VibexSessionId,
+        plugin_id: Option<PluginId>,
+        directory: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() else {
+            return;
+        };
+        if live.session_id != *session_id {
+            return;
+        }
+        if plugin_id.is_some() {
+            live.plugin_id = plugin_id;
+        }
+        if live.is_local
+            && let Some(dir) = directory
+            && Path::new(&dir).is_absolute()
+        {
+            live.directory = Some(PathBuf::from(dir));
+        }
+        // Start watching the newly scaffolded plugin directory immediately so
+        // the AI's very first file write triggers a live hot reload.
+        self.refresh_plugin_slots(cx);
+        if self
+            .plugin_slots
+            .live_theme_authoring
+            .as_ref()
+            .is_some_and(|live| live.stage == LiveThemeAuthoringStage::ActivePreview)
+        {
+            self.apply_live_authored_theme_preview(None, cx);
+        }
+    }
+
+    pub(crate) fn on_live_theme_authoring_submit_failed(&mut self, session_id: &VibexSessionId) {
+        if self
+            .plugin_slots
+            .live_theme_authoring
+            .as_ref()
+            .is_some_and(|live| {
+                live.session_id == *session_id
+                    && live.stage == LiveThemeAuthoringStage::WaitingForAiStart
+            })
+        {
+            self.plugin_slots.live_theme_authoring = None;
+        }
+    }
+
+    pub(crate) fn mark_live_theme_authoring_user_override(&mut self) {
+        if let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() {
+            live.user_overrode_theme = true;
+            live.commit_generation = live.commit_generation.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn clear_live_theme_authoring(
+        &mut self,
+        revert_preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(previous) = self.plugin_slots.live_theme_authoring.take() else {
+            return;
+        };
+        if revert_preview
+            && !previous.user_overrode_theme
+            && previous.stage == LiveThemeAuthoringStage::ActivePreview
+            && let Some(home_dir) = self.plugin_local_home_dir()
+        {
+            crate::theme::revert_live_plugin_theme_preview(&home_dir, None, cx);
+            self.reload_settings_theme_palette_cards(cx);
+            self.sync_workbench_window_backdrop_from_handle(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_live_theme_authoring_sessions_removed(
+        &mut self,
+        removed_ids: &std::collections::BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let should_clear = self
+            .plugin_slots
+            .live_theme_authoring
+            .as_ref()
+            .is_some_and(|live| removed_ids.contains(live.session_id.as_str()));
+        if should_clear {
+            self.clear_live_theme_authoring(true, cx);
+        }
+    }
+
+    pub(crate) fn on_live_theme_authoring_timeline_events(
+        &mut self,
+        events: &[TimelineLiveEvent],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.as_ref() else {
+            return;
+        };
+        if live.user_overrode_theme {
+            return;
+        }
+        let session_id = live.session_id.clone();
+        let stage = live.stage;
+        let is_local = live.is_local;
+
+        let mut ai_work_started = false;
+        let mut remote_edit_settled = false;
+        for event in events {
+            if event.session_id != session_id {
+                continue;
+            }
+            if timeline_payload_indicates_ai_work(&event.item.payload) {
+                ai_work_started = true;
+            }
+            if !is_local {
+                match &event.item.payload {
+                    TimelinePayload::ToolCall(tool)
+                        if matches!(tool.status, ToolCallStatus::Completed) =>
+                    {
+                        remote_edit_settled = true;
+                    }
+                    TimelinePayload::FileOperation(_) => {
+                        remote_edit_settled = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if stage == LiveThemeAuthoringStage::WaitingForAiStart && ai_work_started {
+            if let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() {
+                live.stage = LiveThemeAuthoringStage::ActivePreview;
+            }
+            self.apply_live_authored_theme_preview(None, cx);
+        } else if !is_local
+            && remote_edit_settled
+            && matches!(
+                stage,
+                LiveThemeAuthoringStage::ActivePreview | LiveThemeAuthoringStage::Committed
+            )
+        {
+            self.sync_remote_plugin_themes_for_authoring(cx);
+        }
+    }
+
+    pub(crate) fn apply_live_authored_theme_preview(
+        &mut self,
+        manifest_override: Option<PluginManifest>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.clone() else {
+            return;
+        };
+        if live.user_overrode_theme {
+            return;
+        }
+        if !live.is_local {
+            self.sync_remote_plugin_themes_for_authoring(cx);
+            return;
+        }
+        let Some(runtime) = self.plugin_runtime() else {
+            return;
+        };
+        let home_dir = runtime.config().home_dir.clone();
+        let installed_match =
+            self.plugin_slots.installed.iter().find(|p| {
+                live.plugin_id.as_ref() == Some(&p.plugin_id) || p.slug == live.plugin_slug
+            });
+        let Some(dir) = live
+            .directory
+            .clone()
+            .or_else(|| {
+                installed_match
+                    .and_then(|p| p.source_uri.as_deref())
+                    .map(PathBuf::from)
+            })
+            .filter(|dir| dir.is_dir())
+        else {
+            return;
+        };
+        let Some(manifest) = manifest_override
+            .or_else(|| read_validated_local_plugin_manifest(&dir))
+            .or_else(|| installed_match.map(|p| p.manifest.clone()))
+        else {
+            return;
+        };
+        let plugin_id = live
+            .plugin_id
+            .clone()
+            .unwrap_or_else(|| manifest.id.clone());
+        let plugin_slug = if manifest.slug.is_empty() {
+            live.plugin_slug.clone()
+        } else {
+            manifest.slug.clone()
+        };
+        if let Some(current) = self.plugin_slots.live_theme_authoring.as_mut() {
+            if current.plugin_id.is_none() {
+                current.plugin_id = Some(plugin_id.clone());
+            }
+            if current.directory.is_none() {
+                current.directory = Some(dir.clone());
+            }
+            current.plugin_slug = plugin_slug.clone();
+        }
+        if let Ok((light_id, dark_id)) = crate::theme::preview_live_plugin_theme_from_dir(
+            &home_dir,
+            &plugin_id,
+            &plugin_slug,
+            &dir,
+            &manifest,
+            None,
+            cx,
+        ) {
+            if live.stage == LiveThemeAuthoringStage::Committed {
+                self.commit_authored_plugin_theme_pair(light_id.as_deref(), dark_id.as_deref(), cx);
+            } else {
+                self.reload_settings_theme_palette_cards(cx);
+                self.sync_workbench_window_backdrop_from_handle(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Handles `DesktopEvent::PluginsChanged(CatalogChanged)` while an AI theme
+    /// authoring session is active. Returns `true` when theme reloading was
+    /// handled here so the caller does not overwrite the held or live preview
+    /// appearance.
+    pub(crate) fn handle_plugins_catalog_changed_for_theme_authoring(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(live) = self.plugin_slots.live_theme_authoring.clone() else {
+            return false;
+        };
+        if live.user_overrode_theme {
+            return false;
+        }
+        if let Some(runtime) = self.plugin_runtime() {
+            let home_dir = runtime.config().home_dir.clone();
+            match live.stage {
+                LiveThemeAuthoringStage::WaitingForAiStart => {
+                    let (held_light, held_dark) = live.held_theme_pair;
+                    crate::theme::reload_installed_themes_keeping_active_pair(
+                        &home_dir,
+                        &held_light,
+                        &held_dark,
+                        None,
+                        cx,
+                    );
+                    self.reload_settings_theme_palette_cards(cx);
+                    self.sync_workbench_window_backdrop_from_handle(cx);
+                    cx.notify();
+                }
+                LiveThemeAuthoringStage::ActivePreview | LiveThemeAuthoringStage::Committed => {
+                    self.apply_live_authored_theme_preview(None, cx);
+                }
+            }
+            return true;
+        }
+        self.sync_remote_plugin_themes_for_authoring(cx);
+        true
+    }
+
+    /// Applies remote enabled theme payloads while respecting any active AI
+    /// theme authoring session (`WaitingForAiStart` holds the pre-send skin,
+    /// `ActivePreview` previews the authored theme live, `Committed` keeps the
+    /// authored theme synced even if palette IDs changed).
+    pub(crate) fn apply_remote_plugin_themes_with_authoring(
+        &mut self,
+        local_home: &Path,
+        payloads: Vec<vibex_core::PluginEnabledThemePayload>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(live) = self.plugin_slots.live_theme_authoring.clone()
+            && !live.user_overrode_theme
+        {
+            match live.stage {
+                LiveThemeAuthoringStage::WaitingForAiStart => {
+                    let (held_light, held_dark) = live.held_theme_pair;
+                    crate::theme::reload_remote_plugin_themes_keeping_active_pair(
+                        local_home,
+                        payloads,
+                        &held_light,
+                        &held_dark,
+                        None,
+                        cx,
+                    );
+                }
+                LiveThemeAuthoringStage::ActivePreview => {
+                    if crate::theme::preview_live_plugin_theme_from_remote_payloads(
+                        local_home,
+                        live.plugin_id.as_ref(),
+                        &live.plugin_slug,
+                        payloads,
+                        None,
+                        cx,
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                }
+                LiveThemeAuthoringStage::Committed => {
+                    crate::theme::reapply_remote_plugin_themes(local_home, payloads, None, cx);
+                    let (light_id, dark_id) =
+                        crate::theme::resolved_plugin_theme_pair(&live.plugin_slug);
+                    if light_id.is_some() || dark_id.is_some() {
+                        self.commit_authored_plugin_theme_pair(
+                            light_id.as_deref(),
+                            dark_id.as_deref(),
+                            cx,
+                        );
+                        return;
+                    }
+                }
+            }
+            self.reload_settings_theme_palette_cards(cx);
+            self.sync_workbench_window_backdrop_from_handle(cx);
+            cx.notify();
+            return;
+        }
+        crate::theme::reapply_remote_plugin_themes(local_home, payloads, None, cx);
+        self.reload_settings_theme_palette_cards(cx);
+        self.sync_workbench_window_backdrop_from_handle(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn on_live_theme_authoring_turn_completed(
+        &mut self,
+        session_id: &VibexSessionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() else {
+            return;
+        };
+        if live.session_id != *session_id || live.user_overrode_theme {
+            return;
+        }
+        if live.stage == LiveThemeAuthoringStage::WaitingForAiStart {
+            live.stage = LiveThemeAuthoringStage::ActivePreview;
+        }
+        live.commit_generation = live.commit_generation.wrapping_add(1);
+        let commit_generation = live.commit_generation;
+        let plugin_id = live.plugin_id.clone();
+        let plugin_slug = live.plugin_slug.clone();
+        let directory = live.directory.clone();
+        let is_local = live.is_local;
+        let authority_generation = self.plugin_authority_generation();
+
+        let Some(backend) = self.plugin_backend() else {
+            return;
+        };
+
+        if is_local {
+            let Some(home_dir) = self
+                .plugin_runtime()
+                .map(|runtime| runtime.config().home_dir.clone())
+            else {
+                return;
+            };
+            let dir = directory.or_else(|| {
+                self.plugin_slots
+                    .installed
+                    .iter()
+                    .find(|p| plugin_id.as_ref() == Some(&p.plugin_id) || p.slug == plugin_slug)
+                    .and_then(|p| p.source_uri.as_deref())
+                    .map(PathBuf::from)
+            });
+            let resolved_plugin_id = plugin_id.or_else(|| {
+                dir.as_deref()
+                    .and_then(read_validated_local_plugin_manifest)
+                    .map(|manifest| manifest.id)
+            });
+            let sid = session_id.clone();
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                // Sync the final on-disk `vibex-plugin.json` into SQLite while
+                // preserving already-granted permissions (keeping any escalated
+                // capabilities fail-closed) so Theme Pack v2 visuals persist
+                // across app restarts.
+                if let Some(dir_path) = dir.as_deref().filter(|p| p.is_dir()) {
+                    let approved_permissions = if let Some(pid) = resolved_plugin_id {
+                        backend
+                            .plugin()
+                            .get_plugin_detail(PluginDetailRequest { plugin_id: pid })
+                            .await
+                            .ok()
+                            .map(|detail| {
+                                detail
+                                    .permissions
+                                    .into_iter()
+                                    .filter(|grant| grant.granted)
+                                    .map(|grant| grant.capability_key)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = backend
+                        .plugin()
+                        .attach_local_plugin(MutationRequest::new(PluginLocalAttachRequest {
+                            directory: dir_path.to_string_lossy().into_owned(),
+                            created_by_session_id: Some(sid),
+                            approved_permissions,
+                        }))
+                        .await;
+                }
+                dir
+            });
+            cx.spawn(async move |this, cx| {
+                let synced_dir = runner.await.ok().flatten();
+                let _ = this.update(cx, |this, cx| {
+                    if this.plugin_authority_generation() != authority_generation {
+                        return;
+                    }
+                    let still_valid =
+                        this.plugin_slots
+                            .live_theme_authoring
+                            .as_ref()
+                            .is_some_and(|live| {
+                                live.commit_generation == commit_generation
+                                    && !live.user_overrode_theme
+                            });
+                    if !still_valid {
+                        return;
+                    }
+                    let _ = crate::theme::reload_installed_themes(&home_dir);
+                    let mut effective_slug = plugin_slug.clone();
+                    if let Some(dir_path) = synced_dir.as_deref()
+                        && let Some(manifest) = read_validated_local_plugin_manifest(dir_path)
+                        && !manifest.slug.is_empty()
+                    {
+                        effective_slug = manifest.slug;
+                    }
+                    let (light_id, dark_id) =
+                        crate::theme::resolved_plugin_theme_pair(&effective_slug);
+                    if light_id.is_some() || dark_id.is_some() {
+                        if let Some(live) = this.plugin_slots.live_theme_authoring.as_mut() {
+                            live.stage = LiveThemeAuthoringStage::Committed;
+                            live.plugin_slug = effective_slug;
+                        }
+                        this.commit_authored_plugin_theme_pair(
+                            light_id.as_deref(),
+                            dark_id.as_deref(),
+                            cx,
+                        );
+                        this.refresh_plugin_slots(cx);
+                    } else {
+                        this.apply_live_authored_theme_preview(None, cx);
+                    }
+                });
+            })
+            .detach();
+        } else {
+            let Some(local_home) = self.plugin_local_home_dir() else {
+                return;
+            };
+            let runner = gpui_tokio::Tokio::spawn(cx, async move {
+                backend.plugin().list_enabled_plugin_themes().await
+            });
+            cx.spawn(async move |this, cx| {
+                let outcome = runner.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.plugin_authority_generation() != authority_generation {
+                        return;
+                    }
+                    let still_valid =
+                        this.plugin_slots
+                            .live_theme_authoring
+                            .as_ref()
+                            .is_some_and(|live| {
+                                live.commit_generation == commit_generation
+                                    && !live.user_overrode_theme
+                            });
+                    if !still_valid {
+                        return;
+                    }
+                    if let Ok(Ok(payloads)) = outcome {
+                        crate::theme::reapply_remote_plugin_themes(&local_home, payloads, None, cx);
+                        let (light_id, dark_id) =
+                            crate::theme::resolved_plugin_theme_pair(&plugin_slug);
+                        if light_id.is_some() || dark_id.is_some() {
+                            if let Some(live) = this.plugin_slots.live_theme_authoring.as_mut() {
+                                live.stage = LiveThemeAuthoringStage::Committed;
+                            }
+                            this.commit_authored_plugin_theme_pair(
+                                light_id.as_deref(),
+                                dark_id.as_deref(),
+                                cx,
+                            );
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     pub(crate) fn handle_plugin_dev_watch_event(
         &mut self,
         event: PluginDevWatchEvent,
@@ -2913,18 +3666,66 @@ impl VibexWorkbench {
                 themes_changed,
                 ..
             } => {
+                let watched_dir = self
+                    .plugin_slots
+                    .installed
+                    .iter()
+                    .find(|p| p.plugin_id == plugin_id)
+                    .and_then(|p| p.source_uri.as_deref().map(PathBuf::from));
                 if let Some(installed) = self
                     .plugin_slots
                     .installed
                     .iter_mut()
                     .find(|p| p.plugin_id == plugin_id)
                 {
-                    installed.manifest = *manifest;
+                    installed.manifest = (*manifest).clone();
                 }
-                if themes_changed && let Some(runtime) = self.plugin_runtime() {
-                    crate::theme::reapply_installed_themes(&runtime.config().home_dir, None, cx);
-                    self.reload_settings_theme_palette_cards(cx);
-                    self.sync_workbench_window_backdrop_from_handle(cx);
+                if themes_changed {
+                    let matches_live_authoring = self
+                        .plugin_slots
+                        .live_theme_authoring
+                        .as_ref()
+                        .is_some_and(|live| {
+                            !live.user_overrode_theme
+                                && (live.plugin_id.as_ref() == Some(&plugin_id)
+                                    || live.plugin_slug == plugin_id.slug())
+                        });
+                    if matches_live_authoring {
+                        if let Some(live) = self.plugin_slots.live_theme_authoring.as_mut() {
+                            if live.plugin_id.is_none() {
+                                live.plugin_id = Some(plugin_id.clone());
+                            }
+                            if live.directory.is_none() {
+                                live.directory = watched_dir.clone();
+                            }
+                            if live.stage == LiveThemeAuthoringStage::WaitingForAiStart {
+                                live.stage = LiveThemeAuthoringStage::ActivePreview;
+                            }
+                        }
+                        self.apply_live_authored_theme_preview(Some((*manifest).clone()), cx);
+                    } else if let Some(runtime) = self.plugin_runtime() {
+                        let home_dir = runtime.config().home_dir.clone();
+                        if let Some(dir) = watched_dir.as_deref().filter(|d| d.is_dir()) {
+                            if crate::theme::reapply_installed_themes_with_live_dir_override(
+                                &home_dir,
+                                &plugin_id,
+                                plugin_id.slug(),
+                                dir,
+                                &manifest,
+                                None,
+                                cx,
+                            )
+                            .is_err()
+                            {
+                                crate::theme::reapply_installed_themes(&home_dir, None, cx);
+                            }
+                        } else {
+                            crate::theme::reapply_installed_themes(&home_dir, None, cx);
+                        }
+                        self.reload_settings_theme_palette_cards(cx);
+                        self.sync_workbench_window_backdrop_from_handle(cx);
+                        cx.notify();
+                    }
                 }
                 let keys: Vec<PluginSlotKey> = self
                     .plugin_slots
@@ -3045,12 +3846,10 @@ impl VibexWorkbench {
                         Button::new("plugin-confirm-ok")
                             .danger()
                             .label(confirm_text.clone())
-                            .on_click(move |_, _, _| gate_confirm.send(true))
                     } else {
                         Button::new("plugin-confirm-ok")
                             .primary()
                             .label(confirm_text.clone())
-                            .on_click(move |_, _, _| gate_confirm.send(true))
                     };
                     dialog
                         .title(dialog_title.clone())
@@ -3061,12 +3860,19 @@ impl VibexWorkbench {
                                     DialogClose::new().child(
                                         Button::new("plugin-confirm-cancel")
                                             .outline()
-                                            .label(cancel_text.clone())
-                                            .on_click(move |_, _, _| gate_cancel.send(false)),
+                                            .label(cancel_text.clone()),
                                     ),
                                 )
                                 .child(DialogAction::new().child(confirm_btn)),
                         )
+                        .on_ok(move |_, _, _| {
+                            gate_confirm.send(true);
+                            true
+                        })
+                        .on_cancel(move |_, _, _| {
+                            gate_cancel.send(false);
+                            true
+                        })
                 });
             }
             PluginUiHostAction::RequestSetSecret {
@@ -3104,15 +3910,6 @@ impl VibexWorkbench {
                     ));
                     return;
                 };
-                let secret_input = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder(locale::text(
-                            "Enter secret value",
-                            "输入密钥值",
-                            "輸入金鑰值",
-                        ))
-                        .masked(true)
-                });
                 let gate = Arc::new(SecretResponder(Mutex::new(Some(responder))));
                 let gate_cancel = gate.clone();
                 let gate_save = gate.clone();
@@ -3130,111 +3927,62 @@ impl VibexWorkbench {
                     .to_owned()
                 });
                 let key_label = format!("{setting_title} ({setting_key})");
-                window.open_dialog(cx, move |dialog, _, _| {
-                    let gate_cancel = gate_cancel.clone();
-                    let gate_save = gate_save.clone();
-                    let input_for_view = secret_input.clone();
-                    let input_for_save = secret_input.clone();
+                let on_submit: PluginSecretSubmitHandler = std::rc::Rc::new(move |value, cx| {
+                    let gate_task = gate_save.clone();
                     let backend = backend.clone();
-                    let tokio_handle = tokio_handle.clone();
                     let plugin_id = plugin_id.clone();
                     let setting_key = setting_key.clone();
                     let wb_weak = wb_weak.clone();
-                    dialog
-                        .title(dialog_title.clone())
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .child(div().text_sm().child(body_note.clone()))
-                                .child(div().text_xs().font_medium().child(key_label.clone()))
-                                .child(Input::new(&input_for_view).mask_toggle()),
-                        )
-                        .footer(
-                            DialogFooter::new()
-                                .child(
-                                    DialogClose::new().child(
-                                        Button::new("plugin-secret-cancel")
-                                            .outline()
-                                            .label(locale::text("Cancel", "取消", "取消"))
-                                            .on_click(move |_, _, _| gate_cancel.send(Ok(false))),
-                                    ),
-                                )
-                                .child(
-                                    DialogAction::new().child(
-                                        Button::new("plugin-secret-save")
-                                            .primary()
-                                            .label(locale::text(
-                                                "Save secret",
-                                                "保存密钥",
-                                                "儲存金鑰",
-                                            ))
-                                            .on_click(move |_, _, cx| {
-                                                let value =
-                                                    input_for_save.read(cx).value().to_string();
-                                                if value.trim().is_empty() {
-                                                    gate_save.send(Ok(false));
-                                                    return;
-                                                }
-                                                let gate_task = gate_save.clone();
-                                                let backend = backend.clone();
-                                                let plugin_id = plugin_id.clone();
-                                                let setting_key = setting_key.clone();
-                                                let wb_weak = wb_weak.clone();
-                                                let handle = tokio_handle.clone();
-                                                cx.spawn(async move |cx| {
-                                                    let res = handle
-                                                        .spawn(async move {
-                                                            backend
-                                                                .plugin()
-                                                                .set_plugin_secret(
-                                                                    MutationRequest::new(
-                                                                        PluginSecretSetRequest {
-                                                                            plugin_id: plugin_id
-                                                                                .clone(),
-                                                                            setting_key,
-                                                                            plaintext_value: Some(
-                                                                                value,
-                                                                            ),
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .await
-                                                                .map(|_| plugin_id)
-                                                        })
-                                                        .await;
-                                                    match res {
-                                                        Ok(Ok(pid)) => {
-                                                            gate_task.send(Ok(true));
-                                                            let _ =
-                                                                wb_weak.update(cx, |this, cx| {
-                                                                    this.plugin_slots
-                                                                    .notify_plugin_settings_changed(
-                                                                        pid.as_str(),
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                        }
-                                                        Ok(Err(err)) => {
-                                                            gate_task.send(Err(format!(
-                                                                "{}: {}",
-                                                                err.code, err.message
-                                                            )));
-                                                        }
-                                                        Err(err) => {
-                                                            gate_task.send(Err(format!(
-                                                                "storage/secret_task_failed: {err}"
-                                                            )));
-                                                        }
-                                                    }
-                                                })
-                                                .detach();
-                                            }),
-                                    ),
-                                ),
-                        )
+                    let handle = tokio_handle.clone();
+                    cx.spawn(async move |cx| {
+                        let res = handle
+                            .spawn(async move {
+                                backend
+                                    .plugin()
+                                    .set_plugin_secret(MutationRequest::new(
+                                        PluginSecretSetRequest {
+                                            plugin_id: plugin_id.clone(),
+                                            setting_key,
+                                            plaintext_value: Some(value),
+                                        },
+                                    ))
+                                    .await
+                                    .map(|_| plugin_id)
+                            })
+                            .await;
+                        match res {
+                            Ok(Ok(pid)) => {
+                                gate_task.send(Ok(true));
+                                let _ = wb_weak.update(cx, |this, cx| {
+                                    this.plugin_slots
+                                        .notify_plugin_settings_changed(pid.as_str(), cx);
+                                });
+                            }
+                            Ok(Err(err)) => {
+                                gate_task.send(Err(format!("{}: {}", err.code, err.message)));
+                            }
+                            Err(err) => {
+                                gate_task.send(Err(format!("storage/secret_task_failed: {err}")));
+                            }
+                        }
+                    })
+                    .detach();
                 });
+                let on_cancel: PluginSecretCancelHandler = std::rc::Rc::new(move |_| {
+                    gate_cancel.send(Ok(false));
+                });
+                open_plugin_secret_dialog(
+                    dialog_title,
+                    body_note,
+                    key_label,
+                    on_submit,
+                    on_cancel,
+                    window,
+                    cx,
+                );
             }
             PluginUiHostAction::SetStatusBadge { plugin_id, text } => {
+                let had_badge = self.plugin_slots.has_active_status_badge(&plugin_id);
                 match text {
                     Some(badge) => {
                         self.plugin_slots
@@ -3244,6 +3992,11 @@ impl VibexWorkbench {
                     None => {
                         self.plugin_slots.status_badges.remove(plugin_id.as_str());
                     }
+                }
+                let has_badge = self.plugin_slots.has_active_status_badge(&plugin_id);
+                if had_badge != has_badge {
+                    self.plugin_slots
+                        .reconcile_plugin_visibility(&plugin_id, cx);
                 }
                 cx.notify();
             }
@@ -3390,40 +4143,34 @@ impl VibexWorkbench {
                                     DialogClose::new().child(
                                         Button::new("plugin-url-cancel")
                                             .outline()
-                                            .label(locale::text("Cancel", "取消", "取消"))
-                                            .on_click(move |_, _, _| {
-                                                if let Some(req) = req_cancel
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .take()
-                                                {
-                                                    req.handled();
-                                                }
-                                            }),
+                                            .label(locale::text("Cancel", "取消", "取消")),
                                     ),
                                 )
-                                .child(
-                                    DialogAction::new().child(
-                                        Button::new("plugin-url-open")
-                                            .primary()
-                                            .label(locale::text(
-                                                "Open link",
-                                                "打开链接",
-                                                "開啟連結",
-                                            ))
-                                            .on_click(move |_, _, _| {
-                                                if let Some(req) = req_open
-                                                    .lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .take()
-                                                {
-                                                    req.handled();
-                                                }
-                                                let _ = open_external_url(&url_for_open);
-                                            }),
-                                    ),
-                                ),
+                                .child(DialogAction::new().child(
+                                    Button::new("plugin-url-open").primary().label(locale::text(
+                                        "Open link",
+                                        "打开链接",
+                                        "開啟連結",
+                                    )),
+                                )),
                         )
+                        .on_ok(move |_, _, _| {
+                            if let Some(req) =
+                                req_open.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                req.handled();
+                            }
+                            let _ = open_external_url(&url_for_open);
+                            true
+                        })
+                        .on_cancel(move |_, _, _| {
+                            if let Some(req) =
+                                req_cancel.lock().unwrap_or_else(|e| e.into_inner()).take()
+                            {
+                                req.handled();
+                            }
+                            true
+                        })
                 });
             }
             PluginUiHostAction::AgentSendMessage {
@@ -4047,6 +4794,75 @@ fn rasterize_svg_plugin_icon(bytes: &[u8], max_edge: u32) -> Option<Arc<RenderIm
     Some(Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])))
 }
 
+type PluginSecretSubmitHandler = std::rc::Rc<dyn Fn(String, &mut App) + 'static>;
+type PluginSecretCancelHandler = std::rc::Rc<dyn Fn(&mut App) + 'static>;
+
+fn open_plugin_secret_dialog(
+    dialog_title: String,
+    body_note: String,
+    key_label: String,
+    on_submit: PluginSecretSubmitHandler,
+    on_cancel: PluginSecretCancelHandler,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    let secret_input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(locale::text(
+                "Enter secret value",
+                "输入密钥值",
+                "輸入金鑰值",
+            ))
+            .masked(true)
+    });
+    let input_for_dialog = secret_input.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let on_submit = on_submit.clone();
+        let on_cancel = on_cancel.clone();
+        let input_for_view = input_for_dialog.clone();
+        let input_for_save = input_for_dialog.clone();
+        dialog
+            .title(dialog_title.clone())
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().child(body_note.clone()))
+                    .child(div().text_xs().font_medium().child(key_label.clone()))
+                    .child(Input::new(&input_for_view).mask_toggle()),
+            )
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        DialogClose::new().child(
+                            Button::new("plugin-secret-cancel")
+                                .outline()
+                                .label(locale::text("Cancel", "取消", "取消")),
+                        ),
+                    )
+                    .child(
+                        DialogAction::new().child(
+                            Button::new("plugin-secret-save")
+                                .primary()
+                                .label(locale::text("Save secret", "保存密钥", "儲存金鑰")),
+                        ),
+                    ),
+            )
+            .on_ok(move |_, _, cx| {
+                let value = input_for_save.read(cx).value().to_string();
+                if value.trim().is_empty() {
+                    return false;
+                }
+                (on_submit)(value, cx);
+                true
+            })
+            .on_cancel(move |_, _, cx| {
+                (on_cancel)(cx);
+                true
+            })
+    });
+    secret_input
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4279,5 +5095,259 @@ mod tests {
                 "icon behind symlinked directory escaping install_dir must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn right_rail_close_collapses_without_disposing_mount() {
+        let (mut mgr, _, _) = PluginSlotManager::new(None);
+        let pid = PluginId::parse("vibex-ai.focus-pomodoro").unwrap();
+        let key = PluginSlotKey::new(pid.clone(), "focus-studio");
+        mgr.active_right_rail = Some(key.clone());
+        mgr.status_badges
+            .insert(pid.as_str().to_owned(), "24:59".to_owned());
+
+        mgr.begin_right_rail_close(false);
+        assert!(mgr.active_right_rail.is_none());
+        assert_eq!(mgr.closing_right_rail.as_ref(), Some(&key));
+        assert!(!mgr.closing_dispose_right_rail);
+        assert_eq!(
+            mgr.status_badges.get(pid.as_str()).map(String::as_str),
+            Some("24:59")
+        );
+
+        let source = include_str!("plugin_slots.rs");
+        let render_panel = source
+            .split_once("    pub fn render_right_rail_panel(")
+            .and_then(|(_, tail)| {
+                tail.split_once("\n    /// Renders compact status-bar plugin pills")
+            })
+            .map(|(body, _)| body)
+            .expect("render_right_rail_panel should remain inspectable");
+        assert!(
+            render_panel.contains("this.close_right_rail(cx)"),
+            "plugin-rail-close button must collapse via close_right_rail"
+        );
+        assert!(
+            !render_panel.contains("this.close_plugin_slot(&close_key, cx)"),
+            "plugin-rail-close button must not dispose the mount"
+        );
+
+        let close_slot = source
+            .split_once("    pub(crate) fn close_plugin_slot(")
+            .and_then(|(_, tail)| tail.split_once("\n    pub(crate) fn handle_plugin_mount_event("))
+            .map(|(body, _)| body)
+            .expect("close_plugin_slot should remain inspectable");
+        assert!(
+            close_slot.contains("self.plugin_slots.begin_right_rail_close(false)"),
+            "closing a RightRail slot must collapse without disposing the mount"
+        );
+        assert!(
+            !close_slot.contains("begin_right_rail_close(true)"),
+            "closing a RightRail slot must not schedule disposal"
+        );
+    }
+
+    #[test]
+    fn status_badge_keeper_preserves_visibility_when_panel_collapses() {
+        let pid = PluginId::parse("vibex-ai.focus-pomodoro").unwrap();
+        let rail_key = PluginSlotKey::new(pid.clone(), "focus-studio");
+        let tab_key = PluginSlotKey::new(pid.clone(), "focus-tab");
+
+        // Collapsed right-rail mount with an active status badge stays visible
+        // so JS timers (e.g. countdown badges) keep ticking after panel close.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[(rail_key.clone(), PluginSlotKind::RightRail, false)],
+                true,
+            ),
+            vec![(rail_key.clone(), true)]
+        );
+
+        // Once the badge is cleared, the collapsed mount pauses to hidden.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[(rail_key.clone(), PluginSlotKind::RightRail, false)],
+                false,
+            ),
+            vec![(rail_key.clone(), false)]
+        );
+
+        // When another slot of the same plugin is actively shown, inactive
+        // sibling mounts can pause even while a status badge is active.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[
+                    (rail_key.clone(), PluginSlotKind::RightRail, false),
+                    (tab_key.clone(), PluginSlotKind::WorkbenchTab, true),
+                ],
+                true,
+            ),
+            vec![(rail_key.clone(), false), (tab_key.clone(), true)]
+        );
+
+        // When all mounts are inactive and a badge is active, prefer RightRail
+        // as the single background keeper so timers are not duplicated.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[
+                    (tab_key.clone(), PluginSlotKind::WorkbenchTab, false),
+                    (rail_key.clone(), PluginSlotKind::RightRail, false),
+                ],
+                true,
+            ),
+            vec![(tab_key.clone(), false), (rail_key.clone(), true)]
+        );
+
+        // Without a RightRail mount, fall back to the first mounted slot.
+        assert_eq!(
+            resolve_plugin_mount_visibility(
+                &[(tab_key.clone(), PluginSlotKind::WorkbenchTab, false)],
+                true,
+            ),
+            vec![(tab_key.clone(), true)]
+        );
+
+        // Verify PluginSlotManager active/badge helpers stay consistent.
+        let (mut mgr, _, _) = PluginSlotManager::new(None);
+        assert!(!mgr.has_active_status_badge(&pid));
+        assert!(!mgr.is_slot_actively_shown(&rail_key));
+
+        mgr.active_right_rail = Some(rail_key.clone());
+        mgr.status_badges
+            .insert(pid.as_str().to_owned(), "24:59".to_owned());
+        assert!(mgr.has_active_status_badge(&pid));
+        assert!(mgr.is_slot_actively_shown(&rail_key));
+
+        mgr.begin_right_rail_close(false);
+        assert!(mgr.is_slot_actively_shown(&rail_key));
+
+        mgr.closing_right_rail = None;
+        assert!(!mgr.is_slot_actively_shown(&rail_key));
+        assert!(mgr.has_active_status_badge(&pid));
+
+        mgr.status_badges
+            .insert(pid.as_str().to_owned(), "   ".to_owned());
+        assert!(!mgr.has_active_status_badge(&pid));
+    }
+
+    struct EmptyDialogHost;
+
+    impl Render for EmptyDialogHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    #[gpui::test]
+    fn plugin_secret_dialog_enter_submits_non_empty_secret_and_closes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let submitted: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::default();
+        let cancelled = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let submitted_cb = submitted.clone();
+        let cancelled_cb = cancelled.clone();
+        let secret_input = cx.update(|window, cx| {
+            open_plugin_secret_dialog(
+                "Set plugin secret · Demo".to_string(),
+                "Stored securely.".to_string(),
+                "API Key (api_key)".to_string(),
+                std::rc::Rc::new(move |value, _| {
+                    submitted_cb.borrow_mut().push(value);
+                }),
+                std::rc::Rc::new(move |_| {
+                    cancelled_cb.set(cancelled_cb.get() + 1);
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            secret_input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_input("sk-secret-123");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(*submitted.borrow(), vec!["sk-secret-123".to_string()]);
+        assert_eq!(cancelled.get(), 0);
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Enter with a non-empty secret must submit and close the dialog"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn plugin_secret_dialog_enter_with_empty_secret_keeps_dialog_open_and_escape_cancels(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| EmptyDialogHost);
+            gpui_component::Root::new(host, window, cx)
+        });
+        let submitted: std::rc::Rc<std::cell::RefCell<Vec<String>>> = std::rc::Rc::default();
+        let cancelled = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let submitted_cb = submitted.clone();
+        let cancelled_cb = cancelled.clone();
+        let secret_input = cx.update(|window, cx| {
+            open_plugin_secret_dialog(
+                "Set plugin secret · Demo".to_string(),
+                "Stored securely.".to_string(),
+                "API Key (api_key)".to_string(),
+                std::rc::Rc::new(move |value, _| {
+                    submitted_cb.borrow_mut().push(value);
+                }),
+                std::rc::Rc::new(move |_| {
+                    cancelled_cb.set(cancelled_cb.get() + 1);
+                }),
+                window,
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            secret_input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        cx.simulate_input("   ");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert!(submitted.borrow().is_empty());
+        assert_eq!(cancelled.get(), 0);
+        cx.update(|window, cx| {
+            assert!(
+                window.has_active_dialog(cx),
+                "Enter with whitespace-only secret must keep the dialog open"
+            );
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+
+        assert_eq!(cancelled.get(), 1);
+        cx.update(|window, cx| {
+            assert!(
+                !window.has_active_dialog(cx),
+                "Escape must cancel and close the plugin secret dialog"
+            );
+        });
     }
 }

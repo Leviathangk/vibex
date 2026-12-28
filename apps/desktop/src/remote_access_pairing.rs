@@ -3419,6 +3419,7 @@ pub(crate) fn open_remote_access_pairing(
             .overlay(true)
             .overlay_closable(true)
             .keyboard(true)
+            .on_ok(|_, _, _| false)
             .content(move |content, _, _| content.min_h_0().child(view_for_content.clone()))
             .on_close(move |_, _, cx| {
                 close_view.update(cx, |view, cx| view.dismiss(cx));
@@ -4314,6 +4315,7 @@ mod tests {
             offer: vibex_core::RemotePairingOffer {
                 summary,
                 one_time_challenge: "private-challenge-sentinel".to_string(),
+                pinned_tls_certificate_der: None,
             },
             launch_fragment: "#/pair/private-fragment-sentinel".to_string(),
         }
@@ -4796,6 +4798,7 @@ mod tests {
                 claimed_device_id: None,
             },
             one_time_challenge: format!("pair-{}", "B".repeat(43)),
+            pinned_tls_certificate_der: None,
         };
         let launch_fragment = format!(
             "#/pair/{}",
